@@ -74,7 +74,9 @@ Run the deterministic static audit against built web, Apple, and email assets:
 python3 <skill-dir>/scripts/launch_audit.py --dir <build-or-public-dir> [--privacy path/to/PrivacyInfo.xcprivacy] [--email path/to/campaign.eml]
 ```
 
-And confirm platform distribution gates from `references/seo-geo-and-release.md`:
+And pair this static preflight with runtime L3 E2E sign-off (`product-qa`, `qa_audit.py --tier l3`)
+before customer delivery or public launch. Confirm platform distribution gates from
+`references/seo-geo-and-release.md`:
 - **macOS direct distribution**: hardened runtime `codesign` + `xcrun notarytool submit --wait` + `xcrun stapler staple`.
 - **iOS / App Store**: complete `PrivacyInfo.xcprivacy`, Apple Guideline 3.1.1 in-app purchase vs reader/external-link boundaries, and Guideline 5.1.1(v) in-app self-serve account deletion.
 - **Lifecycle & launch email**: SPF/DKIM/DMARC aligned, plus **RFC 8058 one-click** `List-Unsubscribe` (`https://`) and `List-Unsubscribe-Post: List-Unsubscribe=One-Click`.
@@ -88,5 +90,5 @@ SEO / GEO / ASO:   robots.txt crawler split · comparison pages · JSON-LD · st
 Launch cadence:    stage 1 (beta) → stage 2 (community) → stage 3 (directory) → stage 4 (weekly)
 Referral math:     two-sided incentive vs LTV/payback + anti-fraud trigger
 Go/No-Go preflight: launch_audit.py exit status + macOS/iOS/email checklist
-Hand-offs:         activation/retention → activation-and-retention · pricing → pricing · post-launch lift → experiment-readout
+Hand-offs:         runtime E2E Go/No-Go → product-qa · activation/retention → activation-and-retention · pricing → pricing · post-launch lift → experiment-readout
 ```

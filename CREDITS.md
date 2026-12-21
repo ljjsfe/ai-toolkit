@@ -118,6 +118,7 @@ Procedure carried over; anchored in the skill text.
 - upstream/gstack/office-hours (MIT) — landscape search before proposing; premises the user must explicitly agree to — used in: design-discussion
 - upstream/janestreet-agent-skills/socratic-tutor/SKILL.md (MIT, https://github.com/janestreet/agent_skills) — ambiguous-intent confirmation guard before starting a multi-turn loop; never project unstated constraints onto the user's answer — used in: design-discussion
 - upstream/google-elephant-goldfish-model (Apache-2.0, https://github.com/google/elephant-goldfish-model) — width-limited 3-level BFS codebase probe, dual-heading amnesiac goldfish cold-read restatement, and anti-false-compromise architectural inversion check — used in: design-discussion
+- authored for this toolkit — risk-tiered L0/L1/L2a/L2b/L3 QA pyramid, reload-persistence and form-retention gates, two-tenant and double-submit runtime checks, and deterministic qa_audit.py cross-artifact verifier — used in: product-qa
 - upstream/everything-claude-code/skills/{database-migrations,docker-patterns} (MIT) — expand-migrate-contract, CONCURRENTLY, batched backfills — used in: production-ops
 - upstream/everything-claude-code/skills/database-migrations (MIT) — forward-only migrations in production; no NOT NULL column without a default on a live table — used in: production-ops
 - upstream/compound-engineering-plugin/skills/ce-code-review/references/personas/data-migration-reviewer.md (MIT) — broken dual-write transitions — used in: production-ops
@@ -345,6 +346,7 @@ Inspiration only; no procedure from these is claimed.
 - upstream/gstack/eval-plan (MIT) — eval planning — used in: agent-evals
 - upstream/compound-engineering-plugin/.agents/skills/ce-skill-work/references/evaluate.md (MIT) — skill evaluation — used in: agent-evals
 - upstream/compound-engineering-plugin/skills/ce-debug (MIT) — convergent vs divergent fixes — used in: debugging
+- upstream/gstack/qa (MIT) — diff-aware route scoping and browser console/network health monitoring — used in: product-qa
 
 ## Known gaps
 
