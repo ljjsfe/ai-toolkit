@@ -105,7 +105,7 @@ to catch unhandled 500s on edge inputs:
 ```bash
 schemathesis run http://127.0.0.1:8000/openapi.json \
   --checks not_a_server_error,status_code_conformance \
-  --report junit:"$OUT/schemathesis-junit.xml"
+  --report junit --report-junit-path "$OUT/schemathesis-junit.xml"
 ```
 
 ## 4. CLI & Desktop Apps (Tauri / Electron)

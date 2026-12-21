@@ -1084,6 +1084,80 @@ RuntimeError: swallowed worker crash</system-err>
         self.assertEqual(rc_ns, 0, msg=d_ns)
         self.assertEqual(d_ns["summary"]["total_tests"], 1)
 
+    # 15. Final P2 polish: branch-wise allow-error + http sentinel, network_failures URL-first,
+    #     CDATA <!DOCTYPE html> non-XXE pass, mixed JUnit suite error attr, uppercase Pytest child isolation
+    def test_15_final_p2_polish(self) -> None:
+        now = datetime.now(timezone.utc)
+        pw_ok = self.write_json(
+            "pw15.json",
+            make_playwright_report([{"title": "ok"}], start=now - timedelta(seconds=5)),
+            mtime=now - timedelta(seconds=3),
+        )
+        tel_net = self.write_json(
+            "tel15.json",
+            make_telemetry(
+                started=now - timedelta(seconds=5),
+                collected=now - timedelta(seconds=3),
+                network_failures=[{"url": "http://127.0.0.1:3000/api/projects", "failure": "net::ERR_FAILED"}],
+            ),
+            mtime=now - timedelta(seconds=3),
+        )
+        # 15a. network_failures formats URL-first so <url>.*<failure> matches
+        rc_net, d_net, _ = run_audit(
+            "--mode", "web", "--report", str(pw_ok), "--telemetry", str(tel_net),
+            "--allow-error", r"/api/projects.*ERR_FAILED::intentional offline test",
+        )
+        self.assertEqual(rc_net, 0, msg=d_net)
+
+        # 15b. Broad alternation, bare http, and (?#...) comment bypasses rejected with exit 2
+        for bad in [
+            r"zzzz|^.{35,99}$::alternation length bypass",
+            r"http::bare protocol prefix",
+            r"(?#aaaa).+::comment bypass",
+        ]:
+            rc_b, d_b, _ = run_audit(
+                "--mode", "web", "--report", str(pw_ok), "--telemetry", str(tel_net),
+                "--allow-error", bad,
+            )
+            self.assertEqual(rc_b, 2, msg=f"Expected exit 2 for {bad!r}, got {rc_b}: {d_b}")
+
+        # 15c. CDATA <!DOCTYPE html> inside <system-out> is NOT flagged as XXE
+        cdata_xml = self.write_text(
+            "cdata_html.xml",
+            f'<?xml version="1.0"?><testsuite name="web" tests="1" timestamp="{iso(now)}">'
+            f'<testcase name="render"><system-out><![CDATA[<!DOCTYPE html><html><body>ok</body></html>]]></system-out></testcase>'
+            f'</testsuite>',
+            mtime=now,
+        )
+        rc_cd, d_cd, _ = run_audit("--mode", "api", "--report", str(cdata_xml))
+        self.assertEqual(rc_cd, 0, msg=d_cd)
+
+        # 15d. Mixed JUnit report where suite B has errors="3" and no <testcase> fails R3
+        mixed_xml = self.write_text(
+            "mixed.xml",
+            f'<testsuites><testsuite name="a" tests="1" timestamp="{iso(now)}"><testcase name="t1"/></testsuite>'
+            f'<testsuite name="b" tests="3" errors="3"/></testsuites>',
+            mtime=now,
+        )
+        rc_mx, d_mx, _ = run_audit("--mode", "api", "--report", str(mixed_xml))
+        self.assertEqual(rc_mx, 1)
+        self.assertTrue(any("R3_ZERO_UNEXPECTED_AND_FLAKY" in f for f in d_mx["failures"]))
+
+        # 15e. Even when --spec contains ONLY [REQ-PROJ-1], test_REQ_PROJ_1_AUTH_flow does not falsely cover it
+        spec_parent = self.write_text(
+            "parent_only.md",
+            "# Proj\n\n## Requirements\n\n### Requirement: [REQ-PROJ-1] Parent\nThe system SHALL parent.\n",
+        )
+        pyt_child = self.write_text(
+            "pyt_child.xml",
+            f'<testsuite name="pytest" tests="1" timestamp="{iso(now)}">'
+            f'<testcase name="test_REQ_PROJ_1_AUTH_flow"/></testsuite>',
+            mtime=now,
+        )
+        rc_p, d_p, _ = run_audit("--mode", "api", "--report", str(pyt_child), "--spec", str(spec_parent))
+        self.assertEqual(rc_p, 1)
+        self.assertEqual(d_p["req_coverage"]["[REQ-PROJ-1]"]["status"], "uncovered")
+
 
 if __name__ == "__main__":
     unittest.main()

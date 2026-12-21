@@ -54,13 +54,15 @@ CRASH_FINGERPRINT_RES: tuple[tuple[str, re.Pattern[str]], ...] = (
 SENTINELS = (
     "__QA_SENTINEL_ALPHA_9182__",
     "completely different beta text 404",
+    "[http://127.0.0.1:3000/app] Uncaught Error: synthetic fault status=500",
     "https://example.invalid/zeta/7391/deep/synthetic/path/segment/alpha/beta/gamma/delta/epsilon/omega/1234567890?k=v&trace=9999999999",
     '{"gamma": 503, "msg": "unexpected synthetic fault payload with extended diagnostic context for sentinel length coverage over 120 chars"}',
     "delta_omega_plain_token",
 )
 LITERAL_STRIP_RE = re.compile(
-    r"\\.|\[[^\]]*\]|\{\d+(?:,\d*)?\}|\(\?(?:[=!]|<[=!])[^)]*\)|\(\?(?:P<[^>]+>|[:a-zA-Z-]+)|[.^$*+?{}|()]"
+    r"\\.|\[[^\]]*\]|\{\d+(?:,\d*)?\}|\(\?(?:P<[^>]+>|[:a-zA-Z-]+)|[.^$*+?{}|()]"
 )
+FORBIDDEN_ALLOW_CONSTRUCT_RE = re.compile(r"\(\?(?:#|[=!]|<[=!])")
 
 XML_FORBIDDEN_RE = re.compile(r"<!\s*(?:DOCTYPE|ENTITY)\b", re.I)
 DELTA_HEADER_RE = re.compile(r"^##\s+(ADDED|MODIFIED|REMOVED|RENAMED)\s+Requirements(?:\s+#+)?\s*$", re.I)
@@ -154,7 +156,7 @@ def compile_req_matcher(canonical_req: str) -> re.Pattern[str]:
     inner = canonical_req.strip("[]")
     parts = [re.escape(seg) for seg in inner.split("-") if seg]
     body = r"[-_]".join(parts)
-    return re.compile(rf"(?<![A-Za-z0-9-]){body}(?![A-Za-z0-9-]|_[0-9])", re.I)
+    return re.compile(rf"(?<![A-Za-z0-9-]){body}(?![A-Za-z0-9-]|_[0-9]|(?-i:_[A-Z]))", re.I)
 
 
 def match_spec_reqs_in_title(title: str, ordered_matchers: list[tuple[str, re.Pattern[str]]]) -> list[str]:
@@ -210,6 +212,44 @@ def strip_fences_and_comments(lines: list[str]) -> list[str]:
     return out
 
 
+def _split_top_level_alternation(pattern: str) -> list[str]:
+    branches: list[str] = []
+    buf: list[str] = []
+    depth = 0
+    in_class = False
+    escaped = False
+    for ch in pattern:
+        if escaped:
+            buf.append(ch)
+            escaped = False
+            continue
+        if ch == "\\":
+            buf.append(ch)
+            escaped = True
+            continue
+        if in_class:
+            buf.append(ch)
+            if ch == "]":
+                in_class = False
+            continue
+        if ch == "[":
+            in_class = True
+            buf.append(ch)
+        elif ch == "(":
+            depth += 1
+            buf.append(ch)
+        elif ch == ")":
+            depth = max(depth - 1, 0)
+            buf.append(ch)
+        elif ch == "|" and depth == 0:
+            branches.append("".join(buf))
+            buf = []
+        else:
+            buf.append(ch)
+    branches.append("".join(buf))
+    return branches
+
+
 def parse_allow_rules(raw_items: list[str]) -> list[AllowRule]:
     rules: list[AllowRule] = []
     for raw in raw_items:
@@ -224,6 +264,10 @@ def parse_allow_rules(raw_items: list[str]) -> list[AllowRule]:
             raise InputContractError(
                 f"R1_INPUT_INTEGRITY: --allow-error requires non-empty regex and reason, got {raw!r}"
             )
+        if FORBIDDEN_ALLOW_CONSTRUCT_RE.search(pattern_str):
+            raise InputContractError(
+                f"R1_INPUT_INTEGRITY: --allow-error regex {pattern_str!r} may not use lookarounds or (?#...) comments"
+            )
         try:
             compiled = re.compile(pattern_str, re.I)
         except re.error as exc:
@@ -231,11 +275,14 @@ def parse_allow_rules(raw_items: list[str]) -> list[AllowRule]:
                 f"R1_INPUT_INTEGRITY: invalid --allow-error regex {pattern_str!r}: {exc}"
             ) from exc
         sentinel_hits = sum(1 for s in SENTINELS if compiled.search(s) is not None)
-        literal_chars = len(re.sub(r"\s+", "", LITERAL_STRIP_RE.sub("", pattern_str)))
-        if compiled.search("") is not None or sentinel_hits >= 2 or literal_chars < 4:
+        branches = _split_top_level_alternation(pattern_str)
+        min_branch_literals = min(
+            len(re.sub(r"\s+", "", LITERAL_STRIP_RE.sub("", b))) for b in branches
+        )
+        if compiled.search("") is not None or sentinel_hits >= 2 or min_branch_literals < 4:
             raise InputContractError(
                 f"R1_INPUT_INTEGRITY: --allow-error regex {pattern_str!r} is overly broad "
-                f"(need >=4 literal chars and <2 synthetic sentinel matches)"
+                f"(each branch needs >=4 literal chars and <2 synthetic sentinel matches)"
             )
         rules.append(AllowRule(raw=raw, pattern_str=pattern_str, reason=reason, regex=compiled))
     return rules
@@ -431,8 +478,27 @@ def _strip_ns(tag: str) -> str:
     return tag.rsplit("}", 1)[-1] if "}" in tag else tag
 
 
+def _has_prolog_dtd(text: str) -> bool:
+    """Detect <!DOCTYPE / <!ENTITY in the XML prolog without false-positiving on CDATA HTML logs."""
+    i, n = 0, len(text)
+    while i < n:
+        while i < n and text[i].isspace():
+            i += 1
+        if text.startswith("<?", i):
+            end = text.find("?>", i + 2)
+            i = n if end == -1 else end + 2
+        elif text.startswith("<!--", i):
+            end = text.find("-->", i + 4)
+            i = n if end == -1 else end + 3
+        elif text.startswith("<!", i):
+            return bool(XML_FORBIDDEN_RE.search(text[i : i + 4096]))
+        else:
+            return False
+    return False
+
+
 def parse_junit_xml(path: Path, text: str, mtime: datetime) -> ParsedReport:
-    if XML_FORBIDDEN_RE.search(text):
+    if _has_prolog_dtd(text):
         raise InputContractError(
             f"R1_INPUT_INTEGRITY: {path}: XML DOCTYPE/ENTITY declarations are forbidden (XXE guard)"
         )
@@ -468,12 +534,16 @@ def parse_junit_xml(path: Path, text: str, mtime: datetime) -> ParsedReport:
                 suite_times.append((s_dt, s_dt + timedelta(seconds=max(dur_s, 0.0))))
             except (InputContractError, ValueError):
                 pass
+        suite_tc_failed = 0
+        suite_tc_seen = False
+        has_child_suite = any(_strip_ns(c.tag).lower() == "testsuite" for c in suite)
         for child in suite:
             ctag = _strip_ns(child.tag).lower()
             if ctag in ("system-out", "system-err") and child.text and child.text.strip():
                 embedded_logs.append(child.text)
             elif ctag == "testcase":
                 saw_testcase = True
+                suite_tc_seen = True
                 cname = (child.attrib.get("classname") or "").strip()
                 tname = (child.attrib.get("name") or "").strip()
                 parts = [p for p in (suite_name, cname, tname) if p]
@@ -494,11 +564,22 @@ def parse_junit_xml(path: Path, text: str, mtime: datetime) -> ParsedReport:
                         embedded_logs.append(tc_child.text)
                 if is_failed:
                     failed += 1
+                    suite_tc_failed += 1
                 elif is_skipped:
                     skipped += 1
                 else:
                     passed += 1
                     passed_titles.append(full_title)
+        if not has_child_suite:
+            try:
+                attr_f = int(suite.attrib.get("failures") or 0) + int(suite.attrib.get("errors") or 0)
+            except ValueError:
+                attr_f = 0
+            if suite_tc_seen and attr_f > suite_tc_failed:
+                failed += attr_f - suite_tc_failed
+            elif not suite_tc_seen and attr_f > 0:
+                failed += attr_f
+                saw_testcase = True
 
     if not saw_testcase:
         leaf_suites = [
@@ -643,6 +724,10 @@ def format_item(item: Any) -> str:
         if "url" in item and "status" in item:
             extra = {k: v for k, v in item.items() if k not in ("url", "status")}
             base = f"{item['url']} status={item['status']}"
+            return f"{base} {json.dumps(extra, ensure_ascii=False, sort_keys=True)}" if extra else base
+        if "url" in item and "failure" in item:
+            extra = {k: v for k, v in item.items() if k not in ("url", "failure")}
+            base = f"{item['url']} failure={item['failure']}"
             return f"{base} {json.dumps(extra, ensure_ascii=False, sort_keys=True)}" if extra else base
         if "text" in item and "url" in item:
             return f"[{item['url']}] {item['text']}" if item.get("url") else str(item["text"])
