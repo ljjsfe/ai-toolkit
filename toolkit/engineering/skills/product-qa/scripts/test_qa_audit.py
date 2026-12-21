@@ -830,6 +830,181 @@ RuntimeError: swallowed worker crash</system-err>
         self.assertEqual(rc_fut, 1)
         self.assertTrue(any("R7_FRESHNESS_AND_EVIDENCE" in f and "future" in f for f in d_fut["failures"]))
 
+    # 13. Review P1 & P2 regressions: documented allow-error, naive local JUnit timestamp,
+    #     multi-file/dir telemetry merge, anti-wildcard bypasses, REQ-1-2 collision,
+    #     Playwright tags & test.fail(), nested testsuite, living specs excluding changes/
+    def test_13_review_regressions_p1_and_p2(self) -> None:
+        now = datetime.now(timezone.utc)
+
+        # 13a. Documented fault-injection --allow-error regex matches {url, status} AND console {text, url}
+        pw_ok = self.write_json(
+            "pw_ok.json",
+            make_playwright_report([{"title": "[REQ-PROJ-1] retains form"}], start=now - timedelta(seconds=5)),
+            mtime=now - timedelta(seconds=3),
+        )
+        tel_fi = self.write_json(
+            "tel_fi.json",
+            make_telemetry(
+                started=now - timedelta(seconds=5),
+                collected=now - timedelta(seconds=3),
+                http_5xx=[{"url": "http://127.0.0.1:3000/api/projects", "status": 500}],
+                console_errors=[{
+                    "text": "Failed to load resource: the server responded with a status of 500 ()",
+                    "url": "http://127.0.0.1:3000/api/projects",
+                }],
+            ),
+            mtime=now - timedelta(seconds=3),
+        )
+        rc_fi, d_fi, _ = run_audit(
+            "--mode", "web", "--tier", "l2b",
+            "--report", str(pw_ok),
+            "--telemetry", str(tel_fi),
+            "--allow-error", r"/api/projects.*500::intentional 500 fault injection for form retention test",
+        )
+        self.assertEqual(rc_fi, 0, msg=d_fi)
+        self.assertEqual(d_fi["exemptions_applied"][0]["matched_count"], 2)
+
+        # 13b. Naive local JUnit XML timestamp (Maestro / pytest < 8.3) succeeds in any timezone
+        local_ts = datetime.now().isoformat(timespec="seconds")
+        maestro_naive = self.write_text(
+            "maestro_naive.xml",
+            f'<testsuite name="Maestro" tests="1" timestamp="{local_ts}" time="1.0"><testcase name="login"/></testsuite>',
+            mtime=now,
+        )
+        rc_naive, d_naive, _ = run_audit("--mode", "mobile", "--report", str(maestro_naive))
+        self.assertEqual(rc_naive, 0, msg=d_naive)
+
+        # 13c. Multi-worker / multi-project telemetry directory merges Desktop + Mobile & preserves worker-1 errors
+        tel_dir = self.tmp / "telemetry"
+        tel_dir.mkdir()
+        self.write_json(
+            "telemetry/telemetry-101.json",
+            make_telemetry(
+                started=now - timedelta(seconds=10),
+                collected=now - timedelta(seconds=6),
+                viewports_tested=[{"width": 1280, "height": 800}],
+                axe_scanned=True,
+                console_errors=["WORKER_1_REAL_ERROR"],
+            ),
+            mtime=now - timedelta(seconds=6),
+        )
+        self.write_json(
+            "telemetry/telemetry-102.json",
+            make_telemetry(
+                started=now - timedelta(seconds=5),
+                collected=now - timedelta(seconds=2),
+                viewports_tested=[{"width": 390, "height": 844}],
+                axe_scanned=False,
+                console_errors=[],
+            ),
+            mtime=now - timedelta(seconds=2),
+        )
+        # Worker 1 error MUST NOT be lost when Worker 2 finishes cleanly
+        rc_dir_err, d_dir_err, _ = run_audit("--mode", "web", "--tier", "l3", "--report", str(pw_ok), "--telemetry", str(tel_dir))
+        self.assertEqual(rc_dir_err, 1)
+        self.assertTrue(any("WORKER_1_REAL_ERROR" in f for f in d_dir_err["failures"]))
+
+        # Clean Worker 1 + Worker 2 satisfy L3 dual viewports + axe_scanned union
+        self.write_json(
+            "telemetry/telemetry-101.json",
+            make_telemetry(
+                started=now - timedelta(seconds=10),
+                collected=now - timedelta(seconds=6),
+                viewports_tested=[{"width": 1280, "height": 800}],
+                axe_scanned=True,
+            ),
+            mtime=now - timedelta(seconds=6),
+        )
+        rc_dir_ok, d_dir_ok, _ = run_audit("--mode", "web", "--tier", "l3", "--report", str(pw_ok), "--telemetry", str(tel_dir))
+        self.assertEqual(rc_dir_ok, 0, msg=d_dir_ok)
+
+        # 13d. Anti-wildcard bypass attempts rejected with exit 2
+        for bypass in [
+            r"^[^_c]::bypass1",
+            r".{40}::bypass2",
+            r"(?!__QA)(?!completely)^.::bypass3",
+            r"[\s:]::bypass4",
+            r"500::too short",
+        ]:
+            rc_bp, d_bp, _ = run_audit(
+                "--mode", "web", "--report", str(pw_ok), "--telemetry", str(tel_dir), "--allow-error", bypass,
+            )
+            self.assertEqual(rc_bp, 2, msg=f"Expected exit 2 for {bypass!r}, got {rc_bp}: {d_bp}")
+
+        # 13e. REQ-PROJ-1 must NOT be satisfied by [REQ-PROJ-1-2]; Playwright native spec.tags work; test.fail() is NOT covered
+        spec_root = self.tmp / "living_specs"
+        self.write_text(
+            "living_specs/proj/spec.md",
+            "# Proj\n\n## Requirements\n\n"
+            "### Requirement: [REQ-PROJ-1] Create\nThe system SHALL create.\n\n"
+            "### Requirement: [REQ-PROJ-2] Tag covered\nThe system SHALL tag.\n\n"
+            "### Requirement: [REQ-PROJ-3] Expected fail\nThe system SHALL work.\n",
+        )
+        # Unmerged change under living_specs/changes/ MUST be excluded
+        self.write_text(
+            "living_specs/changes/wip/specs/proj/spec.md",
+            "# Proj\n\n## ADDED Requirements\n\n### Requirement: [REQ-WIP-999] Draft\nThe system SHALL draft.\n",
+        )
+        pw_tags = self.write_json(
+            "pw_tags.json",
+            {
+                "suites": [{
+                    "title": "proj.spec.ts",
+                    "specs": [
+                        {
+                            "title": "[REQ-PROJ-1-2] sub requirement",
+                            "tests": [{"status": "expected", "expectedStatus": "passed", "results": [{"status": "passed"}]}],
+                        },
+                        {
+                            "title": "tagged test",
+                            "tags": ["@REQ-PROJ-2"],
+                            "tests": [{"status": "expected", "expectedStatus": "passed", "results": [{"status": "passed"}]}],
+                        },
+                        {
+                            "title": "[REQ-PROJ-3] known broken test.fail",
+                            "tests": [{"status": "expected", "expectedStatus": "failed", "results": [{"status": "failed"}]}],
+                        },
+                    ],
+                }],
+                "stats": {"startTime": iso(now - timedelta(seconds=5)), "duration": 100},
+            },
+            mtime=now - timedelta(seconds=3),
+        )
+        rc_t, d_t, _ = run_audit("--mode", "api", "--report", str(pw_tags), "--spec", str(spec_root))
+        self.assertEqual(rc_t, 1)
+        self.assertEqual(d_t["req_coverage"]["[REQ-PROJ-1]"]["status"], "uncovered")
+        self.assertEqual(d_t["req_coverage"]["[REQ-PROJ-2]"]["status"], "covered")
+        self.assertEqual(d_t["req_coverage"]["[REQ-PROJ-3]"]["status"], "uncovered")
+        self.assertNotIn("[REQ-WIP-999]", d_t["req_coverage"])
+
+        # 13f. Nested <testsuite> under <testsuite> root is parsed recursively
+        nested_xml = self.write_text(
+            "nested.xml",
+            f'<testsuite name="root"><testsuite name="inner" tests="1" timestamp="{local_ts}">'
+            f'<testcase name="nested ok"/></testsuite></testsuite>',
+            mtime=now,
+        )
+        rc_nest, d_nest, _ = run_audit("--mode", "api", "--report", str(nested_xml))
+        self.assertEqual(rc_nest, 0, msg=d_nest)
+        self.assertEqual(d_nest["summary"]["passed"], 1)
+
+        # 13g. Long-running suite (>2m) where browser telemetry finished early still passes R4 mtime check
+        pw_long = self.write_json(
+            "pw_long.json",
+            make_playwright_report([{"title": "long suite"}], start=now - timedelta(minutes=5), duration_ms=295000),
+            mtime=now - timedelta(seconds=2),
+        )
+        tel_early = self.write_json(
+            "tel_early.json",
+            make_telemetry(
+                started=now - timedelta(minutes=5),
+                collected=now - timedelta(minutes=4, seconds=30),
+            ),
+            mtime=now - timedelta(minutes=4, seconds=30),
+        )
+        rc_long, d_long, _ = run_audit("--mode", "web", "--report", str(pw_long), "--telemetry", str(tel_early))
+        self.assertEqual(rc_long, 0, msg=d_long)
+
 
 if __name__ == "__main__":
     unittest.main()

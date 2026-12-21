@@ -74,8 +74,9 @@ Run the deterministic static audit against built web, Apple, and email assets:
 python3 <skill-dir>/scripts/launch_audit.py --dir <build-or-public-dir> [--privacy path/to/PrivacyInfo.xcprivacy] [--email path/to/campaign.eml]
 ```
 
-And pair this static preflight with runtime L3 E2E sign-off (`product-qa`, `qa_audit.py --tier l3`)
-before customer delivery or public launch. Confirm platform distribution gates from
+For interactive web or app launches, pair this static preflight with runtime L3 E2E sign-off
+(`product-qa`, `qa_audit.py --tier l3`) before customer delivery or public launch (static marketing
+or content-only launches need only an L2a display check). Confirm platform distribution gates from
 `references/seo-geo-and-release.md`:
 - **macOS direct distribution**: hardened runtime `codesign` + `xcrun notarytool submit --wait` + `xcrun stapler staple`.
 - **iOS / App Store**: complete `PrivacyInfo.xcprivacy`, Apple Guideline 3.1.1 in-app purchase vs reader/external-link boundaries, and Guideline 5.1.1(v) in-app self-serve account deletion.

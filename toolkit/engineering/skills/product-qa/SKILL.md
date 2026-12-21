@@ -42,16 +42,18 @@ Pick the lowest tier that covers the blast radius of `git diff` (escalate whenev
    gates (they hide broken accessible names and layout drift), and never auto-merge "healer"
    patches that loosen assertions or add `test.skip` / `test.fixme`.
 4. **Keep test artifacts out of git.** Write reports, telemetry, and screenshots to
-   `${TMPDIR:-/tmp}/qa-artifacts-<repo-name>/` by default. If a repo stores them under
-   `./qa-artifacts/`, add `/qa-artifacts/`, `/playwright-report/`, and `/test-results/` to
-   `.gitignore` (or `.git/info/exclude`) before running.
+   `${TMPDIR:-/tmp}/qa-artifacts-<repo-name>/` and always pass `--output "$OUT/test-results"` to
+   Playwright so it does not create `test-results/.last-run.json` in the repo root. Before running
+   any browser suite, verify `/test-results/`, `/playwright-report/`, and `/qa-artifacts/` are in
+   `.gitignore` or `.git/info/exclude`; in a Tier 1 change, list any new repo-tracked fixture
+   (such as `e2e/telemetry.fixture.ts`) in `## File Plan`.
 5. **Trace every spec requirement without silent gaps.** When verifying a `spec` change package,
    pass `--spec changes/<slug>` and all suite reports (`--report web.json --report api.xml`). Tag
-   tests with `[REQ-ID]` (or `REQ_ID` in Pytest); any pure non-E2E requirement must be explicitly
-   declared via `--non-e2e-req REQ-ID:<reason>`.
-6. **Never claim QA passed without `scripts/qa_audit.py` exit 0.** Wildcard `--allow-error`
-   regexes are mechanically rejected; intentional fault-injection errors require a narrow regex
-   plus reason (`<regex>::<reason>`).
+   tests with `[REQ-ID]` (or `REQ_ID` in Pytest, or Playwright `{ tag: '@REQ-ID' }`); any pure
+   non-E2E requirement must be explicitly declared via `--non-e2e-req REQ-ID:<reason>`.
+6. **Never claim L2b/L3 QA passed without `scripts/qa_audit.py` exit 0.** Overly broad
+   `--allow-error` regexes are rejected by multi-sentinel and literal-length checks; intentional
+   fault-injection or negative-control errors require a narrow `<regex>::<reason>`.
 
 ## B2B & C2C runtime quality checklist
 
@@ -76,17 +78,17 @@ CLI, and Desktop recipes.
 ## Running `scripts/qa_audit.py`
 
 ```bash
-# Default artifact directory (keeps repo working tree clean)
+# Default artifact directory (keeps repo working tree clean; --telemetry accepts a file or directory)
 OUT="${TMPDIR:-/tmp}/qa-artifacts-$(basename "$PWD")"
 
 # Web L2a (display-only edit)
 python3 <skill-dir>/scripts/qa_audit.py --mode web --tier l2a \
-  --report "$OUT/pw-report.json" --telemetry "$OUT/telemetry.json"
+  --report "$OUT/pw-report.json" --telemetry "$OUT/telemetry"
 
 # Web L2b / L3 + multi-report spec [REQ-ID] matrix + freshness + evidence
 python3 <skill-dir>/scripts/qa_audit.py --mode web --tier l3 \
   --report "$OUT/pw-report.json" --report "$OUT/api-junit.xml" \
-  --telemetry "$OUT/telemetry.json" --evidence-dir "$OUT/screenshots" \
+  --telemetry "$OUT/telemetry" --evidence-dir "$OUT/screenshots" \
   --spec changes/<slug> --since <last-edited-file>
 
 # API / CLI (L1) or Mobile Maestro JUnit

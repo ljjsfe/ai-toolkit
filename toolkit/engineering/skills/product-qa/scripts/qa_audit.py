@@ -51,12 +51,20 @@ CRASH_FINGERPRINT_RES: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("HTTP 5xx", re.compile(r'HTTP/(?:1\.[01]|2(?:\.0)?)"?\s+50[0-9]\b')),
 )
 
-SENTINEL_A = "__QA_SENTINEL_ALPHA_9182__"
-SENTINEL_B = "completely different beta text 404"
+SENTINELS = (
+    "__QA_SENTINEL_ALPHA_9182__",
+    "completely different beta text 404",
+    "https://example.invalid/zeta/7391?k=v",
+    '{"gamma": 503, "msg": "unexpected fault"}',
+    "delta_omega_plain_token",
+)
+LITERAL_STRIP_RE = re.compile(
+    r"\\.|\[[^\]]*\]|\(\?[=!<:][^)]*\)|[.^$*+?{}|()]"
+)
 
 XML_FORBIDDEN_RE = re.compile(r"<!\s*(?:DOCTYPE|ENTITY)\b", re.I)
-DELTA_HEADER_RE = re.compile(r"^##\s+(ADDED|MODIFIED|REMOVED|RENAMED)\s+Requirements\s*$", re.I)
-LIVING_HEADER_RE = re.compile(r"^##\s+Requirements\s*$", re.I)
+DELTA_HEADER_RE = re.compile(r"^##\s+(ADDED|MODIFIED|REMOVED|RENAMED)\s+Requirements(?:\s+#+)?\s*$", re.I)
+LIVING_HEADER_RE = re.compile(r"^##\s+Requirements(?:\s+#+)?\s*$", re.I)
 ANY_H2_RE = re.compile(r"^##(?!#)\s+")
 REQ_HEADER_RE = re.compile(r"^###\s+Requirement:\s*(.+?)(?:\s+#+)?\s*$")
 RENAME_TO_RE = re.compile(r"^\s*[-*]\s*TO:\s*`?\s*(?:###\s+Requirement:\s*)?(.+?)\s*`?\s*$", re.I)
@@ -121,7 +129,7 @@ def parse_iso_dt(value: Any, label: str) -> datetime:
     except ValueError as exc:
         raise InputContractError(f"{label}: invalid ISO-8601 timestamp {value!r} ({exc})") from exc
     if dt.tzinfo is None:
-        dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc)
     return dt.astimezone(timezone.utc)
 
 
@@ -136,11 +144,11 @@ def normalize_req_id(raw: str) -> str | None:
 
 
 def compile_req_matcher(canonical_req: str) -> re.Pattern[str]:
-    """Match [REQ-A-001], REQ-A-001, or test_REQ_A_001_suffix without prefix collisions."""
+    """Match [REQ-A-001], REQ-A-001, @REQ-A-001, or test_REQ_A_001_suffix without prefix collisions."""
     inner = canonical_req.strip("[]")
     parts = [re.escape(seg) for seg in inner.split("-") if seg]
     body = r"[-_]".join(parts)
-    return re.compile(rf"(?<![A-Za-z0-9]){body}(?![A-Za-z0-9])", re.I)
+    return re.compile(rf"(?<![A-Za-z0-9-]){body}(?![A-Za-z0-9-]|_[0-9]+\b)", re.I)
 
 
 def strip_fences_and_comments(lines: list[str]) -> list[str]:
@@ -199,11 +207,12 @@ def parse_allow_rules(raw_items: list[str]) -> list[AllowRule]:
             raise InputContractError(
                 f"R1_INPUT_INTEGRITY: invalid --allow-error regex {pattern_str!r}: {exc}"
             ) from exc
-        if compiled.search("") is not None or (
-            compiled.search(SENTINEL_A) is not None and compiled.search(SENTINEL_B) is not None
-        ):
+        sentinel_hits = sum(1 for s in SENTINELS if compiled.search(s) is not None)
+        literal_chars = len(re.sub(r"\s+", "", LITERAL_STRIP_RE.sub("", pattern_str)))
+        if compiled.search("") is not None or sentinel_hits >= 2 or literal_chars < 4:
             raise InputContractError(
-                f"R1_INPUT_INTEGRITY: --allow-error regex {pattern_str!r} is overly broad (matches synthetic sentinels)"
+                f"R1_INPUT_INTEGRITY: --allow-error regex {pattern_str!r} is overly broad "
+                f"(need >=4 literal chars and <2 synthetic sentinel matches)"
             )
         rules.append(AllowRule(raw=raw, pattern_str=pattern_str, reason=reason, regex=compiled))
     return rules
@@ -260,6 +269,7 @@ def _walk_pw_suites(
                 if not isinstance(spec, dict):
                     continue
                 spec_title = str(spec.get("title") or "").strip()
+                spec_tags = [str(tg).strip() for tg in (spec.get("tags") or []) if isinstance(tg, str) and tg.strip()]
                 spec_prefix = next_prefix + ([spec_title] if spec_title else [])
                 tests = spec.get("tests")
                 if not isinstance(tests, list):
@@ -268,13 +278,21 @@ def _walk_pw_suites(
                     if not isinstance(t, dict):
                         continue
                     t_title = str(t.get("title") or "").strip()
-                    full_title = " :: ".join(spec_prefix + ([t_title] if t_title and t_title != spec_title else []))
+                    t_tags = [str(tg).strip() for tg in (t.get("tags") or []) if isinstance(tg, str) and tg.strip()]
+                    tag_suffix = " ".join(spec_tags + t_tags)
+                    title_parts = spec_prefix + ([t_title] if t_title and t_title != spec_title else [])
+                    if tag_suffix:
+                        title_parts.append(tag_suffix)
+                    full_title = " :: ".join(title_parts)
                     results = t.get("results") if isinstance(t.get("results"), list) else []
                     status = str(t.get("status") or "").lower()
+                    expected_status = str(t.get("expectedStatus") or "passed").lower()
                     if not status and results:
                         last_st = str(results[-1].get("status") or "").lower()
                         status = "expected" if last_st == "passed" else ("skipped" if last_st == "skipped" else "unexpected")
-                    if status == "expected":
+                    if status == "expected" and expected_status == "failed":
+                        counts["skipped"] += 1
+                    elif status == "expected":
                         counts["passed"] += 1
                         passed_titles.append(full_title)
                     elif status == "flaky":
@@ -404,10 +422,8 @@ def parse_junit_xml(path: Path, text: str, mtime: datetime) -> ParsedReport:
         ) from exc
 
     root_name = _strip_ns(root.tag).lower()
-    if root_name == "testsuites":
+    if root_name in ("testsuites", "testsuite"):
         suites = [el for el in root.iter() if _strip_ns(el.tag).lower() == "testsuite"]
-    elif root_name == "testsuite":
-        suites = [root]
     else:
         raise InputContractError(
             f"R1_INPUT_INTEGRITY: {path}: unsupported XML root <{root.tag}> (expected <testsuites> or <testsuite>)"
@@ -521,8 +537,10 @@ def extract_spec_reqs(spec_path: Path, warnings: list[str]) -> list[str]:
         if specs_sub.is_dir():
             spec_files = sorted(specs_sub.rglob("spec.md"))
         if not spec_files:
+            excluded = {"archive", "changes"}
             spec_files = sorted(
-                p for p in spec_path.rglob("spec.md") if "archive" not in p.relative_to(spec_path).parts
+                p for p in spec_path.rglob("spec.md")
+                if not (excluded & set(p.relative_to(spec_path).parts))
             )
     if not spec_files:
         warnings.append(f"R8_MULTI_REPORT_REQ_MATRIX: no spec.md files found under {spec_path}")
@@ -594,10 +612,53 @@ def match_allow_rules(message: str, rules: list[AllowRule]) -> bool:
 def format_item(item: Any) -> str:
     if isinstance(item, str):
         return item
+    if isinstance(item, dict):
+        if "url" in item and "status" in item:
+            extra = {k: v for k, v in item.items() if k not in ("url", "status")}
+            base = f"{item['url']} status={item['status']}"
+            return f"{base} {json.dumps(extra, ensure_ascii=False, sort_keys=True)}" if extra else base
+        if "text" in item and "url" in item:
+            return f"[{item['url']}] {item['text']}" if item.get("url") else str(item["text"])
     try:
         return json.dumps(item, ensure_ascii=False, sort_keys=True)
     except TypeError:
         return str(item)
+
+
+def load_telemetry_sources(raw_paths: list[str]) -> tuple[list[tuple[Path, dict[str, Any], datetime]], list[str]]:
+    """Load one or more telemetry JSON files or directories containing telemetry*.json."""
+    resolved_files: list[Path] = []
+    for raw in raw_paths:
+        p = Path(raw)
+        if not p.exists():
+            raise InputContractError(f"R1_INPUT_INTEGRITY: telemetry path not found: {p}")
+        if p.is_dir():
+            found = sorted(f for f in p.glob("telemetry*.json") if f.is_file())
+            if not found:
+                raise InputContractError(f"R1_INPUT_INTEGRITY: no telemetry*.json files found in directory: {p}")
+            resolved_files.extend(found)
+        elif p.is_file():
+            resolved_files.append(p)
+        else:
+            raise InputContractError(f"R1_INPUT_INTEGRITY: telemetry path is not a file or directory: {p}")
+
+    loaded: list[tuple[Path, dict[str, Any], datetime]] = []
+    errors: list[str] = []
+    for tf in resolved_files:
+        try:
+            raw_tel = tf.read_text(encoding="utf-8-sig", errors="replace")
+            tf_mtime = utc_from_ts(tf.stat().st_mtime)
+            parsed = json.loads(raw_tel)
+        except json.JSONDecodeError as exc:
+            raise InputContractError(
+                f"R1_INPUT_INTEGRITY: invalid JSON in {tf} (line {exc.lineno}, col {exc.colno}: {exc.msg})"
+            ) from exc
+        except OSError as exc:
+            raise InputContractError(f"R1_INPUT_INTEGRITY: cannot read {tf}: {exc}") from exc
+        if not isinstance(parsed, dict):
+            raise InputContractError(f"R1_INPUT_INTEGRITY: {tf}: telemetry root must be a JSON object")
+        loaded.append((tf, parsed, tf_mtime))
+    return loaded, errors
 
 
 def build_payload(
@@ -696,7 +757,7 @@ def run(argv: list[str]) -> tuple[int, dict[str, Any]]:
     parser.add_argument("--mode", required=True, choices=("web", "api", "mobile", "cli"))
     parser.add_argument("--report", action="append", required=True, help="Playwright JSON or JUnit XML report path")
     parser.add_argument("--tier", choices=("l1", "l2a", "l2b", "l3"), default=None)
-    parser.add_argument("--telemetry", default=None, help="Runtime browser telemetry.json path (required for --mode web)")
+    parser.add_argument("--telemetry", action="append", default=[], help="Runtime browser telemetry.json path or directory (repeatable; required for --mode web)")
     parser.add_argument("--spec", default=None, help="Change directory or spec.md file for [REQ-ID] coverage")
     parser.add_argument("--non-e2e-req", action="append", default=[], help="REQ_ID:reason non-E2E exemption")
     parser.add_argument("--allow-error", action="append", default=[], help="REGEX::REASON targeted error exemption")
@@ -737,26 +798,9 @@ def run(argv: list[str]) -> tuple[int, dict[str, Any]]:
 
     reports = [parse_report_file(Path(rp)) for rp in args.report]
 
-    telemetry_data: dict[str, Any] | None = None
-    telemetry_path: Path | None = None
-    telemetry_mtime: datetime | None = None
-    if args.telemetry is not None:
-        telemetry_path = Path(args.telemetry)
-        if not telemetry_path.exists() or not telemetry_path.is_file():
-            raise InputContractError(f"R1_INPUT_INTEGRITY: telemetry file not found: {telemetry_path}")
-        try:
-            raw_tel = telemetry_path.read_text(encoding="utf-8-sig", errors="replace")
-            telemetry_mtime = utc_from_ts(telemetry_path.stat().st_mtime)
-            parsed_tel = json.loads(raw_tel)
-        except json.JSONDecodeError as exc:
-            raise InputContractError(
-                f"R1_INPUT_INTEGRITY: invalid JSON in {telemetry_path} (line {exc.lineno}, col {exc.colno}: {exc.msg})"
-            ) from exc
-        except OSError as exc:
-            raise InputContractError(f"R1_INPUT_INTEGRITY: cannot read {telemetry_path}: {exc}") from exc
-        if not isinstance(parsed_tel, dict):
-            raise InputContractError(f"R1_INPUT_INTEGRITY: {telemetry_path}: telemetry root must be a JSON object")
-        telemetry_data = parsed_tel
+    telemetry_entries: list[tuple[Path, dict[str, Any], datetime]] = []
+    if args.telemetry:
+        telemetry_entries, _ = load_telemetry_sources(args.telemetry)
 
     failures: list[str] = []
     warnings: list[str] = []
@@ -786,82 +830,95 @@ def run(argv: list[str]) -> tuple[int, dict[str, Any]]:
 
     # R4: telemetry presence, schema & cross-consistency with anchor report(s)
     tel_valid_schema = False
-    tel_started_dt: datetime | None = None
-    tel_collected_dt: datetime | None = None
-    visited_urls: list[Any] = []
-    reloaded_urls: list[Any] = []
+    visited_urls: list[str] = []
+    reloaded_urls: list[str] = []
     viewports_tested: list[Any] = []
     horizontal_overflows: list[Any] = []
     axe_violations: list[Any] = []
     axe_scanned = False
+    merged_buckets: dict[str, list[Any]] = {
+        "page_errors": [],
+        "http_5xx": [],
+        "console_errors": [],
+        "network_failures": [],
+    }
+    telemetry_check_times: list[tuple[Path, datetime, datetime | None]] = []
 
-    if mode == "web" and telemetry_data is None:
-        failures.append("R4_TELEMETRY_CROSS_CONSISTENCY: --mode web requires --telemetry <telemetry.json>")
-    elif telemetry_data is not None:
-        missing_keys = [k for k in REQUIRED_TELEMETRY_LIST_KEYS if k not in telemetry_data or not isinstance(telemetry_data[k], list)]
-        if missing_keys:
-            failures.append(
-                f"R4_TELEMETRY_CROSS_CONSISTENCY: {telemetry_path} missing/non-list required keys: {', '.join(missing_keys)}"
-            )
-        else:
-            tel_valid_schema = True
-            visited_urls = meaningful_urls(telemetry_data["visited_urls"])
-            reloaded_urls = meaningful_urls(telemetry_data["reloaded_urls"])
-            viewports_tested = telemetry_data["viewports_tested"]
+    if mode == "web" and not telemetry_entries:
+        failures.append("R4_TELEMETRY_CROSS_CONSISTENCY: --mode web requires --telemetry <telemetry.json|dir>")
+    elif telemetry_entries:
+        pw_reports = [r for r in reports if r.fmt == "playwright_json"]
+        anchors = pw_reports if pw_reports else reports
+        min_start = min(r.start_dt for r in anchors)
+        max_end = max(r.end_dt for r in anchors)
+        min_mtime_win = min(min(r.start_dt, r.mtime) for r in anchors)
+        max_mtime_win = max(max(r.end_dt, r.mtime) for r in anchors)
 
-        if "horizontal_overflows" in telemetry_data:
-            if isinstance(telemetry_data["horizontal_overflows"], list):
-                horizontal_overflows = telemetry_data["horizontal_overflows"]
-            else:
-                failures.append(f"R4_TELEMETRY_CROSS_CONSISTENCY: {telemetry_path} horizontal_overflows must be a list")
-        if "axe_violations" in telemetry_data:
-            if isinstance(telemetry_data["axe_violations"], list):
-                axe_violations = telemetry_data["axe_violations"]
-            else:
-                failures.append(f"R4_TELEMETRY_CROSS_CONSISTENCY: {telemetry_path} axe_violations must be a list")
-        if "axe_scanned" in telemetry_data:
-            if isinstance(telemetry_data["axe_scanned"], bool):
-                axe_scanned = telemetry_data["axe_scanned"]
-            else:
-                failures.append(f"R4_TELEMETRY_CROSS_CONSISTENCY: {telemetry_path} axe_scanned must be boolean")
-
-        try:
-            tel_started_dt = parse_iso_dt(telemetry_data.get("started_at"), f"{telemetry_path}: started_at")
-            tel_collected_dt = parse_iso_dt(telemetry_data.get("collected_at"), f"{telemetry_path}: collected_at")
-            if tel_started_dt > tel_collected_dt:
+        all_schemas_ok = True
+        for tf, tdata, tf_mtime in telemetry_entries:
+            missing_keys = [k for k in REQUIRED_TELEMETRY_LIST_KEYS if k not in tdata or not isinstance(tdata[k], list)]
+            if missing_keys:
+                all_schemas_ok = False
                 failures.append(
-                    f"R4_TELEMETRY_CROSS_CONSISTENCY: {telemetry_path} started_at ({telemetry_data.get('started_at')}) "
-                    f"is after collected_at ({telemetry_data.get('collected_at')})"
+                    f"R4_TELEMETRY_CROSS_CONSISTENCY: {tf} missing/non-list required keys: {', '.join(missing_keys)}"
                 )
-        except InputContractError as exc:
-            failures.append(f"R4_TELEMETRY_CROSS_CONSISTENCY: {exc}")
+            else:
+                visited_urls.extend(meaningful_urls(tdata["visited_urls"]))
+                reloaded_urls.extend(meaningful_urls(tdata["reloaded_urls"]))
+                viewports_tested.extend(tdata["viewports_tested"])
+                for bk in merged_buckets:
+                    merged_buckets[bk].extend(tdata[bk])
 
-        if tel_collected_dt is not None and telemetry_mtime is not None:
-            pw_reports = [r for r in reports if r.fmt == "playwright_json"]
-            anchors = pw_reports if pw_reports else reports
-            min_start = min(r.start_dt for r in anchors)
-            max_end = max(r.end_dt for r in anchors)
-            if not (min_start - skew <= tel_collected_dt <= max_end + skew):
-                failures.append(
-                    f"R4_TELEMETRY_CROSS_CONSISTENCY: telemetry collected_at ({tel_collected_dt.isoformat()}) "
-                    f"outside report window [{min_start.isoformat()} .. {max_end.isoformat()}] +/- {int(args.skew_seconds)}s"
-                )
-            min_mtime = min(r.mtime for r in anchors)
-            max_mtime = max(r.mtime for r in anchors)
-            if not (min_mtime - skew <= telemetry_mtime <= max_mtime + skew):
-                failures.append(
-                    f"R4_TELEMETRY_CROSS_CONSISTENCY: telemetry mtime ({telemetry_mtime.isoformat()}) "
-                    f"differs from report mtime window by more than {int(args.skew_seconds)}s"
-                )
+            if "horizontal_overflows" in tdata:
+                if isinstance(tdata["horizontal_overflows"], list):
+                    horizontal_overflows.extend(tdata["horizontal_overflows"])
+                else:
+                    failures.append(f"R4_TELEMETRY_CROSS_CONSISTENCY: {tf} horizontal_overflows must be a list")
+            if "axe_violations" in tdata:
+                if isinstance(tdata["axe_violations"], list):
+                    axe_violations.extend(tdata["axe_violations"])
+                else:
+                    failures.append(f"R4_TELEMETRY_CROSS_CONSISTENCY: {tf} axe_violations must be a list")
+            if "axe_scanned" in tdata:
+                if isinstance(tdata["axe_scanned"], bool):
+                    axe_scanned = axe_scanned or tdata["axe_scanned"]
+                else:
+                    failures.append(f"R4_TELEMETRY_CROSS_CONSISTENCY: {tf} axe_scanned must be boolean")
+
+            tf_collected_dt: datetime | None = None
+            try:
+                tf_started_dt = parse_iso_dt(tdata.get("started_at"), f"{tf}: started_at")
+                tf_collected_dt = parse_iso_dt(tdata.get("collected_at"), f"{tf}: collected_at")
+                if tf_started_dt > tf_collected_dt:
+                    failures.append(
+                        f"R4_TELEMETRY_CROSS_CONSISTENCY: {tf} started_at ({tdata.get('started_at')}) "
+                        f"is after collected_at ({tdata.get('collected_at')})"
+                    )
+            except InputContractError as exc:
+                failures.append(f"R4_TELEMETRY_CROSS_CONSISTENCY: {exc}")
+
+            telemetry_check_times.append((tf, tf_mtime, tf_collected_dt))
+            if tf_collected_dt is not None:
+                if not (min_start - skew <= tf_collected_dt <= max_end + skew):
+                    failures.append(
+                        f"R4_TELEMETRY_CROSS_CONSISTENCY: {tf} collected_at ({tf_collected_dt.isoformat()}) "
+                        f"outside report window [{min_start.isoformat()} .. {max_end.isoformat()}] +/- {int(args.skew_seconds)}s"
+                    )
+                if not (min_mtime_win - skew <= tf_mtime <= max_mtime_win + skew):
+                    failures.append(
+                        f"R4_TELEMETRY_CROSS_CONSISTENCY: {tf} mtime ({tf_mtime.isoformat()}) "
+                        f"outside report execution window by more than {int(args.skew_seconds)}s"
+                    )
+        tel_valid_schema = all_schemas_ok
 
     # R5: Dual-channel silent error scan (Channel A telemetry + Channel B report stdout/stderr)
-    if telemetry_data is not None and tel_valid_schema:
+    if telemetry_entries and tel_valid_schema:
         for bucket in ("page_errors", "http_5xx", "console_errors"):
-            for entry in telemetry_data[bucket]:
+            for entry in merged_buckets[bucket]:
                 text_entry = format_item(entry)
                 if not match_allow_rules(text_entry, allow_rules):
                     failures.append(f"R5_DUAL_SILENT_ERROR_SCAN [telemetry.{bucket}]: {text_entry}")
-        for entry in telemetry_data["network_failures"]:
+        for entry in merged_buckets["network_failures"]:
             text_entry = format_item(entry)
             if BENIGN_ABORT_RE.search(text_entry):
                 continue
@@ -888,7 +945,7 @@ def run(argv: list[str]) -> tuple[int, dict[str, Any]]:
                         break
 
     # R6: Tier behaviour floor (web mode)
-    if mode == "web" and telemetry_data is not None and tel_valid_schema:
+    if mode == "web" and telemetry_entries and tel_valid_schema:
         if len(visited_urls) < 1:
             failures.append("R6_TIER_BEHAVIOUR_FLOOR: visited_urls must contain at least 1 URL")
         if horizontal_overflows:
@@ -932,20 +989,20 @@ def run(argv: list[str]) -> tuple[int, dict[str, Any]]:
                     f"R7_FRESHNESS_AND_EVIDENCE: {rep.path} predates --since baseline ({since_dt.isoformat()})"
                 )
 
-    if telemetry_path is not None and telemetry_mtime is not None:
-        if telemetry_mtime < cutoff or (tel_collected_dt is not None and tel_collected_dt < cutoff):
+    for tf, tf_mtime, tf_collected_dt in telemetry_check_times:
+        if tf_mtime < cutoff or (tf_collected_dt is not None and tf_collected_dt < cutoff):
             failures.append(
-                f"R7_FRESHNESS_AND_EVIDENCE: {telemetry_path} exceeds max age ({args.max_age_minutes}m)"
+                f"R7_FRESHNESS_AND_EVIDENCE: {tf} exceeds max age ({args.max_age_minutes}m)"
             )
-        if tel_collected_dt is not None and tel_collected_dt > future_limit:
+        if tf_collected_dt is not None and tf_collected_dt > future_limit:
             failures.append(
-                f"R7_FRESHNESS_AND_EVIDENCE: {telemetry_path} collected_at ({tel_collected_dt.isoformat()}) is in the future"
+                f"R7_FRESHNESS_AND_EVIDENCE: {tf} collected_at ({tf_collected_dt.isoformat()}) is in the future"
             )
         if since_dt is not None and (
-            telemetry_mtime < since_dt or (tel_collected_dt is not None and tel_collected_dt < since_dt)
+            tf_mtime < since_dt or (tf_collected_dt is not None and tf_collected_dt < since_dt)
         ):
             failures.append(
-                f"R7_FRESHNESS_AND_EVIDENCE: {telemetry_path} predates --since baseline ({since_dt.isoformat()})"
+                f"R7_FRESHNESS_AND_EVIDENCE: {tf} predates --since baseline ({since_dt.isoformat()})"
             )
 
     if evidence_dir is not None:
@@ -999,7 +1056,7 @@ def run(argv: list[str]) -> tuple[int, dict[str, Any]]:
 
     # R9: @axe-core accessibility gate
     if effective_require_axe:
-        if telemetry_data is None or not axe_scanned:
+        if not telemetry_entries or not axe_scanned:
             failures.append(
                 "R9_A11Y_CRITICAL_SERIOUS: accessibility scan required (tier l3 / --require-axe) but axe_scanned is not true"
             )
@@ -1020,7 +1077,7 @@ def run(argv: list[str]) -> tuple[int, dict[str, Any]]:
         mode=mode,
         tier=tier,
         reports=reports,
-        telemetry_counts=(len(visited_urls), len(reloaded_urls)),
+        telemetry_counts=(len(set(visited_urls)), len(set(reloaded_urls))),
         req_coverage=req_coverage,
         allow_rules=allow_rules,
         failures=failures,
