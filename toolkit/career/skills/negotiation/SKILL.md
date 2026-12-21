@@ -95,8 +95,11 @@ Read `references/board-and-playbooks.md` for full templates. Match register to t
 - **High-context (Chinese business / East Asian orgs / relationship-heavy rooms)**:
   - **Give full face at the table (台面给足面子)**: never embarrass the counterpart publicly or
     say a blunt flat "不行" in a group meeting.
-  - **Self-binding institutional shield (制度唱白脸)**: anchor hard floors to finance margin
-    rules, audit/compliance policy, or board pricing bands ("我个人非常想促成，但财务核算红线/合规制度卡死了毛利底线，单靠裸降价审批根本过不去") so refusing stays warm and non-personal.
+  - **Self-binding institutional shield (制度唱白脸 — only when that policy genuinely exists)**:
+    when representing an org with real finance margin rules, audit/compliance policy, or board
+    pricing bands, anchor hard floors to those real rules ("我个人非常想促成，但财务核算红线/合规制度卡死了毛利底线，单靠裸降价审批根本过不去") so refusing stays warm and non-personal.
+    **Solo-founder / OPC alternative (never fabricate a finance dept)**: anchor warmly on your
+    real unit-economics floor and delivery capacity ("我非常看重这次合作，但这个价格已经贴近我的真实交付成本与算力/工时底线，裸降价会直接影响交付质量；咱们换一个双方都划算的组合").
   - **Private 1:1 channel for real trades (会前 1:1 私下水道)**: align real `If–Then` swaps
     privately before formal sign-off, then let the counterpart present the agreed package as
     their win in the room.

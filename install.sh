@@ -37,7 +37,8 @@ while [ $# -gt 0 ]; do
     --no-external) EXTERNAL=0 ;;
     --guard-mode=*) GUARD_MODE="${1#*=}" ;;
     --guard-mode)
-      shift || { echo "missing value for --guard-mode (warn|enforce)" >&2; exit 2; }
+      [ $# -ge 2 ] && [ -n "${2:-}" ] || { echo "missing value for --guard-mode (warn|enforce)" >&2; exit 2; }
+      shift
       GUARD_MODE="$1"
       ;;
     *) echo "unknown option: $1" >&2; exit 2 ;;

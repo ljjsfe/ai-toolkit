@@ -7,9 +7,9 @@ to mitigate a live production outage, active security breach, or urgent data-los
 
 1. **Human authorization required.** An agent NEVER self-activates emergency mode. The user must
    explicitly declare the incident and authorize suspension.
-2. **Human-created durable ledger file.** The **human** creates (or commits) `.harness/emergency/<YYYY-MM-DD>-<slug>.md`
-   from the terminal (the agent may output this template for the human to save; agent-created emergency
-   files are intentionally ignored by `guard_check.py` / `claim_check.py`):
+2. **Human-committed durable ledger file.** The **human** creates and **commits** `.harness/emergency/<YYYY-MM-DD>-<slug>.md`
+   to git `HEAD` from the terminal (the agent may output this template for the human to save and commit;
+   uncommitted or agent-created emergency files are intentionally ignored by `guard_check.py` / `claim_check.py`):
    ```yaml
    ---
    status: active

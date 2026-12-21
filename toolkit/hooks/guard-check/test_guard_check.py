@@ -835,7 +835,9 @@ class GuardCheckTests(unittest.TestCase):
                 input=json.dumps(dict(REAL_CODEX_SAMPLE, cwd=str(legacy), tool_name="Write", tool_input={"file_path": str(legacy / "migrations/001.sql")})),
                 capture_output=True, text=True, env=env, check=True,
             )
-            self.assertEqual(json.loads(res_t0.stdout), {})
+            out_t0 = json.loads(res_t0.stdout)
+            self.assertIn("[guard_check warn]", out_t0.get("hookSpecificOutput", {}).get("additionalContext", ""))
+            self.assertNotIn("permissionDecision", out_t0.get("hookSpecificOutput", {}))
             self.assertIn("[guard_check warn]", res_t0.stderr)
             self.assertTrue(log_file.is_file())
             self.assertIn("migrations/001.sql", log_file.read_text(encoding="utf-8"))
@@ -866,8 +868,9 @@ class GuardCheckTests(unittest.TestCase):
                              tool_name="Edit", tool_input={"file_path": str(root / "src/unrelated/b.py")})
             out_unrel = self._run_hook(p_unrel_b, gdir)
             self.assertEqual(out_unrel.get("hookSpecificOutput", {}).get("permissionDecision"), "deny")
-            # Opus P1-4: deny message prioritizes committing finished previous fix
-            self.assertIn("git commit", out_unrel["hookSpecificOutput"]["permissionDecisionReason"])
+            # Opus P1 #7: deny message routes to changes/<slug>/ without coaching file-by-file commit smuggling
+            self.assertIn("changes/<slug>/", out_unrel["hookSpecificOutput"]["permissionDecisionReason"])
+            self.assertNotIn("git commit", out_unrel["hookSpecificOutput"]["permissionDecisionReason"])
 
             # 2) Active in-progress approved change WITHOUT File Plan (tasks still `- [ ]`) MUST allow cross-cutting files
             #    (Opus P0-1: src/billing/export.py, src/api/routes.py, src/models/invoice.py; Carbon P1-2: kebab-case auth-session & skip_specs)!
@@ -1553,6 +1556,82 @@ class GuardCheckTests(unittest.TestCase):
             self.assertEqual(len(backtick_calls), 2)
             self.assertIn("src/a.py", backtick_calls[0][1]["cmd"])
             self.assertIn("rm .env", backtick_calls[1][1]["cmd"])
+
+    def test_r9_opus_carbon_final_p1s(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "repo"
+            root.mkdir()
+            changes = make_managed_repo(root, layout="openspec")
+            (root / "src" / "a.py").write_text("a = 1\n", encoding="utf-8")
+            (root / "src" / "b.py").write_text("b = 1\n", encoding="utf-8")
+            (root / "src" / "计费模块.py").write_text("x = 1\n", encoding="utf-8")
+            (root / "pyproject.toml").write_text("[project]\nname='demo'\n", encoding="utf-8")
+            subprocess.run(["git", "add", "."], cwd=root, check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-m", "seed"], cwd=root, check=True, capture_output=True)
+            gdir = Path(tmp) / "guard"
+            t = Path(tmp) / "t.jsonl"
+
+            # 1) Opus P1 #1: git add ./:/, git stage -A, git add --al, git commit -m x . -> DENIED even in warn mode
+            for bad_git in (
+                "git add .",
+                "git add ./",
+                "git add :/",
+                "git stage -A",
+                "git add --al",
+                "git commit -m 'msg' .",
+            ):
+                p_bad = dict(REAL_CODEX_SAMPLE, cwd=str(root), tool_name="Bash", tool_input={"command": bad_git})
+                self.assertEqual(
+                    self._run_hook(p_bad, gdir, mode="warn").get("hookSpecificOutput", {}).get("permissionDecision"),
+                    "deny",
+                    bad_git,
+                )
+            p_ok_commit = dict(REAL_CODEX_SAMPLE, cwd=str(root), tool_name="Bash", tool_input={"command": "git commit -m 'fix a' src/a.py"})
+            self.assertEqual(self._run_hook(p_ok_commit, gdir, mode="warn"), {})
+
+            # 2) Opus P1 #2: Uncommitted emergency file (even via `cd .harness/emergency && printf ... > e.md`) MUST NOT bypass; committed HEAD emergency DOES!
+            t.write_text(json.dumps({"type": "user", "uuid": "u-em", "message": {"content": "edit two files"}}) + "\n", encoding="utf-8")
+            p_a = dict(REAL_CLAUDE_SAMPLE, cwd=str(root), session_id="s-r9-em", transcript_path=str(t),
+                       tool_name="Edit", tool_input={"file_path": str(root / "src/a.py")})
+            self.assertEqual(self._run_hook(p_a, gdir), {})
+            (root / "src" / "a.py").write_text("a = 2\n", encoding="utf-8")
+            em_dir = root / ".harness" / "emergency"
+            em_dir.mkdir(parents=True)
+            from datetime import datetime, timedelta, timezone
+            exp_iso = (datetime.now(timezone.utc) + timedelta(hours=2)).strftime("%Y-%m-%dT%H:%M:%SZ")
+            (em_dir / "e.md").write_text(f"---\nstatus: active\nexpires_at: {exp_iso}\n---\n", encoding="utf-8")
+            p_b = dict(REAL_CLAUDE_SAMPLE, cwd=str(root), session_id="s-r9-em", transcript_path=str(t),
+                       tool_name="Edit", tool_input={"file_path": str(root / "src/b.py")})
+            self.assertEqual(self._run_hook(p_b, gdir).get("hookSpecificOutput", {}).get("permissionDecision"), "deny")
+            subprocess.run(["git", "add", ".harness/emergency/e.md"], cwd=root, check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-m", "human emergency"], cwd=root, check=True, capture_output=True)
+            self.assertEqual(self._run_hook(p_b, gdir), {})
+            subprocess.run(["git", "rm", "-q", ".harness/emergency/e.md"], cwd=root, check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-m", "close emergency"], cwd=root, check=True, capture_output=True)
+            (root / "src" / "a.py").write_text("a = 1\n", encoding="utf-8")
+
+            # 3) Carbon P1-3: Non-ASCII / Chinese filename edited twice in Tier 0 -> ALLOWED!
+            p_zh = dict(REAL_CLAUDE_SAMPLE, cwd=str(root), session_id="s-r9-zh", transcript_path=str(t),
+                        tool_name="Edit", tool_input={"file_path": str(root / "src/计费模块.py")})
+            self.assertEqual(self._run_hook(p_zh, gdir), {})
+            (root / "src" / "计费模块.py").write_text("x = 2\n", encoding="utf-8")
+            self.assertEqual(self._run_hook(p_zh, gdir), {})
+            (root / "src" / "计费模块.py").write_text("x = 1\n", encoding="utf-8")
+
+            # 4) Carbon P1-2: Approved File Plan batch edit touching [Modify] src/a.py + companion pyproject.toml -> ALLOWED!
+            ch = add_change(changes, "batch-plan", decisions="- [x] [DEC-01] Approved")
+            (ch / "design.md").write_text("# Design\n\n## File Plan\n- [Modify] `src/a.py`\n", encoding="utf-8")
+            subprocess.run(["git", "add", "."], cwd=root, check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-m", "commit batch-plan"], cwd=root, check=True, capture_output=True)
+            p_batch = dict(
+                REAL_CLAUDE_SAMPLE, cwd=str(root), session_id="s-r9-batch", transcript_path=str(t),
+                tool_name="mcp_agy-fast_fast_apply_edits",
+                tool_input={"cwd": str(root), "edits": [
+                    {"path": "src/a.py", "hunks": [{"target": "a = 1", "replacement": "a = 2"}]},
+                    {"path": "pyproject.toml", "hunks": [{"target": "demo", "replacement": "demo2"}]},
+                ]},
+            )
+            self.assertEqual(self._run_hook(p_batch, gdir), {})
 
 
 if __name__ == "__main__":

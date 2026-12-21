@@ -863,6 +863,66 @@ class ActiveHarnessKernelTests(unittest.TestCase):
             errs, _ = spec_check.validate_change(ch, require_signoff=True)
             self.assertTrue(any("DEC-01" in e for e in errs), errs)
 
+    def test_r9_checkboxless_signoff_and_merge_preserves_frontmatter_preamble(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ch = root / "specs" / "changes" / "signoff-merge"
+            (ch / "specs" / "billing").mkdir(parents=True)
+            (ch / "specs" / "billing" / "spec.md").write_text(
+                "# Billing (Delta)\n\n## ADDED Requirements\n\n### Requirement: [REQ-BILL-002] Export\n"
+                "The system SHALL export CSV.\n\n#### Scenario: export ok\n- **WHEN** requested\n- **THEN** returns CSV\n",
+                encoding="utf-8",
+            )
+            (ch / "tasks.md").write_text("- [x] 1.1 Implement [REQ-BILL-002]\n", encoding="utf-8")
+
+            # Opus P1 #4: checkboxless bullet under Decisions needing sign-off MUST fail --require-signoff
+            (ch / "proposal.md").write_text(
+                "# Export\n\n## Why\nExport invoices cleanly for finance teams so monthly close does not require manual DB dumps.\n\n"
+                "## What changes\n- billing: add CSV export\n\n## Non-goals\n- PDF\n\n"
+                "## Decisions needing sign-off\n- [DEC-01] Choose CSV or XLSX (undecided)\n",
+                encoding="utf-8",
+            )
+            errs, _ = spec_check.validate_change(ch, require_signoff=True)
+            self.assertTrue(any("non-checkbox decision item" in e and "DEC-01" in e for e in errs), errs)
+
+            # `- None` continues to pass
+            (ch / "proposal.md").write_text(
+                "# Export\n\n## Why\nExport invoices cleanly for finance teams so monthly close does not require manual DB dumps.\n\n"
+                "## What changes\n- billing: add CSV export\n\n## Non-goals\n- PDF\n\n"
+                "## Decisions needing sign-off\n- None\n",
+                encoding="utf-8",
+            )
+            errs_none, _ = spec_check.validate_change(ch, require_signoff=True)
+            self.assertEqual(errs_none, [], errs_none)
+
+            # Opus P1 #5: merge --write preserves YAML frontmatter, title preamble, Purpose, and Requirements intro
+            living_dir = root / "specs" / "billing"
+            living_dir.mkdir(parents=True)
+            living_spec = living_dir / "spec.md"
+            living_spec.write_text(
+                "---\nowner: billing-team\nstatus: living\n---\n\n"
+                "# Billing Specification\n\n"
+                "Top-level preamble note that must survive merge.\n\n"
+                "## Purpose\n"
+                "Billing owns invoicing and quota enforcement.\n\n"
+                "## Requirements\n\n"
+                "Requirements section intro paragraph.\n\n"
+                "### Requirement: [REQ-BILL-001] Quota\n"
+                "The system SHALL enforce quota.\n\n"
+                "#### Scenario: over limit\n"
+                "- **WHEN** usage exceeds quota\n"
+                "- **THEN** returns 429\n",
+                encoding="utf-8",
+            )
+            spec_check.merge_change(ch, root / "specs", write=True, retire=set())
+            merged = living_spec.read_text(encoding="utf-8")
+            self.assertTrue(merged.startswith("---\nowner: billing-team\nstatus: living\n---\n"), merged)
+            self.assertIn("Top-level preamble note that must survive merge.", merged)
+            self.assertIn("Billing owns invoicing and quota enforcement.", merged)
+            self.assertIn("Requirements section intro paragraph.", merged)
+            self.assertIn("### Requirement: [REQ-BILL-001] Quota", merged)
+            self.assertIn("### Requirement: [REQ-BILL-002] Export", merged)
+
 
 if __name__ == "__main__":
     unittest.main()

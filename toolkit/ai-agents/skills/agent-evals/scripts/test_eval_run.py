@@ -492,6 +492,24 @@ class ProbesAndCompareTests(Base):
         self.assertEqual(len(doc_e["runs"]), 1)
         self.assertIn("boom on run 2", doc_e.get("aborted", ""))
 
+    def test_run_arm_filter_and_unknown_arm_rejection(self) -> None:
+        task = self.task(
+            runs=2,
+            arms=[
+                {"name": "arm_a", "command": WRITE_OK},
+                {"name": "arm_b", "command": WRITE_OK},
+            ],
+        )
+        out = self.tmp / "res_arm_filter"
+        self.assertEqual(self.quiet(["run", str(task), "--out", str(out), "--arm", "arm_b"]), 0)
+        doc = json.loads((out / "results.json").read_text())
+        self.assertEqual(list(doc["summary"].keys()), ["arm_b"])
+        self.assertEqual(len(doc["runs"]), 2)
+        self.assertTrue(all(r["arm"] == "arm_b" for r in doc["runs"]))
+
+        out_bad = self.tmp / "res_arm_bad"
+        self.assertEqual(self.quiet(["run", str(task), "--out", str(out_bad), "--arm", "nonexistent"]), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

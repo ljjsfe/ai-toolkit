@@ -463,6 +463,14 @@ def _unchecked_signoff_items(proposal: Path) -> list[str]:
         m = UNCHECKED_BOX_RE.match(ln)
         if m:
             items.append(m.group(1).strip())
+            continue
+        if CHECKED_BOX_RE.match(ln):
+            continue
+        m_list = LIST_ITEM_BODY_RE.match(ln)
+        if m_list:
+            body = m_list.group(1).strip()
+            if body and not re.match(r"^(?:none|n/a|no open decisions?)\b", body, re.I):
+                items.append(f"non-checkbox decision item (must use `- [ ]` / `- [x]`): {body}")
     return items
 
 
@@ -673,6 +681,36 @@ class MergeError(Exception):
     pass
 
 
+def _replace_requirements_blocks(existing_text: str, blocks: list[Block]) -> str:
+    """Replace only the `### Requirement:` blocks in `## Requirements`, preserving frontmatter, preamble, and intros."""
+    lines = existing_text.splitlines()
+    req_hdr_idx = next((i for i, ln in enumerate(lines) if re.match(r"^##\s+Requirements\s*$", ln, re.I)), None)
+    if req_hdr_idx is None:
+        raise MergeError("living spec has no ## Requirements section")
+    # Find where ## Requirements ends (next top-level ## heading or EOF)
+    req_end_idx = len(lines)
+    for i in range(req_hdr_idx + 1, len(lines)):
+        if re.match(r"^##\s+", lines[i]):
+            req_end_idx = i
+            break
+    # Preserve any intro text inside ## Requirements before the first ### Requirement:
+    first_block_idx = req_end_idx
+    for i in range(req_hdr_idx + 1, req_end_idx):
+        if REQ_RE.match(lines[i]):
+            first_block_idx = i
+            break
+    head = lines[:first_block_idx]
+    while head and not head[-1].strip():
+        head.pop()
+    tail = lines[req_end_idx:]
+    rendered: list[str] = list(head) + [""]
+    for b in blocks:
+        rendered += b.lines + [""]
+    if tail:
+        rendered += tail
+    return "\n".join(rendered).rstrip() + "\n"
+
+
 def render_living(title: str, purpose: list[str], blocks: list[Block]) -> str:
     out = [f"# {title}", "", "## Purpose", ""]
     out += [ln for ln in _trim(purpose)]
@@ -767,6 +805,8 @@ def plan_capability(delta: Delta, living_path: Path, retire: set[str]) -> str | 
             raise MergeError(f"{cap}: these deltas remove every requirement; rerun with --retire {cap} "
                              "after confirming the capability should be deleted")
         return None
+    if living_path.exists():
+        return _replace_requirements_blocks(living_path.read_text(encoding="utf-8"), blocks)
     return render_living(title, purpose, blocks)
 
 

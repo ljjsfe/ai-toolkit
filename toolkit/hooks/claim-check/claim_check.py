@@ -86,7 +86,7 @@ TRANSCRIPT_TAIL_BYTES = 4 * 1024 * 1024
 # Prose alone was skipped in practice (gstack's /review evals); this enforces it where the transcript
 # shows subagent calls (Claude Code). The skill's own fallback, a "self-checked" label, satisfies it.
 SUBAGENT_TOOLS = frozenset({
-    "Agent", "Task",
+    "Agent", "Task", "SendMessage",
     "invoke_subagent", "send_message", "swarm",
     "spawn_agent", "subagent", "dispatch_agent",
 })
@@ -575,11 +575,28 @@ def _extract_codex_exec_calls(raw_code: object) -> list[tuple[str, object]]:
                         pass
                 calls.append(("apply_patch", arg_raw[1:-1]))
     if not calls and re.search(r"\beval\s*\(\s*load\s*\(", raw_code):
-        # Codex REPL helper wrapper: extract any embedded apply_patch / shell string or treat as non-read-only run
+        # Codex REPL helper wrapper: inspect string arguments passed to eval(load(...))(...) instead of assuming verified
         if "*** Begin Patch" in raw_code:
             calls.append(("apply_patch", raw_code))
-        else:
-            calls.append(("exec_command", {"cmd": "codex-repl-run"}))
+        for m_ev in re.finditer(r"\beval\s*\(\s*load\s*\([^)]*\)\s*\)\s*\(", raw_code):
+            arg_raw = _extract_balanced_arg(raw_code, m_ev.end())
+            if not arg_raw:
+                continue
+            inner = ""
+            if arg_raw.startswith('"'):
+                try:
+                    inner = json.loads(arg_raw)
+                except json.JSONDecodeError:
+                    inner = arg_raw[1:-1]
+            elif arg_raw.startswith(("'", "`")):
+                inner = arg_raw[1:-1]
+            elif arg_raw.startswith("{"):
+                inner = _extract_js_string_field(arg_raw, ("cmd", "command", "patch", "input")) or ""
+            if inner:
+                if "*** Begin Patch" in inner:
+                    calls.append(("apply_patch", inner))
+                else:
+                    calls.append(("exec_command", {"cmd": inner}))
     return calls
 
 
@@ -1050,7 +1067,46 @@ def _change_is_parked(change: Path) -> bool:
     return bool(re.search(r"^\s*phase\s*:\s*['\"]?(?:parked|draft)['\"]?\s*$", txt, re.I | re.M))
 
 
-def _has_open_active_decisions(repo_root: Path, agent_created_emergencies: set[str] | None = None) -> bool:
+_FP_PATH_CHARS = r"A-Za-z0-9_./@()+\[\]$-"
+_FILE_OP_PREFIX_RE = re.compile(
+    rf"(?:\*\*|`)?\[(Create|Modify|Delete)\](?:\*\*|`)?\s*(?::|—|–|-|\|)?\s*`?([{_FP_PATH_CHARS}]+)`?",
+    re.I,
+)
+_FILE_OP_SUFFIX_RE = re.compile(
+    rf"`?([{_FP_PATH_CHARS}]+)`?\s*(?::|—|–|-|\|)?\s*(?:\*\*|`)?\[(Create|Modify|Delete)\](?:\*\*|`)?",
+    re.I,
+)
+
+
+def _change_declared_files(change: Path) -> set[str]:
+    out: set[str] = set()
+    files = [change / f for f in ("design.md", "tasks.md", "proposal.md") if (change / f).is_file()]
+    tickets_dir = change / "ai-hero" / "tickets"
+    if tickets_dir.is_dir():
+        files.extend(sorted(tickets_dir.glob("*.md")))
+    for f in files:
+        try:
+            txt = f.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        for ln in txt.splitlines():
+            scan = re.sub(r"^\s*(?:[-*+]|\d{1,9}[.)])\s*\[.\]\s*(?:\d+(?:\.\d+)+[A-Za-z]*\s+)?", "", ln)
+            for _, raw_p in _FILE_OP_PREFIX_RE.findall(scan):
+                p = raw_p.strip("`'\",;:.").lstrip("./")
+                if p and ("/" in p or "." in p):
+                    out.add(p)
+            for raw_p, _ in _FILE_OP_SUFFIX_RE.findall(scan):
+                p = raw_p.strip("`'\",;:.").lstrip("./")
+                if p and ("/" in p or "." in p) and not re.fullmatch(r"\d+(?:\.\d+)+[A-Za-z]*", p):
+                    out.add(p)
+    return out
+
+
+def _has_open_active_decisions(
+    repo_root: Path,
+    agent_created_emergencies: set[str] | None = None,
+    edited_code_paths: set[str] | None = None,
+) -> bool:
     if _emergency_active(repo_root, agent_created_emergencies):
         return False
     if not _is_managed_repo(repo_root):
@@ -1061,8 +1117,8 @@ def _has_open_active_decisions(repo_root: Path, agent_created_emergencies: set[s
         repo_root / "changes",
     ]
     seen: set[Path] = set()
-    has_open = False
-    has_approved = False
+    open_changes: list[Path] = []
+    approved_changes: list[Path] = []
     for changes_root in candidates:
         if not changes_root.is_dir():
             continue
@@ -1078,12 +1134,33 @@ def _has_open_active_decisions(repo_root: Path, agent_created_emergencies: set[s
             prop = d / "proposal.md"
             if prop.is_file():
                 try:
-                    txt = prop.read_text(encoding="utf-8")
+                    txt = prop.read_text(encoding="utf-8", errors="replace")
                 except OSError:
                     continue
                 if UNCHECKED_DEC_RE.search(txt):
-                    has_open = True
-    return has_open
+                    open_changes.append(d)
+                else:
+                    approved_changes.append(d)
+    if not open_changes:
+        return False
+    if edited_code_paths:
+        norm_edited: set[str] = set()
+        for raw_p in edited_code_paths:
+            p = Path(raw_p)
+            try:
+                rel = p.resolve().relative_to(repo_root.resolve()).as_posix() if p.is_absolute() else raw_p.replace("\\", "/").lstrip("./")
+            except ValueError:
+                rel = raw_p.replace("\\", "/").lstrip("./")
+            if rel:
+                norm_edited.add(rel)
+        if norm_edited:
+            open_declared = set().union(*(_change_declared_files(c) for c in open_changes))
+            if not (norm_edited & open_declared):
+                for ch in approved_changes:
+                    declared = _change_declared_files(ch)
+                    if declared and norm_edited.issubset(declared):
+                        return False
+    return True
 
 
 def _has_spec_index(repo_root: Path | None) -> bool:
@@ -1108,6 +1185,7 @@ def active_harness_block_reason(entries: list[dict], final_text: str | None = No
     last_index_check = -1.0
     transcript_text = ""
     agent_emergencies: set[str] = set()
+    edited_code_paths: set[str] = set()
 
     def inspect_cmd(cmd: str, failed: bool) -> None:
         nonlocal last_spec_edit, last_spec_check, last_code_edit, last_merge_write, last_archive_mv, last_audit, last_index_check
@@ -1166,6 +1244,7 @@ def active_harness_block_reason(entries: list[dict], final_text: str | None = No
                             last_spec_edit = step
                     elif not p.strip().lower().endswith(DOC_SUFFIXES):
                         last_code_edit = step
+                        edited_code_paths.add(norm_p)
             if _is_mcp_apply_edits(name) and isinstance(parsed, dict):
                 vcmd = parsed.get("verify")
                 if isinstance(vcmd, str) and vcmd.strip():
@@ -1236,7 +1315,7 @@ def active_harness_block_reason(entries: list[dict], final_text: str | None = No
             return SPEC_VALIDATE_REASON
 
     repo_root = _find_managed_root(cwd)
-    if last_code_edit >= 0 and repo_root is not None and _has_open_active_decisions(repo_root, agent_emergencies):
+    if last_code_edit >= 0 and repo_root is not None and _has_open_active_decisions(repo_root, agent_emergencies, edited_code_paths):
         return OPEN_DEC_REASON
 
     if last_merge_write >= 0:

@@ -984,6 +984,54 @@ class ClaimCheckTests(unittest.TestCase):
             ]
             self.assertFalse(should_block(browser_seq))
 
+    def test_r9_opus_carbon_final_p1s(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "repo"
+            (root / "specs" / "changes" / "teammate-rfc").mkdir(parents=True)
+            (root / "specs" / "changes" / "my-approved").mkdir(parents=True)
+            (root / "specs" / "index.md").write_text("# Index\n", encoding="utf-8")
+
+            # 1) Carbon P1-4: Claude SendMessage counts as subagent refutation for P0/P1 findings
+            send_msg_seq = [
+                user("review this diff"),
+                asst(tool("SendMessage", {"recipient": "reviewer", "message": "Verify P0 finding"})),
+                tool_result(),
+                asst(text("Review summary: P0-1 auth bypass confirmed.")),
+            ]
+            self.assertEqual(self._run_cli(send_msg_seq, {"stop_hook_active": False, "cwd": str(root)}), "")
+
+            # 2) Opus P1 #6: Codex eval(load(...))('sed -i ... src/a.py') is a write (NOT a verified run) -> BLOCKED!
+            cx_eval_load = [
+                {"type": "event_msg", "payload": {"type": "user_message", "message": "fix a.py"}},
+                {"type": "response_item", "payload": {
+                    "type": "custom_tool_call", "call_id": "el1", "name": "exec",
+                    "input": 'await eval(load("run.js"))("sed -i \'\' \'s/a/b/\' src/a.py")',
+                }},
+                {"type": "response_item", "payload": {"type": "custom_tool_call_output", "call_id": "el1", "output": '{"exit_code":0}'}},
+                {"type": "response_item", "payload": {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "Fixed and all tests pass!"}]}},
+            ]
+            self.assertTrue(should_block(cx_eval_load))
+
+            # 3) Carbon P1-1: Multi-change repo (unrelated open DEC + approved File Plan covering src/billing.py) -> ALLOWED!
+            (root / "specs" / "changes" / "teammate-rfc" / "proposal.md").write_text(
+                "# RFC\n\n## Decisions needing sign-off\n- [ ] [DEC-99] Unrelated open decision\n", encoding="utf-8",
+            )
+            (root / "specs" / "changes" / "my-approved" / "proposal.md").write_text(
+                "# Billing\n\n## Decisions needing sign-off\n- [x] [DEC-01] Approved\n", encoding="utf-8",
+            )
+            (root / "specs" / "changes" / "my-approved" / "design.md").write_text(
+                "# Design\n\n## File Plan\n- [Modify] `src/billing.py`\n", encoding="utf-8",
+            )
+            ok_seq = [
+                user("implement my-approved"),
+                asst(tool("Edit", {"file_path": str(root / "src/billing.py")})),
+                tool_result(),
+                asst(tool("Bash", {"command": "pytest -q"})),
+                tool_result(),
+                asst(text("Implemented and verified.")),
+            ]
+            self.assertEqual(self._run_cli(ok_seq, {"stop_hook_active": False, "cwd": str(root)}), "")
+
 
 if __name__ == "__main__":
     unittest.main()

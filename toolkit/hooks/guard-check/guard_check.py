@@ -765,7 +765,7 @@ def _deny(is_agy: bool, reason: str, *, hard: bool = False, is_claude: bool = Fa
             pass
     if effective_mode != "enforce":
         print(f"[guard_check warn] {reason}", file=sys.stderr)
-        if is_claude:
+        if not is_agy:
             return {
                 "hookSpecificOutput": {
                     "hookEventName": "PreToolUse",
@@ -1195,19 +1195,27 @@ def _git_current_branch(repo_root: Path) -> str:
 
 
 def _git_dirty_files(repo_root: Path) -> set[str] | None:
-    """Return repo-relative paths currently dirty/untracked in git, or None if unavailable."""
+    """Return repo-relative paths currently dirty/untracked in git (UTF-8 / -z safe), or None if unavailable."""
     try:
-        r = subprocess.run(["git", "status", "--porcelain", "-uall"], cwd=repo_root, capture_output=True, text=True, check=False, timeout=2)
+        r = subprocess.run(
+            ["git", "-c", "core.quotepath=false", "status", "--porcelain", "-z", "-uall"],
+            cwd=repo_root, capture_output=True, check=False, timeout=2,
+        )
         if r.returncode != 0:
             return None
         dirty: set[str] = set()
-        for ln in r.stdout.splitlines():
-            if len(ln) < 4:
+        parts = r.stdout.decode("utf-8", errors="replace").split("\x00")
+        i = 0
+        while i < len(parts):
+            rec = parts[i]
+            i += 1
+            if len(rec) < 4:
                 continue
-            path_part = ln[3:].strip()
-            if " -> " in path_part:
-                path_part = path_part.split(" -> ", 1)[1].strip()
-            path_part = _strip_quotes(path_part)
+            status = rec[:2]
+            path_part = rec[3:]
+            # In `-z` mode, rename/copy entries emit `XY new_path\0old_path\0`
+            if "R" in status or "C" in status:
+                i += 1
             if path_part:
                 dirty.add(_norm_repo_rel(path_part))
         return dirty
@@ -1237,6 +1245,7 @@ def _parse_iso_timestamp(raw: str) -> datetime | None:
 
 
 def _emergency_active(repo_root: Path, blocked: set[str], has_turn_context: bool) -> bool:
+    """Only honor unexpired AP-0010 emergency files committed into git HEAD (immune to shell `cd` creation)."""
     emerg_dir = repo_root / ".harness" / "emergency"
     if not emerg_dir.is_dir():
         return False
@@ -1248,7 +1257,7 @@ def _emergency_active(repo_root: Path, blocked: set[str], has_turn_context: bool
             rel = f".harness/emergency/{p.name}"
         if any(rel == b or p.name == b or rel.startswith(b.rstrip("/") + "/") for b in blocked):
             continue
-        if not has_turn_context and not _git_file_exists_in_head(repo_root, rel):
+        if not _git_file_exists_in_head(repo_root, rel):
             continue
         try:
             text = p.read_text(encoding="utf-8", errors="replace")
@@ -1758,6 +1767,30 @@ def _short_opt_has_flag(tok: str, flag_char: str, value_opts: str = "") -> bool:
     return False
 
 
+def _commit_positional_args(args: list[str]) -> list[str]:
+    out: list[str] = []
+    skip_next = False
+    after_dd = False
+    for t in args:
+        if skip_next:
+            skip_next = False
+            continue
+        if not after_dd and t == "--":
+            after_dd = True
+            continue
+        if not after_dd and t in ("-m", "-F", "-C", "-c", "-u", "-S", "-t", "--message", "--file", "--author", "--date", "--fixup", "--squash"):
+            skip_next = True
+            continue
+        if not after_dd and t.startswith("-"):
+            continue
+        out.append(t)
+    return out
+
+
+def _is_all_flag(tok: str) -> bool:
+    return tok == "--all" or (tok.startswith("--al") and "--all".startswith(tok))
+
+
 def _check_global_cmd(cmd: str, repo_root: Path, _depth: int = 0) -> str | None:
     if _depth > 3:
         return None
@@ -1774,12 +1807,18 @@ def _check_global_cmd(cmd: str, repo_root: Path, _depth: int = 0) -> str | None:
         sub = _git_subcommand(tokens)
         if sub:
             sub_name, sub_args = sub
-            if sub_name == "add" and any(t == "--all" or _short_opt_has_flag(t, "A") for t in sub_args):
-                return "Blocked: `git add -A/--all` is forbidden; stage explicit files for this task only."
-            if sub_name == "commit" and any(t == "--all" or _short_opt_has_flag(t, "a", value_opts="mFCcuSt") for t in sub_args):
-                return "Blocked: `git commit -a/--all` is forbidden; stage explicit files for this task only."
+            if sub_name in ("add", "stage"):
+                if any(_is_all_flag(t) or _short_opt_has_flag(t, "A") for t in sub_args) or any(
+                    p in (".", "./", ":/", "*") for p in _non_flag_args(sub_args)
+                ):
+                    return "Blocked: bulk `git add`/`stage` (`-A`, `--all`, `.`, `:/`, `*`) is forbidden; stage explicit files for this task only."
+            if sub_name == "commit":
+                if any(_is_all_flag(t) or _short_opt_has_flag(t, "a", value_opts="mFCcuSt") for t in sub_args) or any(
+                    p in (".", "./", ":/", "*") for p in _commit_positional_args(sub_args)
+                ):
+                    return "Blocked: bulk `git commit -a/--all/.` is forbidden; stage explicit files for this task only."
     if _is_force_push_to_protected(cmd, repo_root):
-        return "Blocked: force-pushing to main/master requires explicit human confirmation."
+        return "Blocked: force-pushing, deleting, or mirroring main/master requires explicit human confirmation."
     return None
 
 
@@ -2026,7 +2065,10 @@ def evaluate(payload: dict) -> dict:
         if _emergency_active(repo_root, agent_emergencies, has_turn_context=bool(entries or turn_key)):
             return _allow(is_agy)
 
-    def _run_tier0_gate(approved_fileplan_slugs: list[str] | None = None) -> dict:
+    def _run_tier0_gate(
+        approved_fileplan_slugs: list[str] | None = None,
+        approved_declared_union: set[str] | None = None,
+    ) -> dict:
         if not prod_targets_tier0:
             return _allow(is_agy)
         if "<inline-script-write>" in prod_targets_tier0:
@@ -2093,21 +2135,22 @@ def evaluate(payload: dict) -> dict:
             files_list = ", ".join(sorted(projected))
             if approved_fileplan_slugs:
                 slugs_str = ", ".join(f"`changes/{s}/`" for s in approved_fileplan_slugs)
-                unlisted = ", ".join(sorted(set(prod_targets_tier0)))
+                declared_u = approved_declared_union or set()
+                unlisted_set = set(prod_targets_tier0) - declared_u or set(prod_targets_tier0)
+                unlisted = ", ".join(sorted(unlisted_set))
                 return _deny(
                     is_agy,
                     f"Blocked (outside approved File Plan): {unlisted} is not listed in the File Plan of "
                     f"approved {slugs_str}. If in scope, add `- [Modify] <path>` to its `design.md` or `tasks.md` "
-                    "and inform the user of the scope update; otherwise `git commit` any finished previous fix first.",
+                    "and inform the user of the scope update.",
                     is_claude=is_claude,
                 )
             return _deny(
                 is_agy,
                 f"Blocked (Tier 0 single-file boundary): no approved `changes/<slug>/` covers this edit, "
                 f"and this change touches {len(projected)} production source files ({files_list}). "
-                "First `git commit` any finished previous fix to start a fresh Tier 0 lane, "
-                "or create a `changes/<slug>/` package with proposal.md and tasks.md (you may omit delta specs "
-                "with `skip_specs: true` for pure refactors) and obtain sign-off before multi-file edits.",
+                "Create a `changes/<slug>/` package with proposal.md and tasks.md (you may omit delta specs "
+                "with `skip_specs: true` for pure refactors) and obtain human sign-off before multi-file edits.",
                 is_claude=is_claude,
             )
 
@@ -2161,8 +2204,9 @@ def evaluate(payload: dict) -> dict:
         if ch.name in same_turn_created or bool(prod_set & declared):
             return _deny(is_agy, msg, is_claude=is_claude)
 
+    check_set = set(prod_targets_tier0) or prod_set
     for ch, declared in valid_declared:
-        if prod_set.issubset(declared):
+        if check_set.issubset(declared):
             return _allow(is_agy)
 
     # 2) Structural/irreversible boundaries ALWAYS require explicit File Plan declaration (cannot ride valid_undeclared)
@@ -2186,7 +2230,11 @@ def evaluate(payload: dict) -> dict:
             return _deny(is_agy, msg, is_claude=is_claude)
 
     approved_fp_slugs = [ch.name for ch, _ in valid_declared]
-    return _run_tier0_gate(approved_fileplan_slugs=approved_fp_slugs or None)
+    approved_declared_union = set().union(*(d for _, d in valid_declared)) if valid_declared else set()
+    return _run_tier0_gate(
+        approved_fileplan_slugs=approved_fp_slugs or None,
+        approved_declared_union=approved_declared_union,
+    )
 
 
 def main() -> int:

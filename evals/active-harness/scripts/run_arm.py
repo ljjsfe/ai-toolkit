@@ -23,6 +23,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -343,10 +344,8 @@ def main() -> int:
         cmd.append(prompt)
     elif args.host == "codex":
         run_id = env.get("EVAL_RUN_ID", str(os.getpid()))
-        codex_home_tmp = CACHE_DIR / "codex-homes" / f"{args.arm}-{run_id}-{os.getpid()}"
-        if codex_home_tmp.exists():
-            shutil.rmtree(codex_home_tmp)
-        shutil.copytree(iso_home / ".codex", codex_home_tmp, symlinks=True)
+        codex_home_tmp = Path(tempfile.mkdtemp(prefix=f"eval-codex-{args.arm}-{run_id}-"))
+        shutil.copytree(iso_home / ".codex", codex_home_tmp, dirs_exist_ok=True, symlinks=True)
         env["CODEX_HOME"] = str(codex_home_tmp)
         cmd = [
             "codex", "exec",

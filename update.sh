@@ -28,10 +28,13 @@
       --yes) YES=1 ;;
       --no-external) NO_EXTERNAL=1; ARGS+=("$a") ;;
       --replace-legacy|--external) ARGS+=("$a") ;;
-      --guard-mode=*) ARGS+=("$a") ;;
+      --guard-mode=*)
+        case "${a#*=}" in auto|warn|enforce) ARGS+=("$a") ;; *) echo "invalid --guard-mode: ${a#*=} (expected warn or enforce)" >&2; exit 2 ;; esac
+        ;;
       --guard-mode)
-        shift || { echo "missing value for --guard-mode (warn|enforce)" >&2; exit 2; }
-        ARGS+=("--guard-mode" "$1")
+        [ $# -ge 2 ] && [ -n "${2:-}" ] || { echo "missing value for --guard-mode (warn|enforce)" >&2; exit 2; }
+        shift
+        case "$1" in auto|warn|enforce) ARGS+=("--guard-mode" "$1") ;; *) echo "invalid --guard-mode: $1 (expected warn or enforce)" >&2; exit 2 ;; esac
         ;;
       -*) echo "unknown option: $a" >&2; exit 2 ;;
       *)

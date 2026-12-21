@@ -290,6 +290,16 @@ class InstallAndUpdateTests(unittest.TestCase):
             res_order = _run(["./update.sh", "--yes", "--no-external", "claude"], home, cwd=repo)
             self.assertEqual(res_order.returncode, 0, res_order.stdout + "\n" + res_order.stderr)
 
+            # Carbon P1-5: Missing --guard-mode value exits 2 cleanly (never unbound $1 exit 1)
+            miss_ins = _run(["./install.sh", "all", "--guard-mode"], home, cwd=repo)
+            self.assertEqual(miss_ins.returncode, 2, miss_ins.stdout + "\n" + miss_ins.stderr)
+            self.assertIn("missing value for --guard-mode", miss_ins.stderr)
+            miss_upd = _run(["./update.sh", "--guard-mode"], home, cwd=repo)
+            self.assertEqual(miss_upd.returncode, 2, miss_upd.stdout + "\n" + miss_upd.stderr)
+            self.assertIn("missing value for --guard-mode", miss_upd.stderr)
+            bad_upd = _run(["./update.sh", "--guard-mode", "bogus"], home, cwd=repo)
+            self.assertEqual(bad_upd.returncode, 2, bad_upd.stdout + "\n" + bad_upd.stderr)
+
     def test_link_backs_up_colliding_real_user_skill_dir_before_symlinking(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             home = Path(tmp)

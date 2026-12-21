@@ -975,6 +975,7 @@ def main(argv: list[str] | None = None) -> int:
     r.add_argument("--overwrite", action="store_true", help="discard earlier results in --out (same task only)")
     r.add_argument("--isolate-home", action="store_true", help="run each arm with an isolated temporary HOME")
     r.add_argument("--jobs", type=int, default=1, help="number of concurrent runs (default: 1)")
+    r.add_argument("--arm", action="append", dest="arms", help="run only the named arm(s); repeatable")
     r.add_argument("--max-cost-usd", type=float, help="abort remaining runs once cumulative cost exceeds this cap")
     r.add_argument("--max-tokens", type=int, help="abort remaining runs once cumulative tokens exceed this cap")
     it = sub.add_parser("iterate"); it.add_argument("task"); it.add_argument("--arm", required=True)
@@ -1019,6 +1020,13 @@ def main(argv: list[str] | None = None) -> int:
                 raise TaskError("--max-cost-usd must be positive")
             if args.max_tokens is not None and args.max_tokens <= 0:
                 raise TaskError("--max-tokens must be positive")
+            if args.arms:
+                available = {a["name"] for a in task["arms"]}
+                unknown = [a for a in args.arms if a not in available]
+                if unknown:
+                    raise TaskError(f"unknown --arm value(s): {', '.join(unknown)} (available: {', '.join(sorted(available))})")
+                wanted_arms = set(args.arms)
+                task = dict(task, arms=[a for a in task["arms"] if a["name"] in wanted_arms])
             doc = cmd_run(
                 task, Path(args.out), runs, k, args.seed, args.keep, args.overwrite,
                 isolate_home=args.isolate_home, jobs=args.jobs,
