@@ -1032,6 +1032,31 @@ class ClaimCheckTests(unittest.TestCase):
             ]
             self.assertEqual(self._run_cli(ok_seq, {"stop_hook_active": False, "cwd": str(root)}), "")
 
+            # 4) Carbon P1-2: Uncommitted .harness/emergency/*.md in a git repo MUST NOT bypass open [DEC-99]; committed HEAD emergency DOES!
+            subprocess.run(["git", "init", "-b", "main"], cwd=root, check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=root, check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.name", "T"], cwd=root, check=True, capture_output=True)
+            subprocess.run(["git", "add", "."], cwd=root, check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-m", "seed"], cwd=root, check=True, capture_output=True)
+            from datetime import datetime, timedelta, timezone
+            em_dir = root / ".harness" / "emergency"
+            em_dir.mkdir(parents=True)
+            exp_iso = (datetime.now(timezone.utc) + timedelta(hours=2)).strftime("%Y-%m-%dT%H:%M:%SZ")
+            (em_dir / "e.md").write_text(f"---\nstatus: active\nexpires_at: {exp_iso}\n---\n", encoding="utf-8")
+            unplanned_seq = [
+                user("hotfix"),
+                asst(tool("Edit", {"file_path": str(root / "src/other.py")})),
+                tool_result(),
+                asst(tool("Bash", {"command": "pytest -q"})),
+                tool_result(),
+                asst(text("Hotfix done and verified.")),
+            ]
+            out_uncommitted = self._run_cli(unplanned_seq, {"stop_hook_active": False, "cwd": str(root)})
+            self.assertEqual(json.loads(out_uncommitted)["decision"], "block")
+            subprocess.run(["git", "add", ".harness/emergency/e.md"], cwd=root, check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-m", "human emergency"], cwd=root, check=True, capture_output=True)
+            self.assertEqual(self._run_cli(unplanned_seq, {"stop_hook_active": False, "cwd": str(root)}), "")
+
 
 if __name__ == "__main__":
     unittest.main()

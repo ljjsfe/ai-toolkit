@@ -18,6 +18,7 @@ import json
 import os
 import re
 import shlex
+import subprocess
 import sys
 from pathlib import Path
 
@@ -1028,11 +1029,23 @@ def _parse_iso_timestamp(raw: str) -> datetime | None:
     return dt.astimezone(timezone.utc)
 
 
+def _git_file_exists_in_head(repo_root: Path, rel_path: str) -> bool:
+    try:
+        r = subprocess.run(
+            ["git", "cat-file", "-e", f"HEAD:{rel_path}"],
+            cwd=repo_root, capture_output=True, text=True, timeout=2, check=False,
+        )
+        return r.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
 def _emergency_active(repo_root: Path, agent_created_emergencies: set[str] | None = None) -> bool:
     emerg_dir = repo_root / ".harness" / "emergency"
     if not emerg_dir.is_dir():
         return False
     blocked = agent_created_emergencies or set()
+    has_git = (repo_root / ".git").exists()
     now = datetime.now(timezone.utc)
     for p in emerg_dir.glob("*.md"):
         try:
@@ -1040,6 +1053,8 @@ def _emergency_active(repo_root: Path, agent_created_emergencies: set[str] | Non
         except ValueError:
             rel = f".harness/emergency/{p.name}"
         if any(rel == b or p.name == b or rel.startswith(b.rstrip("/") + "/") for b in blocked):
+            continue
+        if has_git and not _git_file_exists_in_head(repo_root, rel):
             continue
         try:
             txt = p.read_text(encoding="utf-8", errors="replace")
@@ -1067,7 +1082,12 @@ def _change_is_parked(change: Path) -> bool:
     return bool(re.search(r"^\s*phase\s*:\s*['\"]?(?:parked|draft)['\"]?\s*$", txt, re.I | re.M))
 
 
-_FP_PATH_CHARS = r"A-Za-z0-9_./@()+\[\]$-"
+_FP_PATH_CHARS = r"\w./@()+\[\]$-"
+_EXTENSIONLESS_FILES = frozenset({
+    "dockerfile", "makefile", "gemfile", "rakefile", "procfile",
+    "justfile", "brewfile", "vagrantfile", "caddyfile", "containerfile",
+    "license", "readme", "changelog",
+})
 _FILE_OP_PREFIX_RE = re.compile(
     rf"(?:\*\*|`)?\[(Create|Modify|Delete)\](?:\*\*|`)?\s*(?::|—|–|-|\|)?\s*`?([{_FP_PATH_CHARS}]+)`?",
     re.I,
@@ -1092,12 +1112,12 @@ def _change_declared_files(change: Path) -> set[str]:
         for ln in txt.splitlines():
             scan = re.sub(r"^\s*(?:[-*+]|\d{1,9}[.)])\s*\[.\]\s*(?:\d+(?:\.\d+)+[A-Za-z]*\s+)?", "", ln)
             for _, raw_p in _FILE_OP_PREFIX_RE.findall(scan):
-                p = raw_p.strip("`'\",;:.").lstrip("./")
-                if p and ("/" in p or "." in p):
+                p = raw_p.strip("`'\",;:.").rstrip("/").lstrip("./")
+                if p and ("/" in p or "." in p or p.lower() in _EXTENSIONLESS_FILES):
                     out.add(p)
             for raw_p, _ in _FILE_OP_SUFFIX_RE.findall(scan):
-                p = raw_p.strip("`'\",;:.").lstrip("./")
-                if p and ("/" in p or "." in p) and not re.fullmatch(r"\d+(?:\.\d+)+[A-Za-z]*", p):
+                p = raw_p.strip("`'\",;:.").rstrip("/").lstrip("./")
+                if p and ("/" in p or "." in p or p.lower() in _EXTENSIONLESS_FILES) and not re.fullmatch(r"\d+(?:\.\d+)+[A-Za-z]*", p):
                     out.add(p)
     return out
 

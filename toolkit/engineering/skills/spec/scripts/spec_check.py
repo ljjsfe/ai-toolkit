@@ -47,7 +47,7 @@ BULLET_SCENARIO_RE = re.compile(r"^\s*[-*]\s+(\*\*)?Scenario\b", re.I)
 RENAME_RE = re.compile(r"^\s*[-*]\s*(FROM|TO):\s*`?\s*(?:###\s+Requirement:\s*)?(.+?)\s*`?\s*$", re.I)
 REQ_ID_RE = re.compile(r"\[REQ-[A-Z0-9-]+\]")
 DEC_ID_RE = re.compile(r"\[DEC-[A-Z0-9-]+\]")
-_FP_PATH_CHARS = r"A-Za-z0-9_./@()+\[\]$-"
+_FP_PATH_CHARS = r"\w./@()+\[\]$-"
 FILE_OP_PREFIX_RE = re.compile(
     rf"(?:\*\*|`)?\[(Create|Modify|Delete)\](?:\*\*|`)?\s*(?::|—|–|-|\|)?\s*`?([{_FP_PATH_CHARS}]+)`?",
     re.I,
@@ -414,12 +414,12 @@ def _clean_file_plan_path(raw: str) -> str | None:
     s = s.rstrip(".")
     if not s or s.startswith(("http://", "https://")) or re.fullmatch(r"\d+(?:\.\d+)+[A-Za-z]*", s):
         return None
-    if "/" not in s and "." not in s and s.lower() not in _EXTENSIONLESS_FILES:
-        return None
     norm_p = posixpath.normpath(s)
     while norm_p.startswith("./"):
         norm_p = norm_p[2:]
     if not norm_p or norm_p == "." or norm_p.startswith(".."):
+        return None
+    if "/" not in norm_p and "." not in norm_p and norm_p.lower() not in _EXTENSIONLESS_FILES:
         return None
     return norm_p
 
@@ -811,7 +811,7 @@ def plan_capability(delta: Delta, living_path: Path, retire: set[str]) -> str | 
 
 
 def merge_change(change: Path, specs_root: Path, write: bool, retire: set[str]) -> list[str]:
-    errors, warnings = validate_change(change)
+    errors, warnings = validate_change(change, require_signoff=True)
     if errors:
         raise MergeError("validation failed; fix these first:\n  " + "\n  ".join(errors))
     plan: list[tuple[Path, str | None]] = []
@@ -935,7 +935,7 @@ def init_specs(root: Path, dir_name: str = "specs") -> list[str]:
 
 def _git_output(cwd: Path, args: list[str]) -> str | None:
     try:
-        res = subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True, check=False)
+        res = subprocess.run(["git", "-c", "core.quotepath=false", *args], cwd=cwd, capture_output=True, text=True, check=False)
     except OSError:
         return None
     return res.stdout if res.returncode == 0 else None

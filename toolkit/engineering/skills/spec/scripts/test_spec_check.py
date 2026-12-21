@@ -923,6 +923,58 @@ class ActiveHarnessKernelTests(unittest.TestCase):
             self.assertIn("### Requirement: [REQ-BILL-001] Quota", merged)
             self.assertIn("### Requirement: [REQ-BILL-002] Export", merged)
 
+    def test_r10_merge_requires_signoff_and_unicode_file_plan(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            repo.mkdir()
+            subprocess.run(["git", "init", "-b", "main"], cwd=repo, check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=repo, check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.name", "T"], cwd=repo, check=True, capture_output=True)
+            (repo / "src").mkdir()
+            (repo / "docs").mkdir()
+            (repo / "src" / "计费模块.py").write_text("x = 1\n", encoding="utf-8")
+            subprocess.run(["git", "add", "."], cwd=repo, check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-m", "seed"], cwd=repo, check=True, capture_output=True)
+
+            # 1) Opus P1-1: merge --write MUST fail on unchecked [DEC-01] and NOT write to living specs
+            ch = repo / "specs" / "changes" / "zh-billing"
+            (ch / "specs" / "billing").mkdir(parents=True)
+            (ch / "proposal.md").write_text(
+                "# Zh Billing\n\n## Why\nAdd Chinese billing settlement logic with clear audit trail and settlement docs.\n\n"
+                "## What changes\n- billing: settlement\n\n## Non-goals\n- UI\n\n"
+                "## Decisions needing sign-off\n- [ ] [DEC-01] Choose settlement precision\n",
+                encoding="utf-8",
+            )
+            (ch / "specs" / "billing" / "spec.md").write_text(
+                "# Billing (Delta)\n\n## Purpose\nHandle billing settlement.\n\n## ADDED Requirements\n\n### Requirement: [REQ-BILL-010] Settlement\n"
+                "The system SHALL settle in cents.\n\n#### Scenario: ok\n- **WHEN** settled\n- **THEN** exact cents\n",
+                encoding="utf-8",
+            )
+            (ch / "design.md").write_text(
+                "# Design\n\n## File Plan\n"
+                "- [Create] `docs/支付对账说明.md`\n"
+                "- [Modify] `src/计费模块.py`\n",
+                encoding="utf-8",
+            )
+            (ch / "tasks.md").write_text("- [x] 1.1 Implement [REQ-BILL-010]\n", encoding="utf-8")
+            with self.assertRaises(spec_check.MergeError):
+                spec_check.merge_change(ch, repo / "specs", write=True, retire=set())
+            self.assertFalse((repo / "specs" / "billing" / "spec.md").exists())
+
+            # 2) Carbon P1-1: Unicode/Chinese File Plan validates cleanly with --repo-root and passes drift --git-base
+            (ch / "proposal.md").write_text(
+                (ch / "proposal.md").read_text(encoding="utf-8").replace("- [ ] [DEC-01]", "- [x] [DEC-01]"),
+                encoding="utf-8",
+            )
+            errs, _ = spec_check.validate_change(ch, require_signoff=True, repo_root=repo)
+            self.assertEqual(errs, [], f"unicode file plan failed validate: {errs}")
+            (repo / "src" / "计费模块.py").write_text("x = 2\n", encoding="utf-8")
+            (repo / "docs" / "支付对账说明.md").write_text("# 支付对账说明\n", encoding="utf-8")
+            findings, _ = spec_check.drift_report(ch, git_base="HEAD", repo_root=repo)
+            self.assertEqual(findings, [], f"unicode drift failed: {findings}")
+            spec_check.merge_change(ch, repo / "specs", write=True, retire=set())
+            self.assertTrue((repo / "specs" / "billing" / "spec.md").exists())
+
 
 if __name__ == "__main__":
     unittest.main()

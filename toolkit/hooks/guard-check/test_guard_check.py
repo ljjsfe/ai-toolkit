@@ -1488,12 +1488,17 @@ class GuardCheckTests(unittest.TestCase):
                        tool_name="Edit", tool_input={"file_path": str(root / "src/a.py")})
             self.assertEqual(self._run_hook(p_a, gdir), {})
 
-            # 3) Claude warn mode returns visible additionalContext while Codex warn mode returns {}
+            # 3) Claude & Codex warn mode return visible additionalContext (without permissionDecision)
             p_mig_claude = dict(REAL_CLAUDE_SAMPLE, cwd=str(root), session_id="s-r8-warn", transcript_path=str(t),
                                 tool_name="Write", tool_input={"file_path": str(root / "migrations/001.sql"), "content": "SELECT 1;"})
             out_w_cl = self._run_hook(p_mig_claude, gdir, mode="warn")
             self.assertIn("[guard_check warn]", out_w_cl.get("hookSpecificOutput", {}).get("additionalContext", ""))
             self.assertNotIn("permissionDecision", out_w_cl.get("hookSpecificOutput", {}))
+            p_mig_codex = dict(REAL_CODEX_SAMPLE, cwd=str(root), session_id="s-r8-warn-cx",
+                               tool_name="Write", tool_input={"file_path": str(root / "migrations/001.sql"), "content": "SELECT 1;"})
+            out_w_cx = self._run_hook(p_mig_codex, gdir, mode="warn")
+            self.assertIn("[guard_check warn]", out_w_cx.get("hookSpecificOutput", {}).get("additionalContext", ""))
+            self.assertNotIn("permissionDecision", out_w_cx.get("hookSpecificOutput", {}))
 
             # 4) Carbon P0-3: Creating handoff.md / learnings.md / workers/w1.md / design.md in an approved change MUST NOT self-lock!
             approved = add_change(changes, "approved-feat", decisions="- [x] [DEC-01] Approved")
@@ -1618,9 +1623,9 @@ class GuardCheckTests(unittest.TestCase):
             self.assertEqual(self._run_hook(p_zh, gdir), {})
             (root / "src" / "计费模块.py").write_text("x = 1\n", encoding="utf-8")
 
-            # 4) Carbon P1-2: Approved File Plan batch edit touching [Modify] src/a.py + companion pyproject.toml -> ALLOWED!
+            # 4) Carbon P1-2 + P1-1: Approved File Plan batch edit touching [Modify] src/a.py + Chinese src/计费模块.py + companion pyproject.toml -> ALLOWED!
             ch = add_change(changes, "batch-plan", decisions="- [x] [DEC-01] Approved")
-            (ch / "design.md").write_text("# Design\n\n## File Plan\n- [Modify] `src/a.py`\n", encoding="utf-8")
+            (ch / "design.md").write_text("# Design\n\n## File Plan\n- [Modify] `src/a.py`\n- [Modify] `src/计费模块.py`\n", encoding="utf-8")
             subprocess.run(["git", "add", "."], cwd=root, check=True, capture_output=True)
             subprocess.run(["git", "commit", "-m", "commit batch-plan"], cwd=root, check=True, capture_output=True)
             p_batch = dict(
@@ -1628,6 +1633,7 @@ class GuardCheckTests(unittest.TestCase):
                 tool_name="mcp_agy-fast_fast_apply_edits",
                 tool_input={"cwd": str(root), "edits": [
                     {"path": "src/a.py", "hunks": [{"target": "a = 1", "replacement": "a = 2"}]},
+                    {"path": "src/计费模块.py", "hunks": [{"target": "x = 1", "replacement": "x = 2"}]},
                     {"path": "pyproject.toml", "hunks": [{"target": "demo", "replacement": "demo2"}]},
                 ]},
             )

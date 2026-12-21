@@ -109,7 +109,7 @@ CHANGE_NON_LOCKING_ARTIFACT_RE = re.compile(
 CHANGE_META_RE = re.compile(r"(?:^|/)(?:openspec/|specs/)?changes/(?!archive(?:/|$))([^/]+)/\.openspec\.yaml$")
 EMERGENCY_FILE_RE = re.compile(r"(?:^|/)\.harness/emergency(?:/|$)")
 
-_FP_PATH_CHARS = r"A-Za-z0-9_./@()+\[\]$-"
+_FP_PATH_CHARS = r"\w./@()+\[\]$-"
 FILE_OP_PREFIX_RE = re.compile(
     rf"(?:\*\*|`)?\[(Create|Modify|Delete)\](?:\*\*|`)?\s*(?::|—|–|-|\|)?\s*`?([{_FP_PATH_CHARS}]+)`?",
     re.I,
@@ -1630,10 +1630,12 @@ def _clean_file_plan_path(raw: str) -> str | None:
     s = s.rstrip(".")
     if not s or s.startswith(("http://", "https://")) or re.fullmatch(r"\d+(?:\.\d+)+[A-Za-z]*", s):
         return None
-    if "/" not in s and "." not in s and s.lower() not in _EXTENSIONLESS_FILES:
-        return None
     norm_p = _norm_repo_rel(s)
-    return None if (not norm_p or norm_p == "." or norm_p.startswith("..")) else norm_p
+    if not norm_p or norm_p == "." or norm_p.startswith(".."):
+        return None
+    if "/" not in norm_p and "." not in norm_p and norm_p.lower() not in _EXTENSIONLESS_FILES:
+        return None
+    return norm_p
 
 
 def _change_declared_files(change: Path) -> set[str]:
