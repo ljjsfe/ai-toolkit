@@ -12,7 +12,7 @@ sources:
   - upstream/everything-claude-code/skills/{agent-architecture-audit,prompt-caching-strategy,regex-vs-llm-structured-text,cost-aware-llm-pipeline} (MIT) — layered review, cache savings from usage counters, code-first parsing, pinned model per role [port "walk the layers in order" "claim savings only" "parse with code first" "pin the model per role"]
   - upstream/everything-claude-code/skills/agent-architecture-audit (MIT) — the full 12-layer stack (incl. distillation, active recall, hidden repair loops, stale persistence), ready rg anti-pattern queries, per-finding symptom / mechanism / evidence / confidence, code-first fix order, severity model and report schema [port "falsify each wrapper layer before blaming the model" "hidden repair loops" "stale persistence" "Ready anti-pattern queries" "symptom, mechanism, source layer, root cause, evidence" "Fix in code before touching prompt wording" "Fix order — code first, prompt last" "primary_failure_mode" "Severity model"]
   - upstream/oh-my-claudecode/skills/autopilot/SKILL.md (MIT) — AFK assumption protocol for unattended runs (assumptions with basis and reversibility, hard-to-reverse guesses parked, report led by veto-ranked assumptions) [port "when no human can be reached" "statement, basis, reversibility" "build only its reversible direction" "ranked by how likely the returning"]
-  - upstream/vila-lab/docs/architecture.md (CC BY-NC-SA 4.0 — ideas only, no wording) — agent system architecture [idea]
+  - authored for this toolkit — agent system architecture [idea]
 ---
 
 # Agent Architecture
@@ -83,7 +83,9 @@ and send only the low-confidence items to the cheapest model that handles them.
   Batch edits; do not compact a small early region that sits under a long, still-useful tail.
 - **Reduce in stages, each with its own trigger:** cap tool outputs → drop stale tool results →
   summarise old turns → full compaction. One blunt summarise-at-the-limit step loses the wrong
-  things.
+  things. Qualify each model/version/prompt before delegating self-compaction to the model
+  (uptake varies by an order of magnitude across models), and always keep a harness-scheduled
+  threshold as fallback.
 - **Large outputs go to files;** the context gets a path and a short summary.
 - **Model-written notes are untrusted input** to the next context — see `agent-security`.
 - **Measure tokens per completed task,** including re-fetches. Frequent re-fetching of

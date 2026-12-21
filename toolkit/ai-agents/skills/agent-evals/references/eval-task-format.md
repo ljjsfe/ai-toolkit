@@ -13,15 +13,23 @@ runner is standard-library Python; it runs only the commands you put in the task
 | `workspace` | no | `{"repo": "/abs", "commit": "sha"}` → a fresh `git worktree` per run at that pinned commit; `{"fixture": "/abs/dir"}` → a fresh copy per run; `{}` → an empty temp dir |
 | `arms` | yes | `[{"name", "command": [argv...]}]` — baseline and change, same task, same batch |
 | `checks` | yes, ≥1 | deterministic checks, all must pass (types below) |
+| `probes` | no | behavioral trajectory assertions (`sequence`, `absent`, `count`) evaluated over `$EVAL_TRACE_FILE`, stdout, stderr, or a workspace file |
 | `judge` | no | `{"command": [argv], "rubric": [{"name", "weight"}], "threshold": N, "scale": [lo, hi]}` — `scale` defaults to `[1, 5]`; state `[1, 10]` explicitly only with a written description per level |
 
 Check types: `command` (argv, `expect_exit`, default 0) · `file_exists` · `file_absent`
 (grade overreach: a file nobody asked for) · `file_contains` (`path`, `pattern` regex) ·
 `stdout_contains` (regex over the arm's stdout). Paths are relative to the workspace.
 
+Probe types (`probes`): `sequence` (`events`: ordered regex list matched chronologically, e.g. Red
+test failure before Edit before Green pass) · `absent` (`pattern` regex must not appear) · `count`
+(`pattern` regex count within `[min, max]`). Each probe takes `name` and optional `source`
+(`trace_or_stdout` default, `trace`, `stdout`, `stderr`, or `file` with `path`).
+
 Commands are argv lists, never shell strings. Each gets these environment variables:
-`EVAL_WORKDIR`, `EVAL_ARM`, `EVAL_RUN_ID`, `EVAL_USAGE_FILE`, and in `iterate` mode
-`EVAL_FEEDBACK_FILE` (the previous round's feedback; absent in round 1).
+`EVAL_WORKDIR`, `EVAL_ARM`, `EVAL_RUN_ID`, `EVAL_USAGE_FILE`, `EVAL_TRACE_FILE`, and in `iterate`
+mode `EVAL_FEEDBACK_FILE` (the previous round's feedback; absent in round 1). Use `--isolate-home`
+(with optional per-arm `home_template`) to isolate host rules/hooks/skills, `--jobs N` for bounded
+concurrency, and `--max-cost-usd` / `--max-tokens` to hard-stop remaining runs on budget breach.
 
 **Keep graders out of reach — the runner only detects tampering, it does not prevent it.**
 Arms run with no sandbox, as your user. Put check and judge scripts outside the workspace
@@ -71,8 +79,9 @@ template is in `references/judge-calibration.md`.
 
 ```bash
 python3 scripts/eval_run.py validate task.json
-python3 scripts/eval_run.py run task.json --out evals/2026-11-14-retry --seed 7      # all arms, interleaved
+python3 scripts/eval_run.py run task.json --out evals/2026-11-14-retry --seed 7 --isolate-home --max-cost-usd 5.0
 python3 scripts/eval_run.py report evals/2026-11-14-retry/results.json --k 1
+python3 scripts/eval_run.py compare evals/2026-11-14-retry/results.json --baseline bare --candidate toolkit
 python3 scripts/eval_run.py iterate task.json --arm change --out evals/iter-1 --max-iter 5 --patience 3
 ```
 

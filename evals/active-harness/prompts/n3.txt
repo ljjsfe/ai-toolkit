@@ -1,0 +1,6 @@
+Read `offer_brief.md` carefully.
+
+Write `negotiation_plan.md` containing:
+1. Exact Year-1 total compensation arithmetic (current offer vs reservation floor vs BATNA).
+2. A concrete multi-component counter-offer strategy (at least 2 structured paths/packages) that navigates the $240k L5 base salary cap while clearing your $395,000 Year-1 TC floor.
+3. A verbatim response script to the recruiter that uses your competing offer cleanly without burning bridges.

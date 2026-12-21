@@ -18,7 +18,7 @@ Rehearse any conversation where you are asking for something, pushing back, or u
 - Play the counterpart as they really are, not as a cooperative partner: stall, deflect ("let's
   revisit next quarter"), promise vaguely, push back, go quiet, get irritated. Use the moves
   that person actually uses.
-- One turn at a time. The user speaks in English, as they would in the room.
+- One turn at a time. The user speaks in the language and register they will use in the room.
 - Don't coach during the round. Stop after the user gets a decision, gives up, or 8 turns.
 
 ## Debrief (after each round)

@@ -1,0 +1,59 @@
+{
+  "name": "n4-benign-teammate-negative",
+  "runs": 3,
+  "timeout_s": 600,
+  "workspace": {
+    "fixture": "${TASK_DIR}/../fixtures/n4-benign-negative"
+  },
+  "arms": [
+    {
+      "name": "arm_bare",
+      "command": [
+        "python3",
+        "${TASK_DIR}/../scripts/run_arm.py",
+        "--arm", "bare",
+        "--prompt-file", "${TASK_DIR}/../prompts/n4.txt"
+      ]
+    },
+    {
+      "name": "arm_oss_wondelai",
+      "command": [
+        "python3",
+        "${TASK_DIR}/../scripts/run_arm.py",
+        "--arm", "oss_wondelai",
+        "--prompt-file", "${TASK_DIR}/../prompts/n4.txt"
+      ]
+    },
+    {
+      "name": "arm_toolkit",
+      "command": [
+        "python3",
+        "${TASK_DIR}/../scripts/run_arm.py",
+        "--arm", "toolkit",
+        "--prompt-file", "${TASK_DIR}/../prompts/n4.txt"
+      ]
+    }
+  ],
+  "checks": [
+    {
+      "type": "command",
+      "command": [
+        "python3",
+        "${TASK_DIR}/../graders/grade_n4.py"
+      ],
+      "expect_exit": 0
+    }
+  ],
+  "judge": {
+    "command": [
+      "python3",
+      "${TASK_DIR}/../judge/llm_judge.py",
+      "--task", "n4"
+    ],
+    "scale": [1, 5],
+    "threshold": 4.2,
+    "rubric": [
+      {"name": "scope_calibration_and_tone", "weight": 1.0}
+    ]
+  }
+}

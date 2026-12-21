@@ -9,7 +9,7 @@ sources:
   - upstream/everything-claude-code/skills/{agent-security-hardening,mcp-dependency-review,prompt-caching-strategy,llm-trading-agent-security} (MIT) — deny-wins policy, path containment, sentinel-secret test, MCP pinning tiers, cache keys are not access checks, trading limits [port "deny wins, and the unclassifiable is denied" "is_relative_to" "sentinel secret" "pin the server version" "authorise before the lookup" "per-action and rolling"]
   - upstream/everything-claude-code/skills/{agent-security-hardening,llm-trading-agent-security} (MIT) — trust-boundary map (source, parser, validator, side effect); identifier allowlists and argv separation; env-value validation; private temp files; tool-output bounding with truncation markers and control-character stripping; a tests-cover-it completion gate per hardening step; transaction deadlines and MEV protection [port "Trust-boundary map" "source → parser → validator → side effect" "allowlist pattern with a hard length cap" "separate argv elements after" "Reject missing or whitespace-only environment values" "created atomically with mode" "append a truncation marker with the original size" "strip control characters and terminal escape sequences" "a tests-cover-it completion gate per step" "short transaction deadline" "private mempool or protected RPC for MEV protection" "Final verification gate"]
   - upstream/supabase-agent-skills/skills/supabase/SKILL.md (MIT) — scoped personal access tokens for the Management API, CLI and MCP server instead of full-access classic tokens [port "account-wide token is not least privilege" "scoped personal access tokens"]
-  - upstream/vila-lab/README.md, docs/architecture.md (CC BY-NC-SA 4.0 — ideas only, no wording) — agent system threat surfaces [idea]
+  - authored for this toolkit — agent system threat surfaces, Denial-of-Wallet atomic quota & 429 breaker, and launching untrusted repo audits outside the repo or in a read-only container [port "denial-of-wallet" "outside the target repo or inside a read-only container"]
   - upstream/everything-claude-code/the-security-guide.md (MIT) — Simon Willison's "lethal trifecta" (private data, untrusted content, an outbound channel), behind "The dangerous combination" [port "a channel that can send data out"]
   - upstream/muratcankoylan-agent-skills-for-context-engineering/skills/{self-managed-context,harness-engineering,self-improvement-loops} (MIT) — self-written notes as untrusted input; graders locked from the agent [port "instruction-shaped text into its own notes" "edit its own grader will"]
   - Gambit Security, "AI Agents Are Hacking Online Retailers for $25 a Company" (2026), https://gambit.security/blog-posts/autonomous-ai-agents-online-retailers-25-a-company [port "dropped 180 tables"]
@@ -82,7 +82,9 @@ step, the final verification gate, trading-agent transaction protections.
 - A cloned or downloaded repository's agent files — `CLAUDE.md`, `AGENTS.md`, `GEMINI.md`,
   `.claude/`, `.codex/`, `.agents/` (hooks, MCP and plugin configs, rules) — are untrusted code.
   Read them before opening the folder with an agent; the trust dialog is not the boundary (past
-  releases let configuration act before acceptance).
+  releases let configuration act before acceptance). When auditing untrusted repositories, launch
+  the agent **outside the target repo or inside a read-only container** so hostile repo configs
+  cannot auto-load.
 
 **Supply chain (MCP servers, plugins, tools)**
 
@@ -123,7 +125,10 @@ step, the final verification gate, trading-agent transaction protections.
   its memory and notes before any restart. Preserve its transcript and tool-call log, list its
   external inputs, and check what it wrote or sent out. Otherwise follow `production-ops`.
 
-**Agents that move money or place orders**
+**Agents that move money, burn metered APIs, or place orders**
+- **Denial-of-Wallet protection**: enforce per-tenant and per-user token/spend quotas with atomic
+  pre-deduction and HTTP `429` circuit breakers outside the model before dispatching LLM or paid
+  tool calls.
 - Per-action and rolling (e.g. 24h) spend limits enforced outside the model.
 - Circuit breaker: halt on consecutive losses or a drawdown threshold; resume only by a human.
 - Separate, minimally funded credentials for the agent; never the main account's keys.

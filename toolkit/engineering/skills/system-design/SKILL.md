@@ -5,17 +5,18 @@ description: >-
   cost, failure domains), or review an existing technical design/plan without inventing findings.
   Not for unsettled framing (design-discussion), behavioral specs (spec), agent loops
   (agent-architecture), or diffs (code-review).
-version: 1.3.0
+version: 1.4.0
 sources:
-  - upstream/jeffallan-claude-skills/skills/architecture-designer/references/nfr-checklist.md (MIT) — numeric non-functional requirements before design; RPO and RTO as separate targets [port "numbers before boxes" "resilience as three numbers"]
+  - upstream/jeffallan-claude-skills/plugin/skills/architecture-designer/references/nfr-checklist.md (MIT) — numeric non-functional requirements before design; RPO and RTO as separate targets [port "numbers before boxes" "resilience as three numbers"]
   - upstream/everything-claude-code/skills/redis-patterns (MIT) — cache stampede named with a concrete fix [port "cache stampede when a hot key expires"]
-  - upstream/jeffallan-claude-skills/skills/cloud-architect/references/multi-cloud.md (MIT) — lock-in tier per service type; multi-cloud only for a named exit scenario [port "grade each one's lock-in" "is not a reason for multi-cloud"]
+  - upstream/jeffallan-claude-skills/plugin/skills/cloud-architect/references/multi-cloud.md (MIT) — lock-in tier per service type; multi-cloud only for a named exit scenario [port "grade each one's lock-in" "is not a reason for multi-cloud"]
   - upstream/gstack/review (MIT) — two-real-callers rule for extraction [port "two verified real callers"]
   - upstream/compound-engineering-plugin/skills/ce-doc-review (MIT) — adequate needs no change; name the downstream cost [port "is a valid outcome" "every finding names its cost"]
   - upstream/compound-engineering-plugin/skills/ce-doc-review/references/{personas/*,synthesis-and-presentation}.md (MIT) — coherence, feasibility and adversarial persona reviewers with independent verification [port "the document disagreeing with itself" "whether it can be built as written" "whether it is *right*" "a reviewer's claim is a lead, not a finding"]
   - upstream/mattpocock-skills/skills/engineering/{domain-modeling,triage,codebase-design} (MIT) — decision-record gate, prior-solution search, deletion and seam tests [port "record a decision only when it is hard to reverse" "check it does not already exist" "deletion test" "one adapter behind an interface"]
   - upstream/optimnow-cloud-finops-skills (CC BY-SA 4.0 — ideas only, no wording) — find waste from billing data per resource type [port "start from the billing export"]
-  - authored for this toolkit from a stated need (capacity and unit-cost estimation) — the estimation worksheet and the hot-spot checklist [port "daily requests ÷ 86,400" "failure domains"]
+  - upstream/google-elephant-goldfish-model (Apache-2.0, https://github.com/google/elephant-goldfish-model) — anti-false-compromise architectural inversion check with secondary operational cost [port "no false compromise detected"]
+  - authored for this toolkit from a stated need (capacity, unit-cost estimation, and optional backend architecture principles) — estimation worksheet, hot-spot checklist, and on-demand backend AP reference pack [port "daily requests ÷ 86,400" "failure domains" "backend-architecture-principles.md"]
 ---
 
 # System Design
@@ -67,6 +68,15 @@ each one's lock-in:
 
 "Avoid lock-in" with no exit scenario is not a reason for multi-cloud — portability has a
 real cost.
+
+Before finalizing component boundaries, run an **anti-false-compromise check**: when two NFRs or
+constraints look mutually exclusive (e.g., strong consistency vs low tail latency), check whether an
+architectural inversion satisfies both and quantify its secondary operational cost; if none applies,
+state `No false compromise detected`.
+
+For backend microservices, multi-context domain services, or repositories that declare Architecture
+Principles (`AP-0001..AP-0009`), load `references/backend-architecture-principles.md` on demand. Do
+not force those layers onto small CLIs, scripts, or frontends.
 
 ## Step 3 — Break it on paper
 

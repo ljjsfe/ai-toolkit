@@ -10,15 +10,16 @@ sources:
   - upstream/everything-claude-code/skills/database-migrations (MIT) — forward-only migrations in production; no NOT NULL column without a default on a live table [port "migrations are forward-only in production" "never add a not null column without a default"]
   - upstream/compound-engineering-plugin/skills/ce-code-review/references/personas/data-migration-reviewer.md (MIT) — broken dual-write transitions [port "during a dual-write transition"]
   - upstream/supabase-agent-skills/skills/supabase-postgres-best-practices (MIT) — SET lock_timeout before lock-taking ALTER TABLE on live tables [port "set a short lock_timeout"]
-  - upstream/jeffallan-claude-skills/skills/microservices-architect (MIT) — idempotency keys, idempotent saga steps, explicit retry budgets [port "unique constraint plus an atomic insert" "every saga step is idempotent" "a retry budget"]
+  - upstream/jeffallan-claude-skills/plugin/skills/microservices-architect (MIT) — idempotency keys, idempotent saga steps, explicit retry budgets [port "unique constraint plus an atomic insert" "every saga step is idempotent" "a retry budget"]
   - upstream/gstack/{land-and-deploy,canary} (MIT) — risk-scaled verification, baseline deviation, merge-shape-aware revert [port "scale verification to the change" "compare against baseline" "know the merge shape before reverting"]
   - upstream/gstack/{land-and-deploy,canary} (MIT) — baseline captured before the deploy, a fixed monitoring window with numeric thresholds, unknown scope is not docs-only, bounded deploy waits, a revert PR when branch protection blocks a push [port "capture the baseline before the deploy" "a fixed monitoring window" "unknown scope is not docs-only" "bound every deploy wait" "open a revert pr instead"]
-  - upstream/jeffallan-claude-skills/skills/{sre-engineer,monitoring-expert} (MIT) — multi-window burn-rate alerts, trend-based capacity alerts [port "burn rate over multiple windows" "predict_linear"]
-  - upstream/jeffallan-claude-skills/skills/sre-engineer/references/error-budget-policy.md (MIT) — what happens when the error budget runs out [port "when the error budget runs out" "only security patches and fixes that restore reliability"]
+  - upstream/jeffallan-claude-skills/plugin/skills/{sre-engineer,monitoring-expert} (MIT) — multi-window burn-rate alerts, trend-based capacity alerts [port "burn rate over multiple windows" "predict_linear"]
+  - upstream/jeffallan-claude-skills/plugin/skills/sre-engineer/references/error-budget-policy.md (MIT) — what happens when the error budget runs out [port "when the error budget runs out" "only security patches and fixes that restore reliability"]
   - upstream/addyosmani-agent-skills/skills/observability-and-instrumentation (MIT) — entry-point log field [port "an entry-point field"]
   - upstream/everything-claude-code/skills/{latency-critical-systems,springboot-patterns} (MIT) — split latency signals; forwarded-header spoofing [port "data freshness" "trust x-forwarded-for only behind"]
-  - upstream/jeffallan-claude-skills/skills/devops-engineer/references/incident-response.md (MIT) — evidence before state-destroying actions, routing by incident type and regulatory clock, re-check after remediation [port "capture evidence in parallel with mitigation" "route by incident type" "resolved means the original signal recovered"]
+  - upstream/jeffallan-claude-skills/plugin/skills/devops-engineer/references/incident-response.md (MIT) — evidence before state-destroying actions, routing by incident type and regulatory clock, re-check after remediation [port "capture evidence in parallel with mitigation" "route by incident type" "resolved means the original signal recovered"]
   - upstream/axiomhq-skills/skills/axiom-sre (MIT; renamed from skills/sre on 2026-11-09) — discover the data's real fields before querying [port "look at the data's real shape"]
+  - authored for this toolkit — OpenTelemetry async context propagation & high-cardinality protection, Kubernetes OOM/CFS throttling/probe cascades/SIGTERM draining, cloud budget alerts, and tested backup/restore drills [port "high-cardinality label explosion" "terminationgraceperiodseconds" "tested backup/restore drills"]
 ---
 
 # Production Ops
@@ -39,12 +40,17 @@ sources:
 - **Migrations are forward-only in production.** Once a migration has run there, undo it with a
   new forward migration, never by editing the applied file or running its down script against
   live data; down scripts are for local and test databases.
-- **Never add a NOT NULL column without a default to a live table.** Add it with a default, or
-  nullable → backfill in batches → `CHECK … NOT VALID`, validated separately, then `SET NOT NULL`.
+- **Never add a NOT NULL column without a default to a live table.** Add it with a non-volatile
+  default (on Postgres 11+ a non-volatile `DEFAULT` avoids a table rewrite, though volatile
+  defaults like `clock_timestamp()` still rewrite and any `ALTER TABLE` still takes
+  `ACCESS EXCLUSIVE` until commit), or nullable → backfill in batches → `CHECK … NOT VALID`,
+  validated separately, then `SET NOT NULL`.
 - **Set a short `lock_timeout` (e.g. `SET lock_timeout = '2s'`) before any lock-taking `ALTER
   TABLE` on a live table;** a queued `ACCESS EXCLUSIVE` lock blocks every later read and write.
-- **During a dual-write transition both the old and new columns must be populated.** If a
-  release stops writing the old one early, a rollback to the previous code reads NULLs.
+- **During a dual-write transition both the old and new columns must be populated.** Drain
+  old-only writers before running the keyset-batched `WHERE new IS DISTINCT FROM old` backfill,
+  verify zero mismatches before read cutover, and never restart old→new backfill once new-only
+  writes begin. If a release stops writing the old column early, a rollback reads NULLs.
 - Indexes on live tables: `CREATE INDEX CONCURRENTLY`, outside a transaction (use the runner's
   opt-out); drop an `INVALID` index from a failed build before retrying.
 - Backfills in keyset batches (`WHERE id > $last ORDER BY id LIMIT n`), committing per batch;
@@ -79,6 +85,9 @@ that restore reliability ship); capacity alerts on projected exhaustion (`predic
 track data freshness apart from latency; logs carry a correlation ID and an entry-point field;
 trust `X-Forwarded-For` only behind a configured trusted proxy chain. Before setting alerts
 or budgets, read `references/deploys-and-alerting.md` (windows, budget table, proxy arithmetic).
+For OpenTelemetry instrumentation, Kubernetes runtime reliability (OOM, CFS throttling, probe
+isolation, `SIGTERM` draining), cloud billing threshold alerts, and **tested backup/restore
+drills**, read `references/observability-and-k8s.md`.
 
 ## When something breaks — iron laws
 

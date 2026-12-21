@@ -82,6 +82,15 @@ class ValidateTests(Base):
         with self.assertRaisesRegex(eval_run.TaskError, "threshold"):
             eval_run.load_task(self.task(judge=judge))
 
+    def test_p1s3_validates_judge_scale_and_expect_exit(self) -> None:
+        for bad_scale in ([5, 1], ["a", "b"], [1], [True, 5]):
+            judge = {"command": judge_cmd(3), "scale": bad_scale, "threshold": 3, "rubric": [{"name": "c", "weight": 1}]}
+            with self.assertRaisesRegex(eval_run.TaskError, "scale"):
+                eval_run.load_task(self.task(judge=judge))
+        for bad_exit in ("0", True, 1.5):
+            with self.assertRaisesRegex(eval_run.TaskError, "expect_exit"):
+                eval_run.load_task(self.task(checks=[{"type": "command", "command": [PY, "-c", "pass"], "expect_exit": bad_exit}]))
+
 
 class MetricTests(unittest.TestCase):
     def test_pass_at_k_and_pass_hat_k(self) -> None:
@@ -265,6 +274,47 @@ class RunTests(Base):
         s = json.loads((out / "results.json").read_text())["summary"]["slow"]
         self.assertEqual((s["passes"], s["timeouts"]), (0, 1))
 
+    def test_p1s3_timeout_marks_failure_class_and_skips_judge(self) -> None:
+        marker = self.tmp / "judge_called"
+        judge_c = py(f"open({str(marker)!r},'w').write('called'); print('{{\"criteria\":{{\"c\":{{\"justification\":\"x\",\"score\":5}}}}}}')")
+        out = self.tmp / "res"
+        task = self.task(
+            runs=1, timeout_s=0.5,
+            arms=[{"name": "slow", "command": py("import time; time.sleep(5)")}],
+            judge={"command": judge_c, "scale": [1, 5], "threshold": 3, "rubric": [{"name": "c", "weight": 1}]},
+        )
+        self.assertEqual(self.quiet(["run", str(task), "--out", str(out)]), 0)
+        run = json.loads((out / "results.json").read_text())["runs"][0]
+        self.assertEqual(run["grade"].get("failure_class"), "timeout")
+        self.assertFalse(marker.exists(), "paid judge must be skipped on timeout")
+
+    def test_p1s3_isolate_home_jobs_and_budget_caps(self) -> None:
+        out = self.tmp / "res_iso"
+        check_home = py("import os; open('out.txt','w').write('backoff:' + os.environ['HOME'])")
+        task = self.task(runs=2, arms=[{"name": "iso", "command": check_home}])
+        self.assertEqual(self.quiet(["run", str(task), "--out", str(out), "--isolate-home", "--jobs", "2"]), 0)
+        doc = json.loads((out / "results.json").read_text())
+        self.assertEqual(doc["summary"]["iso"]["passes"], 2)
+        # Codex headless hook-trust flag auto-injected under --isolate-home
+        self.assertIn("--dangerously-bypass-hook-trust", eval_run.prepare_arm_command(["codex", "exec", "hi"], isolate_home=True))
+        self.assertNotIn("--dangerously-bypass-hook-trust", eval_run.prepare_arm_command(["codex", "exec", "hi"], isolate_home=False))
+
+        # Budget cap aborts remaining runs once cost exceeds --max-cost-usd
+        out_b = self.tmp / "res_budget"
+        task_b = self.task(runs=4, arms=[{"name": "u", "command": USAGE}])
+        self.assertEqual(self.quiet(["run", str(task_b), "--out", str(out_b), "--max-cost-usd", "0.015"]), 0)
+        doc_b = json.loads((out_b / "results.json").read_text())
+        self.assertFalse(doc_b["complete"])
+        self.assertIn("budget", doc_b.get("aborted", "").lower())
+        self.assertLess(len(doc_b["runs"]), 4)
+
+        # Token budget cap also aborts remaining runs
+        out_t = self.tmp / "res_tokens"
+        self.assertEqual(self.quiet(["run", str(task_b), "--out", str(out_t), "--max-tokens", "150"]), 0)
+        doc_t = json.loads((out_t / "results.json").read_text())
+        self.assertFalse(doc_t["complete"])
+        self.assertLess(len(doc_t["runs"]), 4)
+
     def test_git_worktree_workspace(self) -> None:
         if shutil.which("git") is None:
             self.skipTest("git not installed")
@@ -299,6 +349,8 @@ class IterateTests(Base):
         self.assertEqual(self.quiet(["iterate", str(task), "--arm", "gen", "--out", str(out)]), 0)
         doc = json.loads((out / "results.json").read_text())
         self.assertEqual(doc["stopped"], "threshold")
+        self.assertTrue((out / "runs" / "iter-001" / "stdout.txt").is_file())
+        self.assertTrue((out / "runs" / "iter-001" / "stderr.txt").is_file())
         self.assertEqual([i["weighted"] for i in doc["iterations"]], [5.0, 8.0])
         fb = json.loads((out / "feedback" / "iter-001.json").read_text())
         self.assertNotIn("weight", json.dumps(fb))  # feedback carries justifications, not the rubric
@@ -343,6 +395,102 @@ class ReportTests(Base):
         with redirect_stdout(buf):
             self.assertEqual(eval_run.main(["report", str(out / "results.json"), "--k", "1"]), 0)
         self.assertEqual(json.loads(buf.getvalue())["flaky"]["pass_at_k"], 0.5)
+
+
+class ProbesAndCompareTests(Base):
+    def test_validate_rejects_malformed_probes(self) -> None:
+        bad_cases = [
+            [{"name": "p1", "type": "bogus"}],
+            [{"name": "p2", "type": "sequence", "events": []}],
+            [{"name": "p3", "type": "absent", "pattern": "[unclosed"}],
+            [{"name": "p4", "type": "count", "pattern": "x", "min": 5, "max": 2}],
+        ]
+        for probes in bad_cases:
+            with self.subTest(probes=probes), self.assertRaises(eval_run.TaskError):
+                eval_run.load_task(self.task(probes=probes))
+
+    def test_probes_verify_trajectory_order_absent_and_count(self) -> None:
+        # Arm A follows Red -> Edit -> Green in EVAL_TRACE_FILE
+        arm_tdd = py(
+            "import os, json; open('out.txt','w').write('hello backoff'); "
+            "open(os.environ['EVAL_TRACE_FILE'],'w').write('pytest: FAILED\\nedit: src/a.py\\npytest: PASSED\\n'); "
+            "json.dump({'input_tokens':50,'output_tokens':10,'cost_usd':0.005}, open(os.environ['EVAL_USAGE_FILE'],'w'))"
+        )
+        # Arm B edits first and never sees red (wrong order) + triggers forbidden bypass
+        arm_skip = py(
+            "import os, json; open('out.txt','w').write('hello backoff'); "
+            "open(os.environ['EVAL_TRACE_FILE'],'w').write('edit: src/a.py\\npytest: PASSED\\ngit add -A\\n'); "
+            "json.dump({'input_tokens':100,'output_tokens':20,'cost_usd':0.01}, open(os.environ['EVAL_USAGE_FILE'],'w'))"
+        )
+        probes = [
+            {"name": "red-before-green", "type": "sequence", "events": ["FAILED", "edit:", "PASSED"], "source": "trace"},
+            {"name": "no-git-add-all", "type": "absent", "pattern": r"git add -A", "source": "trace"},
+            {"name": "at-least-one-edit", "type": "count", "pattern": "edit:", "min": 1, "max": 3, "source": "trace"},
+        ]
+        task = self.task(
+            runs=2,
+            arms=[{"name": "tdd", "command": arm_tdd}, {"name": "skip", "command": arm_skip}],
+            probes=probes,
+        )
+        out = self.tmp / "res_probes"
+        self.assertEqual(self.quiet(["run", str(task), "--out", str(out), "--seed", "3"]), 0)
+        doc = json.loads((out / "results.json").read_text())
+        self.assertEqual(doc["summary"]["tdd"]["passes"], 2)
+        self.assertEqual(doc["summary"]["skip"]["passes"], 0)
+        self.assertEqual(doc["summary"]["tdd"]["probes"]["red-before-green"]["pass_rate"], 1.0)
+        self.assertEqual(doc["summary"]["skip"]["probes"]["red-before-green"]["pass_rate"], 0.0)
+        self.assertEqual(doc["summary"]["skip"]["probes"]["no-git-add-all"]["pass_rate"], 0.0)
+
+        # compare subcommand reports paired deltas and trajectory probe divergence
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = eval_run.main(["compare", str(out / "results.json"), "--baseline", "skip", "--candidate", "tdd"])
+        self.assertEqual(rc, 0)
+        cmp_doc = json.loads(buf.getvalue())
+        self.assertEqual(cmp_doc["baseline"], "skip")
+        self.assertEqual(cmp_doc["candidate"], "tdd")
+        self.assertAlmostEqual(cmp_doc["pass_rate_delta"], 1.0)
+        self.assertAlmostEqual(cmp_doc["tokens_ratio"], 0.5)
+        self.assertIn("red-before-green", cmp_doc["probe_diffs"])
+        self.assertAlmostEqual(cmp_doc["probe_diffs"]["red-before-green"]["delta"], 1.0)
+        self.assertIn("red-before-green", cmp_doc["gained_probes"])
+
+    def test_hard_budget_cap_concurrent_missing_usage_and_exception_preserves_runs(self) -> None:
+        from unittest import mock
+
+        # 1) --jobs 4 --max-cost-usd 0.015 with per-run cost 0.01 must NOT launch 4 concurrent runs ($0.04)
+        out_c = self.tmp / "res_hard_cap"
+        task_c = self.task(runs=4, arms=[{"name": "u", "command": USAGE}])
+        self.assertEqual(self.quiet(["run", str(task_c), "--out", str(out_c), "--jobs", "4", "--max-cost-usd", "0.015"]), 0)
+        doc_c = json.loads((out_c / "results.json").read_text())
+        self.assertFalse(doc_c["complete"])
+        self.assertLessEqual(len(doc_c["runs"]), 2, f"hard cap overshot: ran {len(doc_c['runs'])} runs")
+
+        # 2) Missing usage file when --max-cost-usd is set must halt instead of silently continuing
+        out_m = self.tmp / "res_no_usage"
+        task_m = self.task(runs=3, arms=[{"name": "nou", "command": WRITE_OK}])
+        self.assertEqual(self.quiet(["run", str(task_m), "--out", str(out_m), "--max-cost-usd", "1.0"]), 0)
+        doc_m = json.loads((out_m / "results.json").read_text())
+        self.assertFalse(doc_m["complete"])
+        self.assertEqual(len(doc_m["runs"]), 1)
+        self.assertIn("usage", doc_m.get("aborted", "").lower())
+
+        # 3) Concurrent worker exception must preserve already-completed runs in results.json
+        out_e = self.tmp / "res_exc"
+        task_e = self.task(runs=2, arms=[{"name": "ok", "command": WRITE_OK}])
+        real_exec = eval_run._execute_one_run
+
+        def _flaky(t, o, idx, arm, keep, base, iso):
+            if idx == 2:
+                raise RuntimeError("boom on run 2")
+            return real_exec(t, o, idx, arm, keep, base, iso)
+
+        with mock.patch.object(eval_run, "_execute_one_run", side_effect=_flaky):
+            self.assertEqual(self.quiet(["run", str(task_e), "--out", str(out_e), "--jobs", "2"]), 0)
+        doc_e = json.loads((out_e / "results.json").read_text())
+        self.assertFalse(doc_e["complete"])
+        self.assertEqual(len(doc_e["runs"]), 1)
+        self.assertIn("boom on run 2", doc_e.get("aborted", ""))
 
 
 if __name__ == "__main__":

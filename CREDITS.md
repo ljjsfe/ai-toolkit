@@ -25,6 +25,7 @@ Procedure carried over; anchored in the skill text.
 - upstream/anthropics-skills/skills/claude-api/shared/evals/{eval-audit,build-eval,eval-hillclimb}.md (Apache-2.0) — grade the end state, start from real failures, report spread, held-out split drawn at random, gold never from a compared model, noise floor before the full run, failure classes kept out of the score, judge agreement bar, the eval-audit checklist and stall categorisation — used in: agent-evals
 - upstream/compound-engineering-plugin/docs (MIT) — blinded arms, small-n paired evals — used in: agent-evals
 - upstream/compound-engineering-plugin/docs/solutions/skill-design/callee-skill-evals-need-caller-shaped-tasks.md (MIT) — caller-shaped tasks, overreach grading, pre-existing items in touched files — used in: agent-evals
+- upstream/google-research-harness2 (Apache-2.0, https://github.com/google-research/harness2) — Propose-Probe-Compose behavioral trajectory probes and contrastive paired arm comparison — used in: agent-evals
 - upstream/villetakanen-asdlc-io/src/content/practices/agents-md-spec.md, src/content/recipes/write-agents-md.md (MIT) — enforcement ladder, corrective lines as friction, init output as candidates — used in: agent-instructions
 - upstream/claude-plugins-official/plugins/claude-md-management (Apache-2.0) — command and path currency check; generic and one-off cut tests — used in: agent-instructions
 - upstream/karanb192-claude-code-hooks/plugins/dead-rules-audit (MIT) — promote repeatedly violated rules to a hook — used in: agent-instructions
@@ -32,21 +33,24 @@ Procedure carried over; anchored in the skill text.
 - Claude Code memory docs, https://code.claude.com/docs/en/memory — AGENTS.md versus CLAUDE.md loading (checked 2026-10-15) — used in: agent-instructions
 - Codex AGENTS.md docs, https://learn.chatgpt.com/docs/agent-configuration/agents-md — discovery from project root to launch directory (checked 2026-10-15) — used in: agent-instructions
 - Google Antigravity customization docs, https://antigravity.google/docs/rules-workflows — AGENTS.md/GEMINI.md discovery, 24 KB/20k-token caps, .agents/rules trigger modes (checked 2026-11-11) — used in: agent-instructions
+- upstream/google-research-harness2 (Apache-2.0, https://github.com/google-research/harness2) — three-field cue + lesson + evidence admission gate for durable memory — used in: agent-instructions
 - authored for this toolkit from a stated need (an internal spec-driven workflow reviewed 2026-10-30) — harvest after delivery, a human gate before any writeback, route each lesson to the place that owns it — used in: agent-instructions
 - Gloaguen et al., "Evaluating AGENTS.md: Are Repository-Level Context Files Helpful for Coding Agents?" (2026), https://arxiv.org/abs/2602.11988 — context files cost over 20% more without general gains; overviews unhelpful — used in: agent-instructions
 - upstream/superpowers/skills/{subagent-driven-development,dispatching-parallel-agents,executing-plans} (MIT) — explicit model per worker, fix rounds, a ledger that survives compaction — used in: agent-orchestration
 - upstream/superpowers/skills/subagent-driven-development (MIT) — two-stage review after every task (spec compliance, then code quality) plus a final whole-branch review; the DONE / DONE_WITH_CONCERNS / NEEDS_CONTEXT / BLOCKED worker status protocol; implementer and reviewer prompt templates and brief scripts — used in: agent-orchestration
 - upstream/oh-my-claudecode/skills/team (MIT) — staged plan, prd, exec, verify, fix pipeline with entry and exit gates; risk-based reviewer escalation; stuck-worker watchdog and reassignment; shutdown and resume protocol — used in: agent-orchestration
-- upstream/oh-my-claudecode/skills/{team,autopilot}/SKILL.md (MIT) — subagent nesting depth and concurrency are Claude Code settings whose defaults changed across 2.1.217–2.1.219 — used in: agent-orchestration
+- upstream/oh-my-claudecode/skills/{team/reference.md,autopilot/SKILL.md} (MIT) — subagent nesting depth and concurrency are Claude Code settings whose defaults changed across 2.1.217–2.1.219 — used in: agent-orchestration
 - upstream/muratcankoylan-agent-skills-for-context-engineering/skills/long-horizon-prompting/references/mass-handoff-contracts.md (MIT) — degenerate-value rejection at handoff gates, bounded recall orders, the reviser as bottleneck — used in: agent-orchestration
 - upstream/compound-engineering-plugin/skills/ce-work/references/execution-strategy.md (MIT) — exclusive file ownership, orchestrator-only git, bounded batch concurrency — used in: agent-orchestration
 - upstream/anthropics-skills/skills/claude-api/shared/managed-agents-multiagent.md (Apache-2.0) — when delegation fits; in a many-item fan-out, failed items listed as uncovered and a second pass over every item when misses are costly — used in: agent-orchestration
-- upstream/seanellyjames-deep-research-skill/SKILL.md (MIT) — concurrency cap and no nested spawning — used in: agent-orchestration
+- authored for this toolkit — concurrency cap and no nested spawning — used in: agent-orchestration
 - upstream/villetakanen-asdlc-io (MIT) — declared dependencies and a divergence rule in the task brief — used in: agent-orchestration
-- authored for this toolkit — Oracle-by-blast-radius model tiering (Fast / Workhorse / Frontier), subagent-only tier switching to preserve prompt cache, command-log redirection, two-strike escalation, and cross-family / cross-tier review order — used in: agent-orchestration
+- upstream/google-elephant-goldfish-model (Apache-2.0, https://github.com/google/elephant-goldfish-model) — 3-level width-limited BFS exploration on unfamiliar large repos and four-state review disposition with ESCALATE — used in: agent-orchestration
+- authored for this toolkit — Oracle-by-blast-radius model tiering (Fast / Workhorse / Frontier), subagent-only tier switching to preserve prompt cache, command-log redirection, two-strike escalation, cross-family / cross-tier review order, and conflict-free worktree Map-Reduce sharded memory — used in: agent-orchestration
 - upstream/everything-claude-code/skills/{agent-security-hardening,mcp-dependency-review,prompt-caching-strategy,llm-trading-agent-security} (MIT) — deny-wins policy, path containment, sentinel-secret test, MCP pinning tiers, cache keys are not access checks, trading limits — used in: agent-security
 - upstream/everything-claude-code/skills/{agent-security-hardening,llm-trading-agent-security} (MIT) — trust-boundary map (source, parser, validator, side effect); identifier allowlists and argv separation; env-value validation; private temp files; tool-output bounding with truncation markers and control-character stripping; a tests-cover-it completion gate per hardening step; transaction deadlines and MEV protection — used in: agent-security
 - upstream/supabase-agent-skills/skills/supabase/SKILL.md (MIT) — scoped personal access tokens for the Management API, CLI and MCP server instead of full-access classic tokens — used in: agent-security
+- authored for this toolkit — agent system threat surfaces, Denial-of-Wallet atomic quota & 429 breaker, and launching untrusted repo audits outside the repo or in a read-only container — used in: agent-security
 - upstream/everything-claude-code/the-security-guide.md (MIT) — Simon Willison's "lethal trifecta" (private data, untrusted content, an outbound channel), behind "The dangerous combination" — used in: agent-security
 - upstream/muratcankoylan-agent-skills-for-context-engineering/skills/{self-managed-context,harness-engineering,self-improvement-loops} (MIT) — self-written notes as untrusted input; graders locked from the agent — used in: agent-security
 - Gambit Security, "AI Agents Are Hacking Online Retailers for $25 a Company" (2026), https://gambit.security/blog-posts/autonomous-ai-agents-online-retailers-25-a-company — used in: agent-security
@@ -57,8 +61,12 @@ Procedure carried over; anchored in the skill text.
 - Dawei Feng (VP, Intel Client Computing Group), 领航 12 public lecture "Sales: the base skill of workplace influence" (Oct 2026) — ideas only, paraphrased: run an internal proposal as an enterprise sale, key influencers, why buy / why you / why now, debate prep, ask before you commit, Open and Walk, orchestrating resources — used in: career-navigator
 - Chris Voss, "Never Split the Difference" (2016) — calibrated "how" questions; ideas only, paraphrased — used in: career-navigator
 - Jeffrey Pfeffer, "7 Rules of Power" (2022; Chinese edition 《权力进化论》) and "Power" (2010) — ideas only, paraphrased: performance predicts advancement weakly, perceived power over likability, the boss's self-interest — used in: career-navigator
-- upstream/gstack/cso (MIT) — boundary and invariant census first, sibling propagation, exploitability gating, three separate judgements, independent re-derivation, webhook review order, two-user and two-tenant negative controls — used in: app-security
-- upstream/gstack/cso/{SKILL.md,sections/audit-phases.md} (MIT) — OWASP Top 10 coverage map, secrets in git history, dependency supply chain, CI pull_request_target, reproduction contract, complete / partial / not-assessed report header — used in: app-security
+- Chris Voss, "Never Split the Difference" (2016) — ideas only, paraphrased: accusation audit, tactical labeling, calibrated How/What questions, 4-step Ackerman concession sequence with non-round final offer and non-monetary chip — used in: negotiation
+- Roger Fisher, William Ury & Bruce Patton, "Getting to Yes" / "Getting Past No" — ideas only, paraphrased: bilateral BATNA, reservation price, Golden Bridge face-saving exit — used in: negotiation
+- David Lax & James Sebenius, "3-D Negotiation" (2006) — ideas only, paraphrased: away-from-the-table setup, MESO multi-issue packages, sequencing coalitions — used in: negotiation
+- authored for this toolkit — benign/positive-sum scope gate, 3D principal-agent & revealed-preference penetration, clock asymmetry, litmus probe for hidden veto players, EN/ZH high/low-context adaptive scripts, OPC no-naked-discount iron law, deterministic deal_calc.py NPV/margin engine, ./deals/<slug>.md ledger, and hidden-card red/blue sandbox — used in: negotiation
+- upstream/gstack/cso (MIT; retired upstream in 2026-11) — boundary and invariant census first, sibling propagation, exploitability gating, three separate judgements, independent re-derivation, webhook review order, two-user and two-tenant negative controls — used in: app-security
+- upstream/gstack/cso/{SKILL.md,sections/audit-phases.md} (MIT; retired upstream in 2026-11) — OWASP Top 10 coverage map, secrets in git history, dependency supply chain, CI pull_request_target, reproduction contract, complete / partial / not-assessed report header — used in: app-security
 - upstream/compound-engineering-plugin/skills/ce-code-review/references/personas/security-reviewer.md (MIT) — confidence tied to attack-path traceability with a critical-impact override; feature-gate leaks — used in: app-security
 - upstream/trailofbits-skills/plugins/{fp-check,differential-review} (CC BY-SA 4.0 — ideas only, no wording) — restate the claim before verifying, trace the validation chain, risk not size, git blame on removed security code, counted blast radius, exploit chains across rejected findings — used in: app-security
 - upstream/trailofbits-skills/plugins/fp-check (CC BY-SA 4.0 — ideas only, no wording) — catalogue of false-positive patterns and exploitability/PoC passes — used in: app-security
@@ -69,6 +77,7 @@ Procedure carried over; anchored in the skill text.
 - upstream/stripe-ai/skills/stripe-best-practices (MIT) — verify settled payment status before fulfillment on async payment webhooks — used in: app-security
 - upstream/stripe-ai/skills/stripe-best-practices/{SKILL.md,references/billing.md} (MIT) — subscription lifecycle webhook handler required; automatic_tax collects nothing without an active registration — used in: app-security
 - RFC 8252 OAuth 2.0 for Native Apps (BCP 212, sections 6, 8.12 and appendix B; IETF Trust, facts restated) — no embedded user-agents, in-app browser tabs, PKCE required for public native clients — used in: app-security
+- authored for this toolkit — Denial-of-Wallet atomic quota pre-deduction & 429 breaker, refund/chargeback immediate entitlement revocation, client-bundle zero-secret gate, and cloud IAM/OIDC/CI Actions supply-chain audit — used in: app-security
 - third-party skill adapted from Cocoon AI, https://github.com/Cocoon-AI/architecture-diagram-generator v1.1 — description rewritten for routing, template arrow z-order and legend placement aligned to spec (MIT; see LICENSE in this folder) — used in: architecture-diagram
 - third-party skill from Cocoon AI, https://github.com/Cocoon-AI/architecture-diagram-generator v1.1 (MIT) — worked examples (web app, microservices, AWS serverless) shipped under resources/examples with the AWS legend moved below its region — used in: architecture-diagram
 - authored for this toolkit from a stated need (render-and-check) — a static geometry check script and a look-in-the-browser step for the spacing and legend rules — used in: architecture-diagram
@@ -82,6 +91,7 @@ Procedure carried over; anchored in the skill text.
 - upstream/mattpocock-skills/skills/engineering/code-review (MIT) — smell vocabulary as fallback — used in: code-review
 - upstream/claude-plugins-official/plugins/code-review/commands/code-review.md (Apache-2.0) — independent per-finding verification; untouched-line, pre-existing, tool-catchable and explicitly silenced issues are not findings — used in: code-review
 - upstream/compound-engineering-plugin/skills/ce-code-review/references/personas/maintainability-reviewer.md (MIT) — unrequested public surface and dependencies the standard library or a repo helper could replace (PR #1852) — used in: code-review
+- upstream/google-elephant-goldfish-model (Apache-2.0, https://github.com/google/elephant-goldfish-model) — verifying declared file-plan paths against the diff and four-state finding resolution with ESCALATE for unwritten conventions — used in: code-review
 - authored for this toolkit (toolkit policy) — Pass 3 history lens (blame, earlier pull requests, invariant comments); the upstream command dropped its history agents in its 2026-10-26 rewrite — used in: code-review
 - upstream/superpowers/skills/systematic-debugging (MIT) — root cause first, three failed fixes means stop — used in: debugging
 - upstream/superpowers/skills/systematic-debugging (MIT) — read the full error; one change at the source; backward root-cause tracing; condition-based waiting; find-polluter.sh — used in: debugging
@@ -97,7 +107,7 @@ Procedure carried over; anchored in the skill text.
 - authored for this toolkit from a stated need (frontend-or-backend triage) — request/response boundary isolation steps — used in: debugging
 - upstream/superpowers/skills/brainstorming (MIT) — think wide privately, nothing built before approval — used in: design-discussion
 - upstream/superpowers/skills/brainstorming/{SKILL.md,builder-check-prompt.md} (MIT) — design played back in short chunks each ending with a what-is-missing question; builder check as a required subagent pass with a prompt and three-pile triage; sizing and splitting the work — used in: design-discussion
-- upstream/superpowers/skills/brainstorming/SKILL.md (MIT, v7.0.2) — ask only when the answer changes what gets built, else state the call as a proposal; why first, open-ended, no example answers; process steps are your own calls (release notes report blind-graded filler questions falling from 41 to 23) — used in: design-discussion
+- upstream/superpowers/skills/brainstorming/SKILL.md (MIT, v7.1.0) — ask only when the answer changes what gets built, else state the call as a proposal; why first, open-ended, no example answers; process steps are your own calls; skip redundant why/doc ceremony for small one-message changes — used in: design-discussion
 - upstream/addyosmani-agent-skills/skills/interview-me (MIT) — one question with a guess attached, "want vs should want" probe, predict-the-next-three stop test, bare assent is not a yes — used in: design-discussion
 - upstream/addyosmani-agent-skills/skills/idea-refine (MIT) — directions must differ, not vary; name what each bets on; a not-doing list — used in: design-discussion
 - upstream/mattpocock-skills/skills/engineering/domain-modeling (MIT) — sharpen overloaded terms, edge-case scenarios, check the code, ADR only when hard to reverse, surprising and a real trade-off — used in: design-discussion
@@ -107,33 +117,39 @@ Procedure carried over; anchored in the skill text.
 - upstream/gstack/office-hours (MIT) — premise challenge (right problem, cost of doing nothing, what already exists); minimal versus long-term versus lateral approaches — used in: design-discussion
 - upstream/gstack/office-hours (MIT) — landscape search before proposing; premises the user must explicitly agree to — used in: design-discussion
 - upstream/janestreet-agent-skills/socratic-tutor/SKILL.md (MIT, https://github.com/janestreet/agent_skills) — ambiguous-intent confirmation guard before starting a multi-turn loop; never project unstated constraints onto the user's answer — used in: design-discussion
+- upstream/google-elephant-goldfish-model (Apache-2.0, https://github.com/google/elephant-goldfish-model) — width-limited 3-level BFS codebase probe, dual-heading amnesiac goldfish cold-read restatement, and anti-false-compromise architectural inversion check — used in: design-discussion
 - upstream/everything-claude-code/skills/{database-migrations,docker-patterns} (MIT) — expand-migrate-contract, CONCURRENTLY, batched backfills — used in: production-ops
 - upstream/everything-claude-code/skills/database-migrations (MIT) — forward-only migrations in production; no NOT NULL column without a default on a live table — used in: production-ops
 - upstream/compound-engineering-plugin/skills/ce-code-review/references/personas/data-migration-reviewer.md (MIT) — broken dual-write transitions — used in: production-ops
 - upstream/supabase-agent-skills/skills/supabase-postgres-best-practices (MIT) — SET lock_timeout before lock-taking ALTER TABLE on live tables — used in: production-ops
-- upstream/jeffallan-claude-skills/skills/microservices-architect (MIT) — idempotency keys, idempotent saga steps, explicit retry budgets — used in: production-ops
+- upstream/jeffallan-claude-skills/plugin/skills/microservices-architect (MIT) — idempotency keys, idempotent saga steps, explicit retry budgets — used in: production-ops
 - upstream/gstack/{land-and-deploy,canary} (MIT) — risk-scaled verification, baseline deviation, merge-shape-aware revert — used in: production-ops
 - upstream/gstack/{land-and-deploy,canary} (MIT) — baseline captured before the deploy, a fixed monitoring window with numeric thresholds, unknown scope is not docs-only, bounded deploy waits, a revert PR when branch protection blocks a push — used in: production-ops
-- upstream/jeffallan-claude-skills/skills/{sre-engineer,monitoring-expert} (MIT) — multi-window burn-rate alerts, trend-based capacity alerts — used in: production-ops
-- upstream/jeffallan-claude-skills/skills/sre-engineer/references/error-budget-policy.md (MIT) — what happens when the error budget runs out — used in: production-ops
+- upstream/jeffallan-claude-skills/plugin/skills/{sre-engineer,monitoring-expert} (MIT) — multi-window burn-rate alerts, trend-based capacity alerts — used in: production-ops
+- upstream/jeffallan-claude-skills/plugin/skills/sre-engineer/references/error-budget-policy.md (MIT) — what happens when the error budget runs out — used in: production-ops
 - upstream/addyosmani-agent-skills/skills/observability-and-instrumentation (MIT) — entry-point log field — used in: production-ops
 - upstream/everything-claude-code/skills/{latency-critical-systems,springboot-patterns} (MIT) — split latency signals; forwarded-header spoofing — used in: production-ops
-- upstream/jeffallan-claude-skills/skills/devops-engineer/references/incident-response.md (MIT) — evidence before state-destroying actions, routing by incident type and regulatory clock, re-check after remediation — used in: production-ops
+- upstream/jeffallan-claude-skills/plugin/skills/devops-engineer/references/incident-response.md (MIT) — evidence before state-destroying actions, routing by incident type and regulatory clock, re-check after remediation — used in: production-ops
 - upstream/axiomhq-skills/skills/axiom-sre (MIT; renamed from skills/sre on 2026-11-09) — discover the data's real fields before querying — used in: production-ops
+- authored for this toolkit — OpenTelemetry async context propagation & high-cardinality protection, Kubernetes OOM/CFS throttling/probe cascades/SIGTERM draining, cloud budget alerts, and tested backup/restore drills — used in: production-ops
 - upstream/fission-ai-openspec v2.0.0 schemas/spec-driven/{schema.yaml,templates/*} (MIT, https://github.com/Fission-AI/OpenSpec) — proposal/specs/design/tasks artifact DAG, capability-named layout, normative SHALL/MUST requirements with WHEN/THEN scenarios, conditional design, zero-delta escape hatch — used in: spec
 - upstream/fission-ai-openspec v2.0.0 src/core/specs-apply.ts and skills/openspec-{propose,apply-change,sync-specs,update-change,archive-change} (MIT, https://github.com/Fission-AI/OpenSpec) — full-block MODIFIED anti-loss rule, RENAMED/REMOVED/MODIFIED/ADDED merge order, capability retirement guard, bi-directional change reconciliation — used in: spec
 - upstream/fission-ai-openspec v2.0.0 src/core/{validation/validator.ts,specs-apply.ts,archive.ts} (MIT, https://github.com/Fission-AI/OpenSpec; rewritten as a stdlib script) — delta-format validation, merge preconditions that abort on a missing target, near-miss header or rename collision, scenario-name diff before a MODIFIED merge, plan-all-then-write atomicity, explicit capability retirement — used in: spec
 - upstream/fission-ai-openspec v2.0.0 src/core/validation/{task-checkboxes,task-numbering,purpose-placeholder}.ts (MIT, https://github.com/Fission-AI/OpenSpec; rewritten as a stdlib script) — task checkbox and numbering checks, placeholder-Purpose detection — used in: spec
-- authored for this toolkit from a stated need (CLI-free spec-driven engineering) — stable requirement IDs for item-by-item verification, explicit human-sign-off decision block, timeless living specs with zero inline changelog — used in: spec
-- upstream/jeffallan-claude-skills/skills/architecture-designer/references/nfr-checklist.md (MIT) — numeric non-functional requirements before design; RPO and RTO as separate targets — used in: system-design
+- upstream/fission-ai-openspec v2.4.1 (MIT, https://github.com/Fission-AI/OpenSpec) — .openspec.yaml per-change schema, phase and skip_specs metadata, plus openspec/config.yaml compatibility — used in: spec
+- upstream/google-elephant-goldfish-model (Apache-2.0, https://github.com/google/elephant-goldfish-model) — explicit file-plan annotations, cold-read goldfish sign-off verification, and post-change Drift Report — used in: spec
+- upstream/google-research-harness2 (Apache-2.0, https://github.com/google-research/harness2) — three-field cue + lesson + evidence admission gate for archived learnings — used in: spec
+- authored for this toolkit from a stated need (CLI-free active harness spec workflow) — stable requirement IDs, human sign-off decisions, timeless living specs, GLOSSARY.md (_Avoid_), 4-state ADR impact check, controlled technical writing, AP-0010 emergency ledger, and deterministic collection indexes — used in: spec
+- upstream/jeffallan-claude-skills/plugin/skills/architecture-designer/references/nfr-checklist.md (MIT) — numeric non-functional requirements before design; RPO and RTO as separate targets — used in: system-design
 - upstream/everything-claude-code/skills/redis-patterns (MIT) — cache stampede named with a concrete fix — used in: system-design
-- upstream/jeffallan-claude-skills/skills/cloud-architect/references/multi-cloud.md (MIT) — lock-in tier per service type; multi-cloud only for a named exit scenario — used in: system-design
+- upstream/jeffallan-claude-skills/plugin/skills/cloud-architect/references/multi-cloud.md (MIT) — lock-in tier per service type; multi-cloud only for a named exit scenario — used in: system-design
 - upstream/gstack/review (MIT) — two-real-callers rule for extraction — used in: system-design
 - upstream/compound-engineering-plugin/skills/ce-doc-review (MIT) — adequate needs no change; name the downstream cost — used in: system-design
 - upstream/compound-engineering-plugin/skills/ce-doc-review/references/{personas/*,synthesis-and-presentation}.md (MIT) — coherence, feasibility and adversarial persona reviewers with independent verification — used in: system-design
 - upstream/mattpocock-skills/skills/engineering/{domain-modeling,triage,codebase-design} (MIT) — decision-record gate, prior-solution search, deletion and seam tests — used in: system-design
 - upstream/optimnow-cloud-finops-skills (CC BY-SA 4.0 — ideas only, no wording) — find waste from billing data per resource type — used in: system-design
-- authored for this toolkit from a stated need (capacity and unit-cost estimation) — the estimation worksheet and the hot-spot checklist — used in: system-design
+- upstream/google-elephant-goldfish-model (Apache-2.0, https://github.com/google/elephant-goldfish-model) — anti-false-compromise architectural inversion check with secondary operational cost — used in: system-design
+- authored for this toolkit from a stated need (capacity, unit-cost estimation, and optional backend architecture principles) — estimation worksheet, hot-spot checklist, and on-demand backend AP reference pack — used in: system-design
 - upstream/mattpocock-skills/skills/engineering/tdd (MIT, commit 5beb35b) — tests at agreed seams, implementation-coupled and tautological tests, horizontal slicing as an anti-pattern, mock only at system boundaries, no refactoring mid-cycle — used in: tdd
 - upstream/mattpocock-skills/skills/engineering/to-tickets (MIT, commit 5beb35b) — tracer-bullet vertical slices, blocking edges and the frontier, expand–contract sequencing for wide refactors, no file paths in tickets — used in: tdd
 - upstream/wondelai-skills/working-with-legacy-code (MIT) — characterization tests at the nearest public seam before changing untested legacy code — used in: tdd
@@ -148,12 +164,13 @@ Procedure carried over; anchored in the skill text.
 - upstream/fission-ai-openspec v1.15.0–v2.0.0 skills/openspec-verify-change (MIT, https://github.com/Fission-AI/OpenSpec) — completeness, correctness and coherence per requirement; a skipped check never passes; descoped (not applicable) separated from removed-requirement verification — used in: verification
 - upstream/compound-engineering-plugin/skills/ce-debug/references/fix.md (MIT, PR #2039, an audit of 45 real runs) — a fix to text a model reads is proven by a model run on old vs new text, not by the text being present — used in: verification
 - upstream/trailofbits-skills/plugins/post-patch-validation (CC BY-SA 4.0 — ideas only, no wording) — the repro must succeed on the unfixed base and fail on the fix; name how far the evidence goes (source, build, runtime) — used in: verification
+- upstream/google-elephant-goldfish-model (Apache-2.0, https://github.com/google/elephant-goldfish-model) — four-category Drift Report semantic audit (Missing Features, Incomplete Models, Logic Shortcuts, Architectural Divergence) with Spec:path:line + Code:file:line citations and four-state finding disposition including ESCALATE — used in: verification
 - authored for this toolkit from a stated need (an internal spec-driven workflow reviewed 2026-10-30) — unrequested behaviour and contradictions as findings; three repair passes, then stop and report — used in: verification
 - upstream/googlechrome-modern-web-guidance/skills/modern-web-guidance/SKILL.md (CC-BY-4.0, adapted) — Baseline policy (Widely available needs no fallback, otherwise follow the fallback unless the project states a policy; Baseline-year targets), conditional polyfills, verify legacy-scan findings before modernising — used in: web-platform
 - upstream/googlechrome-modern-web-guidance/skills/modern-web-guidance/guides/performance/{performance,identify-inp-causes,identify-heavy-scripts,break-up-long-tasks,schedule-tasks-by-priority}.md (CC-BY-4.0, adapted) — field attribution with web-vitals, INP subparts, LoAF style vs layout split, deadline-based yielding with a setTimeout fallback, task budget — used in: web-platform
 - upstream/googlechrome-modern-web-guidance/skills/modern-web-guidance/guides/performance/{optimize-image-priority,optimize-preload-priority,optimize-script-priority,improve-next-page-load-performance,defer-rendering-heavy-content,interactions-in-complex-layouts,lazy-load-video-and-audio}.md (CC-BY-4.0, adapted) — LCP discovery and fetchpriority rules, preload limits, speculation rules, content-visibility with contain-intrinsic-size, lazy media fallback — used in: web-platform
 - upstream/googlechrome-modern-web-guidance/skills/modern-web-guidance/guides/{ui-components/dialog,ui-behaviors/light-dismiss-a-dialog,ui-behaviors/prevent-page-scroll-under-modal-dialog,ui-behaviors/declarative-dialog-popover-control,ui-behaviors/custom-button-actions}.md (CC-BY-4.0, adapted) — dialog type choice, closedby values and fallback, backdrop scroll containment, popover polyfill caveats, invoker commands — used in: web-platform
-- upstream/googlechrome-modern-web-guidance/skills/modern-web-guidance/guides/{css/css-layout,ui-atoms/viewport-aware-dropdowns,ui-atoms/position-aware-tooltips,ui-behaviors/interest-triggered-tooltips,forms/branded-select-styling}.md (CC-BY-4.0, adapted) — anchor positioning status, polyfill limits and @supports gating, interest invokers, customizable select — used in: web-platform
+- upstream/googlechrome-modern-web-guidance/skills/modern-web-guidance/guides/{css/css-layout,ui-atoms/viewport-aware-dropdowns,ui-atoms/position-aware-tooltips,ui-components/tooltip,forms/branded-select-styling}.md (CC-BY-4.0, adapted) — anchor positioning status, polyfill limits and @supports gating, interest invokers, customizable select — used in: web-platform
 - upstream/googlechrome-modern-web-guidance/skills/modern-web-guidance/guides/ui-behaviors/{animate-element-entry-exit,animate-to-from-top-layer,same-document-transitions,cross-document-transitions}.md (CC-BY-4.0, adapted) — starting-style and allow-discrete pitfalls, Firefox display-transition detection bug, view-transition naming, focus and support split — used in: web-platform
 - upstream/googlechrome-modern-web-guidance/skills/modern-web-guidance/guides/forms/{forms,autofill-sign-in-form,autofill-sign-up-form,autofill-payment-form,autofill-address-form,sms-otp-form,ime-safe-enter-submit,validate-input-after-interaction}.md (CC-BY-4.0, adapted) — autofill prerequisites and tokens, single-field OTP and WebOTP, IME-safe Enter, validation timing — used in: web-platform
 - upstream/googlechrome-modern-web-guidance/skills/modern-web-guidance/guides/security/{security,trusted-types,sanitize-untrusted-html,validate-origins}.md (CC-BY-4.0, adapted) — sink hygiene, Sanitizer with DOMPurify fallback, Trusted Types rollout, nonce-based CSP rollout, companion headers, origin comparison — used in: web-platform
@@ -183,7 +200,7 @@ Procedure carried over; anchored in the skill text.
 - upstream/anthropics-financial-services/plugins/agent-plugins/model-builder/skills/comps-analysis/SKILL.md (Apache-2.0) — median, drop doubtful peers, quartiles, 10% source gap — used in: valuation-audit
 - upstream/yennanliu-investskill/prompts/dcf-valuation.md (MIT) — g below r; TV above 80% flag — used in: valuation-audit
 - upstream/yennanliu-investskill/prompts/stock-valuation.md (MIT) — SBC-adjusted FCF; no EV bridge for P/E price — used in: valuation-audit
-- upstream/yennanliu-investskill/plugins/us-stock-analysis/skills/*/SKILL.md, Data & Sources section (MIT) — conflicting sources resolved primary over aggregator, then most recent dated; both shown; never averaged — used in: valuation-audit
+- upstream/yennanliu-investskill/plugins/us-stock-analysis/skills/*/SKILL.md (MIT) — Data & Sources section; conflicting sources resolved primary over aggregator, then most recent dated; both shown; never averaged — used in: valuation-audit
 - upstream/tradermonty-claude-trading-skills/skills/kanchi-dividend-sop/references/valuation-and-one-off-checks.md (MIT) — REIT row; one-off profit checks — used in: valuation-audit
 - upstream/tradermonty-claude-trading-skills/skills/kanchi-dividend-sop/references/valuation-and-one-off-checks.md (MIT) — margin expansion without matching revenue quality; a dividend funded by debt — used in: valuation-audit
 - upstream/janestreet-agent-skills/socratic-tutor/SKILL.md (MIT, https://github.com/janestreet/agent_skills) — intent guard, 3–5 question diagnostic, 0–5 sub-skill map, single-question turn rule, contradiction narrowing with 3-miss escape hatch, unprompted-recall gate, spaced-review regression, anti-flattery and anti-projection rules, save/resume state block — used in: socratic-tutor
@@ -203,15 +220,19 @@ Procedure carried over; anchored in the skill text.
 - upstream/wanshuiyin-auto-claude-code-research-in-sleep/skills/novelty-check (MIT) — name the prior work before killing an idea — used in: market-scan
 - upstream/ferdinandobons-startup-skill/startup-competitors/references/honesty-protocol.md (MIT) — sentiment weighted by volume — used in: market-scan
 - authored for this toolkit from a stated need — dated pricing history from web archives; price compared for a typical buyer — used in: market-scan
+- upstream/marketingskills/skills/{signup,onboarding,churn-prevention}/SKILL.md (MIT) — signup friction reduction, minimum path to first value, cancel exit survey + dynamic save offer + dunning recovery — used in: activation-and-retention
+- authored for this toolkit — Federal ROSCA and California ARL (2025 amendments) self-serve cancellation compliance (noting vacated FTC Click-to-Cancel rule), B2B cold outreach deliverability discipline, risk-reversal offers/paywalls, and solo-founder 4-way support triage loop — used in: activation-and-retention
 - upstream/compound-engineering-plugin/skills/ce-pov (MIT) — two evidence floors, reversibility-tiered effort with a consequence override, precedent first, keep-incumbent and do-nothing skepticism, Hold / Reject / Not-our-problem vocabulary, frozen view before a second opinion, "either is viable" — used in: adopt-or-build
 - Thoughtworks Technology Radar, https://www.thoughtworks.com/radar/faq — Radar-inspired labels; eligibility and production gates adapted for this toolkit — used in: adopt-or-build
 - upstream/wondelai-skills/pragmatic-programmer/references/reversibility.md (MIT) — switching cost measured from fan-out, coupling, tests and config — used in: adopt-or-build
 - upstream/optimnow-cloud-finops-skills/plugins/cloud-finops/skills/cloud-finops/references/finops-ai-self-hosted-vs-managed.md (CC BY-SA 4.0 — ideas only, no wording) — readiness factors for self-hosting, generalised here as toolkit policy; break-even tested across a range of managed prices — used in: adopt-or-build
+- authored for this toolkit — non-OSI and pseudo-open-source license hard veto — used in: adopt-or-build
 - upstream/ai-analyst-lab-ai-analyst/.claude/skills/question-framing (MIT) — goal, decision, metric, hypothesis ladder; the "what would you do differently" test; reporting vs analysis; justified dimensions; falsifiable success criteria; impact and feasibility ordering — used in: analysis-design
 - upstream/ai-analyst-lab-ai-analyst/.claude/skills/stress-test (MIT) — data availability before method, hypothesis, baseline, survivorship, segment reversal, concurrent changes, kill criteria, output fit, each with a pass/warn/fail verdict — used in: analysis-design
 - upstream/ai-analyst-lab-ai-analyst/.claude/skills/metric-spec (MIT) — unambiguous definition, explicit denominator, window and exclusions, one name per meaning, ratio parts moving on their own, grain key, driver decomposition, limitations — used in: analysis-design
 - upstream/ai-analyst-lab-ai-analyst/.claude/skills/data-quality-check (MIT) — minimum probe, severity classes, freshness, completeness, duplicates, referential integrity, impossible values, the proceed decision, no silent fixes — used in: analysis-design
 - upstream/ai-analyst-lab-ai-analyst/.claude/skills/tracking-gaps (MIT) — requirements before inventory, four availability statuses, workarounds with confidence, prioritised instrumentation requests — used in: analysis-design
+- authored for this toolkit — Low-N (20-50 users) cold-start funnel and first-week retention flattening diagnosis branch — used in: analysis-design
 - upstream/sreshtalluri-mom-test/skills/mom-test (MIT) — past-behaviour rule, reflexes for bad data, evidence ladder — used in: customer-discovery
 - upstream/sreshtalluri-mom-test/skills/mom-test-check-questions (MIT) — question failure tests and reframe shapes — used in: customer-discovery
 - upstream/sreshtalluri-mom-test/skills/mom-test-debrief (MIT) — 19-rung ladder, facts vs interpretations, assumption statuses, segment split in batch mode — used in: customer-discovery
@@ -237,6 +258,8 @@ Procedure carried over; anchored in the skill text.
 - upstream/posthog-experiments/products/experiments/skills/diagnosing-experiment-health (MIT, method only) — age and exposed-population checks, systematic vs statistical, mechanisms need evidence — used in: experiment-readout
 - upstream/posthog-experiments/products/experiments/skills/diagnosing-experiment-health/references/interpretation.md (MIT, method only) — peeking, multiple comparisons, MDE and sample arithmetic, "target reached" is not a result — used in: experiment-readout
 - upstream/posthog-experiments/products/experiments/skills/diagnosing-experiment-health/references/{bias-and-skew.md,mid-run-changes.md,numbers-vs-sql.md} (MIT, method only) — assignment checks (multi-variant units above 0.1% with at least 5, a flag shared by running experiments, metric filters that leave the denominator fixed, a code fallback logged as a variant) — used in: experiment-readout
+- upstream/marketingskills/skills/{product-marketing,launch,referrals}/SKILL.md (MIT) — positioning context doc, staged launch cadence, referral economics and review campaigns — used in: gtm-launch
+- authored for this toolkit — 2026 GEO/AEO crawler split (OAI-SearchBot/Claude-SearchBot/PerplexityBot vs training crawlers), OPC Go/No-Go release preflight (macOS notarization, iOS PrivacyInfo.xcprivacy & 5.1.1(v), RFC 8058), and launch_audit.py static checker — used in: gtm-launch
 - upstream/wondelai-skills/monetizing-innovation/SKILL.md (MIT) — value metric before level, segment by willingness to pay, zero pushback as the under-pricing signature — used in: pricing
 - upstream/wondelai-skills/monetizing-innovation/references/wtp-conversations.md (MIT) — top-box scoring, haircut stated numbers, curve not average, red flags in answers — used in: pricing
 - upstream/wondelai-skills/monetizing-innovation/references/wtp-conversations.md (MIT) — the exact WTP question scripts, a simplified conjoint procedure, B2C sample sizes — used in: pricing
@@ -245,15 +268,18 @@ Procedure carried over; anchored in the skill text.
 - upstream/marketingskills/skills/pricing/SKILL.md (MIT) — new-customers-first rollout, small existing cohort, grandfathering as a transition, the ultra-low-price trap — used in: pricing
 - upstream/marketingskills/skills/pricing/references/pricing-page-teardown.md (MIT) — reviewing the page for AI agents as well as humans — used in: pricing
 - upstream/marketingskills/skills/pricing/{SKILL.md,references/research-methods.md} (MIT) — Van Westendorp measures price perception, not demand — used in: pricing
+- authored for this toolkit — Merchant of Record (Paddle/Polar/Lemon Squeezy) vs Stripe direct cross-border tax trade-off and AI P95/P99 heavy-tenant gross-margin stress test — used in: pricing
 - upstream/gstack/plan-ceo-review (MIT) — four explicit scope modes chosen before review — used in: product-scoping
 - upstream/phuryn-pm-skills/pm-product-discovery/skills/opportunity-solution-tree (MIT) — opportunities not features, three solutions per opportunity, opportunity score — used in: product-scoping
 - upstream/phuryn-pm-skills/pm-execution/skills/create-prd (MIT) — value proposition with an explicit alternatives slot; findings enter the PRD only if they change a decision — used in: product-scoping
 - upstream/phuryn-pm-skills/pm-execution/skills/create-prd (MIT) — the six-part value proposition and the ask-up-to-three-questions-before-writing rule — used in: product-scoping
 - upstream/phuryn-pm-skills/pm-execution/skills/strategy-red-team (MIT) — load-bearing claims, steelman then attack, "fails if", ranked cheapest tests, no manufactured doubt — used in: product-scoping
+- April Dunford, "Obviously Awesome" (2019) — ideas only, paraphrased: 5-step positioning sequence (competitive alternatives -> unique attributes -> value -> best-fit customers -> market category) — used in: product-scoping
+- authored for this toolkit — OPC single primary acquisition channel focus gate before feature expansion — used in: product-scoping
 - upstream/jalald-verified-research/skills/verified-research/SKILL.md (MIT) — research budgets, top-up size, escalation triggers, origin counting, claims-only checker — used in: verified-research
 - upstream/jalald-verified-research/skills/verified-research/scripts/{audit_report.py,check_links.py,evidence.py} (MIT; rewritten for this skill's R/D record format) — cited URLs no record holds, missing record numbers, uncited specific sentences, the claims list for the checker, live link and passage checks with blocked-network detection, independent-origin counts through derived records, stale sources — used in: verified-research
 - upstream/jalald-verified-research/skills/verified-research/{SKILL.md,references/briefs.md,references/analysis.md} (MIT) — the red-team phase for contested runs — used in: verified-research
-- upstream/seanellyjames-deep-research-skill/SKILL.en.md (MIT) — premise framing, falsifiable hypotheses, claim headings — used in: verified-research
+- authored for this toolkit — premise framing, falsifiable hypotheses, claim headings — used in: verified-research
 - upstream/wanshuiyin-auto-claude-code-research-in-sleep/skills/citation-audit/SKILL.md (MIT) — wrong-context verdict — used in: verified-research
 - upstream/wanshuiyin-auto-claude-code-research-in-sleep/skills/citation-crosscheck/SKILL.md (MIT) — the checker re-fetches each source blind to the record, extracts what it states, then diffs field by field — used in: verified-research
 - upstream/everything-claude-code/skills/research-ops/SKILL.md (MIT) — sorting user material; statement-type tags — used in: verified-research
@@ -273,6 +299,7 @@ Procedure carried over; anchored in the skill text.
 - upstream/xbtlin-ai-berkshire/codex-skills/wechat-article (MIT) — every formula or number gets a plain-language gloss; when editor and reader disagree, the reader wins — used in: writing
 - upstream/anthropics-skills/skills/doc-coauthoring (licence not stated for this skill; method only) — test the draft on a fresh agent that sees only the draft — used in: writing
 - upstream/everything-claude-code/rules/common/{git-workflow,coding-style}.md (MIT) — validation at system boundaries — used in: rule core
+- authored for this toolkit from a stated need (active harness routing and authority order) — authority hierarchy and 3-tier change routing — used in: rule core
 - C++ Core Guidelines (CP.44, CP.51, F.16, F.45, ES.84; MIT) — unnamed lock guards incl. unique_lock member shadowing, lambda and coroutine reference lifetimes, views over temporaries — used in: rule cpp
 - upstream/everything-claude-code/agents/database-reviewer.md (MIT) — structure from this source and the next; cursor pagination instead of OFFSET — used in: rule data-and-containers
 - upstream/everything-claude-code/skills/{postgres-patterns,docker-patterns} (MIT) — RLS auth call wrapped in a subquery; pinned tags, non-root, no secrets in layers, ports bound to 127.0.0.1 — used in: rule data-and-containers
@@ -284,17 +311,17 @@ Procedure carried over; anchored in the skill text.
 - Kotlin coroutines documentation (kotlinx.coroutines docs/topics/coroutines-cancellation.md, plus runCatching catching Throwable in the stdlib source; Apache-2.0) — rethrow CancellationException — used in: rule kotlin
 - upstream/android-skills/system/edge-to-edge/SKILL.md (Apache-2.0) — enableEdgeToEdge, one inset method via Scaffold padding, adjustResize for keyboards — used in: rule kotlin
 - Android developer docs, Android 15 behavior changes and the androidx.security release notes (CC-BY-2.5) — edge-to-edge enforced when targeting API 35; security-crypto deprecated in 1.1.0-alpha07 in favour of the Android Keystore — used in: rule kotlin
-- upstream/jeffallan-claude-skills/skills/spring-boot-engineer (MIT) — WebSecurityConfigurerAdapter removal, no block() in WebFlux — used in: rule java
+- upstream/jeffallan-claude-skills/plugin/skills/spring-boot-engineer (MIT) — WebSecurityConfigurerAdapter removal, no block() in WebFlux — used in: rule java
 - Python 3.11–3.13 documentation (PEP 654 except*, PEP 695 type parameter syntax, PEP 698 override, PEP 702 warnings.deprecated; PSF-2.0) — version-gated typing and ExceptionGroup handling — used in: rule python
 - upstream/expo-skills/plugins/expo/skills/{eas-update,expo-dev-client,expo-native-ui,expo-web-to-native}/** (MIT) — OTA updates cannot add native code, runtime-version policy is a separate decision, EXPO_PUBLIC_ inlining, SecureStore over AsyncStorage, development builds beyond Expo Go's modules — used in: rule react-native
-- upstream/twostraws-swiftui-agent-skill/swiftui-pro/{SKILL.md,references/{api,data,hygiene}.md} (MIT) — soft deprecations, deployment-target checks, private @State under the Xcode 27 macro, @AppStorage in @Observable, element-based row identity, SwiftData with CloudKit, Keychain for secrets — used in: rule swift
+- upstream/twostraws-swiftui-agent-skill/swiftui-pro/SKILL.md, swiftui-pro/references/{api,data,hygiene}.md (MIT) — soft deprecations, deployment-target checks, private @State under the Xcode 27 macro, @AppStorage in @Observable, element-based row identity, SwiftData with CloudKit, Keychain for secrets — used in: rule swift
 - upstream/everything-claude-code/skills/nextjs-turbopack (MIT) — proxy.ts is not a misnamed middleware.ts — used in: rule typescript-web
 - upstream/everything-claude-code/rules/react/security.md (MIT) — Server Actions are public endpoints — used in: rule typescript-web
 - upstream/vercel-labs-agent-skills/skills/{react-best-practices,composition-patterns} (MIT) — children/slots over render functions across RSC boundaries, React.cache() per-request dedup, Next.js after() — used in: rule typescript-web
 - upstream/vercel-next-js/skills (MIT) — Next.js 16 "use cache" / cacheLife / cacheTag and local version-matched docs in node_modules/next/dist/docs/ — used in: rule typescript-web
-- upstream/vercel-next-js/{skills/next-cache-components-adoption,docs/01-app/03-api-reference/04-functions/{navigation,prefetch}.mdx} (MIT) — cacheComponents rejects dynamic/revalidate/fetchCache exports and the old dynamicIO key; navigation()/prefetch() lose the unstable_ prefix in 16.4 — used in: rule typescript-web
+- upstream/vercel-next-js/skills/next-cache-components-adoption, docs/01-app/03-api-reference/04-functions/{navigation,prefetch}.mdx (MIT) — cacheComponents rejects dynamic/revalidate/fetchCache exports and the old dynamicIO key; navigation()/prefetch() lose the unstable_ prefix in 16.4 — used in: rule typescript-web
 - upstream/vercel-labs-agent-skills/skills/react-view-transitions (MIT) — ViewTransition and addTransitionType stable from React 19.3; no react@canary under the App Router — used in: rule typescript-web
-- upstream/vercel-ai/skills/use-ai-sdk/SKILL.md (Apache-2.0) — bundled version-matched AI SDK docs, no model IDs from memory — used in: rule typescript-web
+- upstream/vercel-ai/skills/ai-sdk/SKILL.md (Apache-2.0) — bundled version-matched AI SDK docs, no model IDs from memory — used in: rule typescript-web
 - upstream/googlechrome-modern-web-guidance/skills/modern-web-guidance/guides/{ui-components/dialog,ui-behaviors/declarative-dialog-popover-control,ui-behaviors/light-dismiss-a-dialog,ui-behaviors/prevent-page-scroll-under-modal-dialog}.md (CC-BY-4.0, adapted) — native dialog without ARIA or scroll-lock workarounds, closedby fallback, popover over overlay libraries, invoker commands; the guide's popovertarget/commandfor double-toggle warning is not ported (the HTML activation algorithm runs one or the other), and popovertarget is kept as a fallback — used in: rule web-platform
 - upstream/googlechrome-modern-web-guidance/skills/modern-web-guidance/guides/{css/css-layout,ui-atoms/viewport-aware-dropdowns,forms/branded-select-styling}.md (CC-BY-4.0, adapted) — anchor positioning still limited with @supports gating, no 100vw for full width, customizable select degradation — used in: rule web-platform
 - upstream/googlechrome-modern-web-guidance/skills/modern-web-guidance/guides/ui-behaviors/{same-document-transitions,cross-document-transitions}.md (CC-BY-4.0, adapted) — view transition support split between same- and cross-document — used in: rule web-platform
@@ -304,23 +331,26 @@ Procedure carried over; anchored in the skill text.
 - upstream/googlechrome-modern-web-guidance/skills/modern-web-guidance/guides/security/{security,trusted-types,sanitize-untrusted-html}.md (CC-BY-4.0, adapted) — safe sinks, Sanitizer with DOMPurify fallback, no pass-through Trusted Types policy, nonce plus strict-dynamic CSP via report-only — used in: rule web-platform
 - upstream/googlechrome-modern-web-guidance/skills/modern-web-guidance/guides/js/{capture-location-agnostic-data,coordinate-global-events}.md (CC-BY-4.0, adapted) — Temporal Plain types vs ZonedDateTime, IANA zones, conditional polyfill — used in: rule web-platform
 - web-platform-dx/web-features data (Apache-2.0), https://github.com/web-platform-dx/web-features — Baseline status of every support claim re-checked on 2026-11-14; corrects the guides' anchor-positioning snapshot — used in: rule web-platform
+- Tokio documentation (Shared state, Blocking, Cancel safety; MIT) and Rust Reference — mutex across await, spawn_blocking, select! cancel safety, release integer wrapping, SAFETY invariants — used in: rule rust
+- Tauri v2 Security documentation (Capabilities and IPC; MIT/Apache-2.0) — least-privilege capabilities, remote.urls allowlist, untrusted IPC arguments — used in: rule rust
+- Go standard library documentation (net/http, context, errors, Go FAQ nil_error; BSD-3-Clause) — http.DefaultClient zero timeout, goroutine leak on ctx.Done(), defer in loop, typed-nil interface, errors.Is/As, full-slice expression and -race — used in: rule go
+- Terraform / OpenTofu, AWS Well-Architected & GCP IAM official documentation — remote state locking, prevent_destroy, moved blocks, VPC Gateway Endpoints for S3/DynamoDB, IMDSv2, OIDC/Workload Identity, Lambda S3 loop, Cloud Run max-instances, BigQuery maximum_bytes_billed — used in: rule cloud-and-iac
+- upstream/optimnow-cloud-finops-skills/plugins/cloud-finops/skills/cloud-finops/SKILL.md (CC BY-SA 4.0 — ideas only, no wording) — CUR 2.0 / GCP BigQuery / FOCUS multi-cloud billing attribution, amortized vs unblended cost, commitment expiration isolation — used in: rule cloud-and-iac
 
 ## Ideas drawn on
 
 Inspiration only; no procedure from these is claimed.
 
-- upstream/vila-lab/docs/architecture.md (CC BY-NC-SA 4.0 — ideas only, no wording) — agent system architecture — used in: agent-architecture
+- authored for this toolkit — agent system architecture — used in: agent-architecture
 - upstream/gstack/eval-plan (MIT) — eval planning — used in: agent-evals
 - upstream/compound-engineering-plugin/.agents/skills/ce-skill-work/references/evaluate.md (MIT) — skill evaluation — used in: agent-evals
-- upstream/vila-lab/README.md, docs/architecture.md (CC BY-NC-SA 4.0 — ideas only, no wording) — agent system threat surfaces — used in: agent-security
 - upstream/compound-engineering-plugin/skills/ce-debug (MIT) — convergent vs divergent fixes — used in: debugging
 
 ## Known gaps
 
 The upstream has this capability and the toolkit does not (yet).
 
-- upstream/gstack/cso/sections/audit-phases.md (MIT) — ASVS 5.0 requirement mapping, STRIDE pass, data classification, infrastructure and skill supply-chain phases — missing: not carried over; the coverage table covers OWASP Top 10 classes only — used in: app-security
-- upstream/fission-ai-openspec v2.0.0 .openspec.yaml change metadata (MIT, https://github.com/Fission-AI/OpenSpec) — per-change schema and metadata file — missing: not ported; no CLI here reads it, so a metadata file would be unchecked ceremony — used in: spec
+- upstream/gstack/cso/sections/audit-phases.md (MIT; retired upstream in 2026-11) — ASVS 5.0 requirement mapping, STRIDE pass, data classification, infrastructure and skill supply-chain phases — missing: not carried over; the coverage table covers OWASP Top 10 classes only — used in: app-security
 - upstream/tradermonty-claude-trading-skills/skills/trader-memory-core/scripts/thesis_review.py (MIT) — MAE/MFE postmortem from price history and recorded lessons — missing: needs a price feed; not ported — used in: thesis-ledger
 - upstream/yennanliu-investskill/plugins/us-stock-analysis/skills/economics-analysis (MIT) — the NY Fed term-spread recession model and the Conference Board leading index (neither on FRED) — missing: not fetched; read them from the publisher when a call depends on them — used in: macro-regime
 - upstream/tradermonty-claude-trading-skills/skills/macro-regime-detector/{references/regime_detection_methodology.md,scripts/scorer.py} (MIT) — 6- and 12-month moving-average crossovers with confirmation scoring; cross-asset components incl. stock-bond correlation — missing: not ported — used in: macro-regime
@@ -332,10 +362,9 @@ The upstream has this capability and the toolkit does not (yet).
 
 ## Vendored (copied unchanged at a pinned commit; licence kept beside each copy)
 
-- review-animations, mobile-native, break-ui — https://github.com/emilkowalski/skills at 64eb3deb9a5f (MIT)
-- humanizer — https://github.com/blader/humanizer at b48c832f0f80 (MIT)
+- review-animations, mobile-native, break-ui — https://github.com/emilkowalski/skills at 82d613b20ae1 (MIT)
+- humanizer — https://github.com/blader/humanizer at 772ddef05eac (MIT)
 - humanizer-zh — https://github.com/op7418/Humanizer-zh at f4518a8eab97 (MIT)
-- product-marketing, launch, onboarding, signup, churn-prevention, referrals — https://github.com/coreyhaines31/marketingskills at 1f837447b20b (MIT)
 
 ## Adopted external projects (installed from their own source; not included)
 
@@ -354,5 +383,14 @@ The upstream has this capability and the toolkit does not (yet).
 - mcp-builder (Apache-2.0) — https://github.com/anthropics/skills
 - mcp-server-dev (Apache-2.0) — https://github.com/anthropics/claude-plugins-official
 - claude-security (proprietary (Anthropic, all rights reserved) — install only, never copied or rewritten here) — https://github.com/anthropics/claude-plugins-official
-- codex-plugin-cc (Apache-2.0) — https://github.com/openai/codex-plugin-cc
 - claude-code-hooks (MIT) — https://github.com/karanb192/claude-code-hooks
+- aws-skills (Apache-2.0) — https://github.com/awslabs/agent-plugins
+- google-cloud-skills (Apache-2.0) — https://github.com/google/skills
+- hashicorp-skills (MPL-2.0) — https://github.com/hashicorp/agent-skills
+- cloudflare-skills (Apache-2.0) — https://github.com/cloudflare/skills
+- cloudflare-security-audit (MIT) — https://github.com/cloudflare/security-audit-skill
+- gemini-skills (Apache-2.0) — https://github.com/google-gemini/gemini-skills
+- cinetic (MIT) — https://github.com/Leonxlnx/cinetic
+- ffmpeg-skill (MIT) — https://github.com/kajisho5/ffmpeg-skill
+- trailofbits-security (CC-BY-SA-4.0 — install only, never copied) — https://github.com/trailofbits/skills
+- skillspector (Apache-2.0) — https://github.com/NVIDIA/SkillSpector

@@ -10,6 +10,7 @@ sources:
   - Thoughtworks Technology Radar, https://www.thoughtworks.com/radar/faq — Radar-inspired labels; eligibility and production gates adapted for this toolkit [port "a passed trial, use in another of our services"]
   - upstream/wondelai-skills/pragmatic-programmer/references/reversibility.md (MIT) — switching cost measured from fan-out, coupling, tests and config [port "count files that import it"]
   - upstream/optimnow-cloud-finops-skills/plugins/cloud-finops/skills/cloud-finops/references/finops-ai-self-hosted-vs-managed.md (CC BY-SA 4.0 — ideas only, no wording) — readiness factors for self-hosting, generalised here as toolkit policy; break-even tested across a range of managed prices [port "self-hosting stateful infrastructure" "a range of plausible managed prices"]
+  - authored for this toolkit — non-OSI and pseudo-open-source license hard veto [port "license hard veto"]
 ---
 
 # Adopt or Build
@@ -32,6 +33,11 @@ config keys and infra that name it:
 **Consequence override.** If X touches authentication, cryptography, personal data or
 telemetry, a legal or licence obligation, a public API or contract, or changes data in a way
 that cannot be undone, run the deep check whatever its switching-cost tier.
+
+**License hard veto (Reject).** Any dependency, tool, or skill carrying a pseudo-open-source or
+non-OSI trap licence (`MITNC`, `MIT Non-Commercial`, `MIT + NO CLAUDE`, `Commons Clause`,
+`NOASSERTION`, or no licence file at all) is an immediate **Reject** for commercial or toolkit
+adoption — do not spend further evaluation budget on it.
 
 ## 2. Two floors, checked separately
 

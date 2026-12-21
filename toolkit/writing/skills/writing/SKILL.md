@@ -55,10 +55,16 @@ it is allowed to claim**. This skill fixes those two things and runs a de-AI lin
    stranger's page says nothing about this writer or this subject; make it specific or delete it.
 6. **De-AI** — run `humanizer` (English) or `humanizer-zh` (Chinese) on the cut draft with
    `PERSONAL.md` as the voice sample, then run
-   `scripts/new_specifics.py <cut draft> <humanized> --sources <notes…>`: humanizer 4+ adds "a
-   specific detail it knows to be true" where text is generic, which law 1 forbids. Every number,
+   `<skill-dir>/scripts/new_specifics.py <cut draft> <humanized> --sources <notes…>`: humanizer 4+ / 5+
+   permits adding facts it "knows to be true" even when omitted from the draft and sources, plus
+   derived arithmetic or clarifying examples, which law 1 forbids. Every number,
    date, name or quote it lists is traced to the writer or a source, or reverted, or becomes
    `[NEED: …]`. Then check what a pattern pass misses:
+   - **Semantic fidelity audit (`humanizer v5+` guard)**: compare sentence-by-sentence against the
+     cut draft and strip any unsourced background facts, clarifying examples, unverified derived
+     arithmetic, invented subjective reactions ("which frustrated the team", "surprisingly"), or
+     unsourced causal/mechanism explanations ("because TCP slow start...") added on the writer's
+     behalf; if a fact, mechanism, or reaction is missing, ask the writer or insert `[NEED: …]`.
    - Scan for the tells that survive a first pass — sentences shaped like wisdom,
      self-narration, tidy closers, staccato bursts, perfect balance between sections,
      reflexive specificity — and, without a profile, ask the writer where the piece should
@@ -67,7 +73,7 @@ it is allowed to claim**. This skill fixes those two things and runs a de-AI lin
    - Confirm against the cut draft that every fact, number, quote, condition, epistemic hedge
      (`may`, `reported`, `可能`, `据称`), the `PERSONAL.md` voice rules, and every `[NEED: ...]`
      marker survived verbatim.
-   With a profile in place, also run `scripts/voice_metrics.py <corpus> --draft <draft>` and
+   With a profile in place, also run `<skill-dir>/scripts/voice_metrics.py <corpus> --draft <draft>` and
    the self-check list in the profile; fix or justify each flag.
 7. **Fresh-reader test** — give a subagent only the draft and 3–5 questions the piece must
    answer (what is the claim, why believe it, what should I do). Wrong or hesitant answers mark
@@ -82,6 +88,7 @@ it is allowed to claim**. This skill fixes those two things and runs a de-AI lin
 | LinkedIn | The text before "see more" (roughly the first 140 characters on mobile) must earn the click with a specific situation or result. Same ending rule as X. |
 | WeChat 公众号 | Every formula, number or term gets a plain-language gloss right after it. Keep one analogy through the piece rather than switching. End on a judgement the reader could quote. |
 | Technical blog | The opening states the problem or the result within two sentences. The writer's voice runs through the whole piece, not only the first and last paragraph. Show the code, number or diagram behind each claim. |
+| Executive / Investor / Deal Memo | Answer-first in the first paragraph: decision or ask, stakes, and owner. Every metric carries a denominator and timeframe (or `[NEED: ...]`); list key assumptions, alternatives rejected, and failure triggers with zero hype or throat-clearing. |
 
 Platform mechanics change; treat reach advice as directional and say so.
 

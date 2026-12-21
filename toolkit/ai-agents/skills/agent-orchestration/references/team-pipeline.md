@@ -12,7 +12,7 @@ run stops and resumes.
 |---|---|---|---|
 | plan | the request is parsed | read-only explorers map the code; a planner writes the task graph with owners and dependencies | every task has an owner cluster, a done-when check and declared dependencies |
 | spec | scope is ambiguous or acceptance criteria are missing (skip otherwise) | an analyst writes acceptance criteria; optionally a critic challenges scope | criteria and boundaries are explicit and written to a file |
-| exec | tasks assigned and workers spawned | workers implement in their clusters/worktrees | every task in this pass is in a terminal state (done, failed, blocked) |
+| exec | tasks assigned and workers spawned | workers implement in their clusters/worktrees (parallel workers sharing a tree run only targeted tests/diagnostics for their files and defer the full build/suite to `verify`) | every task in this pass is in a terminal state (done, failed, blocked) |
 | verify | the exec pass finished | a verifier runs the checks; reviewers chosen by risk (below) | pass → done; fail → fix tasks written, move to fix |
 | fix | verify found defects or unmet criteria | workers fix, routed by defect type (build/type errors → a debugging worker) | fixes committed; return to verify |
 

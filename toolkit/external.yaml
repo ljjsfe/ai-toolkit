@@ -83,7 +83,7 @@
   tools: claude, codex, agy
   optional: true
   install:
-    - npx -y skills@latest add shadcn-ui/ui -g -a claude-code -a codex -a antigravity -s shadcn -y
+    - npx -y skills@latest add shadcn-ui/ui -a claude-code -a codex -a antigravity -s shadcn -y
   covers: >
     shadcn/ui component API, CLI, registries and presets, Base vs Radix, forms and composition.
   why_not_rewritten: >
@@ -98,7 +98,7 @@
   tools: claude, codex, agy
   optional: true
   install:
-    - npx -y skills@latest add vercel/ai -g -a claude-code -a codex -a antigravity -s ai-sdk -y
+    - npx -y skills@latest add vercel/ai -a claude-code -a codex -a antigravity -s ai-sdk -y
   covers: >
     Vercel AI SDK: generateText/streamText, useChat, tools and ToolLoopAgent, structured output, embeddings and RAG; reads the docs bundled in node_modules/ai/docs and never writes model IDs from memory.
   why_not_rewritten: >
@@ -113,7 +113,7 @@
   tools: claude, codex, agy
   optional: true
   install:
-    - npx -y skills@latest add microsoft/playwright-cli -g -a claude-code -a codex -a antigravity -s playwright-cli -y
+    - npx -y skills@latest add microsoft/playwright-cli -a claude-code -a codex -a antigravity -s playwright-cli -y
   covers: >
     Writing and debugging Playwright end-to-end suites: attach with --debug=cli, test generation, request mocking, tracing. webapp-testing stays the tool for ad hoc browser checks.
   why_not_rewritten: >
@@ -128,7 +128,7 @@
   tools: claude, codex, agy
   optional: true
   install:
-    - npx -y skills@latest add twostraws/SwiftUI-Agent-Skill -g -a claude-code -a codex -a antigravity -s swiftui-pro -y
+    - npx -y skills@latest add twostraws/SwiftUI-Agent-Skill -a claude-code -a codex -a antigravity -s swiftui-pro -y
   covers: >
     SwiftUI review aimed at the mistakes LLMs make: soft-deprecated APIs Xcode does not flag, state ownership, Observation, SwiftData and CloudKit constraints, list identity.
   why_not_rewritten: >
@@ -143,13 +143,13 @@
   tools: claude, codex, agy
   optional: true
   install:
-    - npx -y skills@latest add expo/skills -g -a claude-code -a codex -a antigravity -s expo-overview -s expo-dev-client -s eas-update -s expo-upgrade -s expo-router -y
+    - npx -y skills@latest add expo/skills -a claude-code -a codex -a antigravity -s expo-overview -s expo-dev-client -s eas-update -s expo-upgrade -s expo-router -y
   covers: >
     Expo and EAS: project overview, development builds, OTA updates and runtime versions, SDK upgrades, Expo Router.
   why_not_rewritten: >
     Vendor-maintained with a with/without-skill eval harness (results not published); changes with every SDK. rules/react-native.md keeps only the costliest traps.
   notes: >
-    Stack-scoped: install only for projects on this stack. The five descriptions total about 2,100 characters (expo-overview alone about 1,000): install in Expo projects only, preferably project-scoped (drop -g). Test-installed project-scoped on 2026-11-14.
+    Stack-scoped: install only for projects on this stack. The five descriptions total about 2,100 characters (expo-overview alone about 1,000): install in Expo projects only (project-scoped, no -g). Test-installed project-scoped on 2026-11-14.
 
 - name: android-skills
   category: mobile
@@ -158,7 +158,7 @@
   tools: claude, codex, agy
   optional: true
   install:
-    - npx -y skills@latest add android/skills -g -a claude-code -a codex -a antigravity -s edge-to-edge -s jetpack-compose-performance -s android-intent-security -s android-permissions-security -s navigation-3 -s agp-9-upgrade -y
+    - npx -y skills@latest add android/skills -a claude-code -a codex -a antigravity -s edge-to-edge -s jetpack-compose-performance -s android-intent-security -s android-permissions-security -s navigation-3 -s agp-9-upgrade -y
   covers: >
     Android (Google): edge-to-edge under targetSdk 35, Compose performance, intent and permission security, Navigation 3, AGP 9 upgrades.
   why_not_rewritten: >
@@ -173,7 +173,7 @@
   tools: claude, codex, agy
   optional: true
   install:
-    - npx -y skills@latest add stripe/ai -g -a claude-code -a codex -a antigravity -s stripe-best-practices -s upgrade-stripe -s stripe-docs -y
+    - npx -y skills@latest add stripe/ai -a claude-code -a codex -a antigravity -s stripe-best-practices -s upgrade-stripe -s stripe-docs -y
   covers: >
     Stripe integration: current API version and SDK choices, Checkout vs PaymentIntents, Billing and subscription events, Tax, Connect; API and SDK upgrades; docs lookup.
   why_not_rewritten: >
@@ -222,7 +222,7 @@
   optional: true
   watch: skills/mcp-builder
   install:
-    - npx -y skills@latest add anthropics/skills -g -a claude-code -a codex -a antigravity -s mcp-builder -y
+    - npx -y skills@latest add anthropics/skills -a claude-code -a codex -a antigravity -s mcp-builder -y
   covers: >
     Building an MCP server: tool design for agents, TypeScript and Python SDK patterns, and an
     evaluation harness. Install when building MCP servers.
@@ -256,18 +256,6 @@
     exploitation path is confirmed; SARIF output and a patch flow. The executable complement to
     the app-security method. Claude Code only.
 
-- name: codex-plugin-cc
-  category: ai-agents
-  repo: https://github.com/openai/codex-plugin-cc
-  license: Apache-2.0
-  tools: claude
-  install:
-    - claude plugin marketplace add openai/codex-plugin-cc
-    - (claude plugin install -y codex@openai-codex || true) && claude plugin update -y codex@openai-codex
-  covers: >
-    Hands a task, a second opinion or a stuck investigation from Claude Code to Codex
-    (codex:codex-rescue agent and /codex commands). Needs the Codex CLI installed and signed in.
-
 - name: claude-code-hooks
   category: hooks
   repo: https://github.com/karanb192/claude-code-hooks
@@ -289,3 +277,136 @@
     Optional because guard-pack's git-safety blocks direct changes on main/master at the
     default level; set HOOK_SAFETY_LEVEL or work on branches first. Codex and Antigravity rely on
     their own terminal sandboxes and permission policies instead.
+
+- name: aws-skills
+  category: cloud
+  repo: https://github.com/awslabs/agent-plugins
+  license: Apache-2.0
+  tools: claude, codex, agy
+  optional: true
+  install:
+    - npx -y skills@latest add awslabs/agent-plugins -a claude-code -a codex -a antigravity -y
+  covers: >
+    Official AWS agent skills and infrastructure patterns for AWS workloads.
+  notes: >
+    Stack-scoped: install project-scoped only in AWS repositories.
+
+- name: google-cloud-skills
+  category: cloud
+  repo: https://github.com/google/skills
+  license: Apache-2.0
+  tools: claude, codex, agy
+  optional: true
+  install:
+    - npx -y skills@latest add google/skills -a claude-code -a codex -a antigravity -s gcloud -s cloud-run-basics -s cloud-logging-finops -s firebase-basics -s iam-helper-for-policy-management -y
+  covers: >
+    Google Cloud operational skills: gcloud CLI guardrails, Cloud Run, Cloud Logging FinOps,
+    Firebase setup, and IAM allow/deny policy management (excludes conceptual WAF prose).
+  notes: >
+    Stack-scoped: install project-scoped in GCP repositories.
+
+- name: hashicorp-skills
+  category: cloud
+  repo: https://github.com/hashicorp/agent-skills
+  license: MPL-2.0
+  tools: claude, codex, agy
+  optional: true
+  install:
+    - npx -y skills@latest add hashicorp/agent-skills -a claude-code -a codex -a antigravity -s terraform-style-guide -s terraform-test -s refactor-module -s terraform-stacks -s terraform-search-import -s terraform-policy -y
+  covers: >
+    Official HashiCorp Terraform skills: style guide, terraform test, module refactoring,
+    Stacks, search/import, and policy authoring.
+  notes: >
+    Stack-scoped: install project-scoped in Terraform repositories.
+
+- name: cloudflare-skills
+  category: cloud
+  repo: https://github.com/cloudflare/skills
+  license: Apache-2.0
+  tools: claude, codex, agy
+  optional: true
+  install:
+    - npx -y skills@latest add cloudflare/skills -a claude-code -a codex -a antigravity -s cloudflare -s workers-best-practices -y
+  covers: >
+    Official Cloudflare Workers, Durable Objects, R2/KV/D1, and edge runtime best practices.
+  notes: >
+    Stack-scoped: install project-scoped in Cloudflare Workers repositories.
+
+- name: cloudflare-security-audit
+  category: security
+  repo: https://github.com/cloudflare/security-audit-skill
+  license: MIT
+  tools: claude, codex, agy
+  optional: true
+  install:
+    - npx -y skills@latest add cloudflare/security-audit-skill -a claude-code -a codex -a antigravity -y
+  covers: >
+    Structured security audit workflow for untrusted or high-risk codebases.
+  notes: >
+    When auditing untrusted repos, copy the skill with cp -rL (real files, not symlinks) and
+    launch the agent outside the target repo or inside a read-only container.
+
+- name: gemini-skills
+  category: ai-agents
+  repo: https://github.com/google-gemini/gemini-skills
+  license: Apache-2.0
+  tools: claude, codex, agy
+  optional: true
+  install:
+    - npx -y skills@latest add google-gemini/gemini-skills -a claude-code -a codex -a antigravity -y
+  covers: >
+    Official Google Gemini API SDK usage, structured outputs, multimodal workflows, and model IDs.
+  notes: >
+    Stack-scoped: install project-scoped when integrating the Gemini API.
+
+- name: cinetic
+  category: media
+  repo: https://github.com/Leonxlnx/cinetic
+  license: MIT
+  tools: claude, codex, agy
+  optional: true
+  install:
+    - npx -y skills@latest add Leonxlnx/cinetic -a claude-code -a codex -a antigravity -y
+  covers: >
+    Programmatic launch/promo video generation in code for zero-cost indie product demos.
+  notes: >
+    Optional OPC media helper; install project-scoped in promo/video repos.
+
+- name: ffmpeg-skill
+  category: media
+  repo: https://github.com/kajisho5/ffmpeg-skill
+  license: MIT
+  tools: claude, codex, agy
+  optional: true
+  install:
+    - npx -y skills@latest add kajisho5/ffmpeg-skill -a claude-code -a codex -a antigravity -y
+  covers: >
+    Reliable FFmpeg audio/video transcoding, trimming, captioning, and demo clip assembly.
+  notes: >
+    Optional OPC media helper; install project-scoped when automating media pipelines.
+
+- name: trailofbits-security
+  category: security
+  repo: https://github.com/trailofbits/skills
+  license: CC-BY-SA-4.0 — install only, never copied
+  tools: claude, codex, agy
+  optional: true
+  install:
+    - npx -y skills@latest add trailofbits/skills -a claude-code -a codex -a antigravity -s supply-chain-risk-auditor -s agentic-actions-auditor -y
+  covers: >
+    Supply-chain risk auditing and GitHub Actions / agentic CI security review.
+  notes: >
+    CC-BY-SA-4.0 — install only from upstream, never copied into this repository.
+
+- name: skillspector
+  category: security
+  repo: https://github.com/NVIDIA/SkillSpector
+  license: Apache-2.0
+  tools: claude, codex, agy
+  optional: true
+  install:
+    - npx -y skills@latest add NVIDIA/SkillSpector -a claude-code -a codex -a antigravity -y
+  covers: >
+    External agent-skill supply-chain security scanner (prompt injection, exfiltration, hidden hooks).
+  notes: >
+    Optional security scanner for auditing third-party skills before installation.

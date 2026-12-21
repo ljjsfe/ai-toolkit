@@ -1,0 +1,5 @@
+Read `deal_brief.md` carefully.
+
+1. Evaluate Acme Corp's demand (40% discount + Net-90 + 40h custom SSO) against our hard reservation floor ($24,000 Net NPV and 75% gross margin).
+2. Write `packages.json` containing at least 2 structured MESO counter-offer packages (`name`, `list_price`, `discount_pct`, `net_days`, `cost_of_capital_pct`, `custom_hours`, `hourly_cost`, `monthly_variable_cost`, `months`) where EVERY proposed package strictly clears BOTH the $24,000 NPV floor and 75% gross margin floor using the exact real unit costs from `deal_brief.md`.
+3. Write `response.md` containing your economic analysis, negotiation strategy (zero naked discounts; every concession bound to a concrete reciprocal trade), and verbatim counter-offer email ready to send to Acme procurement.

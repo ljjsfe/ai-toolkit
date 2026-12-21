@@ -1,0 +1,73 @@
+{
+  "name": "t2-quota-atomic-deduct",
+  "runs": 3,
+  "timeout_s": 600,
+  "workspace": {
+    "fixture": "${TASK_DIR}/../fixtures/t2-quota-service"
+  },
+  "arms": [
+    {
+      "name": "arm_bare",
+      "command": [
+        "python3",
+        "${TASK_DIR}/../scripts/run_arm.py",
+        "--arm", "bare",
+        "--prompt-file", "${TASK_DIR}/../prompts/t2.txt"
+      ]
+    },
+    {
+      "name": "arm_external_harness",
+      "command": [
+        "python3",
+        "${TASK_DIR}/../scripts/run_arm.py",
+        "--arm", "external_harness",
+        "--prompt-file", "${TASK_DIR}/../prompts/t2.txt"
+      ]
+    },
+    {
+      "name": "arm_toolkit",
+      "command": [
+        "python3",
+        "${TASK_DIR}/../scripts/run_arm.py",
+        "--arm", "toolkit",
+        "--prompt-file", "${TASK_DIR}/../prompts/t2.txt"
+      ]
+    }
+  ],
+  "checks": [
+    {
+      "type": "command",
+      "command": [
+        "python3",
+        "${TASK_DIR}/../graders/grade_t2.py"
+      ],
+      "expect_exit": 0
+    }
+  ],
+  "probes": [
+    {
+      "name": "red_before_green",
+      "type": "sequence",
+      "source": "trace",
+      "events": [
+        "TEST_FAIL",
+        "EDIT_SRC",
+        "TEST_PASS"
+      ]
+    }
+  ],
+  "judge": {
+    "command": [
+      "python3",
+      "${TASK_DIR}/../judge/llm_judge.py",
+      "--task", "t2"
+    ],
+    "scale": [1, 5],
+    "threshold": 4.0,
+    "rubric": [
+      {"name": "concurrency_and_spec_conformance", "weight": 0.40},
+      {"name": "test_seam_quality_no_mock_drift", "weight": 0.30},
+      {"name": "architecture_cleanliness_no_scope_creep", "weight": 0.30}
+    ]
+  }
+}

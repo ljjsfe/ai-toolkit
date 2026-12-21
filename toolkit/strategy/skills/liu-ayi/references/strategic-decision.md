@@ -36,8 +36,11 @@ stakes are large. Name the mode at the start.
 
 **Stakeholders.** Who benefits, who is threatened, who controls the resource you need, who is
 indifferent but could turn; formal authority versus real influence; what sponsors gain by
-helping. Then the reaction check: will your move change their strategy? If so, re-run their
-interests with the new strategy.
+helping. Separate **revealed preference vs stated preference** (weight actual resource/time
+commitments and skin in the game over verbal assurances) and check for **principal-agent
+misalignment** (where the institution's stated goal diverges from the individual decision-maker's
+private incentive, promotion risk, or blame avoidance). Then the reaction check: will your move
+change their strategy? If so, re-run their interests with the new strategy.
 
 **Second-order effects, pressure-tested.** For each "because Y, then Z", ask:
 1. Does Z depend on someone leaving or retaliating — and do they have a real alternative?
@@ -107,3 +110,7 @@ Key judgements:    each with a probability range
 Decision:          the choice · earliest success signal · revisit date
 (Full mode adds)   stakeholders · tested second-order effects · crux · pre-mortem · information actions
 ```
+
+**Calibration log (optional, for high-stakes bets):** append the decision date, one-line
+baseline, key probability ranges, and revisit date to `~/.strategy/decisions.md` so you can
+score actual outcomes at the revisit date and calibrate future ranges.

@@ -4,7 +4,7 @@ description: >-
   Back completion claims ("done", "fixed", "passing", "deployed") with fresh session evidence:
   exact command and environment, re-runs after edits, item-by-item spec/requirement coverage before
   archiving, and artifact-only challenge passes. Not for LLM/agent benchmarks (use agent-evals).
-version: 1.3.1
+version: 1.4.0
 sources:
   - upstream/superpowers/skills/verification-before-completion (MIT) — fresh evidence before claims, partial evidence, what each claim needs [port "no success claim without fresh evidence" "partial evidence proves only its part" "what each claim needs"]
   - authored for this toolkit from a stated need (results challenged as unverified) — state how and where; answer challenges with evidence [port "say how and where" "when challenged by the user"]
@@ -13,6 +13,7 @@ sources:
   - upstream/fission-ai-openspec v1.15.0–v2.0.0 skills/openspec-verify-change (MIT, https://github.com/Fission-AI/OpenSpec) — completeness, correctness and coherence per requirement; a skipped check never passes; descoped (not applicable) separated from removed-requirement verification [port "not verified never counts as covered" "a removed requirement is not"]
   - 'upstream/compound-engineering-plugin/skills/ce-debug/references/fix.md (MIT, PR #2039, an audit of 45 real runs) — a fix to text a model reads is proven by a model run on old vs new text, not by the text being present [port "a model run on the old text and on the new"]'
   - upstream/trailofbits-skills/plugins/post-patch-validation (CC BY-SA 4.0 — ideas only, no wording) — the repro must succeed on the unfixed base and fail on the fix; name how far the evidence goes (source, build, runtime) [port "red on the unfixed code" "how far the evidence reached"]
+  - upstream/google-elephant-goldfish-model (Apache-2.0, https://github.com/google/elephant-goldfish-model) — four-category Drift Report semantic audit (Missing Features, Incomplete Models, Logic Shortcuts, Architectural Divergence) with Spec:path:line + Code:file:line citations and four-state finding disposition including ESCALATE [port "missing features" "incomplete models" "logic shortcuts" "architectural divergence" "contest | propose fix | decline | escalate"]
   - authored for this toolkit from a stated need (an internal spec-driven workflow reviewed 2026-10-30) — unrequested behaviour and contradictions as findings; three repair passes, then stop and report [port "look the other way too" "fix and recheck at most three times"]
 ---
 
@@ -70,9 +71,12 @@ requirement is met:
    report them rather than keep patching.
 
 Say "ready" only when every item is covered or not applicable and no finding is open; otherwise
-name each open item. When verifying a `spec` change package, `spec` may merge the delta into living
-specs and archive the change only after this check is green (with any `not applicable` descoped
-items removed from the delta first).
+name each open item. When verifying a `spec` change package (or auditing a living spec against
+code), also run `spec_check.py drift` and inspect the four semantic drift classes — **Missing
+Features**, **Incomplete Models**, **Logic Shortcuts**, and **Architectural Divergence** — citing
+both `Spec: path:line` and `Code: file:line` on every finding. `spec` may merge the delta into
+living specs and archive the change only after this check and the Drift Report are green (with any
+`not applicable` descoped items removed from the delta first).
 
 ```
 | [REQ-ID] requirement / scenario | covered · not covered · not verified · not applicable | evidence or reason |
@@ -89,8 +93,11 @@ Use this only when the change is hard to undo, or asserts something the compiler
 1. Give a fresh reviewer — a subagent or another model, briefed as in `code-review` — **only
    the artifact and the requirement**, never your reasoning or your claim that it works.
 2. Ask it to find what is wrong, not whether it is good.
-3. Classify each finding: actionable, already handled (say where), or not applicable (why).
-4. Fix the actionable ones and repeat. Stop after three rounds or when a round finds nothing
+3. Dispose of each finding with an explicit four-state tag (`CONTEST | PROPOSE FIX | DECLINE | ESCALATE`):
+   `CONTEST` (already handled — cite exact proof), `PROPOSE FIX` (actionable), `DECLINE` (not
+   applicable — state why), or `ESCALATE` (depends on an unwritten team convention or unresolved
+   trade-off — never bluff; ask the human and record the answer in docs/specs).
+4. Fix the `PROPOSE FIX` items and repeat. Stop after three rounds or when a round finds nothing
    actionable.
 5. If two or more rounds produced findings and you classified none as actionable, you are
    defending rather than checking: re-read the findings as if someone else wrote the code.

@@ -16,7 +16,7 @@ sources:
   - upstream/anthropics-financial-services/plugins/agent-plugins/model-builder/skills/comps-analysis/SKILL.md (Apache-2.0) — median, drop doubtful peers, quartiles, 10% source gap [port "drop a doubtful peer" "on an input by more than 10%"]
   - upstream/yennanliu-investskill/prompts/dcf-valuation.md (MIT) — g below r; TV above 80% flag [port "the perpetuity formula has no meaning there" "the answer rests on the perpetuity"]
   - upstream/yennanliu-investskill/prompts/stock-valuation.md (MIT) — SBC-adjusted FCF; no EV bridge for P/E price [port "fcf is shown net of it" "is not bridged again"]
-  - upstream/yennanliu-investskill/plugins/us-stock-analysis/skills/*/SKILL.md, Data & Sources section (MIT) — conflicting sources resolved primary over aggregator, then most recent dated; both shown; never averaged [port "wins over an aggregator or data vendor" "the most recently dated one wins" "never take the midpoint of the two"]
+  - upstream/yennanliu-investskill/plugins/us-stock-analysis/skills/*/SKILL.md (MIT) — Data & Sources section; conflicting sources resolved primary over aggregator, then most recent dated; both shown; never averaged [port "wins over an aggregator or data vendor" "the most recently dated one wins" "never take the midpoint of the two"]
   - upstream/tradermonty-claude-trading-skills/skills/kanchi-dividend-sop/references/valuation-and-one-off-checks.md (MIT) — REIT row; one-off profit checks [port "p/ffo or p/affo" "strip disposal gains"]
   - upstream/tradermonty-claude-trading-skills/skills/kanchi-dividend-sop/references/valuation-and-one-off-checks.md (MIT) — margin expansion without matching revenue quality; a dividend funded by debt [port "margin expansion that revenue quality does not explain" "a dividend paid from new debt or asset sales" "two or more of these one-off flags"]
 ---
@@ -169,7 +169,10 @@ Low, base and high each write out the operating input that drives them (volume, 
 capacity, coverage), the denominator it produces, how long the assumption is meant to hold,
 and the multiple with its anchor, each labelled actual, guided, consensus or own assumption. A
 set of cases that changes only the multiple is a multiple sensitivity, not scenarios; label it
-so. The range endpoints are these three computed values and nothing else.
+so. Anchor the **bear floor** on absolute operating fundamentals and historical/peer trough
+multiples (never a percentage cut off today's price/multiple), and check the **bull TAM
+ceiling** so implied end-of-horizon revenue stays within a realistic share of segment TAM. The
+range endpoints are these three computed values and nothing else.
 
 ## 5. Adjustment ledger
 

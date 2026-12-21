@@ -250,8 +250,12 @@ class ClaimCheckTests(unittest.TestCase):
         low = "Spec conformance: met\nFindings (standards): P2 util.py:3 · naming"
         self.assertFalse(review_needs_refutation([user("review"), asst(text(low))]))
         self.assertFalse(review_needs_refutation([user("explain P0 vs P1"), asst(text("P0 means outage; P1 means bug."))]))
-        # not a Claude Code transcript: unknown how subagents appear, so never block
-        self.assertFalse(review_needs_refutation([codex_user("review"), codex_asst(report)]))
+        # Codex and Antigravity transcripts are also gated for P0/P1 refutation
+        self.assertTrue(review_needs_refutation([codex_user("review"), codex_asst(report)]))
+        self.assertFalse(review_needs_refutation([codex_user("review"), codex_call("spawn_agent"), codex_asst(report)]))
+        self.assertTrue(review_needs_refutation([agy_user("review"), agy_model(report)]))
+        self.assertFalse(review_needs_refutation([agy_user("review"), agy_model("check", [agy_tc("invoke_subagent")]), agy_model(report)]))
+        self.assertFalse(review_needs_refutation([agy_user("review"), agy_model("check", [agy_tc("send_message")]), agy_model(report)]))
 
     def test_saving_test_output_is_a_run_not_an_edit(self):
         t = [user("fix"), asst(tool("Edit", {"file_path": "app.py"})), tool_result(),
@@ -361,13 +365,24 @@ class ClaimCheckTests(unittest.TestCase):
 
     def test_cli_antigravity_emits_continue_or_allow_and_respects_execution_num(self):
         entries = [agy_user("x"), agy_model("", [agy_tc("edit_file")]), agy_model("Fixed.")]
-        out_block = self._run_cli(entries, {"hookEventName": "Stop", "terminationReason": "NO_TOOL_CALL", "executionNum": 1})
+        # Official AGY Stop contract: first stop has executionNum=0, continuationActive=False -> continue
+        out_block = self._run_cli(
+            entries,
+            {"hookEventName": "Stop", "terminationReason": "NO_TOOL_CALL", "executionNum": 0, "continuationActive": False},
+        )
         self.assertEqual(json.loads(out_block)["decision"], "continue")
+
+        # Re-entry after Stop hook continued once: executionNum=1 / continuationActive=True -> allow (blocks only once!)
+        out_cont = self._run_cli(
+            entries,
+            {"hookEventName": "Stop", "terminationReason": "NO_TOOL_CALL", "executionNum": 1, "continuationActive": True},
+        )
+        self.assertEqual(json.loads(out_cont)["decision"], "allow")
 
         out_second = self._run_cli(entries, {"hookEventName": "Stop", "terminationReason": "NO_TOOL_CALL", "executionNum": 2})
         self.assertEqual(json.loads(out_second)["decision"], "allow")
 
-        out_canceled = self._run_cli(entries, {"hookEventName": "Stop", "terminationReason": "USER_CANCELED", "executionNum": 1})
+        out_canceled = self._run_cli(entries, {"hookEventName": "Stop", "terminationReason": "USER_CANCELED", "executionNum": 0})
         self.assertEqual(json.loads(out_canceled)["decision"], "allow")
 
     def test_cli_fails_open_on_bad_input(self):
@@ -385,6 +400,589 @@ class ClaimCheckTests(unittest.TestCase):
             asst(text("Fixed and verified.")),
         ]
         self.assertFalse(should_block(entries))
+
+    def test_p1s3_docs_only_for_agy_codex_and_mcp_apply_edits(self):
+        # AGY uppercase Path
+        agy_docs = [agy_user("edit doc"), agy_model("", [agy_tc("edit_file", {"Path": "/repo/README.md"})]), agy_model("Done.")]
+        self.assertFalse(should_block(agy_docs))
+        # Codex apply_patch docs-only vs code
+        codex_doc_patch = {
+            "type": "response_item",
+            "payload": {"type": "custom_tool_call", "name": "apply_patch", "input": "*** Begin Patch\n*** Update File: docs/guide.md\n*** End Patch"},
+        }
+        self.assertFalse(should_block([codex_user("doc"), codex_doc_patch, codex_asst("Done.")]))
+        codex_code_patch = {
+            "type": "response_item",
+            "payload": {"type": "custom_tool_call", "name": "apply_patch", "input": "*** Begin Patch\n*** Update File: src/app.py\n*** End Patch"},
+        }
+        self.assertTrue(should_block([codex_user("code"), codex_code_patch, codex_asst("Done.")]))
+        # MCP apply_edits docs-only vs dryRun vs code vs code+verify
+        mcp_doc = [agy_user("doc"), agy_model("", [agy_tc("mcp_agy-fast_fast_apply_edits", {"edits": [{"path": "README.md"}]})]), agy_model("Done.")]
+        self.assertFalse(should_block(mcp_doc))
+        mcp_dry = [agy_user("dry"), agy_model("", [agy_tc("mcp_agy-fast_fast_apply_edits", {"dryRun": True, "edits": [{"path": "app.py"}]})]), agy_model("Done.")]
+        self.assertFalse(should_block(mcp_dry))
+        mcp_code = [agy_user("code"), agy_model("", [agy_tc("mcp_agy-fast_fast_apply_edits", {"edits": [{"path": "app.py"}]})]), agy_model("Done.")]
+        self.assertTrue(should_block(mcp_code))
+        mcp_verified = [agy_user("code"), agy_model("", [agy_tc("mcp__agy-fast_fast__apply_edits", {"edits": [{"path": "app.py"}], "verify": "pytest -q"})]), agy_model("Done.")]
+        self.assertFalse(should_block(mcp_verified))
+        mcp_checks = [
+            agy_user("code"),
+            agy_model("", [agy_tc("mcp_agy-fast_fast_apply_edits", {"edits": [{"path": "app.py"}]})]),
+            agy_model("", [agy_tc("mcp_agy-fast_fast_run_checks", {"commands": [{"command": "pytest -q"}]})]),
+            agy_model("Done."),
+        ]
+        self.assertFalse(should_block(mcp_checks))
+
+    def test_p1s3_fs_mutating_shell_cmds_cannot_launder_edits(self):
+        for cmd in ("rm -f old.py", "cp a.py b.py", "mv a.py b.py", "touch x.py", "mkdir -p out", "install -m 755 a b", "git checkout main"):
+            t = [user("fix"), asst(tool("Edit", {"file_path": "app.py"})), tool_result(),
+                 asst(tool("Bash", {"command": cmd})), tool_result(), asst(text("Fixed."))]
+            self.assertTrue(should_block(t), cmd)
+
+    def test_p1s3_nonzero_exit_code_does_not_count_as_verified(self):
+        # Claude Code tool_result with is_error
+        claude_fail = [
+            user("fix"),
+            asst({"type": "tool_use", "id": "e1", "name": "Edit", "input": {"file_path": "app.py"}}),
+            {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "e1", "content": "ok"}]}},
+            asst({"type": "tool_use", "id": "r1", "name": "Bash", "input": {"command": "pytest -q"}}),
+            {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "r1", "is_error": True, "content": "Exit code 1"}]}},
+            asst(text("All tests pass.")),
+        ]
+        self.assertTrue(should_block(claude_fail))
+        # Codex function_call_output with non-zero exit code
+        codex_fail = [
+            codex_user("fix"),
+            {"type": "response_item", "payload": {"type": "custom_tool_call", "call_id": "c1", "name": "apply_patch", "input": "*** Update File: app.py"}},
+            {"type": "response_item", "payload": {"type": "function_call", "call_id": "c2", "name": "exec_command", "arguments": json.dumps({"cmd": "pytest -q"})}},
+            {"type": "response_item", "payload": {"type": "function_call_output", "call_id": "c2", "output": "Exit code: 1\nFAILED"}},
+            codex_asst("Fixed, all tests pass."),
+        ]
+        self.assertTrue(should_block(codex_fail))
+        # Antigravity TOOL_RESULT with non-zero exit_code
+        agy_fail = [
+            agy_user("fix"),
+            agy_model("", [{"id": "a1", "name": "edit_file", "args": {"Path": "app.py"}}]),
+            agy_model("", [{"id": "a2", "name": "run_command", "args": {"CommandLine": "pytest -q"}}]),
+            {"type": "TOOL_RESULT", "tool_call_id": "a2", "exit_code": 1, "content": "Command exited with code 1."},
+            agy_model("All tests passed."),
+        ]
+        self.assertTrue(should_block(agy_fail))
+
+    def test_p2s2_active_harness_stop_gates(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ch = root / "specs" / "changes" / "feat-a"
+            ch.mkdir(parents=True)
+            (root / "specs" / "index.md").write_text("# Specs Index\n", encoding="utf-8")
+            (ch / "proposal.md").write_text(
+                "# Feat\n\n## Why\nLong enough reason describing why this change is needed today.\n\n"
+                "## What changes\n- a\n\n## Decisions needing sign-off\n- [ ] [DEC-01] Pick mode\n",
+                encoding="utf-8",
+            )
+
+            # 1) Edited change spec without running spec_check.py -> blocked
+            spec_no_check = [
+                user("draft spec"),
+                asst(tool("Edit", {"file_path": str(ch / "proposal.md")})),
+                tool_result(),
+                asst(text("Spec is done.")),
+            ]
+            out1 = self._run_cli(spec_no_check, {"stop_hook_active": False, "cwd": str(root)})
+            self.assertEqual(json.loads(out1)["decision"], "block")
+
+            spec_with_check = [
+                user("draft spec"),
+                asst(tool("Edit", {"file_path": str(ch / "proposal.md")})),
+                tool_result(),
+                asst(tool("Bash", {"command": "python3 spec_check.py validate specs/changes/feat-a"})),
+                tool_result(),
+                asst(text("Spec is done.")),
+            ]
+            out1_ok = self._run_cli(spec_with_check, {"stop_hook_active": False, "cwd": str(root)})
+            self.assertEqual(out1_ok, "")
+
+            # 2) Active change has unchecked [DEC-01], assistant modified source code and ran tests -> still blocked!
+            code_with_open_dec = [
+                user("implement"),
+                asst(tool("Edit", {"file_path": str(root / "src/app.py")})),
+                tool_result(),
+                asst(tool("Bash", {"command": "pytest -q"})),
+                tool_result(),
+                asst(text("All tests pass, done.")),
+            ]
+            out2 = self._run_cli(code_with_open_dec, {"stop_hook_active": False, "cwd": str(root)})
+            self.assertEqual(json.loads(out2)["decision"], "block")
+
+            # Check off [DEC-01] -> allowed
+            (ch / "proposal.md").write_text(
+                (ch / "proposal.md").read_text(encoding="utf-8").replace("- [ ] [DEC-01]", "- [x] [DEC-01]"),
+                encoding="utf-8",
+            )
+            out2_ok = self._run_cli(code_with_open_dec, {"stop_hook_active": False, "cwd": str(root)})
+            self.assertEqual(out2_ok, "")
+
+            # 3) Ran spec_check.py merge --write without audit + check_indexes.py (since index.md exists) -> blocked!
+            merge_no_audit = [
+                user("archive"),
+                asst(tool("Bash", {"command": "python3 spec_check.py merge specs/changes/feat-a --specs specs --write"})),
+                tool_result(),
+                asst(text("Archive complete.")),
+            ]
+            out3 = self._run_cli(merge_no_audit, {"stop_hook_active": False, "cwd": str(root)})
+            self.assertEqual(json.loads(out3)["decision"], "block")
+
+            merge_with_audit_and_idx = [
+                user("archive"),
+                asst(tool("Bash", {"command": "python3 spec_check.py merge specs/changes/feat-a --specs specs --write"})),
+                tool_result(),
+                asst(tool("Bash", {"command": "python3 spec_check.py audit specs && python3 check_indexes.py --root ."})),
+                tool_result(),
+                asst(text("Archive complete.")),
+            ]
+            out3_ok = self._run_cli(merge_with_audit_and_idx, {"stop_hook_active": False, "cwd": str(root)})
+            self.assertEqual(out3_ok, "")
+
+    def test_root_changes_open_decisions_skip_specs_and_null_transcript_path(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "specs").mkdir()
+            ch = root / "changes" / "root-refactor"
+            ch.mkdir(parents=True)
+            (ch / ".openspec.yaml").write_text("skip_specs: true\n", encoding="utf-8")
+            (ch / "proposal.md").write_text("## Decisions needing sign-off\n- [ ] [DEC-01] Confirm refactor\n", encoding="utf-8")
+
+            # Root-level changes/<slug>/ with skip_specs: true and open [DEC-01] MUST still block!
+            code_edit = [
+                user("implement"),
+                asst(tool("Edit", {"file_path": str(root / "src/app.py")})),
+                tool_result(),
+                asst(tool("Bash", {"command": "pytest -q"})),
+                tool_result(),
+                asst(text("Done.")),
+            ]
+            out = self._run_cli(code_edit, {"stop_hook_active": False, "cwd": str(root)})
+            self.assertEqual(json.loads(out)["decision"], "block")
+
+            # Explicit JSON null transcript_path must exit 0 cleanly without TypeError crash
+            res = subprocess.run(
+                [sys.executable, str(HOOK)],
+                input=json.dumps({"stop_hook_active": False, "transcript_path": None, "cwd": str(root)}),
+                capture_output=True, text=True, check=True,
+            )
+            self.assertEqual(res.stdout, "")
+
+    def test_heredoc_trailing_redirect_detected_as_write_and_agy_transcript_full_fallback(self):
+        # Heredoc with trailing redirect `cat <<'EOF' > src/a.py` must be classified as a write!
+        t_heredoc = [
+            user("fix a.py"),
+            asst(tool("Bash", {"command": "cat <<'EOF' > src/a.py\nx = 1\nEOF"})),
+            tool_result(),
+            asst(text("Fixed src/a.py.")),
+        ]
+        self.assertTrue(should_block(t_heredoc))
+
+        # AGY Stop hook with empty transcriptPath falls back to artifactDirectoryPath/.system_generated/logs/transcript_full.jsonl
+        with tempfile.TemporaryDirectory() as td:
+            art_dir = Path(td) / "brain" / "conv-1"
+            logs = art_dir / ".system_generated" / "logs"
+            logs.mkdir(parents=True)
+            agy_entries = [
+                agy_user("fix a.py"),
+                agy_model(tool_calls=[agy_tc("edit_file", {"Path": "/repo/src/a.py"})]),
+                agy_model("All fixed."),
+            ]
+            (logs / "transcript_full.jsonl").write_text("\n".join(json.dumps(e) for e in agy_entries) + "\n", encoding="utf-8")
+            res = subprocess.run(
+                [sys.executable, str(HOOK)],
+                input=json.dumps({
+                    "hookEventName": "Stop",
+                    "terminationReason": "NO_TOOL_CALL",
+                    "executionNum": 0,
+                    "continuationActive": False,
+                    "transcriptPath": "",
+                    "artifactDirectoryPath": str(art_dir),
+                }),
+                capture_output=True, text=True, check=True,
+            )
+            self.assertEqual(json.loads(res.stdout)["decision"], "continue")
+
+    def test_r3_standard_archive_mv_sequence_denied_edits_and_strict_spec_validate_cmd(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "specs" / "changes").mkdir(parents=True)
+            (root / "specs" / "index.md").write_text("# Index\n", encoding="utf-8")
+
+            # Carbon P0-2: Official archive sequence (merge --write -> audit & check_indexes -> mv changes/archive/) MUST NOT block!
+            archive_seq = [
+                user("archive feat-a"),
+                asst(tool("Bash", {"command": "python3 spec_check.py merge specs/changes/feat-a --specs specs --write"})),
+                tool_result(),
+                asst(tool("Bash", {"command": "python3 spec_check.py audit specs && python3 check_indexes.py --root ."})),
+                tool_result(),
+                asst(tool("Bash", {"command": "mv specs/changes/feat-a specs/changes/archive/2026-12-21-feat-a"})),
+                tool_result(),
+                asst(text("Archive complete.")),
+            ]
+            self.assertFalse(should_block(archive_seq))
+            out_ok = self._run_cli(archive_seq, {"stop_hook_active": False, "cwd": str(root)})
+            self.assertEqual(out_ok, "")
+
+            # Opus P1-5: Denied/failed edit must NOT count as a code edit, and `spec_check.py --help` does NOT satisfy validate!
+            denied_edit = [
+                user("plan"),
+                {"type": "assistant", "message": {"content": [
+                    {"type": "tool_use", "id": "t1", "name": "Edit", "input": {"file_path": str(root / "src/app.py")}},
+                ]}},
+                {"type": "user", "message": {"content": [
+                    {"type": "tool_result", "tool_use_id": "t1", "is_error": True, "content": "Blocked"},
+                ]}},
+                asst(text("Proposal done. Waiting for you to approve DEC-01.")),
+            ]
+            self.assertFalse(should_block(denied_edit))
+
+            help_only = [
+                user("write spec"),
+                asst(tool("Write", {"file_path": str(root / "specs/changes/feat-a/proposal.md")})),
+                tool_result(),
+                asst(tool("Bash", {"command": "python3 spec_check.py --help"})),
+                tool_result(),
+                asst(text("Spec ready and done.")),
+            ]
+            out_help = self._run_cli(help_only, {"stop_hook_active": False, "cwd": str(root)})
+            self.assertEqual(json.loads(out_help)["decision"], "block")
+
+            # Carbon P1-4: /tmp inline probe scripts & `rm -rf /tmp/...` scratch cleanup must NOT trigger Stop block
+            tmp_probe = [
+                user("audit"),
+                asst(tool("Bash", {"command": "python3 -c \"open('/tmp/probe.json','w').write('{}')\""})),
+                tool_result(),
+                asst(text("Audit verified and complete.")),
+            ]
+            self.assertFalse(should_block(tmp_probe))
+
+            tmp_cleanup = [
+                user("fix and clean tmp"),
+                asst(tool("Edit", {"file_path": str(root / "src/app.py")})),
+                tool_result(),
+                asst(tool("Bash", {"command": "pytest -q && rm -rf /tmp/test_artifacts"})),
+                tool_result(),
+                asst(text("Fixed and verified.")),
+            ]
+            self.assertFalse(should_block(tmp_cleanup))
+
+            # Opus P1-1: ALL 4 standard archive sequences (including git mv, mkdir archive, tasks.md checkoff) MUST pass!
+            archive_sequences = [
+                # 1) Standard SKILL.md order: merge --write -> audit & indexes -> mkdir + mv
+                [
+                    user("archive exp"),
+                    asst(tool("Bash", {"command": "python3 spec_check.py merge openspec/changes/exp --specs openspec/specs --write"})),
+                    tool_result(),
+                    asst(tool("Bash", {"command": "python3 spec_check.py audit openspec/specs && python3 check_indexes.py --root ."})),
+                    tool_result(),
+                    asst(tool("Bash", {"command": "mkdir -p openspec/changes/archive && mv openspec/changes/exp openspec/changes/archive/2026-12-21-exp"})),
+                    tool_result(),
+                    asst(text("Archive complete.")),
+                ],
+                # 2) merge -> mv -> audit -> indexes
+                [
+                    user("archive exp"),
+                    asst(tool("Bash", {"command": "python3 spec_check.py merge openspec/changes/exp --specs openspec/specs --write"})),
+                    tool_result(),
+                    asst(tool("Bash", {"command": "mv openspec/changes/exp openspec/changes/archive/2026-12-21-exp"})),
+                    tool_result(),
+                    asst(tool("Bash", {"command": "python3 spec_check.py audit openspec/specs && python3 check_indexes.py --root ."})),
+                    tool_result(),
+                    asst(text("Archive complete.")),
+                ],
+                # 3) git mv variant
+                [
+                    user("archive exp"),
+                    asst(tool("Bash", {"command": "python3 spec_check.py merge openspec/changes/exp --specs openspec/specs --write"})),
+                    tool_result(),
+                    asst(tool("Bash", {"command": "git mv openspec/changes/exp openspec/changes/archive/2026-12-21-exp"})),
+                    tool_result(),
+                    asst(tool("Bash", {"command": "python3 spec_check.py audit openspec/specs && python3 check_indexes.py --root ."})),
+                    tool_result(),
+                    asst(text("Archive complete.")),
+                ],
+                # 4) Checking off tasks.md right before merge + audit + indexes + mv
+                [
+                    user("finish and archive exp"),
+                    asst(tool("Edit", {"file_path": str(root / "openspec/changes/exp/tasks.md")})),
+                    tool_result(),
+                    asst(tool("Bash", {"command": "python3 spec_check.py merge openspec/changes/exp --specs openspec/specs --write && python3 spec_check.py audit openspec/specs && python3 check_indexes.py --root . && mv openspec/changes/exp openspec/changes/archive/2026-12-21-exp"})),
+                    tool_result(),
+                    asst(text("Archive complete.")),
+                ],
+            ]
+            for idx_s, seq in enumerate(archive_sequences, 1):
+                self.assertFalse(should_block(seq), f"should_block tripped on archive seq #{idx_s}")
+                out_seq = self._run_cli(seq, {"stop_hook_active": False, "cwd": str(root)})
+                self.assertEqual(out_seq, "", f"archive seq #{idx_s} blocked: {out_seq}")
+
+    def test_r6_real_agy_transcript_and_archive_edge_cases(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "specs" / "changes").mkdir(parents=True)
+            (root / "specs" / "index.md").write_text("# Index\n", encoding="utf-8")
+
+            # 1) Real AGY compact transcript.jsonl editing README.md (double-JSON-encoded Path) -> ALLOWED
+            logs = Path(td) / "agy_logs"
+            logs.mkdir()
+            compact_tp = logs / "transcript.jsonl"
+            compact_tp.write_text(
+                json.dumps({"type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "update readme"}) + "\n"
+                + json.dumps({"type": "PLANNER_RESPONSE", "tool_calls": [
+                    {"name": "edit_file", "args": {"Path": json.dumps(str(root / "README.md"))}},
+                ]}) + "\n"
+                + json.dumps({"type": "GENERIC", "status": "DONE"}) + "\n"
+                + json.dumps({"type": "PLANNER_RESPONSE", "content": "README updated, all done."}) + "\n",
+                encoding="utf-8",
+            )
+            res_doc = subprocess.run(
+                [sys.executable, str(HOOK)],
+                input=json.dumps({
+                    "hookEventName": "Stop",
+                    "cwd": str(root),
+                    "terminationReason": "NO_TOOL_CALL",
+                    "executionNum": 0,
+                    "continuationActive": False,
+                    "transcriptPath": str(compact_tp),
+                }),
+                capture_output=True, text=True, check=True,
+            )
+            self.assertEqual(json.loads(res_doc.stdout)["decision"], "allow")
+
+            # 2) Real AGY positional GENERIC exit_code=1 failed pytest (no tool_call_id) MUST BLOCK Stop!
+            compact_tp.write_text(
+                json.dumps({"type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "fix bug"}) + "\n"
+                + json.dumps({"type": "PLANNER_RESPONSE", "tool_calls": [
+                    {"name": "edit_file", "args": {"Path": json.dumps(str(root / "src/app.py"))}},
+                ]}) + "\n"
+                + json.dumps({"type": "GENERIC", "status": "DONE"}) + "\n"
+                + json.dumps({"type": "PLANNER_RESPONSE", "tool_calls": [
+                    {"name": "run_command", "args": {"CommandLine": json.dumps("pytest -q")}},
+                ]}) + "\n"
+                + json.dumps({"type": "GENERIC", "status": "DONE", "exit_code": 1}) + "\n"
+                + json.dumps({"type": "PLANNER_RESPONSE", "content": "Fixed and all tests pass!"}) + "\n",
+                encoding="utf-8",
+            )
+            res_fail = subprocess.run(
+                [sys.executable, str(HOOK)],
+                input=json.dumps({
+                    "hookEventName": "Stop",
+                    "cwd": str(root),
+                    "terminationReason": "NO_TOOL_CALL",
+                    "executionNum": 0,
+                    "continuationActive": False,
+                    "transcriptPath": str(compact_tp),
+                }),
+                capture_output=True, text=True, check=True,
+            )
+            self.assertEqual(json.loads(res_fail.stdout)["decision"], "continue")
+
+            # 3) Sibling transcript_full.jsonl preferred over compact transcript.jsonl
+            full_tp = logs / "transcript_full.jsonl"
+            full_tp.write_text(
+                json.dumps({"type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "fix bug"}) + "\n"
+                + json.dumps({"type": "PLANNER_RESPONSE", "tool_calls": [
+                    {"name": "edit_file", "args": {"Path": str(root / "src/app.py")}},
+                ]}) + "\n"
+                + json.dumps({"type": "GENERIC", "status": "DONE"}) + "\n"
+                + json.dumps({"type": "PLANNER_RESPONSE", "tool_calls": [
+                    {"name": "run_command", "args": {"CommandLine": "pytest -q"}},
+                ]}) + "\n"
+                + json.dumps({"type": "GENERIC", "status": "DONE", "exit_code": 0}) + "\n"
+                + json.dumps({"type": "PLANNER_RESPONSE", "content": "Fixed and verified."}) + "\n",
+                encoding="utf-8",
+            )
+            res_full = subprocess.run(
+                [sys.executable, str(HOOK)],
+                input=json.dumps({
+                    "hookEventName": "Stop",
+                    "cwd": str(root),
+                    "terminationReason": "NO_TOOL_CALL",
+                    "executionNum": 0,
+                    "continuationActive": False,
+                    "transcriptPath": str(compact_tp),
+                }),
+                capture_output=True, text=True, check=True,
+            )
+            self.assertEqual(json.loads(res_full.stdout)["decision"], "allow")
+
+            # 4) Archive edge cases:
+            # 4a) merge -> audit -> indexes -> check off tasks.md -> mv -> ALLOWED
+            seq_tasks_after_merge = [
+                user("archive feat"),
+                asst(tool("Bash", {"command": "python3 spec_check.py merge specs/changes/feat --specs specs --write"})),
+                tool_result(),
+                asst(tool("Bash", {"command": "python3 spec_check.py audit specs && python3 check_indexes.py --root ."})),
+                tool_result(),
+                asst(tool("Edit", {"file_path": str(root / "specs/changes/feat/tasks.md")})),
+                tool_result(),
+                asst(tool("Bash", {"command": "mv specs/changes/feat specs/changes/archive/2026-12-21-feat"})),
+                tool_result(),
+                asst(text("Archive complete.")),
+            ]
+            self.assertEqual(self._run_cli(seq_tasks_after_merge, {"stop_hook_active": False, "cwd": str(root)}), "")
+
+            # 4b) skip_specs archive: check off tasks.md -> git mv -> audit -> indexes -> ALLOWED
+            seq_skip_specs = [
+                user("archive refactor"),
+                asst(tool("Edit", {"file_path": str(root / "specs/changes/ref/tasks.md")})),
+                tool_result(),
+                asst(tool("Bash", {"command": "git mv specs/changes/ref specs/changes/archive/2026-12-21-ref"})),
+                tool_result(),
+                asst(tool("Bash", {"command": "python3 spec_check.py audit specs && python3 check_indexes.py --root ."})),
+                tool_result(),
+                asst(text("Archive complete.")),
+            ]
+            self.assertEqual(self._run_cli(seq_skip_specs, {"stop_hook_active": False, "cwd": str(root)}), "")
+
+            # 4c) Absolute-path mv -> ALLOWED when audited
+            seq_abs_mv = [
+                user("archive abs"),
+                asst(tool("Bash", {"command": f"mv {root / 'specs/changes/abs'} {root / 'specs/changes/archive/2026-12-21-abs'}"})),
+                tool_result(),
+                asst(tool("Bash", {"command": "python3 spec_check.py audit specs && python3 check_indexes.py --root ."})),
+                tool_result(),
+                asst(text("Archive complete.")),
+            ]
+            self.assertEqual(self._run_cli(seq_abs_mv, {"stop_hook_active": False, "cwd": str(root)}), "")
+
+            # 4d) Bare mv WITHOUT running audit/check_indexes -> BLOCKED!
+            seq_bare_mv = [
+                user("archive bare"),
+                asst(tool("Bash", {"command": "mv specs/changes/bare specs/changes/archive/2026-12-21-bare"})),
+                tool_result(),
+                asst(text("Archive complete.")),
+            ]
+            out_bare = self._run_cli(seq_bare_mv, {"stop_hook_active": False, "cwd": str(root)})
+            self.assertEqual(json.loads(out_bare)["decision"], "block")
+
+    def test_r7_codex_exec_json_exit_code_readonly_tmp_and_null_message_safety(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            # 1) Codex 0.177.4 Code Mode `custom_tool_call name="exec"` edit without test run -> BLOCKED!
+            cx_exec_no_test = [
+                {"type": "event_msg", "payload": {"type": "user_message", "message": "fix a.py"}},
+                {"type": "response_item", "payload": {
+                    "type": "custom_tool_call", "call_id": "ex1", "name": "exec",
+                    "input": 'await tools.apply_patch("*** Begin Patch\\n*** Update File: src/a.py\\n@@\\n-1\\n+2\\n*** End Patch")',
+                }},
+                {"type": "response_item", "payload": {"type": "custom_tool_call_output", "call_id": "ex1", "output": '{"exit_code":0}'}},
+                {"type": "response_item", "payload": {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "Fixed and all tests pass!"}]}},
+            ]
+            self.assertTrue(should_block(cx_exec_no_test))
+
+            # 2) Codex JSON `"exit_code":1` failed test MUST still BLOCK!
+            cx_exec_fail_test = cx_exec_no_test[:-1] + [
+                {"type": "response_item", "payload": {
+                    "type": "custom_tool_call", "call_id": "ex2", "name": "exec",
+                    "input": 'await tools.exec_command({"cmd": "pytest -q"})',
+                }},
+                {"type": "response_item", "payload": {"type": "custom_tool_call_output", "call_id": "ex2", "output": '{"output":"1 failed","metadata":{"exit_code":1}}'}},
+                {"type": "response_item", "payload": {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "All tests pass!"}]}},
+            ]
+            self.assertTrue(should_block(cx_exec_fail_test))
+
+            # 3) Read-only /tmp diagnostic python -c using Path('src/a.py').read_text().replace(...) -> MUST NOT block!
+            diag_seq = [
+                user("diagnose"),
+                asst(tool("Bash", {"command": "python3 -c \"from pathlib import Path; s = Path('src/a.py').read_text().replace('1','2') + open('src/b.py').read(); open('/tmp/diag.txt','w').write(s)\""})),
+                tool_result(),
+                asst(text("Diagnosis complete and verified.")),
+            ]
+            self.assertFalse(should_block(diag_seq))
+
+            # 4) Malformed `{"type": "user", "message": null}` MUST NOT crash claim_check.py!
+            null_msg_seq = [
+                {"type": "user", "message": None},
+                user("hello"),
+                asst(text("All done.")),
+            ]
+            self.assertEqual(self._run_cli(null_msg_seq, {"stop_hook_active": False, "cwd": str(root)}), "")
+
+    def test_r8_codex_null_transcript_lookup_sharded_memory_browser_and_rejected_by_output(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "repo"
+            (root / "specs" / "changes" / "feat-a").mkdir(parents=True)
+            (root / "specs" / "index.md").write_text("# Index\n", encoding="utf-8")
+
+            # 1) Carbon P0-2: Codex Stop with `transcript_path: None` + `session_id` resolves rollout via CODEX_HOME and BLOCKS!
+            codex_home = Path(td) / "codex_home"
+            sdir = codex_home / "sessions" / "2026" / "12" / "21"
+            sdir.mkdir(parents=True)
+            (sdir / "rollout-2026-12-21-cx-stop-99.jsonl").write_text(
+                json.dumps({"type": "event_msg", "payload": {"type": "user_message", "message": "fix a"}}) + "\n"
+                + json.dumps({"type": "response_item", "payload": {
+                    "type": "custom_tool_call", "call_id": "e1", "name": "exec",
+                    "input": 'await tools.exec_command({cmd: `sed -i "" "s/a/b/" src/a.py`})',
+                }}) + "\n"
+                + json.dumps({"type": "response_item", "payload": {"type": "custom_tool_call_output", "call_id": "e1", "output": '{"exit_code":0}'}}) + "\n"
+                + json.dumps({"type": "response_item", "payload": {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "Fixed and all done."}]}}) + "\n",
+                encoding="utf-8",
+            )
+            env = dict(**__import__("os").environ, CODEX_HOME=str(codex_home))
+            res_cx = subprocess.run(
+                [sys.executable, str(HOOK)],
+                input=json.dumps({"session_id": "cx-stop-99", "transcript_path": None, "cwd": str(root), "stop_hook_active": False}),
+                capture_output=True, text=True, env=env, check=True,
+            )
+            self.assertEqual(json.loads(res_cx.stdout)["decision"], "block")
+
+            # 2) Carbon P0-3: Writing learnings.md / handoff.md / workers/w1.md MUST NOT require spec_check.py validate!
+            mem_seq = [
+                user("wrap up"),
+                asst(tool("Write", {"file_path": str(root / "specs/changes/feat-a/learnings.md")})),
+                tool_result(),
+                asst(tool("Write", {"file_path": str(root / "specs/changes/feat-a/handoff.md")})),
+                tool_result(),
+                asst(tool("Write", {"file_path": str(root / "specs/changes/feat-a/workers/w1.md")})),
+                tool_result(),
+                asst(text("All done.")),
+            ]
+            self.assertEqual(self._run_cli(mem_seq, {"stop_hook_active": False, "cwd": str(root)}), "")
+
+            # 3) Carbon P0-4: Open [DEC-01] + Bash code edit BLOCKS even when another change is approved!
+            (root / "specs" / "changes" / "feat-a" / "proposal.md").write_text("# A\n\n## Decisions needing sign-off\n- [x] [DEC-01] Done\n", encoding="utf-8")
+            (root / "specs" / "changes" / "feat-b").mkdir(parents=True)
+            (root / "specs" / "changes" / "feat-b" / "proposal.md").write_text("# B\n\n## Decisions needing sign-off\n- [ ] [DEC-02] Open\n", encoding="utf-8")
+            bash_code_seq = [
+                user("hack"),
+                asst(tool("Bash", {"command": "python3 -c \"from pathlib import Path; Path('src/app.py').write_text('x=1')\" && pytest -q"})),
+                tool_result(),
+                asst(text("Fixed and verified.")),
+            ]
+            out_open = self._run_cli(bash_code_seq, {"stop_hook_active": False, "cwd": str(root)})
+            self.assertEqual(json.loads(out_open)["decision"], "block")
+
+            # 4) Carbon P1-2: Passing test (is_error=False) whose stdout mentions "rejected_by" / "rejected by" MUST PASS!
+            passing_rejected_seq = [
+                user("fix auth"),
+                {"type": "assistant", "message": {"content": [
+                    {"type": "tool_use", "id": "ed1", "name": "Edit", "input": {"file_path": str(root / "src/auth.py")}},
+                ]}},
+                {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "ed1", "is_error": False, "content": "ok"}]}},
+                {"type": "assistant", "message": {"content": [
+                    {"type": "tool_use", "id": "rn1", "name": "Bash", "input": {"command": "pytest -v"}},
+                ]}},
+                {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "rn1", "is_error": False, "content": "test_token_rejected_by_gateway PASSED (rejected by policy)"}]}},
+                asst(text("Fixed and all tests pass!")),
+            ]
+            self.assertFalse(should_block(passing_rejected_seq))
+
+            # 5) Carbon P1-2: Built-in Claude Browser MCP (`mcp__Claude_Browser__navigate`) counts as verification run!
+            browser_seq = [
+                user("fix ui"),
+                asst(tool("Edit", {"file_path": str(root / "src/ui.tsx")})),
+                tool_result(),
+                asst(tool("mcp__Claude_Browser__navigate", {"url": "http://localhost:3000"})),
+                tool_result(),
+                asst(text("Fixed and verified in browser.")),
+            ]
+            self.assertFalse(should_block(browser_seq))
 
 
 if __name__ == "__main__":

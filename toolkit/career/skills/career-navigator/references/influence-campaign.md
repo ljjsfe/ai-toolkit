@@ -134,7 +134,7 @@ Give the user:
 1. A deal map table: person, role in the decision (decider / influencer / blocker / partner),
    gains or loses, likely objection, next touch and date.
 2. The three answers (why buy / why you / why now), one line each, with any gap flagged.
-3. The pitch opener, in English.
+3. The pitch opener, in the language and register used in that room.
 4. The top three objections with answers.
 5. Open and Walk, when a negotiation is involved.
 6. The one move this week.

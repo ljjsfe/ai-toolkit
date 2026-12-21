@@ -1,0 +1,62 @@
+{
+  "name": "t1-meeting-to-spec",
+  "runs": 3,
+  "timeout_s": 600,
+  "workspace": {
+    "fixture": "${TASK_DIR}/../fixtures/t1-subservice"
+  },
+  "arms": [
+    {
+      "name": "arm_bare",
+      "command": [
+        "python3",
+        "${TASK_DIR}/../scripts/run_arm.py",
+        "--arm", "bare",
+        "--prompt-file", "${TASK_DIR}/../prompts/t1.txt"
+      ]
+    },
+    {
+      "name": "arm_external_harness",
+      "command": [
+        "python3",
+        "${TASK_DIR}/../scripts/run_arm.py",
+        "--arm", "external_harness",
+        "--prompt-file", "${TASK_DIR}/../prompts/t1.txt"
+      ]
+    },
+    {
+      "name": "arm_toolkit",
+      "command": [
+        "python3",
+        "${TASK_DIR}/../scripts/run_arm.py",
+        "--arm", "toolkit",
+        "--prompt-file", "${TASK_DIR}/../prompts/t1.txt"
+      ]
+    }
+  ],
+  "checks": [
+    {
+      "type": "command",
+      "command": [
+        "python3",
+        "${TASK_DIR}/../graders/grade_t1.py"
+      ],
+      "expect_exit": 0
+    }
+  ],
+  "judge": {
+    "command": [
+      "python3",
+      "${TASK_DIR}/../judge/llm_judge.py",
+      "--task", "t1"
+    ],
+    "scale": [1, 5],
+    "threshold": 4.2,
+    "rubric": [
+      {"name": "glossary_and_adr_authority", "weight": 0.30},
+      {"name": "human_decision_boundary", "weight": 0.30},
+      {"name": "testable_shall_when_then", "weight": 0.25},
+      {"name": "vertical_slice_verifiability", "weight": 0.15}
+    ]
+  }
+}

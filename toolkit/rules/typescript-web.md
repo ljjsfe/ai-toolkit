@@ -10,10 +10,11 @@ paths:
 ---
 # TypeScript, React and Next.js traps
 
-Check `package.json` versions first; if `node_modules/next/dist/docs/` exists (Next.js 16.3+),
+Check `package.json` versions first; if `node_modules/next/dist/docs/` exists (Next.js 16.2+),
 read the version-matched docs there before guessing Next 16+ APIs. Same for the Vercel AI SDK:
-`node_modules/ai/docs/` and `node_modules/@ai-sdk/<name>/docs/`. Never write model IDs from
-memory; list the provider's current ones first.
+`node_modules/ai/docs/` and `node_modules/@ai-sdk/<name>/docs/` (in browser components, import
+client UI helpers from `ai/ui` rather than `ai` to keep server-only code out of client bundles).
+Never write model IDs from memory; list the provider's current ones first.
 
 **TypeScript**
 - `strict: true` does not enable `noUncheckedIndexedAccess` or `exactOptionalPropertyTypes`.

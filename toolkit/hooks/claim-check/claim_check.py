@@ -13,8 +13,11 @@ part follows the write.
 """
 from __future__ import annotations
 
+from datetime import datetime, timezone
 import json
+import os
 import re
+import shlex
 import sys
 from pathlib import Path
 
@@ -28,7 +31,10 @@ RUN_TOOLS = frozenset({
     "run_command",
     "exec_command", "shell", "shell_command", "unified_exec",
 })
-RUN_TOOL_PREFIXES = ("mcp__playwright__", "mcp__chrome", "mcp__claude-in-chrome__", "browser_")
+RUN_TOOL_PREFIXES = (
+    "mcp__playwright__", "mcp__chrome", "mcp__claude-in-chrome__",
+    "mcp__claude_browser__", "browser_",
+)
 
 FIXED_ADJECTIVE_NOUNS = (
     r"width|height|size|header|footer|nav|navbar|sidebar|position|positioning|"
@@ -40,7 +46,7 @@ CLAIM = re.compile(
     r"|\b(works now|is working|all (tests )?pass(ed|ing|es)?|tests (now )?pass(ed|ing|es)?|"
     r"(successfully )?deployed (to|successfully)|verified|ready to (merge|ship)|"
     r"all done|it'?s done|is done|(is|are|been|now) resolved|"
-    r"(is|are|now|changes|implementation|work|task|migration|refactor) (now )?complete|"
+    r"(is|are|now|changes|implementation|work|task|migration|refactor|archive|merge) (now )?complete|"
     r"(everything|it|all|this|that) works|all working)\b"
     r"|\b(done|deployed)\s*([.!,:;—–-]|$)"
     r"|(完成了|已完成|全部完成|修好了|已修复|修复完成|改好了|写好了|搞定|测试通过|测试已通过|都通过|部署好了|已部署|"
@@ -64,13 +70,60 @@ INJECTED_PREFIXES = (
     "<environment_context",
     "<permissions",
     "<collaboration_mode",
+    "<hook_prompt",
+    "<INSTRUCTIONS>",
+    "# AGENTS.md instructions",
     "Caveat:",
     "[Request interrupted",
 )
+INJECTED_BLOCK_RE = re.compile(
+    r"<(?:INSTRUCTIONS|environment_context|hook_prompt\b[^>]*|ADDITIONAL_METADATA|USER_SETTINGS_CHANGE|SYSTEM_MESSAGE)>.*?"
+    r"</(?:INSTRUCTIONS|environment_context|hook_prompt|ADDITIONAL_METADATA|USER_SETTINGS_CHANGE|SYSTEM_MESSAGE)>",
+    re.S,
+)
+TRANSCRIPT_TAIL_BYTES = 4 * 1024 * 1024
 # code-review iron law 6: a P0/P1 finding needs an independent refutation before it is reported.
 # Prose alone was skipped in practice (gstack's /review evals); this enforces it where the transcript
 # shows subagent calls (Claude Code). The skill's own fallback, a "self-checked" label, satisfies it.
-SUBAGENT_TOOLS = frozenset({"Agent", "Task"})
+SUBAGENT_TOOLS = frozenset({
+    "Agent", "Task",
+    "invoke_subagent", "send_message", "swarm",
+    "spawn_agent", "subagent", "dispatch_agent",
+})
+MCP_APPLY_EDITS_RE = re.compile(r"(?:^|[_-])(?:fast_)?apply_edits$")
+MCP_RUN_CHECKS_RE = re.compile(r"(?:^|[_-])(?:fast_)?run_checks$")
+PATCH_FILE_RE = re.compile(r"^\*\*\*\s+(?:Add|Update|Delete)\s+File:\s+(.+?)\s*$", re.M)
+HOOK_DENY_OUTPUT_RE = re.compile(r'"permissionDecision"\s*:\s*"deny"|"decision"\s*:\s*"deny"', re.I)
+FAILED_OUTPUT_RE = re.compile(
+    r"(?:^|\n)\s*(?:Exit code|Command exited with code|Process exited with code|VERIFY FAIL \(exit)\s*:?\s*[1-9]\d*|"
+    r'"exit_code"\s*:\s*[1-9]\d*|exec_command failed:|'
+    r'"permissionDecision"\s*:\s*"deny"|"decision"\s*:\s*"deny"|'
+    r"apply_patch verification failed|Failed to (?:read file|find expected lines)",
+    re.I,
+)
+CHANGE_SPEC_PATH_RE = re.compile(r"(?:^|/)(?:openspec/|specs/)?changes/(?!archive(?:/|$))([^/\s'\"]+)(?:/|$)")
+CHANGE_MEMORY_PATH_RE = re.compile(
+    r"(?:^|/)(?:openspec/|specs/)?changes/(?!archive(?:/|$))[^/\s'\"]+/(?:handoff\.md$|learnings\.md$|workers(?:/|$))"
+)
+CHANGE_ARCHIVE_PATH_RE = re.compile(r"(?:^|/)(?:openspec/|specs/)?changes/")
+SPEC_CHECK_CMD_RE = re.compile(r"\bspec_check\.py\s+validate\b")
+SPEC_MERGE_WRITE_RE = re.compile(r"\bspec_check\.py\s+merge\b[^\n;&|]*--write\b")
+SPEC_AUDIT_CMD_RE = re.compile(r"\bspec_check\.py\s+audit\b")
+CHECK_INDEXES_CMD_RE = re.compile(r"\bcheck_indexes\.py\b")
+EMERGENCY_MAX_TTL_SECONDS = 24 * 3600 + 60
+UNCHECKED_DEC_RE = re.compile(r"^\s*(?:[-*+]|\d{1,9}[.)])\s*\[[^xX\]]\]\s*.*\[DEC-[A-Z0-9-]+\]", re.M)
+SPEC_VALIDATE_REASON = (
+    "You edited change spec artifact(s) under `changes/<slug>/` this turn without running "
+    "`spec_check.py validate` after the last spec edit. Run `spec_check.py validate` before claiming completion."
+)
+OPEN_DEC_REASON = (
+    "You edited production source files while an active `changes/<slug>/proposal.md` still has "
+    "unchecked `[DEC-NN]` sign-off item(s). Halt and obtain human sign-off before claiming completion."
+)
+ARCHIVE_AUDIT_REASON = (
+    "You merged or archived a spec change this turn without running post-merge `spec_check.py audit` "
+    "(and `check_indexes.py` when `index.md` exists). Run the post-merge audit before claiming completion."
+)
 REVIEW_REPORT = re.compile(r"spec conformance|findings \(standards\)|^\s*findings\s*:", re.I | re.M)
 SEVERE_FINDING = re.compile(r"\bP[01]\b")
 REVIEW_REASON = (
@@ -100,34 +153,106 @@ def claims_success(text: str) -> bool:
     return bool(text) and any(not _negated(text, m.start()) for m in CLAIM.finditer(text))
 
 
-def _is_edit_tool(name: str, args: dict | None = None) -> bool:
+def _unwrap_json_scalar(v: object) -> object:
+    """Unwrap AGY compact transcript.jsonl double-JSON-encoded string values."""
+    if isinstance(v, str) and len(v) >= 2:
+        s = v.strip()
+        if (s[0] == '"' and s[-1] == '"') or (s[0] in "[{" and s[-1] in "]}") or s in ("true", "false"):
+            try:
+                return json.loads(s)
+            except json.JSONDecodeError:
+                return v
+    return v
+
+
+def _parse_args(args: object) -> object:
+    if isinstance(args, str):
+        try:
+            args = json.loads(args)
+        except json.JSONDecodeError:
+            return args
+    if isinstance(args, dict):
+        return {k: _unwrap_json_scalar(v) for k, v in args.items()}
+    return args
+
+
+def _is_truthy_flag(v: object) -> bool:
+    if isinstance(v, bool):
+        return v
+    if isinstance(v, str):
+        return v.strip().lower() == "true"
+    return False
+
+
+def _is_mcp_apply_edits(name: str) -> bool:
+    return bool(MCP_APPLY_EDITS_RE.search(name))
+
+
+def _is_mcp_run_checks(name: str) -> bool:
+    return bool(MCP_RUN_CHECKS_RE.search(name))
+
+
+def _is_edit_tool(name: str, args: object = None) -> bool:
+    parsed = _parse_args(args)
+    if _is_mcp_apply_edits(name):
+        if isinstance(parsed, dict) and _is_truthy_flag(parsed.get("dryRun")):
+            return False
+        return True
     if name not in EDIT_TOOLS:
         return False
     # Antigravity writes conversation artifacts (plans/walkthroughs) via write_file/edit_file
     # with ArtifactMetadata set; those are UI artifacts, not workspace code edits.
-    if isinstance(args, dict) and args.get("ArtifactMetadata"):
+    if isinstance(parsed, dict) and parsed.get("ArtifactMetadata"):
         return False
     return True
 
 
 def _is_run_tool(name: str) -> bool:
-    return name in RUN_TOOLS or name.startswith(RUN_TOOL_PREFIXES)
+    low = name.lower()
+    return (
+        name in RUN_TOOLS
+        or low.startswith(RUN_TOOL_PREFIXES)
+        or "claude_browser__" in low
+        or _is_mcp_run_checks(name)
+    )
 
 
-HEREDOC_RE = re.compile(r"<<-?\s*(['\"]?)(\w+)\1[^\n]*\n(.*?)\n\s*\2\s*(?=\n|$)", re.S)
+HEREDOC_RE = re.compile(
+    r"<<-?\s*(['\"]?)([A-Za-z0-9_-]+)\1([^\n]*)\n(.*?(?:\n|^))[ \t]*\2[ \t]*(?=\n|$)",
+    re.S,
+)
 SHELL_WRITE_RE = re.compile(
     r"\bsed\s+(-[a-zA-Z]*i\b|--in-place)|\bperl\s+-[a-zA-Z]*i|\btee\b(?!\s+/dev/null)|"
     r"\bgit\s+(apply|am|checkout\s+--|restore)\b|\bpatch\s|"
     r"(?<![0-9&>])>>?\s*(?!&|/dev/null)[^\s|&;<>]+"
 )
-SCRIPT_WRITE_RE = re.compile(r"""open\([^)]*['"][wax]\+?b?['"]|\.write_text\(|\.write_bytes\(|writeFileSync|fs\.write""")
+SCRIPT_WRITE_RE = re.compile(
+    r"""\bopen\s*\([^)]*['"][wax]\+?b?['"]|\.(?:write_text|write_bytes)\s*\(|"""
+    r"""\b(?:writeFileSync|writeFile|appendFileSync|appendFile|unlinkSync|rmSync)\s*\(|"""
+    r"""\b(?:os\.(?:remove|unlink|replace|rename)|shutil\.(?:rmtree|copy2?|move)|fs\.(?:write|rm|unlink))\s*\("""
+)
+SCRIPT_LITERAL_WRITE_PATTERNS = (
+    re.compile(r"""\bopen\s*\(\s*['"]([^'"]+)['"]\s*,\s*['"][wax]\+?b?['"]"""),
+    re.compile(r"""\bPath\s*\(\s*['"]([^'"]+)['"]\s*\)\s*\.\s*(?:write_text|write_bytes|unlink)\s*\("""),
+    re.compile(r"""\b(?:writeFileSync|writeFile|appendFileSync|appendFile|unlinkSync|rmSync)\s*\(\s*['"]([^'"]+)['"]"""),
+    re.compile(r"""\b(?:os\.(?:remove|unlink|replace|rename)|shutil\.(?:rmtree|copy2?|move)|fs\.(?:writeFileSync|writeFile|rmSync|rm|unlinkSync|unlink))\s*\(\s*['"]([^'"]+)['"]"""),
+)
+DYNAMIC_SCRIPT_WRITE_RE = re.compile(
+    r"""\bopen\s*\(\s*(?!['"])[^,)]+,\s*['"][wax]\+?b?['"]|"""
+    r"""\b(?:writeFileSync|writeFile|appendFileSync|appendFile|unlinkSync|rmSync|os\.(?:remove|unlink|replace|rename)|fs\.(?:rm|unlink))\s*\(\s*(?!['"])|"""
+    r"""\bPath\s*\(\s*(?!['"])[^)]+\)\s*\.\s*(?:write_text|write_bytes|unlink)\s*\("""
+)
+INTERPRETER_SEG_RE = re.compile(
+    r"^\s*(?:(?:[A-Za-z_][A-Za-z0-9_]*=\S*\s+)*)(?:(?:sudo|env|command|nohup|time|nice)\s+)*"
+    r"(?:python(?:\d+(?:\.\d+)*)?|node|perl|ruby|php|osascript)\b.*\s-(?:[A-Za-z]*[ceE]|r|-)\b"
+)
 READ_ONLY_RE = re.compile(
     r"^\s*(ls|ll|cat|head|tail|less|more|grep|rg|ag|find|fd|pwd|echo|printf|wc|which|type|file|stat|"
     r"tree|du|df|env|date|whoami|cd|true|sed\s+-n|awk\s+'[^']*print|"
     r"git\s+(status|diff|log|show|branch|remote|rev-parse|ls-files|blame))\b"
 )
 SEGMENT_SPLIT = re.compile(r"&&|\|\||;|\n|\|")
-REDIRECT_RE = re.compile(r"(?<![0-9&>])>>?\s*(?!&)([^\s|&;<>]+)")
+REDIRECT_RE = re.compile(r"(?<![0-9>=-])>>?\s*(?!&)([^\s|&;<>]+)")
 SCRATCH_TARGET_RE = re.compile(r"^(/dev/|/tmp/|/private/tmp/|/var/folders/|\$TMPDIR|\$\{TMPDIR)")
 CONTENT_WRITERS_RE = re.compile(r"^\s*(echo|printf|cat|tee)\b")
 DOC_SUFFIXES = (".md", ".mdx", ".rst", ".adoc")  # not .txt: requirements.txt, CMakeLists.txt are code
@@ -168,17 +293,143 @@ def split_segments(cmd: str) -> list[str]:
     return [s for s in segs if s.strip()]
 
 
-def _segment_writes(seg: str) -> bool:
-    """A segment edits files when it rewrites them in place or puts content into a workspace file.
-    Redirecting a program's output (`pytest > log`) or writing to a scratch path is not an edit."""
-    if re.search(r"\bsed\s+(-[a-zA-Z]*i\b|--in-place)|\bperl\s+-[a-zA-Z]*i|\bgit\s+(apply|am|checkout\s+--|restore)\b|\bpatch\s", seg):
+def _strip_quoted(seg: str) -> str:
+    """Blank quoted string contents 1:1 so operators like >= inside python -c do not look like shell writes."""
+    out: list[str] = []
+    quote: str | None = None
+    i = 0
+    while i < len(seg):
+        ch = seg[i]
+        if quote:
+            if ch == quote:
+                quote = None
+                out.append(" ")
+            elif ch == "\\" and quote == '"' and i + 1 < len(seg):
+                out.append("  ")
+                i += 1
+            else:
+                out.append(" ")
+        elif ch in ("'", '"'):
+            quote = ch
+            out.append(" ")
+        elif ch == "\\" and i + 1 < len(seg):
+            out.append("  ")
+            i += 1
+        else:
+            out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _archive_segment_kind(seg: str) -> str:
+    """Return 'mv' for archiving a change into changes/archive/..., 'mkdir' for creating archive dir, else ''."""
+    try:
+        tokens = shlex.split(seg)
+    except ValueError:
+        tokens = seg.split()
+    i = 0
+    while i < len(tokens) and re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", tokens[i]):
+        i += 1
+    if i < len(tokens) and tokens[i] == "sudo":
+        i += 1
+    if i >= len(tokens):
+        return ""
+    prog = Path(tokens[i]).name
+    rest = tokens[i + 1 :]
+    if prog == "git" and rest and rest[0] == "mv":
+        prog = "mv"
+        rest = rest[1:]
+    pos = [t.replace("\\", "/") for t in rest if not t.startswith("-")]
+    if prog == "mkdir" and pos:
+        return "mkdir" if all("changes/archive" in p for p in pos) else ""
+    if prog == "mv" and len(pos) >= 2:
+        if all(CHANGE_ARCHIVE_PATH_RE.search(p) for p in pos) and "changes/archive" in pos[-1]:
+            return "mv"
+    return ""
+
+
+def _is_archive_mv_segment(seg: str) -> bool:
+    return _archive_segment_kind(seg) == "mv"
+
+
+def _is_archive_mkdir_segment(seg: str) -> bool:
+    return _archive_segment_kind(seg) == "mkdir"
+
+
+def _inline_script_writes_workspace(text: str, *, require_interpreter: bool = False) -> bool:
+    """True when inline interpreter script writes outside scratch paths (/tmp, $TMPDIR, /dev)."""
+    if require_interpreter and not INTERPRETER_SEG_RE.search(text):
+        return False
+    if not SCRIPT_WRITE_RE.search(text):
+        return False
+    raw_literals = [m.group(1) for pat in SCRIPT_LITERAL_WRITE_PATTERNS for m in pat.finditer(text) if m.group(1)]
+    if any(not SCRATCH_TARGET_RE.match(p) for p in raw_literals):
         return True
-    if SCRIPT_WRITE_RE.search(seg):  # inline code (python -c, node -e) that writes files
+    if DYNAMIC_SCRIPT_WRITE_RE.search(text) or not raw_literals:
+        return True
+    return False
+
+
+def _file_op_mutates_workspace(seg: str) -> bool:
+    """True for rm/cp/mv/touch/mkdir/... unless all target arguments are scratch paths (/tmp, $TMPDIR)."""
+    if not re.match(
+        r"^\s*(?:(?:[A-Za-z_][A-Za-z0-9_]*=\S*\s+)*)(?:sudo\s+)?"
+        r"(?:rm|cp|mv|touch|mkdir|rmdir|chmod|chown|ln|install|truncate)\b",
+        seg,
+    ):
+        return False
+    try:
+        tokens = shlex.split(seg)
+    except ValueError:
+        tokens = seg.split()
+    i = 0
+    while i < len(tokens) and re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", tokens[i]):
+        i += 1
+    if i < len(tokens) and tokens[i] == "sudo":
+        i += 1
+    if i >= len(tokens):
+        return False
+    prog = Path(tokens[i]).name
+    pos: list[str] = []
+    after_dd = False
+    for tok in tokens[i + 1 :]:
+        if not after_dd and tok == "--":
+            after_dd = True
+            continue
+        if not after_dd and tok.startswith("-") and tok != "-":
+            continue
+        pos.append(tok)
+    if not pos:
+        return True
+    if prog in ("cp", "ln", "install") and len(pos) >= 2:
+        return not SCRATCH_TARGET_RE.match(pos[-1])
+    return any(not SCRATCH_TARGET_RE.match(p) for p in pos)
+
+
+def _segment_writes(seg: str) -> bool:
+    """A segment edits files when it rewrites them in place, mutates workspace files, or puts content into a workspace file.
+    Redirecting a program's output (`pytest > log`) or writing to a scratch path is not an edit."""
+    if _archive_segment_kind(seg):
+        return False
+    if re.search(
+        r"\bsed\s+(-[a-zA-Z]*i\b|--in-place)|\bperl\s+-[a-zA-Z]*i|"
+        r"\bgit\s+(apply|am|checkout|restore|reset|clean|mv|rm)\b|\bpatch\s",
+        seg,
+    ):
+        return True
+    # File-mutating shell commands cannot launder unverified edits as a "verification run" (scratch /tmp excluded).
+    if _file_op_mutates_workspace(seg):
+        return True
+    if _inline_script_writes_workspace(seg, require_interpreter=True):  # inline code (python -c, node -e) that writes workspace files
         return True
     tee = re.search(r"\btee\b(?:\s+-a)?\s+([^\s|&;<>]+)", seg)
     if tee and not SCRATCH_TARGET_RE.match(tee.group(1)):
         return True
-    for target in REDIRECT_RE.findall(seg):
+    unquoted = _strip_quoted(seg)
+    for m in REDIRECT_RE.finditer(seg):
+        if unquoted[m.start()] == " ":
+            continue
+        target = m.group(1)
         if SCRATCH_TARGET_RE.match(target):
             continue
         if target.lower().endswith(CAPTURE_SUFFIXES) and not CONTENT_WRITERS_RE.match(seg):
@@ -189,13 +440,13 @@ def _segment_writes(seg: str) -> bool:
 
 def _shell_effect(cmd: str) -> tuple[bool, bool]:
     """(writes files, runs something non-read-only after its last write) for one shell command."""
-    bodies = [m.group(3) for m in HEREDOC_RE.finditer(cmd)]
-    marked = HEREDOC_RE.sub(" <<HEREDOC ", cmd)
+    bodies = [m.group(4) for m in HEREDOC_RE.finditer(cmd)]
+    marked = HEREDOC_RE.sub(lambda m: f" <<HEREDOC {m.group(3)} ", cmd)
     segments = split_segments(marked)
     write_idx = [i for i, seg in enumerate(segments) if _segment_writes(seg.replace("<<HEREDOC", ""))
                  or ("<<HEREDOC" in seg and REDIRECT_RE.search(seg)
                      and not all(SCRATCH_TARGET_RE.match(t) for t in REDIRECT_RE.findall(seg)))]
-    if any(SCRIPT_WRITE_RE.search(b) for b in bodies):
+    if any(_inline_script_writes_workspace(b) for b in bodies):
         # The heredoc body runs in the segment that opened it.
         write_idx += [i for i, seg in enumerate(segments) if "<<HEREDOC" in seg] or [0]
     last_write = max(write_idx, default=-1)
@@ -206,11 +457,9 @@ def _shell_effect(cmd: str) -> tuple[bool, bool]:
 
 def _command_of(args: object) -> str | None:
     """The shell command from a tool call's arguments (Claude `command`, agy `CommandLine`, Codex `cmd`)."""
+    args = _parse_args(args)
     if isinstance(args, str):
-        try:
-            args = json.loads(args)
-        except json.JSONDecodeError:
-            return args
+        return args.strip() or None
     if not isinstance(args, dict):
         return None
     for key in ("command", "CommandLine", "cmd"):
@@ -226,20 +475,170 @@ def _command_of(args: object) -> str | None:
     return None
 
 
-def _entries(path: Path) -> list[dict]:
+def _extract_balanced_arg(text: str, start_idx: int) -> str | None:
+    n = len(text)
+    while start_idx < n and text[start_idx].isspace():
+        start_idx += 1
+    if start_idx >= n:
+        return None
+    ch0 = text[start_idx]
+    if ch0 == "{":
+        depth, quote, esc = 0, None, False
+        for i in range(start_idx, n):
+            c = text[i]
+            if quote:
+                if esc:
+                    esc = False
+                elif c == "\\":
+                    esc = True
+                elif c == quote:
+                    quote = None
+            elif c in ("'", '"', "`"):
+                quote = c
+            elif c == "{":
+                depth += 1
+            elif c == "}":
+                depth -= 1
+                if depth == 0:
+                    return text[start_idx : i + 1]
+        return None
+    if ch0 in ('"', "'", "`"):
+        esc = False
+        for i in range(start_idx + 1, n):
+            c = text[i]
+            if esc:
+                esc = False
+            elif c == "\\":
+                esc = True
+            elif c == ch0:
+                return text[start_idx : i + 1]
+    return None
+
+
+def _extract_js_string_field(obj_raw: str, keys: tuple[str, ...]) -> str | None:
+    key_pat = "|".join(re.escape(k) for k in keys)
+    m = re.search(rf"""(?:["']?(?:{key_pat})["']?)\s*:\s*""", obj_raw)
+    if not m:
+        return None
+    lit = _extract_balanced_arg(obj_raw, m.end())
+    if not lit or len(lit) < 2:
+        return None
+    if lit[0] == '"':
+        try:
+            return json.loads(lit)
+        except json.JSONDecodeError:
+            return lit[1:-1]
+    return lit[1:-1]
+
+
+def _extract_codex_exec_calls(raw_code: object) -> list[tuple[str, object]]:
+    """Unpack Codex 0.177.4 Code Mode `custom_tool_call name='exec'` JS tool invocations (incl. backticks, write_stdin, eval(load))."""
+    if not isinstance(raw_code, str):
+        return []
+    calls: list[tuple[str, object]] = []
+    if "tools." in raw_code:
+        for m in re.finditer(r"\btools\.(exec_command|apply_patch|write_stdin)\s*\(", raw_code):
+            sub_name = m.group(1)
+            arg_raw = _extract_balanced_arg(raw_code, m.end())
+            if not arg_raw:
+                continue
+            if arg_raw.startswith("{"):
+                try:
+                    parsed_obj = json.loads(arg_raw)
+                    if sub_name == "write_stdin":
+                        ch = str(parsed_obj.get("chars") or "").strip()
+                        if ch:
+                            calls.append(("exec_command", {"cmd": ch}))
+                    else:
+                        calls.append((sub_name, parsed_obj))
+                    continue
+                except json.JSONDecodeError:
+                    pass
+                if sub_name == "exec_command":
+                    val = _extract_js_string_field(arg_raw, ("cmd", "command"))
+                    if val:
+                        calls.append(("exec_command", {"cmd": val}))
+                elif sub_name == "write_stdin":
+                    val = _extract_js_string_field(arg_raw, ("chars",))
+                    if val and val.strip():
+                        calls.append(("exec_command", {"cmd": val.strip()}))
+                elif sub_name == "apply_patch":
+                    val = _extract_js_string_field(arg_raw, ("patch", "input"))
+                    if val:
+                        calls.append(("apply_patch", {"patch": val}))
+            elif sub_name == "apply_patch":
+                if arg_raw.startswith('"'):
+                    try:
+                        calls.append(("apply_patch", json.loads(arg_raw)))
+                        continue
+                    except json.JSONDecodeError:
+                        pass
+                calls.append(("apply_patch", arg_raw[1:-1]))
+    if not calls and re.search(r"\beval\s*\(\s*load\s*\(", raw_code):
+        # Codex REPL helper wrapper: extract any embedded apply_patch / shell string or treat as non-read-only run
+        if "*** Begin Patch" in raw_code:
+            calls.append(("apply_patch", raw_code))
+        else:
+            calls.append(("exec_command", {"cmd": "codex-repl-run"}))
+    return calls
+
+
+def _resolve_codex_transcript(session_id: str) -> str:
+    if not session_id:
+        return ""
+    codex_home = Path(os.environ.get("CODEX_HOME") or (Path.home() / ".codex"))
+    sess_dir = codex_home / "sessions"
+    if not sess_dir.is_dir():
+        return ""
+    try:
+        matches = sorted(sess_dir.rglob(f"*{session_id}*.jsonl"), key=lambda p: p.stat().st_mtime, reverse=True)
+        return str(matches[0]) if matches else ""
+    except OSError:
+        return ""
+
+
+def _entries(path: Path, max_bytes: int = TRANSCRIPT_TAIL_BYTES) -> list[dict]:
     rows = []
-    with path.open(encoding="utf-8") as f:
-        for line in f:
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                row = json.loads(line)
-                if isinstance(row, dict):
-                    rows.append(row)
-            except json.JSONDecodeError:
-                continue
+    size = path.stat().st_size
+    with path.open("rb") as fb:
+        if size > max_bytes:
+            fb.seek(size - max_bytes)
+            fb.readline()
+        raw_text = fb.read().decode("utf-8", errors="replace")
+    for line in raw_text.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            row = json.loads(line)
+            if isinstance(row, dict):
+                rows.append(row)
+        except json.JSONDecodeError:
+            continue
     return rows
+
+
+def _extract_codex_user_text(payload: dict) -> str:
+    parts = payload.get("content", [])
+    if not isinstance(parts, list):
+        return ""
+    meta = payload.get("content_item_metadata")
+    kept: list[str] = []
+    for idx, c in enumerate(parts):
+        if not isinstance(c, dict) or c.get("type") not in ("input_text", "text"):
+            continue
+        if isinstance(meta, list) and idx < len(meta) and isinstance(meta[idx], dict):
+            prov = meta[idx].get("provenance")
+            if isinstance(prov, dict) and prov.get("type") not in (None, "user"):
+                continue
+        txt = c.get("text", "")
+        if not isinstance(txt, str):
+            continue
+        cleaned = INJECTED_BLOCK_RE.sub("", txt).strip()
+        if not cleaned or cleaned.startswith(INJECTED_PREFIXES):
+            continue
+        kept.append(cleaned)
+    return "\n".join(kept).strip()
 
 
 def _is_user_prompt(entry: dict) -> bool:
@@ -264,50 +663,175 @@ def _is_user_prompt(entry: dict) -> bool:
         payload = entry.get("payload", {})
         if not isinstance(payload, dict) or payload.get("type") != "message" or payload.get("role") != "user":
             return False
-        parts = payload.get("content", [])
-        text = "".join(
-            c.get("text", "") for c in parts
-            if isinstance(c, dict) and c.get("type") in ("input_text", "text")
-        ) if isinstance(parts, list) else ""
-        return bool(text) and not text.lstrip().startswith(INJECTED_PREFIXES)
+        return bool(_extract_codex_user_text(payload))
 
     # Claude Code transcript JSONL
     if etype != "user" or entry.get("isMeta") or entry.get("isCompactSummary"):
         return False
-    content = entry.get("message", {}).get("content")
+    msg = entry.get("message")
+    if not isinstance(msg, dict):
+        return False
+    content = msg.get("content")
     if isinstance(content, list):
         if any(isinstance(c, dict) and c.get("type") == "tool_result" for c in content):
             return False
         texts = [c.get("text", "") for c in content if isinstance(c, dict) and c.get("type") == "text"]
         content = "".join(texts)
-    return isinstance(content, str) and not content.lstrip().startswith(INJECTED_PREFIXES)
+    return isinstance(content, str) and bool(content.strip()) and not content.lstrip().startswith(INJECTED_PREFIXES)
 
 
 def review_needs_refutation(entries: list[dict], final_text: str | None = None) -> bool:
-    """A Claude Code turn whose final review report has P0/P1 findings but dispatched no subagent."""
+    """A Claude Code, Antigravity, or Codex turn whose final review report has P0/P1 findings without a subagent."""
     start = max((i for i, e in enumerate(entries) if _is_user_prompt(e)), default=-1)
-    turn = entries[start + 1:]
-    claude_turn, dispatched, text = False, False, ""
+    turn = entries[start + 1 :]
+    has_asst, dispatched, text = False, False, ""
     for e in turn:
-        if e.get("type") != "assistant":
-            continue
-        claude_turn = True
-        for c in e.get("message", {}).get("content", []) or []:
-            if isinstance(c, dict) and c.get("type") == "tool_use" and c.get("name") in SUBAGENT_TOOLS:
-                dispatched = True
-            elif isinstance(c, dict) and c.get("type") == "text":
-                text = c.get("text", "")
+        etype = e.get("type")
+        if etype == "assistant":
+            has_asst = True
+            msg = e.get("message")
+            for c in (msg.get("content", []) if isinstance(msg, dict) else []) or []:
+                if isinstance(c, dict) and c.get("type") == "tool_use" and c.get("name") in SUBAGENT_TOOLS:
+                    dispatched = True
+                elif isinstance(c, dict) and c.get("type") == "text":
+                    text = c.get("text", "")
+        elif etype == "PLANNER_RESPONSE":
+            has_asst = True
+            content = e.get("content")
+            if isinstance(content, str) and content:
+                text = content
+            for tc in e.get("tool_calls") or []:
+                if isinstance(tc, dict) and tc.get("name") in SUBAGENT_TOOLS:
+                    dispatched = True
+        elif etype == "response_item":
+            p = e.get("payload", {})
+            if not isinstance(p, dict):
+                continue
+            ptype = p.get("type")
+            if ptype in ("function_call", "custom_tool_call"):
+                has_asst = True
+                if p.get("name") in SUBAGENT_TOOLS:
+                    dispatched = True
+            elif ptype == "message" and p.get("role") == "assistant":
+                has_asst = True
+                parts = p.get("content", [])
+                if isinstance(parts, list):
+                    texts = [
+                        c.get("text", "") for c in parts
+                        if isinstance(c, dict) and c.get("type") in ("output_text", "text")
+                    ]
+                    if texts:
+                        text = "".join(texts)
     text = final_text if final_text is not None else text
-    return (claude_turn and not dispatched and bool(REVIEW_REPORT.search(text))
-            and _severe_findings(text) and "self-checked" not in text.lower())
+    return (
+        has_asst
+        and not dispatched
+        and bool(REVIEW_REPORT.search(text))
+        and _severe_findings(text)
+        and "self-checked" not in text.lower()
+    )
 
 
-def _edits_only_docs(args: object) -> bool:
-    """True when an edit tool call names only documentation files (.md, .rst, .txt, ...)."""
-    if not isinstance(args, dict):
+def _extract_edited_paths(name: str, args: object) -> list[str]:
+    parsed = _parse_args(args)
+    if name == "apply_patch":
+        patch_text = parsed if isinstance(parsed, str) else (
+            parsed.get("input") or parsed.get("patch") or parsed.get("command") or parsed.get("cmd") or ""
+            if isinstance(parsed, dict) else ""
+        )
+        return PATCH_FILE_RE.findall(patch_text) if isinstance(patch_text, str) else []
+    if _is_mcp_apply_edits(name) and isinstance(parsed, dict):
+        if _is_truthy_flag(parsed.get("dryRun")):
+            return []
+        edits = parsed.get("edits")
+        if isinstance(edits, str):
+            try:
+                edits = json.loads(edits)
+            except json.JSONDecodeError:
+                edits = []
+        if isinstance(edits, list):
+            return [e["path"] for e in edits if isinstance(e, dict) and isinstance(e.get("path"), str)]
+        return []
+    if isinstance(parsed, dict):
+        if parsed.get("ArtifactMetadata"):
+            return []
+        return [
+            parsed[k]
+            for k in ("file_path", "path", "Path", "TargetFile", "notebook_path")
+            if isinstance(parsed.get(k), str)
+        ]
+    return []
+
+
+def _edits_only_docs(name: str, args: object) -> bool:
+    """True when an edit tool call names only documentation files (.md, .mdx, .rst, .adoc)."""
+    paths = _extract_edited_paths(name, args)
+    return bool(paths) and all(p.strip().lower().endswith(DOC_SUFFIXES) for p in paths)
+
+
+def _result_failed(obj: dict) -> bool:
+    if obj.get("is_error") is True or obj.get("isError") is True:
+        return True
+    explicit_ok = False
+    for k in ("exit_code", "exitCode", "return_code", "returncode"):
+        v = obj.get(k)
+        if isinstance(v, int) and not isinstance(v, bool):
+            if v != 0:
+                return True
+            explicit_ok = True
+    if obj.get("is_error") is False or obj.get("isError") is False:
+        explicit_ok = True
+    if str(obj.get("status", "")).lower() in ("error", "failed", "canceled", "invalid"):
+        return True
+    texts: list[str] = []
+    for k in ("content", "output", "stdout", "stderr"):
+        val = obj.get(k)
+        if isinstance(val, str):
+            texts.append(val)
+        elif isinstance(val, list):
+            texts.extend(c.get("text", "") for c in val if isinstance(c, dict) and isinstance(c.get("text"), str))
+    joined = "\n".join(texts)
+    if not joined:
         return False
-    paths = [args.get(k) for k in ("file_path", "path", "TargetFile", "notebook_path") if isinstance(args.get(k), str)]
-    return bool(paths) and all(p.lower().endswith(DOC_SUFFIXES) for p in paths)
+    if explicit_ok:
+        return bool(HOOK_DENY_OUTPUT_RE.search(joined))
+    return bool(FAILED_OUTPUT_RE.search(joined))
+
+
+def _collect_failed_call_ids(turn: list[dict]) -> set[str]:
+    failed: set[str] = set()
+    pending_agy_ids: list[str] = []
+    for row_idx, e in enumerate(turn):
+        etype = e.get("type")
+        if etype == "user":
+            msg = e.get("message")
+            content = msg.get("content") if isinstance(msg, dict) else None
+            if isinstance(content, list):
+                for c in content:
+                    if isinstance(c, dict) and c.get("type") == "tool_result" and _result_failed(c):
+                        cid = c.get("tool_use_id") or c.get("id")
+                        if isinstance(cid, str):
+                            failed.add(cid)
+        elif etype == "PLANNER_RESPONSE":
+            pending_agy_ids = []
+            for tc_idx, tc in enumerate(e.get("tool_calls") or []):
+                if isinstance(tc, dict):
+                    cid = tc.get("id") or tc.get("call_id") or f"agy:{row_idx}:{tc_idx}"
+                    pending_agy_ids.append(str(cid))
+        elif etype in ("TOOL_RESULT", "tool_result", "GENERIC"):
+            cid = e.get("tool_call_id") or e.get("call_id") or e.get("id")
+            if not isinstance(cid, str) and pending_agy_ids:
+                cid = pending_agy_ids.pop(0)
+            if isinstance(cid, str) and _result_failed(e):
+                failed.add(cid)
+        elif etype == "response_item":
+            p = e.get("payload", {})
+            if isinstance(p, dict) and p.get("type") in ("function_call_output", "custom_tool_call_output"):
+                if _result_failed(p):
+                    cid = p.get("call_id") or p.get("id")
+                    if isinstance(cid, str):
+                        failed.add(cid)
+    return failed
 
 
 def _severe_findings(text: str) -> bool:
@@ -323,36 +847,79 @@ def should_block(entries: list[dict], final_text: str | None = None) -> bool:
     """final_text: the last assistant message as given to the hook; falls back to the transcript."""
     start = max((i for i, e in enumerate(entries) if _is_user_prompt(e)), default=-1)
     turn = entries[start + 1 :]
+    failed_ids = _collect_failed_call_ids(turn)
     step, last_edit, last_run, transcript_text = 0, -1.0, -1.0, ""
 
-    def record(name: str, args: object) -> None:
+    def record(name: str, args: object, call_id: str | None = None) -> None:
         nonlocal last_edit, last_run
-        if _is_edit_tool(name, args if isinstance(args, dict) else None) and _edits_only_docs(args):
-            return  # prose edits (README, notes) need no command run before "done"
-        if _is_edit_tool(name, args if isinstance(args, dict) else None):
-            last_edit = step
-        elif _is_run_tool(name):
-            cmd = _command_of(args) if name in RUN_TOOLS else None
-            if cmd is None:  # unknown arguments or a browser tool: count it as a run
+        if name == "exec":
+            for sub_name, sub_args in _extract_codex_exec_calls(args):
+                record(sub_name, sub_args, call_id)
+            return
+        failed = bool(call_id and call_id in failed_ids)
+        parsed = _parse_args(args)
+        if _is_mcp_apply_edits(name):
+            if isinstance(parsed, dict) and _is_truthy_flag(parsed.get("dryRun")):
+                return
+            if not failed and not _edits_only_docs(name, parsed):
+                last_edit = step
+            verify_cmd = parsed.get("verify") if isinstance(parsed, dict) else None
+            if isinstance(verify_cmd, str) and verify_cmd.strip() and not failed:
+                _, runs = _shell_effect(verify_cmd)
+                if runs:
+                    last_run = step + 0.5
+            return
+        if _is_mcp_run_checks(name):
+            cmds = parsed.get("commands") if isinstance(parsed, dict) else None
+            if isinstance(cmds, str):
+                try:
+                    cmds = json.loads(cmds)
+                except json.JSONDecodeError:
+                    cmds = None
+            if isinstance(cmds, list) and cmds:
+                any_writes, any_runs = False, False
+                for item in cmds:
+                    cstr = item.get("command") if isinstance(item, dict) else (item if isinstance(item, str) else "")
+                    if cstr:
+                        w, r = _shell_effect(cstr)
+                        any_writes = any_writes or w
+                        any_runs = any_runs or r
+                if any_writes and not failed:
+                    last_edit = step
+                if any_runs and not failed:
+                    last_run = step + 0.5 if any_writes else step
+            elif not failed:
                 last_run = step
+            return
+        if _is_edit_tool(name, parsed) and _edits_only_docs(name, parsed):
+            return  # prose edits (README, notes) need no command run before "done"
+        if _is_edit_tool(name, parsed):
+            if not failed:
+                last_edit = step
+        elif _is_run_tool(name):
+            cmd = _command_of(parsed) if name in RUN_TOOLS else None
+            if cmd is None:  # unknown arguments or a browser tool: count it as a run
+                if not failed:
+                    last_run = step
                 return
             writes, runs = _shell_effect(cmd)
-            if writes:
+            if writes and not failed:
                 last_edit = step
-            if runs:
+            if runs and not failed:
                 last_run = step + 0.5 if writes else step
 
-    for e in turn:
+    for row_idx, e in enumerate(turn):
         etype = e.get("type")
 
         # Claude Code assistant entry
         if etype == "assistant":
-            for c in e.get("message", {}).get("content", []) or []:
+            msg = e.get("message")
+            for c in (msg.get("content", []) if isinstance(msg, dict) else []) or []:
                 if not isinstance(c, dict):
                     continue
                 step += 1
                 if c.get("type") == "tool_use":
-                    record(c.get("name", ""), c.get("input"))
+                    record(c.get("name", ""), c.get("input"), c.get("id"))
                 elif c.get("type") == "text":
                     transcript_text = c.get("text", "")
 
@@ -361,11 +928,12 @@ def should_block(entries: list[dict], final_text: str | None = None) -> bool:
             content = e.get("content")
             if isinstance(content, str) and content:
                 transcript_text = content
-            for tc in e.get("tool_calls") or []:
+            for tc_idx, tc in enumerate(e.get("tool_calls") or []):
                 if not isinstance(tc, dict):
                     continue
                 step += 1
-                record(tc.get("name", ""), tc.get("args"))
+                cid = tc.get("id") or tc.get("call_id") or f"agy:{row_idx}:{tc_idx}"
+                record(tc.get("name", ""), tc.get("args"), str(cid))
 
         # Codex rollout response_item entry
         elif etype == "response_item":
@@ -375,7 +943,7 @@ def should_block(entries: list[dict], final_text: str | None = None) -> bool:
             ptype = p.get("type")
             if ptype in ("function_call", "custom_tool_call"):
                 step += 1
-                record(p.get("name", ""), p.get("arguments", p.get("input")))
+                record(p.get("name", ""), p.get("arguments", p.get("input")), p.get("call_id") or p.get("id"))
             elif ptype == "message" and p.get("role") == "assistant":
                 parts = p.get("content", [])
                 if isinstance(parts, list):
@@ -390,6 +958,301 @@ def should_block(entries: list[dict], final_text: str | None = None) -> bool:
     return last_edit >= 0 and last_run < last_edit and claims_success(text)
 
 
+def _has_root_proposal(cand: Path) -> bool:
+    ch = cand / "changes"
+    if not ch.is_dir():
+        return False
+    try:
+        return any(
+            d.is_dir() and d.name != "archive" and not d.name.startswith(".") and (d / "proposal.md").is_file()
+            for d in ch.iterdir()
+        )
+    except OSError:
+        return False
+
+
+def _is_managed_repo(cand: Path) -> bool:
+    return (
+        (cand / "openspec").is_dir()
+        or (cand / "specs" / "index.md").is_file()
+        or (cand / "specs" / "changes").is_dir()
+        or (cand / ".harness").is_dir()
+        or ((cand / "specs").is_dir() and _has_root_proposal(cand))
+    )
+
+
+def _find_managed_root(cwd: str | None) -> Path | None:
+    if not cwd:
+        return None
+    start = Path(cwd)
+    if not start.exists():
+        return None
+    cur = start.resolve()
+    for cand in (cur, *cur.parents):
+        if _is_managed_repo(cand):
+            return cand
+        if (cand / ".git").exists():
+            return None
+    return None
+
+
+def _parse_iso_timestamp(raw: str) -> datetime | None:
+    s = raw.strip().strip("'\"")
+    if not s:
+        return None
+    if s.endswith("Z") or s.endswith("z"):
+        s = s[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(s)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def _emergency_active(repo_root: Path, agent_created_emergencies: set[str] | None = None) -> bool:
+    emerg_dir = repo_root / ".harness" / "emergency"
+    if not emerg_dir.is_dir():
+        return False
+    blocked = agent_created_emergencies or set()
+    now = datetime.now(timezone.utc)
+    for p in emerg_dir.glob("*.md"):
+        try:
+            rel = p.resolve().relative_to(repo_root.resolve()).as_posix()
+        except ValueError:
+            rel = f".harness/emergency/{p.name}"
+        if any(rel == b or p.name == b or rel.startswith(b.rstrip("/") + "/") for b in blocked):
+            continue
+        try:
+            txt = p.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        if not re.search(r"^\s*status\s*:\s*['\"]?active['\"]?\s*$", txt, re.I | re.M):
+            continue
+        m_exp = re.search(r"^\s*expires_at\s*:\s*(.+?)\s*$", txt, re.I | re.M)
+        if not m_exp:
+            continue
+        exp_dt = _parse_iso_timestamp(m_exp.group(1))
+        if exp_dt is not None and 0 < (exp_dt - now).total_seconds() <= EMERGENCY_MAX_TTL_SECONDS:
+            return True
+    return False
+
+
+def _change_is_parked(change: Path) -> bool:
+    meta = change / ".openspec.yaml"
+    if not meta.is_file():
+        return False
+    try:
+        txt = meta.read_text(encoding="utf-8")
+    except OSError:
+        return False
+    return bool(re.search(r"^\s*phase\s*:\s*['\"]?(?:parked|draft)['\"]?\s*$", txt, re.I | re.M))
+
+
+def _has_open_active_decisions(repo_root: Path, agent_created_emergencies: set[str] | None = None) -> bool:
+    if _emergency_active(repo_root, agent_created_emergencies):
+        return False
+    if not _is_managed_repo(repo_root):
+        return False
+    candidates = [
+        repo_root / "openspec" / "changes",
+        repo_root / "specs" / "changes",
+        repo_root / "changes",
+    ]
+    seen: set[Path] = set()
+    has_open = False
+    has_approved = False
+    for changes_root in candidates:
+        if not changes_root.is_dir():
+            continue
+        for d in sorted(changes_root.iterdir()):
+            if not d.is_dir() or d.name == "archive" or d.name.startswith("."):
+                continue
+            resolved = d.resolve()
+            if resolved in seen:
+                continue
+            seen.add(resolved)
+            if _change_is_parked(d):
+                continue
+            prop = d / "proposal.md"
+            if prop.is_file():
+                try:
+                    txt = prop.read_text(encoding="utf-8")
+                except OSError:
+                    continue
+                if UNCHECKED_DEC_RE.search(txt):
+                    has_open = True
+    return has_open
+
+
+def _has_spec_index(repo_root: Path | None) -> bool:
+    if repo_root is None:
+        return False
+    return (repo_root / "specs" / "index.md").is_file() or (repo_root / "openspec" / "specs" / "index.md").is_file()
+
+
+def active_harness_block_reason(entries: list[dict], final_text: str | None = None,
+                                cwd: str | None = None) -> str | None:
+    """Check Active Harness Stop-hook gates: spec validation, open [DEC-NN], and post-merge audit."""
+    start = max((i for i, e in enumerate(entries) if _is_user_prompt(e)), default=-1)
+    turn = entries[start + 1 :]
+    failed_ids = _collect_failed_call_ids(turn)
+    step = 0
+    last_spec_edit = -1.0
+    last_spec_check = -1.0
+    last_code_edit = -1.0
+    last_merge_write = -1.0
+    last_archive_mv = -1.0
+    last_audit = -1.0
+    last_index_check = -1.0
+    transcript_text = ""
+    agent_emergencies: set[str] = set()
+
+    def inspect_cmd(cmd: str, failed: bool) -> None:
+        nonlocal last_spec_edit, last_spec_check, last_code_edit, last_merge_write, last_archive_mv, last_audit, last_index_check
+        if failed:
+            return
+        if SPEC_MERGE_WRITE_RE.search(cmd):
+            last_merge_write = step
+        marked = HEREDOC_RE.sub(lambda m: f" <<HEREDOC {m.group(3)} ", cmd)
+        for seg in split_segments(marked):
+            kind = _archive_segment_kind(seg)
+            if kind == "mv":
+                last_archive_mv = step
+                continue
+            if kind == "mkdir":
+                continue
+            if SPEC_CHECK_CMD_RE.search(seg) or SPEC_MERGE_WRITE_RE.search(seg) or SPEC_AUDIT_CMD_RE.search(seg) or CHECK_INDEXES_CMD_RE.search(seg):
+                continue
+            if _segment_writes(seg.replace("<<HEREDOC", "")):
+                try:
+                    toks = shlex.split(seg)
+                except ValueError:
+                    toks = seg.split()
+                matched_spec = False
+                for tok in toks:
+                    cleaned = tok.strip("<>'\"").replace("\\", "/")
+                    if CHANGE_SPEC_PATH_RE.search(cleaned) and not CHANGE_MEMORY_PATH_RE.search(cleaned):
+                        last_spec_edit = step
+                        matched_spec = True
+                        break
+                if not matched_spec:
+                    last_code_edit = step
+        if SPEC_CHECK_CMD_RE.search(cmd):
+            last_spec_check = step + 0.5
+        if SPEC_AUDIT_CMD_RE.search(cmd):
+            last_audit = step + 0.5
+        if CHECK_INDEXES_CMD_RE.search(cmd):
+            last_index_check = step + 0.5
+
+    def record(name: str, args: object, call_id: str | None = None) -> None:
+        nonlocal last_spec_edit, last_code_edit
+        if name == "exec":
+            for sub_name, sub_args in _extract_codex_exec_calls(args):
+                record(sub_name, sub_args, call_id)
+            return
+        failed = bool(call_id and call_id in failed_ids)
+        parsed = _parse_args(args)
+        if _is_edit_tool(name, parsed):
+            if not failed:
+                paths = _extract_edited_paths(name, parsed)
+                for p in paths:
+                    norm_p = p.replace("\\", "/")
+                    if ".harness/emergency" in norm_p:
+                        agent_emergencies.add(norm_p.lstrip("./"))
+                    if CHANGE_SPEC_PATH_RE.search(norm_p):
+                        if not CHANGE_MEMORY_PATH_RE.search(norm_p):
+                            last_spec_edit = step
+                    elif not p.strip().lower().endswith(DOC_SUFFIXES):
+                        last_code_edit = step
+            if _is_mcp_apply_edits(name) and isinstance(parsed, dict):
+                vcmd = parsed.get("verify")
+                if isinstance(vcmd, str) and vcmd.strip():
+                    inspect_cmd(vcmd, failed)
+        elif _is_mcp_run_checks(name) and isinstance(parsed, dict):
+            raw_cmds = parsed.get("commands")
+            if isinstance(raw_cmds, str):
+                try:
+                    raw_cmds = json.loads(raw_cmds)
+                except json.JSONDecodeError:
+                    raw_cmds = []
+            for item in raw_cmds or []:
+                cstr = item.get("command") if isinstance(item, dict) else (item if isinstance(item, str) else "")
+                if cstr:
+                    inspect_cmd(cstr, failed)
+        elif name in RUN_TOOLS:
+            cmd = _command_of(parsed)
+            if cmd:
+                inspect_cmd(cmd, failed)
+
+    for row_idx, e in enumerate(turn):
+        etype = e.get("type")
+        if etype == "assistant":
+            msg = e.get("message")
+            for c in (msg.get("content", []) if isinstance(msg, dict) else []) or []:
+                if not isinstance(c, dict):
+                    continue
+                step += 1
+                if c.get("type") == "tool_use":
+                    record(c.get("name", ""), c.get("input"), c.get("id"))
+                elif c.get("type") == "text":
+                    transcript_text = c.get("text", "")
+        elif etype == "PLANNER_RESPONSE":
+            content = e.get("content")
+            if isinstance(content, str) and content:
+                transcript_text = content
+            for tc_idx, tc in enumerate(e.get("tool_calls") or []):
+                if isinstance(tc, dict):
+                    step += 1
+                    cid = tc.get("id") or tc.get("call_id") or f"agy:{row_idx}:{tc_idx}"
+                    record(tc.get("name", ""), tc.get("args"), str(cid))
+        elif etype == "response_item":
+            p = e.get("payload", {})
+            if not isinstance(p, dict):
+                continue
+            ptype = p.get("type")
+            if ptype in ("function_call", "custom_tool_call"):
+                step += 1
+                record(p.get("name", ""), p.get("arguments", p.get("input")), p.get("call_id") or p.get("id"))
+            elif ptype == "message" and p.get("role") == "assistant":
+                parts = p.get("content", [])
+                if isinstance(parts, list):
+                    texts = [
+                        c.get("text", "") for c in parts
+                        if isinstance(c, dict) and c.get("type") in ("output_text", "text")
+                    ]
+                    if texts:
+                        transcript_text = "".join(texts)
+
+    text = final_text if final_text is not None else transcript_text
+    if not claims_success(text):
+        return None
+
+    if last_spec_edit >= 0 and last_spec_check < last_spec_edit:
+        archived_after_edit = last_archive_mv >= last_spec_edit
+        merged_and_audited = last_merge_write >= last_spec_edit and last_audit >= last_merge_write
+        if not (archived_after_edit or merged_and_audited):
+            return SPEC_VALIDATE_REASON
+
+    repo_root = _find_managed_root(cwd)
+    if last_code_edit >= 0 and repo_root is not None and _has_open_active_decisions(repo_root, agent_emergencies):
+        return OPEN_DEC_REASON
+
+    if last_merge_write >= 0:
+        if last_audit < last_merge_write:
+            return ARCHIVE_AUDIT_REASON
+        if _has_spec_index(repo_root) and last_index_check < last_merge_write:
+            return ARCHIVE_AUDIT_REASON
+    elif last_archive_mv >= 0:
+        if last_audit < 0:
+            return ARCHIVE_AUDIT_REASON
+        if _has_spec_index(repo_root) and last_index_check < 0:
+            return ARCHIVE_AUDIT_REASON
+
+    return None
+
+
 def _is_antigravity(payload: dict) -> bool:
     return any(k in payload for k in ("hookEventName", "transcriptPath", "terminationReason", "executionNum"))
 
@@ -401,32 +1264,66 @@ def main() -> int:
         if not isinstance(payload, dict):
             return 0
         is_agy = _is_antigravity(payload)
+        cwd = payload.get("cwd") or (payload.get("workspacePaths") or [None])[0]
 
         if is_agy:
             reason = payload.get("terminationReason")
-            exec_num = payload.get("executionNum", 1)
-            if (reason and reason != "NO_TOOL_CALL") or (isinstance(exec_num, int) and exec_num > 1):
+            exec_num = payload.get("executionNum", 0)
+            if (
+                (reason and reason != "NO_TOOL_CALL")
+                or payload.get("continuationActive") is True
+                or (isinstance(exec_num, int) and exec_num > 0)
+            ):
                 print(json.dumps({"decision": "allow"}))
                 return 0
-            path = Path(payload.get("transcriptPath", ""))
-            if path.is_file() and should_block(_entries(path)):
-                print(json.dumps({"decision": "continue", "reason": REASON}))
+            raw_tp = payload.get("transcriptPath")
+            path = Path(raw_tp) if isinstance(raw_tp, str) and raw_tp.strip() else Path("")
+            if path.name == "transcript.jsonl":
+                full = path.with_name("transcript_full.jsonl")
+                if full.is_file():
+                    path = full
+            if not path.is_file():
+                art_dir = payload.get("artifactDirectoryPath")
+                if isinstance(art_dir, str) and art_dir.strip():
+                    logs = Path(art_dir) / ".system_generated" / "logs"
+                    for fname in ("transcript_full.jsonl", "transcript.jsonl"):
+                        cand = logs / fname
+                        if cand.is_file():
+                            path = cand
+                            break
+            if path.is_file():
+                entries = _entries(path)
+                ah_reason = active_harness_block_reason(entries, cwd=cwd)
+                if should_block(entries):
+                    print(json.dumps({"decision": "continue", "reason": REASON}))
+                elif ah_reason:
+                    print(json.dumps({"decision": "continue", "reason": ah_reason}))
+                elif review_needs_refutation(entries):
+                    print(json.dumps({"decision": "continue", "reason": REVIEW_REASON}))
+                else:
+                    print(json.dumps({"decision": "allow"}))
             else:
                 print(json.dumps({"decision": "allow"}))
             return 0
 
         if payload.get("stop_hook_active"):
             return 0
-        path = Path(payload.get("transcript_path", ""))
-        if not path.is_file():
+        raw_tp = payload.get("transcript_path")
+        if (not isinstance(raw_tp, str) or not raw_tp.strip()) and payload.get("session_id"):
+            raw_tp = _resolve_codex_transcript(str(payload.get("session_id")))
+        path = Path(raw_tp) if isinstance(raw_tp, str) and raw_tp.strip() else Path("")
+        if not str(path) or not path.is_file():
             return 0
         entries = _entries(path)
         final = payload.get("last_assistant_message")
+        ah_reason = active_harness_block_reason(entries, final, cwd=cwd)
         if should_block(entries, final):
             print(json.dumps({"decision": "block", "reason": REASON}))
+        elif ah_reason:
+            print(json.dumps({"decision": "block", "reason": ah_reason}))
         elif review_needs_refutation(entries, final):
             print(json.dumps({"decision": "block", "reason": REVIEW_REASON}))
-    except (OSError, ValueError, TypeError):
+    except Exception:
         if is_agy:
             print(json.dumps({"decision": "allow"}))
         return 0

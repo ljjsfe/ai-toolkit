@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Pull the latest toolkit and reinstall everything, including external components.
-#   ./update.sh [claude|codex|agy|both|all] [--replace-legacy] [--no-external] [--yes]   (default: all)
+#   ./update.sh [claude|codex|agy|both|all] [--replace-legacy] [--no-external] [--guard-mode warn|enforce] [--yes]   (default: all)
 # Externals install their latest release. Before installing, this lists what each one changed
 # since the last update (needs an authenticated `gh`) and asks to continue; --yes skips the
 # question. Read release notes that change behaviour: a release can contradict a toolkit rule,
@@ -9,20 +9,37 @@
 {
   set -euo pipefail
   cd "$(dirname "$0")"
-  TARGET="${1:-all}"
-  case "$TARGET" in
-    claude|codex|agy|both|all) ;;
-    *) sed -n '2,3p' "$0"; exit 2 ;;
-  esac
-  if [ "$#" -gt 0 ]; then
-    shift
-  fi
+  TARGET="all"
+  TARGET_SET=0
   YES=0
   NO_EXTERNAL=0
   ARGS=()
-  for a in "$@"; do
-    if [ "$a" = "--yes" ]; then YES=1; else ARGS+=("$a"); fi
-    if [ "$a" = "--no-external" ]; then NO_EXTERNAL=1; fi
+  while [ $# -gt 0 ]; do
+    a="$1"
+    case "$a" in
+      claude|codex|agy|both|all)
+        if [ "$TARGET_SET" -eq 1 ]; then
+          echo "multiple targets specified: $TARGET and $a" >&2
+          exit 2
+        fi
+        TARGET="$a"
+        TARGET_SET=1
+        ;;
+      --yes) YES=1 ;;
+      --no-external) NO_EXTERNAL=1; ARGS+=("$a") ;;
+      --replace-legacy|--external) ARGS+=("$a") ;;
+      --guard-mode=*) ARGS+=("$a") ;;
+      --guard-mode)
+        shift || { echo "missing value for --guard-mode (warn|enforce)" >&2; exit 2; }
+        ARGS+=("--guard-mode" "$1")
+        ;;
+      -*) echo "unknown option: $a" >&2; exit 2 ;;
+      *)
+        sed -n '2,3p' "$0"
+        exit 2
+        ;;
+    esac
+    shift
   done
   if git rev-parse --abbrev-ref '@{u}' >/dev/null 2>&1; then
     git pull --ff-only
@@ -32,11 +49,9 @@
   STAMP="$HOME/.toolkit-last-update"
   SINCE="$(cat "$STAMP" 2>/dev/null || true)"
   if [ "$NO_EXTERNAL" -eq 0 ]; then
-    if command -v gh >/dev/null 2>&1 && gh auth status >/dev/null 2>&1; then
-      echo "External components: changes since ${SINCE:-the last 30 days}"
-      python3 scripts/upstream_drift.py --externals ${SINCE:+--since "$SINCE"} || true
-    else
-      echo "gh not available or not signed in: cannot list external changes; read their release notes first"
+    echo "External components: changes since ${SINCE:-the last 30 days}"
+    if ! python3 scripts/upstream_drift.py --externals ${SINCE:+--since "$SINCE"}; then
+      echo "warning: could not list external changes (offline, unauthenticated, or rate-limited); read their release notes first" >&2
     fi
     if [ "$YES" -eq 0 ]; then
       if [ -t 0 ]; then
@@ -49,5 +64,8 @@
     fi
   fi
   ./install.sh "$TARGET" --apply ${ARGS[@]+"${ARGS[@]}"}
-  date +%F > "$STAMP"
+  if [ "$NO_EXTERNAL" -eq 0 ] && [ "$TARGET" = "all" ]; then
+    date +%F > "$STAMP"
+  fi
+  exit 0
 }

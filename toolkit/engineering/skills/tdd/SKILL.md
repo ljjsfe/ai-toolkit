@@ -95,6 +95,7 @@ Scale it to the change: a small change is one slice, and its seams are stated, n
 | tautological | expected value computed the way the code computes it, a snapshot derived the same way, a constant asserted equal to itself | a known literal or worked example |
 | horizontal | every test written before any code | one test per cycle |
 | never seen red | written after the code and never observed failing | break the code or revert it, watch the test fail, restore; if you broke it by editing code or a fixture, diff it against an untouched copy first — an edit that did not take effect gives a fake red |
+| mock drift | a boundary mock returns, raises, or writes behaviour the real dependency never would | derive mock behaviour from an independent source of truth (recorded response, official schema/types, or a contract test) |
 | vacuous property | a generated-input test whose filters discard most or all inputs, or that restates the implementation | generate valid inputs directly; read `references/properties.md` and assert one of its rules |
 
 ## Output

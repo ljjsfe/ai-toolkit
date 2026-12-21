@@ -84,6 +84,10 @@ unique prefix such as `[DBG-7f3a]`.
 
 ## Fix and prove
 
+- Scan for and fix every sibling site repeating the exact same root-cause mistake as part of the
+  minimal fix (skip and report only divergent sites).
+- When a fix rests on multiple guards, prove each guard is load-bearing by temporarily removing
+  it alone, watching the reproduction fail, and restoring it.
 - The reproduction goes green; the related suite passes; the original, unminimised scenario
   passes.
 - `grep` for the debug tag returns nothing; throwaway harnesses are deleted.

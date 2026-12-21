@@ -75,6 +75,51 @@ class NewSpecificsTests(unittest.TestCase):
             a.write_text(BEFORE + "It saved 3 engineers a week.\n", encoding="utf-8")
             self.assertEqual(ns.main([str(b), str(a)]), 1)
 
+    def test_p1s3_single_word_brand_cjk_adjacent_and_chinese_names(self) -> None:
+        got = ns.new_specifics(
+            "We improved checkout reliability.",
+            "We migrated checkout to Stripe and Redis, then added caching 在GitHub Actions中, 参考清华大学研究院报告。",
+            [],
+        )
+        surfaces = [s for _, s, _ in got]
+        for expected in ("Stripe", "Redis", "GitHub Actions", "清华大学研究院"):
+            self.assertIn(expected, surfaces, got)
+
+    def test_p1s3_date_substring_not_known_and_chinese_numerals(self) -> None:
+        # 2026-11-14 in before must NOT treat standalone number 11 or 14 as already known!
+        got = ns.new_specifics(
+            "Released on 2026-11-14 with zero downtime.",
+            "Released on 2026-11-14 after 14 retries and 11 engineers worked on it, 成本省了三十万，提速三倍。",
+            [],
+        )
+        nums = [s for k, s, _ in got if k == "number"]
+        for expected in ("14", "11", "三十万", "三倍"):
+            self.assertIn(expected, nums, got)
+
+    def test_p1s3_percent_normalization_and_exact_multiline_line_number(self) -> None:
+        self.assertEqual(
+            ns.new_specifics("Latency dropped 14 percent after caching.", "Latency dropped 14% after caching.", []),
+            [],
+        )
+        after = "First line mentions 140 items.\nSecond line has text.\nThird line adds 14 items.\n"
+        got = ns.new_specifics("First line mentions 140 items.\nSecond line has text.\n", after, [])
+        self.assertEqual(got, [("number", "14", 3)])
+        # Multiline quote spanning lines 2-3 reports exact opening line 2 (not 0)
+        q_after = "Intro line.\n\"a quote split\nacross two lines\" here.\n"
+        q_got = ns.new_specifics("Intro line.\n", q_after, [])
+        self.assertEqual(q_got, [("quote", "a quote split\nacross two lines", 2)])
+
+        # English spelled-out numbers, fiscal quarters, and semver versions
+        extra = ns.new_specifics(
+            "Shipped the update.",
+            "Shipped v2.3.1 in Q3 after twelve retries.",
+            [],
+        )
+        surfaces = {s for _, s, _ in extra}
+        self.assertIn("v2.3.1", surfaces)
+        self.assertIn("Q3", surfaces)
+        self.assertIn("twelve", surfaces)
+
 
 if __name__ == "__main__":
     unittest.main()

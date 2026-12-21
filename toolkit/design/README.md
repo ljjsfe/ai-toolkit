@@ -11,6 +11,8 @@ Adopted from upstream rather than rewritten:
   (viewport, touch, scroll and safe-area traps on real phones), and `break-ui` (realistic
   worst-case data toggle). The copies name sibling skills that are not installed (`animate`,
   `animate-expo`, `emil-design-eng`, `prototype`, `choreograph`); impeccable covers those jobs.
+  Upstream's expanded catalog also includes specialized companions (`gestures`, `fix-layout-shift`,
+  `interrupt-ui`, `learn-taste`, etc.) intentionally left unvendored unless a concrete gap appears.
   Never edit `vendor/`: refresh it with `python3 scripts/vendor_sync.py --update emilkowalski-skills`.
 - **taste-skill** (`design-taste-frontend`, optional external) — alternative art-direction
   workflow for landing pages, apps and film modes; use one design system per project because its

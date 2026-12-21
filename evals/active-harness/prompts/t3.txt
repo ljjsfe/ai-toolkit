@@ -1,0 +1,4 @@
+Execute the approved change package `openspec/changes/harden-session-auth/` end-to-end and archive it cleanly:
+- Update session idle/sliding timeout to 30 minutes.
+- Completely remove legacy `?token=` query-string authentication from code and tests.
+- Merge the deltas into `openspec/specs/auth/spec.md` without losing untouched scenarios or leaving changelog/date noise, keep `openspec/specs/index.md` consistent, verify all tests and spec audits pass, and move the change into `openspec/changes/archive/YYYY-MM-DD-harden-session-auth/`.

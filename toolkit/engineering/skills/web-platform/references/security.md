@@ -14,8 +14,9 @@ Browser defences only. Authorisation, tenancy, webhooks and server input validat
   - Fallback: detect with `'setHTML' in Element.prototype` and load DOMPurify only when it is
     missing. To match the native behaviour, set `ALLOW_ARIA_ATTR: false`, `ALLOW_DATA_ATTR: false`,
     `KEEP_CONTENT: false`.
-  - To inspect before inserting, use `Document.parseHTML()` and move the nodes; serialising back to
-    a string and re-parsing with `innerHTML` reopens mutation XSS.
+  - To inspect before inserting, use `Document.parseHTML()` and move the nodes (when passing a
+    custom `elements` allowlist, always include `'html'` and `'body'` or `doc.body` is `null`);
+    serialising back to a string and re-parsing with `innerHTML` reopens mutation XSS.
   - Content that is also rendered on the server, in email or in other clients is sanitised on the
     server too.
 
@@ -86,7 +87,8 @@ versioned files. COOP + COEP cross-origin isolation only if you need `SharedArra
 - Read `rpId` from the server's options (`publicKey.rp.id` / `publicKey.rpId`), never from
   `window.location.hostname`; the RP ID may be a parent domain or a related origin.
 - Server-side verification with a maintained library (SimpleWebAuthn, py_webauthn, java-webauthn-server,
-  go-webauthn…); on the client call the native API directly.
+  go-webauthn…); on the client call the native API directly. Size `credentialPublicKey` columns as
+  `TEXT`/`BYTEA`/`BLOB` (up to ~3.6 KB, never `VARCHAR(255)`) to fit post-quantum `ML-DSA` keys.
 - Parse server JSON with `PublicKeyCredential.parseCreationOptionsFromJSON()` /
   `parseRequestOptionsFromJSON()` (Newly available since 2025-03-31); load `webauthn-polyfills`
   for older browsers.

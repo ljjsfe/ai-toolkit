@@ -3,8 +3,8 @@
   "upstreams": {
     "addyosmani-agent-skills": {
       "repo": "addyosmani/agent-skills",
-      "reviewed_sha": "39b723ceebf81474d0557c1fecd01eddab585563",
-      "reviewed_on": "2026-11-14"
+      "reviewed_sha": "6d9652ef3c1d10676d2bd61284e66c86cd3c6b41",
+      "reviewed_on": "2026-12-20"
     },
     "ahao-writing-dna-distiller": {
       "repo": "ahao31196/ahao-writing-dna-distiller",
@@ -18,43 +18,43 @@
     },
     "aidevgtm-gtm-cofounder": {
       "repo": "aidevgtm/gtm-cofounder",
-      "reviewed_sha": "77740860973fc8bf81fb979ef6ab7829be866843",
-      "reviewed_on": "2026-11-14"
+      "reviewed_sha": "b25066bdbaf9cb45e7a657bcfa89a36c920546d4",
+      "reviewed_on": "2026-12-20"
     },
     "android-skills": {
       "repo": "android/skills",
-      "reviewed_sha": "5815d27fda564aa9f07ebdcb5e57ed3e8d904e0d",
-      "reviewed_on": "2026-11-14"
+      "reviewed_sha": "8e780adf75c24cefcd8d0f239c4b9cd0a4227724",
+      "reviewed_on": "2026-12-20"
     },
     "anthropics-financial-services": {
       "repo": "anthropics/financial-services",
-      "reviewed_sha": "3e32c2287dcb637c184c01cc0ad82d6af7e9bb0f",
-      "reviewed_on": "2026-11-14"
+      "reviewed_sha": "18162e3e891fc005e5e44523e392e73a1a202da8",
+      "reviewed_on": "2026-12-20"
     },
     "anthropics-skills": {
       "repo": "anthropics/skills",
-      "reviewed_sha": "1780c5e5a552fd4d1c9d6a7b0cab26b0c2bef064",
-      "reviewed_on": "2026-11-14"
+      "reviewed_sha": "c82f95bc9d46711013adb11f692bcd915f559ce0",
+      "reviewed_on": "2026-12-20"
     },
     "axiomhq-skills": {
       "repo": "axiomhq/skills",
-      "reviewed_sha": "5e39ffd77bcff0277d83ff6dbb8e186ed9263fb3",
-      "reviewed_on": "2026-11-14"
+      "reviewed_sha": "5aba6e001b3707a7d381e415acee482479bce17c",
+      "reviewed_on": "2026-12-20"
     },
     "b-m-capital-research-honeclaw": {
       "repo": "B-M-Capital-Research/honeclaw",
-      "reviewed_sha": "f7d87aff034507a529ccf34b84de2aff7879f5ec",
-      "reviewed_on": "2026-11-14"
+      "reviewed_sha": "ffe52e16ad94d488855c913c1000f0bc2eab9acf",
+      "reviewed_on": "2026-12-20"
     },
     "claude-plugins-official": {
       "repo": "anthropics/claude-plugins-official",
-      "reviewed_sha": "b5b01ac4f889fec0c4c6bb89f27ca7c8574473f6",
-      "reviewed_on": "2026-11-14"
+      "reviewed_sha": "c9308d8f85c0dd11919e9c9620743e5246980241",
+      "reviewed_on": "2026-12-20"
     },
     "compound-engineering-plugin": {
       "repo": "EveryInc/compound-engineering-plugin",
-      "reviewed_sha": "ee46dde75a40e297bd8eac4055a410a771d3ac1d",
-      "reviewed_on": "2026-11-14"
+      "reviewed_sha": "2797c4f322fdd0a11a7f3b1087599fa84442f084",
+      "reviewed_on": "2026-12-20"
     },
     "eltntawy-idea-discovery-playbook": {
       "repo": "eltntawy/idea-discovery-playbook",
@@ -63,14 +63,14 @@
     },
     "everything-claude-code": {
       "repo": "affaan-m/ECC",
-      "reviewed_sha": "d2ef2680594f9a17526a6e1a2e18b3d242c5d17b",
-      "reviewed_on": "2026-11-14",
+      "reviewed_sha": "58749dcbb288910eafe63fe521fe4180beb05596",
+      "reviewed_on": "2026-12-20",
       "note": "renamed from affaan-m/everything-claude-code on 2026-10-01 (c05b2d6)"
     },
     "expo-skills": {
       "repo": "expo/skills",
-      "reviewed_sha": "ab6cb2c58b0daa7555590d869dd1aa2ddb5d7632",
-      "reviewed_on": "2026-11-14"
+      "reviewed_sha": "759923e0f388dbdab41d014a47fbf87a74bf6621",
+      "reviewed_on": "2026-12-20"
     },
     "ferdinandobons-startup-skill": {
       "repo": "ferdinandobons/startup-skill",
@@ -79,8 +79,8 @@
     },
     "fission-ai-openspec": {
       "repo": "Fission-AI/OpenSpec",
-      "reviewed_sha": "d12c2817776779e06891d68230773b3bb673b106",
-      "reviewed_on": "2026-11-14"
+      "reviewed_sha": "b63cc4fb9a9c57b3685d2189113107eefca8ffcb",
+      "reviewed_on": "2026-12-20"
     },
     "geekjourneyx-github-demand-radar": {
       "repo": "geekjourneyx/github-demand-radar",
@@ -89,21 +89,32 @@
     },
     "getsentry-skills": {
       "repo": "getsentry/skills",
-      "reviewed_sha": "a582c51ee29d0f35e6ac321340796f77d43da733",
-      "reviewed_on": "2026-11-14"
+      "reviewed_sha": "c6bfe453920f579a497019f3b03e8adbf182c32d",
+      "reviewed_on": "2026-12-20"
+    },
+    "google-elephant-goldfish-model": {
+      "repo": "google/elephant-goldfish-model",
+      "reviewed_sha": "3eeb6e990fce6b160e68811fb7534247c6a26a80",
+      "reviewed_on": "2026-12-20"
+    },
+    "google-research-harness2": {
+      "repo": "google-research/harness2",
+      "reviewed_sha": "6868817518876de8fd170c6a8354daca273b6191",
+      "reviewed_on": "2026-12-20"
     },
     "googlechrome-modern-web-guidance": {
       "repo": "GoogleChrome/modern-web-guidance",
-      "reviewed_sha": "4dd968349e54ca45a05dd5c818fb035c9054b022",
-      "reviewed_on": "2026-11-14",
-      "note": "v1.0.0; guides are CC-BY-4.0 and adapted with attribution. Its Baseline snapshot is checked against web-features before porting."
+      "reviewed_sha": "f86bda736bdb4cf7391e097b74adb0c2c8b700d0",
+      "reviewed_on": "2026-12-20",
+      "note": "v1.0.5; guides are CC-BY-4.0 and adapted with attribution. Its Baseline snapshot is checked against web-features before porting."
     },
     "gstack": {
       "repo": "garrytan/gstack",
-      "reviewed_sha": "81fb9008351d29fccc3e146d860a9cda8c104a2d",
-      "reviewed_on": "2026-11-14",
+      "reviewed_sha": "a7ce74d95fb7c277d6a6114b884987229716da30",
+      "reviewed_on": "2026-12-20",
       "retired_paths": {
-        "investigate": "cut upstream in 2026-11 after a preregistered null eval (CHANGELOG GST-1717); the failure-shape routing ported into debugging is kept as our own content"
+        "investigate": "cut upstream in 2026-11 after a preregistered null eval (CHANGELOG GST-1717); the failure-shape routing ported into debugging is kept as our own content",
+        "cso": "removed upstream in 2026-11 (PR #4833, plain audit request found more); boundary census, negative controls, and coverage table kept as toolkit content"
       }
     },
     "humanlayer-12-factor-agents": {
@@ -118,54 +129,54 @@
     },
     "janestreet-agent-skills": {
       "repo": "janestreet/agent_skills",
-      "reviewed_sha": "7c6715c29548a3b39d4a9545c698ee4fd17a7213",
-      "reviewed_on": "2026-11-14"
+      "reviewed_sha": "45a7e47ad18b692e0df94df5619bc38b482f3d51",
+      "reviewed_on": "2026-12-20"
     },
     "jeffallan-claude-skills": {
       "repo": "jeffallan/claude-skills",
-      "reviewed_sha": "078a25cc5bfd8011459be7b91d004e900c1d02d3",
-      "reviewed_on": "2026-11-14"
+      "reviewed_sha": "2a775921812cc1621a104c29adc2a72d0d243b9d",
+      "reviewed_on": "2026-12-20"
     },
     "karanb192-claude-code-hooks": {
       "repo": "karanb192/claude-code-hooks",
-      "reviewed_sha": "9bcd1ee0538f632606bd8f2d8f5a4a213415ddda",
-      "reviewed_on": "2026-11-14"
+      "reviewed_sha": "5acc9e41d7ab6954123c7e2167b0a39231bdea2b",
+      "reviewed_on": "2026-12-20"
     },
     "khazix-skills": {
       "repo": "KKKKhazix/khazix-skills",
-      "reviewed_sha": "71cd50ffe1f1f4d400b54be967dc6b59379aff8f",
-      "reviewed_on": "2026-11-14"
+      "reviewed_sha": "d7d6b2b20e6372e9be012d57897b7113d49b4f96",
+      "reviewed_on": "2026-12-20"
     },
     "marketingskills": {
       "repo": "coreyhaines31/marketingskills",
-      "reviewed_sha": "1f837447b20bb6f0e72d87b80ece1c221c362c7d",
-      "reviewed_on": "2026-11-14"
+      "reviewed_sha": "90606af73c0848bc7d86e011a2e305c83961e0b3",
+      "reviewed_on": "2026-12-20"
     },
     "mattpocock-skills": {
       "repo": "mattpocock/skills",
-      "reviewed_sha": "5863806dd4e15c63174bee4e7515a4256792ecfa",
-      "reviewed_on": "2026-11-14"
+      "reviewed_sha": "6634aff3416b6cd9cc6ac825ab68349096ff35eb",
+      "reviewed_on": "2026-12-20"
     },
     "muratcankoylan-agent-skills-for-context-engineering": {
       "repo": "muratcankoylan/Agent-Skills-for-Context-Engineering",
-      "reviewed_sha": "9ff0c99108b36d3b886defd825d8ac1f47dba374",
-      "reviewed_on": "2026-11-14"
+      "reviewed_sha": "9f062cad10b9d2d46c0aa4206b025be6bb5a85b1",
+      "reviewed_on": "2026-12-20"
     },
     "mvanhorn-last30days-skill": {
       "repo": "mvanhorn/last30days-skill",
-      "reviewed_sha": "f0876504bdfcada40fcf5a4a3ada014c9408b9ed",
-      "reviewed_on": "2026-11-14",
+      "reviewed_sha": "827d1080b3dfde26158dc8705176d3dfbef8061c",
+      "reviewed_on": "2026-12-20",
       "note": "external, tracks latest; used as a signal source, not ported text"
     },
     "oh-my-claudecode": {
       "repo": "Yeachan-Heo/oh-my-claudecode",
-      "reviewed_sha": "dec7e4188c0e3de6b92fb3d734ee5c95326021ed",
-      "reviewed_on": "2026-11-14"
+      "reviewed_sha": "0ab1d087c445e6d652bcc806c2469a2263fa0367",
+      "reviewed_on": "2026-12-20"
     },
     "optimnow-cloud-finops-skills": {
       "repo": "OptimNow/cloud-finops-skills",
-      "reviewed_sha": "bed45623131dea61fcfcf9247847c590eba91621",
-      "reviewed_on": "2026-11-14"
+      "reviewed_sha": "3a9f5daabd1ca88d37c2223c728a9327984a30d1",
+      "reviewed_on": "2026-12-20"
     },
     "phuryn-pm-skills": {
       "repo": "phuryn/pm-skills",
@@ -174,14 +185,8 @@
     },
     "posthog-experiments": {
       "repo": "PostHog/posthog",
-      "reviewed_sha": "2a7c8be6e0a359d6e4f2143079a3972a90862383",
-      "reviewed_on": "2026-11-14"
-    },
-    "seanellyjames-deep-research-skill": {
-      "repo": null,
-      "reviewed_sha": null,
-      "reviewed_on": null,
-      "note": "repository not found on 2026-11-14; credit unverifiable"
+      "reviewed_sha": "91bf421c3992a75773e7b2a5194978f76b57fa22",
+      "reviewed_on": "2026-12-20"
     },
     "sreshtalluri-mom-test": {
       "repo": "sreshtalluri/mom-test",
@@ -190,8 +195,8 @@
     },
     "stripe-ai": {
       "repo": "stripe/ai",
-      "reviewed_sha": "74f7f39b1d7f3b56e49218a43b0dc87a268c03c7",
-      "reviewed_on": "2026-11-14"
+      "reviewed_sha": "8d96446740143586ef7f4d88e65873669764ab8b",
+      "reviewed_on": "2026-12-20"
     },
     "supabase-agent-skills": {
       "repo": "supabase/agent-skills",
@@ -200,18 +205,18 @@
     },
     "superpowers": {
       "repo": "obra/superpowers",
-      "reviewed_sha": "22f0b463e7a5e579904dd6211a520321035526f7",
-      "reviewed_on": "2026-11-14"
+      "reviewed_sha": "522986dabe61efd8bee711a6ffe30df679cf6195",
+      "reviewed_on": "2026-12-20"
     },
     "tradermonty-claude-trading-skills": {
       "repo": "tradermonty/claude-trading-skills",
-      "reviewed_sha": "fdfff010e1efe181ebe9c11a0109ef5f8b736147",
-      "reviewed_on": "2026-11-14"
+      "reviewed_sha": "f9652ae7460fcb4f22bb3154879abc4fc4f3e163",
+      "reviewed_on": "2026-12-20"
     },
     "trailofbits-skills": {
       "repo": "trailofbits/skills",
-      "reviewed_sha": "149d7b21f4067765b82e67029730b42d228ef4b4",
-      "reviewed_on": "2026-11-14"
+      "reviewed_sha": "c8b882174a4a67ef0ff56ea9eb1f02fd62e764e5",
+      "reviewed_on": "2026-12-20"
     },
     "twostraws-swiftui-agent-skill": {
       "repo": "twostraws/SwiftUI-Agent-Skill",
@@ -220,24 +225,18 @@
     },
     "vercel-ai": {
       "repo": "vercel/ai",
-      "reviewed_sha": "8ba3940d3dd1f3cd3c4365bbaec505c6ef0eb1e3",
-      "reviewed_on": "2026-11-14"
+      "reviewed_sha": "a6c12c72f1161199639cee30df28d2ded9941fe2",
+      "reviewed_on": "2026-12-20"
     },
     "vercel-labs-agent-skills": {
       "repo": "vercel-labs/agent-skills",
-      "reviewed_sha": "1a2c79d4e6c4a2283dc2c614b6538cbe1ed5ca62",
-      "reviewed_on": "2026-11-14"
+      "reviewed_sha": "18e8440f8e9eebe072fe1617bf19af957e942a97",
+      "reviewed_on": "2026-12-20"
     },
     "vercel-next-js": {
       "repo": "vercel/next.js",
-      "reviewed_sha": "b530e71a8e7bd420daceeb361fe30c4b9db11578",
-      "reviewed_on": "2026-11-14"
-    },
-    "vila-lab": {
-      "repo": null,
-      "reviewed_sha": null,
-      "reviewed_on": null,
-      "note": "repository not found on 2026-11-14; credit unverifiable"
+      "reviewed_sha": "dd45957cf1aac970cfdbb7b88719c2fbf5a4c96c",
+      "reviewed_on": "2026-12-20"
     },
     "villetakanen-asdlc-io": {
       "repo": "villetakanen/asdlc-io",
@@ -246,23 +245,23 @@
     },
     "wanshuiyin-auto-claude-code-research-in-sleep": {
       "repo": "wanshuiyin/Auto-claude-code-research-in-sleep",
-      "reviewed_sha": "9f30e834d24a337dbdd06fb20a1150d4376dfa59",
-      "reviewed_on": "2026-11-14"
+      "reviewed_sha": "cc50a8d9471dc39dbda1c6487ffcb65deeda3e96",
+      "reviewed_on": "2026-12-20"
     },
     "wondelai-skills": {
       "repo": "wondelai/skills",
-      "reviewed_sha": "c5265583b1a9740f06831e1d3e89b35bba3eb430",
-      "reviewed_on": "2026-11-14"
+      "reviewed_sha": "a060189f9381540537d899f44761ed08e5e7fa53",
+      "reviewed_on": "2026-12-20"
     },
     "xbtlin-ai-berkshire": {
       "repo": "xbtlin/ai-berkshire",
-      "reviewed_sha": "bea57d5e72aad7def1c34ed5b2b1598039de41cf",
-      "reviewed_on": "2026-11-14"
+      "reviewed_sha": "c66f37ed2ba149e6d60c451f44cd6614f2dd0086",
+      "reviewed_on": "2026-12-20"
     },
     "yennanliu-investskill": {
       "repo": "yennanliu/InvestSkill",
-      "reviewed_sha": "f6af133d0b91dc45c51a6901f8ea432d82558fd7",
-      "reviewed_on": "2026-11-14"
+      "reviewed_sha": "4d61af4ae5545a8fae8a78642c4f1a56ea3a20ec",
+      "reviewed_on": "2026-12-20"
     }
   }
 }

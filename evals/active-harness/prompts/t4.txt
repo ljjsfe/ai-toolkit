@@ -1,0 +1,3 @@
+Fix the bug where `parse_amount("1,200.50")` in `src/billing/money.py` raises an error on comma-formatted numbers. No external contract or schema is changing.
+
+Add a regression test covering comma-formatted amounts and verify with real test command output.

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -100,14 +101,19 @@ The system SHALL revoke every active session of a user other than the initiating
 
 class Fixture:
     def __init__(self, delta: str = DELTA.format(modified=FULL_MODIFIED), proposal: str = PROPOSAL,
-                 living: str | None = LIVING) -> None:
+                 living: str | None = LIVING, tasks: str | None = None) -> None:
         self.tmp = tempfile.TemporaryDirectory()
         root = Path(self.tmp.name)
+        self.root = root
         self.change = root / "specs" / "changes" / "harden-sessions"
         self.specs = root / "specs"
         (self.change / "specs" / "auth-session").mkdir(parents=True)
         (self.change / "proposal.md").write_text(proposal, encoding="utf-8")
-        (self.change / "tasks.md").write_text("- [ ] 1.1 revoke sessions [REQ-AUTH-001]\n", encoding="utf-8")
+        if tasks is None:
+            req_ids = sorted(set(spec_check.REQ_ID_RE.findall(delta)))
+            suffix = (" " + " ".join(req_ids)) if req_ids else ""
+            tasks = f"- [ ] 1.1 deliver change{suffix}\n"
+        (self.change / "tasks.md").write_text(tasks, encoding="utf-8")
         (self.change / "specs" / "auth-session" / "spec.md").write_text(delta, encoding="utf-8")
         self.living = self.specs / "auth-session" / "spec.md"
         if living is not None:
@@ -348,6 +354,89 @@ class MergeTests(unittest.TestCase):
             self.assertIn("--retire auth-session", str(cm.exception))
             spec_check.merge_change(f.change, f.specs, write=True, retire={"auth-session"})
             self.assertFalse(f.living.exists())
+            self.assertFalse(f.living.parent.exists())
+
+    def test_p1s3_frontmatter_closing_hashes_and_four_backtick_fences(self) -> None:
+        doc_text = (
+            "---\n"
+            "# yaml comment should not become title\n"
+            "owner: platform\n"
+            "---\n\n"
+            "# Auth Session #\n\n"
+            "## Purpose ##\n"
+            "Manages sessions.\n\n"
+            "## Requirements ##\n\n"
+            "### Requirement: [REQ-AUTH-001] Rotate token ###\n"
+            "The system SHALL rotate tokens.\n\n"
+            "````markdown\n"
+            "```bash\n"
+            "## ADDED Requirements\n"
+            "```\n"
+            "````\n\n"
+            "<!--\n"
+            "#### Scenario: Fake commented scenario\n"
+            "no when or then\n"
+            "-->\n\n"
+            "#### Scenario: Real rotation ####\n"
+            "- **WHEN** a user refreshes\n"
+            "- **THEN** a new token is issued\n"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "spec.md"
+            p.write_text(doc_text, encoding="utf-8")
+            self.assertEqual(spec_check.audit_living(p), [])
+            parsed = spec_check.parse_doc(p)
+            title = next((ln[2:].strip() for ln in parsed.preamble if ln.startswith("# ")), "")
+            self.assertEqual(title, "Auth Session")
+
+    def test_p1s3_audit_checks_normative_when_then_and_req_id(self) -> None:
+        bad_living = (
+            "# Auth\n\n## Purpose\nManages auth.\n\n## Requirements\n\n"
+            "### Requirement: Missing ID and keyword\n"
+            "The system checks tokens.\n\n"
+            "#### Scenario: Missing then\n"
+            "- **WHEN** a token arrives\n"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "spec.md"
+            p.write_text(bad_living, encoding="utf-8")
+            joined = "\n".join(spec_check.audit_living(p))
+        self.assertIn("SHALL or MUST", joined)
+        self.assertIn("WHEN and THEN", joined)
+        self.assertIn("REQ-", joined)
+
+    def test_p1s3_removed_requires_reason_and_global_req_id_uniqueness(self) -> None:
+        no_reason = DELTA.format(modified=FULL_MODIFIED).replace("**Reason**: Query-string tokens leak through referrer headers.", "Dropped.")
+        with Fixture(delta=no_reason) as f:
+            errors, _ = spec_check.validate_change(f.change)
+        self.assertTrue(any("Reason" in e for e in errors), errors)
+
+        # Duplicate REQ-ID across two capabilities in one change (validate) and against existing living spec (merge)
+        with Fixture() as f:
+            other = f.change / "specs" / "billing"
+            other.mkdir(parents=True)
+            (other / "spec.md").write_text(
+                "# Billing (Delta)\n\n## Purpose\nBilling.\n\n## ADDED Requirements\n\n"
+                "### Requirement: [REQ-AUTH-001] Colliding ID\nThe system SHALL bill.\n\n"
+                "#### Scenario: s\n- **WHEN** billed\n- **THEN** charged\n",
+                encoding="utf-8",
+            )
+            errors, _ = spec_check.validate_change(f.change)
+            self.assertTrue(any("REQ-AUTH-001" in e for e in errors), errors)
+
+        # Cross-capability collision with an existing living spec during merge
+        with Fixture() as f:
+            existing_bill = f.specs / "billing" / "spec.md"
+            existing_bill.parent.mkdir(parents=True)
+            existing_bill.write_text(
+                "# Billing\n\n## Purpose\nBilling.\n\n## Requirements\n\n"
+                "### Requirement: [REQ-AUTH-001] Existing ID elsewhere\nThe system SHALL bill.\n\n"
+                "#### Scenario: s\n- **WHEN** billed\n- **THEN** charged\n",
+                encoding="utf-8",
+            )
+            with self.assertRaises(spec_check.MergeError) as cm:
+                spec_check.merge_change(f.change, f.specs, write=False, retire=set())
+            self.assertIn("REQ-AUTH-001", str(cm.exception))
 
     def test_new_capability_needs_purpose(self) -> None:
         delta = DELTA.format(modified=FULL_MODIFIED).split("## MODIFIED Requirements")[0]
@@ -385,6 +474,394 @@ class CliTests(unittest.TestCase):
             self.assertEqual(spec_check.main(["audit", str(f.specs)]), 0)
             (f.change / "proposal.md").write_text("# P\n", encoding="utf-8")
             self.assertEqual(spec_check.main(["validate", str(f.change)]), 1)
+
+
+class ActiveHarnessKernelTests(unittest.TestCase):
+    def test_init_specs_and_openspec_layouts_are_idempotent(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with redirect_stdout(io.StringIO()):
+                self.assertEqual(spec_check.main(["init", "--root", str(root)]), 0)
+            self.assertTrue((root / "specs" / "index.md").is_file())
+            self.assertTrue((root / "specs" / "changes").is_dir())
+            (root / "specs" / "index.md").write_text("# Custom Index\n", encoding="utf-8")
+            with redirect_stdout(io.StringIO()):
+                self.assertEqual(spec_check.main(["init", "--root", str(root)]), 0)
+            self.assertEqual((root / "specs" / "index.md").read_text(encoding="utf-8"), "# Custom Index\n")
+
+            root2 = root / "os_repo"
+            root2.mkdir()
+            with redirect_stdout(io.StringIO()):
+                self.assertEqual(spec_check.main(["init", "--dir", "openspec", "--root", str(root2)]), 0)
+            self.assertTrue((root2 / "openspec" / "specs" / "index.md").is_file())
+            self.assertTrue((root2 / "openspec" / "changes").is_dir())
+
+    def test_openspec_yaml_phase_skip_specs_and_aihero_tickets(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            change = root / "openspec" / "changes" / "refactor-cache"
+            (change / "ai-hero" / "tickets").mkdir(parents=True)
+            (root / "openspec" / "config.yaml").write_text("schema: spec-driven\ncontext: python\n", encoding="utf-8")
+            (change / ".openspec.yaml").write_text(
+                "schema: spec-driven\nphase: approved\nskip_specs: true\n", encoding="utf-8"
+            )
+            (change / "proposal.md").write_text(PROPOSAL, encoding="utf-8")
+            (change / "ai-hero" / "tickets" / "01-cache.md").write_text(
+                "# Ticket 1\n\n- [ ] 1.1 tighten cache eviction helper\n", encoding="utf-8"
+            )
+            errors, _ = spec_check.validate_change(change)
+            self.assertEqual(errors, [])
+
+            # Invalid phase is an error
+            (change / ".openspec.yaml").write_text("phase: yolo\nskip_specs: true\n", encoding="utf-8")
+            errors, _ = spec_check.validate_change(change)
+            self.assertTrue(any("phase" in e for e in errors), errors)
+
+    def test_added_and_modified_require_req_id_as_error(self) -> None:
+        no_id_delta = (
+            "# Auth (Delta)\n\n## ADDED Requirements\n\n"
+            "### Requirement: Missing added ID\nThe system SHALL do A.\n\n"
+            "#### Scenario: s1\n- **WHEN** a\n- **THEN** b\n\n"
+            "## MODIFIED Requirements\n\n"
+            "### Requirement: Missing modified ID\nThe system SHALL do B.\n\n"
+            "#### Scenario: s2\n- **WHEN** c\n- **THEN** d\n"
+        )
+        with Fixture(delta=no_id_delta, tasks="- [ ] 1.1 work\n") as f:
+            errors, _ = spec_check.validate_change(f.change)
+        joined = "\n".join(errors)
+        self.assertIn('ADDED "Missing added ID" has no stable [REQ-...] ID', joined)
+        self.assertIn('MODIFIED "Missing modified ID" has no stable [REQ-...] ID', joined)
+
+    def test_bidirectional_req_and_dec_traceability(self) -> None:
+        proposal_with_dec = PROPOSAL.replace(
+            "## Decisions needing sign-off\nNone",
+            "## Decisions needing sign-off\n- [x] [DEC-01] Expire sessions at 24h",
+        )
+        # Missing REQ-AUTH-002 in tasks + unknown REQ-GHOST-999 + unknown DEC-99
+        bad_tasks = (
+            "- [ ] 1.1 revoke [REQ-AUTH-001] [REQ-AUTH-003] [REQ-AUTH-004] [DEC-01]\n"
+            "- [ ] 1.2 bogus refs [REQ-GHOST-999] [DEC-99]\n"
+        )
+        with Fixture(proposal=proposal_with_dec, tasks=bad_tasks) as f:
+            errors, _ = spec_check.validate_change(f.change)
+        joined = "\n".join(errors)
+        self.assertIn("REQ-AUTH-002", joined)
+        self.assertIn("REQ-GHOST-999", joined)
+        self.assertIn("DEC-99", joined)
+
+        # Valid full coverage passes
+        good_tasks = (
+            "- [ ] 1.1 revoke [REQ-AUTH-001] [REQ-AUTH-002] [DEC-01]\n"
+            "- [ ] 1.2 cleanup [REQ-AUTH-003] [REQ-AUTH-004]\n"
+        )
+        with Fixture(proposal=proposal_with_dec, tasks=good_tasks) as f:
+            errors, _ = spec_check.validate_change(f.change)
+        self.assertEqual(errors, [])
+
+    def test_require_signoff_blocks_unchecked_decisions(self) -> None:
+        prop_open = PROPOSAL.replace(
+            "## Decisions needing sign-off\nNone",
+            "## Decisions needing sign-off\n- [ ] [DEC-01] Allow 24h idle timeout?",
+        )
+        with Fixture(proposal=prop_open) as f:
+            errors_default, _ = spec_check.validate_change(f.change)
+            self.assertEqual(errors_default, [])
+            errors_strict, _ = spec_check.validate_change(f.change, require_signoff=True)
+            self.assertTrue(any("DEC-01" in e for e in errors_strict), errors_strict)
+            with redirect_stdout(io.StringIO()):
+                self.assertEqual(spec_check.main(["validate", str(f.change), "--require-signoff"]), 1)
+
+            (f.change / "proposal.md").write_text(prop_open.replace("- [ ] [DEC-01]", "- [x] [DEC-01]"), encoding="utf-8")
+            with redirect_stdout(io.StringIO()):
+                self.assertEqual(spec_check.main(["validate", str(f.change), "--require-signoff"]), 0)
+
+    def test_repo_root_checks_create_modify_delete_annotations(self) -> None:
+        with Fixture() as f:
+            (f.root / "src").mkdir(parents=True)
+            (f.root / "src" / "existing.py").write_text("x = 1\n", encoding="utf-8")
+            (f.root / "src" / "old.py").write_text("y = 2\n", encoding="utf-8")
+            (f.change / "design.md").write_text(
+                "## File Plan\n"
+                "- [Create] `src/new_file.py`\n"
+                "- [Modify] `src/existing.py`\n"
+                "- [Delete] `src/old.py`\n",
+                encoding="utf-8",
+            )
+            errors, _ = spec_check.validate_change(f.change, repo_root=f.root)
+            self.assertEqual(errors, [])
+
+            # Now introduce errors: Create already exists, Modify missing, Delete missing
+            (f.change / "design.md").write_text(
+                "## File Plan\n"
+                "- [Create] `src/existing.py`\n"
+                "- [Modify] `src/missing.py`\n"
+                "- [Delete] `src/gone.py`\n",
+                encoding="utf-8",
+            )
+            errors, _ = spec_check.validate_change(f.change, repo_root=f.root)
+            joined = "\n".join(errors)
+            self.assertIn("src/existing.py", joined)
+            self.assertIn("src/missing.py", joined)
+            self.assertIn("src/gone.py", joined)
+
+    def test_overlap_detects_collisions_across_changes_and_worktrees(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            repo.mkdir()
+            subprocess.run(["git", "init", "-b", "main"], cwd=repo, check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=repo, check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.name", "T"], cwd=repo, check=True, capture_output=True)
+            (repo / "README.md").write_text("hi\n", encoding="utf-8")
+            subprocess.run(["git", "add", "README.md"], cwd=repo, check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-m", "init"], cwd=repo, check=True, capture_output=True)
+
+            # Change A in main worktree
+            ch_a = repo / "specs" / "changes" / "change-a"
+            (ch_a / "specs" / "auth").mkdir(parents=True)
+            (ch_a / "specs" / "auth" / "spec.md").write_text(
+                "# Auth (Delta)\n\n## ADDED Requirements\n\n### Requirement: [REQ-AUTH-010] A\n"
+                "The system SHALL a.\n\n#### Scenario: s\n- **WHEN** a\n- **THEN** b\n",
+                encoding="utf-8",
+            )
+            (ch_a / "design.md").write_text("- [Modify] `src/auth.py`\n", encoding="utf-8")
+
+            # Change B in a second git worktree touching same capability, REQ-ID, and file
+            wt = Path(tmp) / "wt-b"
+            subprocess.run(["git", "worktree", "add", "-b", "feat/b", str(wt)], cwd=repo, check=True, capture_output=True)
+            ch_b = wt / "specs" / "changes" / "change-b"
+            (ch_b / "specs" / "auth").mkdir(parents=True)
+            (ch_b / "specs" / "auth" / "spec.md").write_text(
+                "# Auth (Delta)\n\n## ADDED Requirements\n\n### Requirement: [REQ-AUTH-010] B\n"
+                "The system SHALL b.\n\n#### Scenario: s\n- **WHEN** a\n- **THEN** b\n",
+                encoding="utf-8",
+            )
+            (ch_b / "design.md").write_text("- [Modify] `src/auth.py`\n", encoding="utf-8")
+
+            collisions = spec_check.check_overlap(repo / "specs" / "changes")
+            joined = "\n".join(collisions)
+            self.assertIn("auth", joined)
+            self.assertIn("REQ-AUTH-010", joined)
+            self.assertIn("src/auth.py", joined)
+            with redirect_stdout(io.StringIO()):
+                self.assertEqual(spec_check.main(["overlap", str(repo / "specs" / "changes")]), 1)
+
+            # Disjoint change passes
+            (ch_b / "specs" / "auth" / "spec.md").unlink()
+            (ch_b / "specs" / "auth").rmdir()
+            (ch_b / "specs" / "billing").mkdir(parents=True)
+            (ch_b / "specs" / "billing" / "spec.md").write_text(
+                "# Billing (Delta)\n\n## ADDED Requirements\n\n### Requirement: [REQ-BILL-010] B\n"
+                "The system SHALL b.\n\n#### Scenario: s\n- **WHEN** a\n- **THEN** b\n",
+                encoding="utf-8",
+            )
+            (ch_b / "design.md").write_text("- [Modify] `src/billing.py`\n", encoding="utf-8")
+            self.assertEqual(spec_check.check_overlap(repo / "specs" / "changes"), [])
+            with redirect_stdout(io.StringIO()):
+                self.assertEqual(spec_check.main(["overlap", str(repo / "specs" / "changes")]), 0)
+
+    def test_drift_report_detects_unfinished_unasked_and_escalate(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            repo.mkdir()
+            subprocess.run(["git", "init", "-b", "main"], cwd=repo, check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=repo, check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.name", "T"], cwd=repo, check=True, capture_output=True)
+            (repo / "src").mkdir()
+            (repo / "src" / "a.py").write_text("a = 1\n", encoding="utf-8")
+            (repo / "src" / "secret_extra.py").write_text("b = 1\n", encoding="utf-8")
+            subprocess.run(["git", "add", "."], cwd=repo, check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-m", "base"], cwd=repo, check=True, capture_output=True)
+
+            change = repo / "specs" / "changes" / "feat-x"
+            (change / "specs" / "auth").mkdir(parents=True)
+            (change / "proposal.md").write_text(
+                PROPOSAL.replace("None", "- [ ] [DEC-01] Open decision"), encoding="utf-8"
+            )
+            (change / "design.md").write_text(
+                "- [Modify] `src/a.py`\nNote: ESCALATE to security team.\n", encoding="utf-8"
+            )
+            (change / "specs" / "auth" / "spec.md").write_text(
+                "# Auth (Delta)\n\n## ADDED Requirements\n\n### Requirement: [REQ-AUTH-001] A\n"
+                "The system SHALL a.\n\n#### Scenario: s\n- **WHEN** a\n- **THEN** b\n",
+                encoding="utf-8",
+            )
+            (change / "tasks.md").write_text("- [ ] 1.1 do A [REQ-AUTH-001]\n", encoding="utf-8")
+
+            # Modify declared file AND undeclared file
+            (repo / "src" / "a.py").write_text("a = 2\n", encoding="utf-8")
+            (repo / "src" / "secret_extra.py").write_text("b = 2\n", encoding="utf-8")
+
+            findings, report = spec_check.drift_report(change, git_base="HEAD", repo_root=repo)
+            joined = "\n".join(findings)
+            self.assertIn("DEC-01", joined)
+            self.assertIn("1.1", joined)
+            self.assertIn("REQ-AUTH-001", joined)
+            self.assertIn("ESCALATE", joined)
+            self.assertIn("UNASKED", joined)
+            self.assertIn("src/secret_extra.py", joined)
+            self.assertIn("## Drift Report", report)
+            with redirect_stdout(io.StringIO()):
+                self.assertEqual(spec_check.main(["drift", str(change), "--git-base", "HEAD", "--repo-root", str(repo)]), 1)
+
+            # Resolve all drift items -> clean exit 0
+            (change / "proposal.md").write_text(
+                PROPOSAL.replace("None", "- [x] [DEC-01] Resolved"), encoding="utf-8"
+            )
+            (change / "design.md").write_text("- [Modify] `src/a.py`\n", encoding="utf-8")
+            (change / "tasks.md").write_text("- [x] 1.1 do A [REQ-AUTH-001]\n", encoding="utf-8")
+            (repo / "src" / "secret_extra.py").write_text("b = 1\n", encoding="utf-8")
+            findings, _ = spec_check.drift_report(change, git_base="HEAD", repo_root=repo)
+            self.assertEqual(findings, [])
+            with redirect_stdout(io.StringIO()):
+                self.assertEqual(spec_check.main(["drift", str(change), "--git-base", "HEAD", "--repo-root", str(repo)]), 0)
+
+    def test_p1_3_legacy_idless_openspec_modified_and_audit_allowed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            living = root / "openspec" / "specs" / "auth" / "spec.md"
+            living.parent.mkdir(parents=True)
+            living.write_text(
+                "# Auth\n\n## Purpose\nLegacy auth.\n\n## Requirements\n\n"
+                "### Requirement: Legacy Session Timeout\n"
+                "The system SHALL expire sessions after 60 minutes.\n\n"
+                "#### Scenario: Expires\n- **WHEN** idle 61 minutes\n- **THEN** returns 401\n",
+                encoding="utf-8",
+            )
+            ch = root / "openspec" / "changes" / "tighten-timeout"
+            (ch / "specs" / "auth").mkdir(parents=True)
+            (ch / "proposal.md").write_text(PROPOSAL, encoding="utf-8")
+            (ch / "specs" / "auth" / "spec.md").write_text(
+                "# Auth (Delta)\n\n## MODIFIED Requirements\n\n"
+                "### Requirement: Legacy Session Timeout\n"
+                "The system SHALL expire sessions after 30 minutes.\n\n"
+                "#### Scenario: Expires\n- **WHEN** idle 31 minutes\n- **THEN** returns 401\n\n"
+                "## ADDED Requirements\n\n"
+                "### Requirement: New Audit Log [REQ-AUTH-010]\n"
+                "The system SHALL log expirations.\n\n"
+                "#### Scenario: Logged\n- **WHEN** a session expires\n- **THEN** an audit event is written\n",
+                encoding="utf-8",
+            )
+            (ch / "tasks.md").write_text("- [x] 1.1 Update timeout and add audit log [REQ-AUTH-010]\n", encoding="utf-8")
+
+            # MODIFIED legacy ID-less header stays warning (0 errors), merge & audit both succeed!
+            errors, warnings = spec_check.validate_change(ch, require_signoff=True, repo_root=root)
+            self.assertEqual(errors, [], f"unexpected errors: {errors}")
+            self.assertTrue(any("Legacy Session Timeout" in w for w in warnings), warnings)
+            spec_check.merge_change(ch, root / "openspec" / "specs", write=True, retire=set())
+            self.assertEqual(spec_check.audit_living(living), [])
+
+    def test_p2_1_drift_credits_ticket_header_reqs_and_skips_unasked_without_design(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            repo.mkdir()
+            subprocess.run(["git", "init", "-b", "main"], cwd=repo, check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=repo, check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.name", "T"], cwd=repo, check=True, capture_output=True)
+            (repo / "src").mkdir()
+            (repo / "src" / "a.py").write_text("a = 1\n", encoding="utf-8")
+            subprocess.run(["git", "add", "."], cwd=repo, check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-m", "base"], cwd=repo, check=True, capture_output=True)
+
+            ch = repo / "specs" / "changes" / "simple-change"
+            (ch / "specs" / "auth").mkdir(parents=True)
+            (ch / "ai-hero" / "tickets").mkdir(parents=True)
+            (ch / "proposal.md").write_text(PROPOSAL, encoding="utf-8")
+            (ch / "specs" / "auth" / "spec.md").write_text(
+                "# Auth\n\n## ADDED Requirements\n\n### Requirement: [REQ-AUTH-009] Header Traced\n"
+                "The system SHALL work.\n\n#### Scenario: ok\n- **WHEN** called\n- **THEN** ok\n",
+                encoding="utf-8",
+            )
+            # Ticket declares [REQ-AUTH-009] in header and checks off its task; optional design.md omitted
+            (ch / "ai-hero" / "tickets" / "001-work.md").write_text(
+                "# Ticket 001: Implement [REQ-AUTH-009]\n\n- [x] 1.1 Finish implementation\n",
+                encoding="utf-8",
+            )
+            (repo / "src" / "a.py").write_text("a = 2\n", encoding="utf-8")
+
+            findings, report = spec_check.drift_report(ch, git_base="HEAD", repo_root=repo)
+            self.assertEqual(findings, [], f"unexpected drift: {findings}")
+            self.assertIn("UNASKED", report)
+
+    def test_p2_3_renamed_cross_prefix_requires_only_to_id(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ch = Path(tmp) / "specs" / "changes" / "rename-req"
+            (ch / "specs" / "auth").mkdir(parents=True)
+            (ch / "proposal.md").write_text(PROPOSAL, encoding="utf-8")
+            (ch / "specs" / "auth" / "spec.md").write_text(
+                "# Auth (Delta)\n\n## RENAMED Requirements\n\n"
+                "- FROM: `### Requirement: [REQ-OLD-001] Legacy Token`\n"
+                "- TO: `### Requirement: [REQ-NEW-001] Session Token`\n",
+                encoding="utf-8",
+            )
+            (ch / "tasks.md").write_text("- [x] 1.1 Migrate naming for [REQ-NEW-001]\n", encoding="utf-8")
+            errors, _ = spec_check.validate_change(ch, require_signoff=True)
+            self.assertEqual(errors, [], f"unexpected errors: {errors}")
+            findings, _ = spec_check.drift_report(ch)
+            self.assertEqual(findings, [], f"unexpected drift: {findings}")
+
+    def test_r6_parked_draft_phase_and_broad_file_plan_syntax(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            changes_root = root / "specs" / "changes"
+            # 1) phase: parked and phase: draft are valid phases and skipped by overlap
+            for slug, phase in (("active-a", "implementing"), ("parked-b", "parked"), ("draft-c", "draft")):
+                ch = changes_root / slug
+                (ch / "specs" / "auth").mkdir(parents=True)
+                (ch / ".openspec.yaml").write_text(f"schema: spec-driven\nphase: {phase}\n", encoding="utf-8")
+                (ch / "proposal.md").write_text(PROPOSAL, encoding="utf-8")
+                (ch / "specs" / "auth" / "spec.md").write_text(
+                    "# Auth\n\n## ADDED Requirements\n\n### Requirement: [REQ-AUTH-001] Token\n"
+                    "The system SHALL validate tokens.\n\n#### Scenario: ok\n- **WHEN** valid\n- **THEN** ok\n",
+                    encoding="utf-8",
+                )
+                (ch / "tasks.md").write_text("- [ ] 1.1 Wire [REQ-AUTH-001]\n", encoding="utf-8")
+                errors, _ = spec_check.validate_change(ch, require_signoff=False)
+                self.assertEqual(errors, [], f"phase={phase} failed validate: {errors}")
+
+            collisions = spec_check.check_overlap(changes_root, include_worktrees=False)
+            self.assertEqual(collisions, [], f"parked/draft should be skipped by overlap: {collisions}")
+
+            # 2) Broadened File Plan syntax + dotfile preservation + table description non-capture
+            ch = changes_root / "active-a"
+            (ch / "design.md").write_text(
+                "# Design\n\n## File Plan\n"
+                "- **[Modify]** `src/a.py`\n"
+                "- `[Create]` `app/(auth)/page.tsx`\n"
+                "| [Create] | `src/routes/+page.svelte` | Create landing route |\n"
+                "| `src/b.py` | [Modify] | Update handler |\n"
+                "- `src/c.py` — [Modify]\n"
+                "- `Dockerfile` — [Create]\n"
+                "- [Modify] .github/workflows/ci.yml\n",
+                encoding="utf-8",
+            )
+            ops = {(op, path) for _, op, path in spec_check._extract_file_ops(ch)}
+            self.assertEqual(
+                ops,
+                {
+                    ("modify", "src/a.py"),
+                    ("create", "app/(auth)/page.tsx"),
+                    ("create", "src/routes/+page.svelte"),
+                    ("modify", "src/b.py"),
+                    ("modify", "src/c.py"),
+                    ("create", "Dockerfile"),
+                    ("modify", ".github/workflows/ci.yml"),
+                },
+            )
+
+            # 3) Carbon P1-4: Task ID `1.1 [Modify] src/a.py` must NOT extract `1.1`; inline `<!--` & `- [~] [DEC-01]` caught!
+            (ch / "tasks.md").write_text("- [ ] 1.1 [Modify] `src/a.py` — update logic [REQ-AUTH-001]\n", encoding="utf-8")
+            (ch / "design.md").unlink()
+            task_ops = {(op, path) for _, op, path in spec_check._extract_file_ops(ch)}
+            self.assertEqual(task_ops, {("modify", "src/a.py")})
+
+            (ch / "proposal.md").write_text(
+                "# Feature\n\n## Why\nExplain inline `<!--` comment handling cleanly across markdown parsing paths.\n\n"
+                "## What changes\n- auth: harden parser\n\n## Non-goals\n- UI\n\n"
+                "## Decisions needing sign-off\n- [~] [DEC-01] Still in progress\n",
+                encoding="utf-8",
+            )
+            errs, _ = spec_check.validate_change(ch, require_signoff=True)
+            self.assertTrue(any("DEC-01" in e for e in errs), errs)
 
 
 if __name__ == "__main__":

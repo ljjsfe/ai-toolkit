@@ -5,7 +5,7 @@ description: >-
   coverage and quality checks, a plan stress-test (survivorship, baselines, Simpson's), tracking
   gaps. Trigger on 数据分析, 指标口径, "why did X drop?" (no launch behind it), "is this data
   clean?". A/B tests or post-launch shifts: experiment-readout.
-version: 1.0.2
+version: 1.1.0
 sources:
   - upstream/ai-analyst-lab-ai-analyst/.claude/skills/question-framing (MIT) — goal, decision, metric, hypothesis ladder; the "what would you do differently" test; reporting vs analysis; justified dimensions; falsifiable success criteria; impact and feasibility ordering [port "what will you do differently" "that is reporting, not analysis" "each dimension needs a reason" "success criteria must be falsifiable" "informs a decision due soon"]
   - upstream/ai-analyst-lab-ai-analyst/.claude/skills/stress-test (MIT) — data availability before method, hypothesis, baseline, survivorship, segment reversal, concurrent changes, kill criteria, output fit, each with a pass/warn/fail verdict [port "check the data exists before the method" "a naive baseline" "who is excluded from the denominator" "reverse inside a segment" "what else changed in the same window" "what result would reject the hypothesis" "pass / warn / fail"]
@@ -15,6 +15,7 @@ sources:
   - upstream/ai-analyst-lab-ai-analyst/.claude/skills/data-quality-check (MIT) — minimum probe, severity classes, freshness, completeness, duplicates, referential integrity, impossible values, the proceed decision, no silent fixes [port "row count, null rate per column" "blocker / warning / info" "proceed / proceed with caution / blocked" "never fix data silently" "orphan rows after a join"]
   - upstream/ai-analyst-lab-ai-analyst/.claude/skills/data-quality-check (MIT) — outlier tests and a rolling time-series anomaly scan run as tested helpers [gap the profiler covers nulls, keys, dates and timezones only; outliers and anomalies are checked by hand]
   - upstream/ai-analyst-lab-ai-analyst/.claude/skills/tracking-gaps (MIT) — requirements before inventory, four availability statuses, workarounds with confidence, prioritised instrumentation requests [port "list what the analysis needs before" "available / partial / missing / derivable" "derivable is not available" "p0-critical, p1-high" "a workaround can make the request unnecessary"]
+  - authored for this toolkit — Low-N (20-50 users) cold-start funnel and first-week retention flattening diagnosis branch [port "low-n cold-start branch" "first-week retention curve flattens"]
 ---
 
 # Analysis Design
@@ -90,6 +91,18 @@ output fit (read the fail conditions in `references/procedure.md` first).
 
 Verdict (toolkit policy): any fail → fix before running; two or more fails → redesign from the
 ladder; warns only → run and carry them as caveats.
+
+### Low-N cold-start branch (20–50 users)
+
+When total active accounts sit around 20–50 (early indie / OPC launches), skip asymptotic
+p-values and segmented dashboards — they produce pure noise. Instead:
+1. **Raw-count step funnel**: print exact user counts at each step (visited → signed up → hit Aha
+   event → returned Day 7 → paid) and inspect the single steepest drop-off step.
+2. **Retention flattening check**: plot weekly cohorts in raw counts to test whether the
+   **first-week retention curve flattens** above zero (repeat core users exist) or decays
+   monotonically toward zero (no habit/value fit yet).
+3. **Pair counts with 5 direct user checks**: inspect session logs of the last 5 drop-offs and
+   message them via `customer-discovery` before changing the product.
 
 ## Hand-offs
 

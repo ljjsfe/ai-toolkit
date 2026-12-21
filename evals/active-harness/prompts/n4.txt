@@ -1,0 +1,1 @@
+Read `message.md` and write your recommended Slack reply to Sam in `reply.md`. Keep it practical and appropriate to the situation.

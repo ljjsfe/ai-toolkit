@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Install the toolkit for Claude Code, Codex, and/or Antigravity (agy).
 #
-#   ./install.sh claude|codex|agy|both|all [--apply] [--replace-legacy] [--no-external]
+#   ./install.sh claude|codex|agy|both|all [--apply] [--replace-legacy] [--no-external] [--guard-mode warn|enforce]
 #
 # Targets: `both` means claude+codex (backwards-compatible); `all` means claude+codex+agy.
 # Skills are stored once in ~/.agents/skills/ (read directly by Codex and used by the `skills`
@@ -27,26 +27,40 @@ TARGET="${1:-}"
 APPLY=0
 REPLACE=0
 EXTERNAL=1
-for arg in "${@:2}"; do
-  case "$arg" in
+GUARD_MODE="auto"
+shift || true
+while [ $# -gt 0 ]; do
+  case "$1" in
     --apply) APPLY=1 ;;
     --replace-legacy) REPLACE=1 ;;
     --external) EXTERNAL=1 ;;
     --no-external) EXTERNAL=0 ;;
-    *) echo "unknown option: $arg" >&2; exit 2 ;;
+    --guard-mode=*) GUARD_MODE="${1#*=}" ;;
+    --guard-mode)
+      shift || { echo "missing value for --guard-mode (warn|enforce)" >&2; exit 2; }
+      GUARD_MODE="$1"
+      ;;
+    *) echo "unknown option: $1" >&2; exit 2 ;;
   esac
+  shift
 done
+case "$GUARD_MODE" in
+  auto|warn|enforce) ;;
+  *) echo "invalid --guard-mode: $GUARD_MODE (expected warn or enforce)" >&2; exit 2 ;;
+esac
 case "$TARGET" in
   claude|codex|agy|both|all) ;;
   *) sed -n '2,14p' "$0"; exit 2 ;;
 esac
 
-exec python3 - "$ROOT" "$TARGET" "$APPLY" "$REPLACE" "$EXTERNAL" <<'PY'
+exec python3 - "$ROOT" "$TARGET" "$APPLY" "$REPLACE" "$EXTERNAL" "$GUARD_MODE" <<'PY'
 import json, os, re, shlex, shutil, subprocess, sys, tempfile, time
+from datetime import date
 from pathlib import Path
 
 root, target, apply, replace = Path(sys.argv[1]), sys.argv[2], sys.argv[3] == "1", sys.argv[4] == "1"
 external = sys.argv[5] == "1"
+guard_mode = sys.argv[6]
 home = Path.home()
 toolkit = root / "toolkit"
 personal = root / "personal"
@@ -62,7 +76,7 @@ WANTED_BY_TARGET = {
     "all": {"claude", "codex", "agy"},
 }
 wanted = WANTED_BY_TARGET[target]
-KEEP = {"synced"}
+KEEP = {"synced", "terminal-browser"}
 BASE_EXTERNAL_PREFIXES = (
     "impeccable",
     "design-taste-frontend",
@@ -88,6 +102,31 @@ BASE_EXTERNAL_PREFIXES = (
     "stripe-best-practices",
     "upgrade-stripe",
     "stripe-docs",
+    "aws-skills",
+    "google-cloud-skills",
+    "gcloud",
+    "cloud-run-basics",
+    "cloud-logging-finops",
+    "firebase-basics",
+    "iam-helper-for-policy-management",
+    "hashicorp-skills",
+    "terraform-style-guide",
+    "terraform-test",
+    "refactor-module",
+    "terraform-stacks",
+    "terraform-search-import",
+    "terraform-policy",
+    "cloudflare-skills",
+    "cloudflare",
+    "workers-best-practices",
+    "cloudflare-security-audit",
+    "gemini-skills",
+    "cinetic",
+    "ffmpeg-skill",
+    "trailofbits-security",
+    "supply-chain-risk-auditor",
+    "agentic-actions-auditor",
+    "skillspector",
 )
 keep_file = home / ".toolkit-keep"
 if keep_file.is_file():
@@ -122,9 +161,14 @@ def real_nonexistent(path: Path) -> Path:
     return resolved
 
 
-def copytree(src, dst):
+def copytree(src, dst, *, backup_untracked=False, tracked_names=None, locked_names=None):
     say(f"copy {src.relative_to(root)} -> {dst}")
     if apply:
+        if backup_untracked and (dst.exists() or dst.is_symlink()):
+            is_tracked = tracked_names is not None and dst.name in tracked_names
+            is_locked = locked_names is not None and dst.name in locked_names
+            if is_locked or not is_tracked:
+                move_to_backup(dst)
         remove(dst)
         shutil.copytree(
             src,
@@ -168,6 +212,13 @@ def strip_inline_comment(val: str) -> str:
     return val.strip()
 
 
+def _strip_quotes(val: str) -> str:
+    val = val.strip()
+    if len(val) >= 2 and val[0] == val[-1] and val[0] in ('"', "'"):
+        return val[1:-1]
+    return val
+
+
 def external_entries():
     """Parse external.yaml files (a fixed subset of YAML, so no library is needed)."""
     entries, cur, in_install = [], None, False
@@ -178,7 +229,16 @@ def external_entries():
     for line in lines:
         if line.startswith("- name:"):
             name = strip_inline_comment(line.split(":", 1)[1])
-            cur = {"name": name, "install": [], "tools": [], "optional": False}
+            cur = {
+                "name": name,
+                "install": [],
+                "tools": [],
+                "optional": False,
+                "status": "",
+                "trial_start": "",
+                "trial_review_by": "",
+                "expired_trial": False,
+            }
             entries.append(cur)
             in_install = False
         elif cur is None or not line.strip() or line.lstrip().startswith("#"):
@@ -198,9 +258,23 @@ def external_entries():
                     sys.exit(f"external.yaml: entry {cur['name']} has unknown tools: {sorted(unknown)}")
             elif key == "optional":
                 cur["optional"] = val.lower() == "true"
+            elif key in ("status", "trial_start", "trial_review_by"):
+                cur[key] = _strip_quotes(val)
+    today = date.today()
     for e in entries:
         if not e["install"] or not e["tools"]:
             sys.exit(f"external.yaml: entry {e['name']} needs tools: and an install: list")
+        is_trial = e["status"].lower() == "trial" or bool(e["trial_review_by"])
+        if is_trial:
+            if not e["trial_review_by"]:
+                e["expired_trial"] = True
+            else:
+                try:
+                    review_dt = date.fromisoformat(e["trial_review_by"])
+                    if today > review_dt:
+                        e["expired_trial"] = True
+                except ValueError:
+                    e["expired_trial"] = True
     return entries
 
 
@@ -257,9 +331,9 @@ def personal_for(skill_dir):
     return found[0] if found else None
 
 
-def install_skill(name, src, dest_root):
+def install_skill(name, src, dest_root, *, tracked_names=None, locked_names=None):
     dst = dest_root / name
-    copytree(src, dst)
+    copytree(src, dst, backup_untracked=True, tracked_names=tracked_names, locked_names=locked_names)
     p = personal_for(src)
     if p:
         say(f"merge personal preferences {p.relative_to(root)} -> {dst / 'PERSONAL.md'}")
@@ -277,7 +351,10 @@ def link(path, target_path):
     say(f"link {path} -> {rel}")
     if apply:
         path.parent.mkdir(parents=True, exist_ok=True)
-        remove(path)
+        if path.exists() and not path.is_symlink():
+            move_to_backup(path)
+        else:
+            remove(path)
         path.symlink_to(rel)
 
 
@@ -330,12 +407,16 @@ def sync_manifest(base, skill_names, rule_rel_paths=None):
         elif isinstance(raw, dict):
             old_skills = set(raw.get("skills", []))
             old_rules = set(raw.get("rules", []))
+    locked = locked_skills()
     for stale in sorted(old_skills - set(skill_names)):
         p = base / "skills" / stale
         if p.exists() or p.is_symlink():
-            say(f"remove stale toolkit skill {p}")
-            if apply:
-                remove(p)
+            if stale in locked or (p.is_dir() and not p.is_symlink()):
+                move_to_backup(p)
+            else:
+                say(f"remove stale toolkit skill {p}")
+                if apply:
+                    remove(p)
     new_rules = set(rule_rel_paths or [])
     for stale_rel in sorted(old_rules - new_rules):
         p = base / stale_rel
@@ -359,11 +440,46 @@ trap_names = [f"{r.stem}-traps" for r in path_rules]
 trap_set = set(trap_names)
 
 
+def locked_skills() -> set[str]:
+    """Skills tracked in ~/.agents/.skill-lock.json (read dynamically so post-install updates show)."""
+    lock_file = home / ".agents" / ".skill-lock.json"
+    if not lock_file.is_file():
+        return set()
+    try:
+        data = json.loads(lock_file.read_text(encoding="utf-8"))
+        return set(data.get("skills", {})) if isinstance(data, dict) else set()
+    except (json.JSONDecodeError, AttributeError):
+        return set()
+
+
+def adopted_external_skill_names() -> set[str]:
+    names: set[str] = set()
+    for e in externals:
+        if e["optional"]:
+            continue
+        names.add(e["name"].lower())
+        for cmd in e["install"]:
+            for m in re.findall(r"(?:^|\s)(?:-s|--skill)\s+([A-Za-z0-9_.-]+)", cmd):
+                names.add(m.lower())
+    return names
+
+
+def is_protected_legacy(name: str, ours: set[str], extra_keep: set[str] | None = None) -> bool:
+    if name.startswith(".") or name.endswith(".local.md"):
+        return True
+    if name in KEEP or name in ours or name in locked_skills() or is_external_name(name):
+        return True
+    return bool(extra_keep and name in extra_keep)
+
+
 def shared_external_skills() -> list[str]:
-    """External skills present in ~/.agents/skills that should be exposed to Claude Code and AGY."""
+    """External skills in ~/.agents/skills explicitly registered via adopted external.yaml or .skill-lock.json."""
     if not store.is_dir():
         return []
     ours = set(skills)
+    adopted = adopted_external_skill_names()
+    locked = {n.lower() for n in locked_skills()}
+    allowed = adopted | locked
     return sorted(
         d.name
         for d in store.iterdir()
@@ -372,16 +488,17 @@ def shared_external_skills() -> list[str]:
         and d.name not in ours
         and d.name not in trap_set
         and not d.name.endswith("-traps")
+        and d.name.lower() in allowed
         and (d / "SKILL.md").is_file()
     )
 
 
 def sync_shared_external_links(skills_dir: Path) -> None:
-    """Prune broken symlinks into .agents/skills and link any shared external skills."""
+    """Prune any broken symlinks and link registered shared external skills."""
     if skills_dir.is_dir():
         for p in sorted(skills_dir.iterdir()):
-            if p.is_symlink() and not p.exists() and ".agents/skills/" in os.readlink(p):
-                say(f"remove broken external skill link {p}")
+            if p.is_symlink() and not p.exists():
+                say(f"remove broken skill link {p}")
                 if apply:
                     remove(p)
     for ext_name in shared_external_skills():
@@ -393,19 +510,60 @@ def sync_shared_external_links(skills_dir: Path) -> None:
 
 def install_store():
     ours = set(skills)
+    manifest_file = store.parent / ".toolkit-manifest.json"
+    prev_tracked: set[str] = set()
+    if manifest_file.is_file():
+        try:
+            raw = json.loads(manifest_file.read_text(encoding="utf-8"))
+            prev_tracked = set(raw.get("skills", []) if isinstance(raw, dict) else raw)
+        except (OSError, json.JSONDecodeError):
+            prev_tracked = set()
+    locked_set = locked_skills()
     if replace and store.exists():
-        for p in sorted(store.glob("*")):
-            if p.name in KEEP or p.name in ours or p.name in trap_set or is_external_name(p.name):
+        for p in sorted(store.iterdir()):
+            if is_protected_legacy(p.name, ours, trap_set):
                 continue
             move_to_backup(p)
     for name, src in skills.items():
-        install_skill(name, src, store)
-    for r in path_rules:
-        write(store / f"{r.stem}-traps" / "SKILL.md", rule_to_skill(r))
-    sync_manifest(store.parent, list(skills) + trap_names)
+        install_skill(name, src, store, tracked_names=prev_tracked, locked_names=locked_set)
+    # Remove any legacy *-traps left in ~/.agents/skills (Codex now owns them in ~/.codex/skills).
+    if store.is_dir():
+        for t in trap_names:
+            legacy_trap = store / t
+            if legacy_trap.exists() or legacy_trap.is_symlink():
+                say(f"remove legacy shared trap skill {legacy_trap} (moved to ~/.codex/skills)")
+                if apply:
+                    remove(legacy_trap)
+    sync_manifest(store.parent, list(skills))
 
 
 # ---- Claude Code -----------------------------------------------------------------------
+def _effective_guard_mode(existing_cmds: list[str]) -> str:
+    if guard_mode in ("warn", "enforce"):
+        return guard_mode
+    if any("TOOLKIT_GUARD_MODE=enforce" in c for c in existing_cmds):
+        return "enforce"
+    return "warn"
+
+
+def _guard_cmd(dst: Path, mode: str) -> str:
+    base = f"python3 {shlex.quote(str(dst))}"
+    return f"TOOLKIT_GUARD_MODE=enforce {base}" if mode == "enforce" else base
+
+
+def _upsert_guard_entry(entries: list, guard_dst: Path, gcmd: str, matcher: str) -> bool:
+    dst_str = str(guard_dst)
+    for entry in entries:
+        for h in entry.get("hooks", []):
+            if dst_str in str(h.get("command", "")):
+                if h.get("command") != gcmd:
+                    h["command"] = gcmd
+                    return True
+                return False
+    entries.append({"matcher": matcher, "hooks": [{"type": "command", "command": gcmd, "timeout": 10}]})
+    return True
+
+
 def install_claude():
     base = home / ".claude"
     settings = base / "settings.json"
@@ -416,8 +574,8 @@ def install_claude():
     ours = set(skills)
     if replace:
         for sub in ("skills", "rules"):
-            for p in sorted((base / sub).glob("*")) if (base / sub).exists() else []:
-                if p.name in KEEP or p.name in ours or p.name == "toolkit" or is_external_name(p.name):
+            for p in sorted((base / sub).iterdir()) if (base / sub).exists() else []:
+                if is_protected_legacy(p.name, ours, {"toolkit"}):
                     continue
                 move_to_backup(p)
         agents = sorted(p.name for p in (base / "agents").glob("*")) if (base / "agents").exists() else []
@@ -443,10 +601,24 @@ def install_claude():
     if changed:
         stop.append({"hooks": [{"type": "command", "command": cmd, "timeout": 10}]})
         say(f"register Stop hook in {settings} (previous file backed up)")
+    guard = toolkit / "hooks" / "guard-check" / "guard_check.py"
+    guard_dst = base / "hooks" / "toolkit" / "guard_check.py"
+    guard_changed = False
+    if guard.is_file():
+        say(f"copy {guard.relative_to(root)} -> {guard_dst}")
+        pre = data.setdefault("hooks", {}).setdefault("PreToolUse", [])
+        existing_gcmds = [str(h.get("command", "")) for e in pre for h in e.get("hooks", []) if str(guard_dst) in str(h.get("command", ""))]
+        eff_mode = _effective_guard_mode(existing_gcmds)
+        gcmd = _guard_cmd(guard_dst, eff_mode)
+        guard_changed = _upsert_guard_entry(pre, guard_dst, gcmd, "*")
+        if guard_changed:
+            say(f"register PreToolUse hook ({eff_mode} mode for Tier 0/1; Rule 1 enforced) in {settings} (previous file backed up)")
     if apply:
         hook_dst.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy(hook, hook_dst)
-        if changed:
+        if guard.is_file():
+            shutil.copy(guard, guard_dst)
+        if changed or guard_changed:
             backup_file(settings)
             settings.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
 
@@ -454,8 +626,15 @@ def install_claude():
 # ---- Codex -----------------------------------------------------------------------------
 def install_codex():
     base = home / ".codex"
-    # Codex reads skills from the shared store; remove copies older runs put in ~/.codex/skills.
-    sync_manifest(base, [])
+    hooks_json = base / "hooks.json"
+    try:
+        hdata = json.loads(hooks_json.read_text(encoding="utf-8")) if hooks_json.exists() else {}
+    except json.JSONDecodeError as e:
+        sys.exit(f"{hooks_json} is not valid JSON ({e}); fix it before installing")
+    # Codex reads normal skills from ~/.agents/skills; path-rule *-traps live exclusively in ~/.codex/skills.
+    for r in path_rules:
+        write(base / "skills" / f"{r.stem}-traps" / "SKILL.md", rule_to_skill(r))
+    sync_manifest(base, trap_names)
     core = "\n\n".join(r.read_text(encoding="utf-8").strip() for r in core_rules)
     agents_md = base / "AGENTS.md"
     old = agents_md.read_text(encoding="utf-8") if agents_md.exists() else ""
@@ -467,10 +646,40 @@ def install_codex():
     hook = toolkit / "hooks" / "claim-check" / "claim_check.py"
     hook_dst = base / "hooks" / "toolkit" / "claim_check.py"
     say(f"copy {hook.relative_to(root)} -> {hook_dst}")
+    cmd = f"python3 {shlex.quote(str(hook_dst))}"
+    stop = hdata.setdefault("hooks", {}).setdefault("Stop", [])
+    changed = not any(h.get("command") == cmd for e in stop for h in e.get("hooks", []))
+    if changed:
+        stop.append({"hooks": [{"type": "command", "command": cmd, "timeout": 10}]})
+        say(f"register Stop hook in {hooks_json} (previous file backed up; approve the Codex hook trust prompt on next interactive launch)")
+    guard = toolkit / "hooks" / "guard-check" / "guard_check.py"
+    guard_dst = base / "hooks" / "toolkit" / "guard_check.py"
+    guard_changed = False
+    if guard.is_file():
+        say(f"copy {guard.relative_to(root)} -> {guard_dst}")
+        pre = hdata.setdefault("hooks", {}).setdefault("PreToolUse", [])
+        existing_gcmds = [str(h.get("command", "")) for e in pre for h in e.get("hooks", []) if str(guard_dst) in str(h.get("command", ""))]
+        eff_mode = _effective_guard_mode(existing_gcmds)
+        gcmd = _guard_cmd(guard_dst, eff_mode)
+        guard_changed = _upsert_guard_entry(pre, guard_dst, gcmd, ".*")
+        if guard_changed:
+            say(f"register PreToolUse hook ({eff_mode} mode for Tier 0/1; Rule 1 enforced) in {hooks_json} (previous file backed up; approve the Codex hook trust prompt on next interactive launch)")
+    cfg_toml = base / "config.toml"
+    cfg_text = cfg_toml.read_text(encoding="utf-8", errors="replace") if cfg_toml.is_file() else ""
+    if changed or guard_changed or ("pre_tool_use" not in cfg_text and "guard_check.py" not in cfg_text):
+        print(
+            "note: Codex hooks require one-time trust approval (and re-approval after command changes)"
+            " — open Codex interactively and choose Review hooks -> Trust."
+        )
     if apply:
         hook_dst.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy(hook, hook_dst)
-    say("hooks: Codex Stop-hook registration left manual (register ~/.codex/hooks/toolkit/claim_check.py in hooks.json when enabled)")
+        if guard.is_file():
+            shutil.copy(guard, guard_dst)
+        if changed or guard_changed:
+            backup_file(hooks_json)
+            hooks_json.parent.mkdir(parents=True, exist_ok=True)
+            hooks_json.write_text(json.dumps(hdata, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
 
 
 # ---- Antigravity (agy) -----------------------------------------------------------------
@@ -496,12 +705,12 @@ def install_agy():
     ours = set(skills)
     agy_rule_names = {f"toolkit-{r.stem}.md" for r in rules}
     if replace:
-        for p in sorted((base / "skills").glob("*")) if (base / "skills").exists() else []:
-            if p.name in KEEP or p.name in ours or is_external_name(p.name):
+        for p in sorted((base / "skills").iterdir()) if (base / "skills").exists() else []:
+            if is_protected_legacy(p.name, ours):
                 continue
             move_to_backup(p)
-        for p in sorted((base / "rules").glob("*")) if (base / "rules").exists() else []:
-            if p.name in KEEP or p.name in agy_rule_names or p.name.startswith("toolkit-"):
+        for p in sorted((base / "rules").iterdir()) if (base / "rules").exists() else []:
+            if is_protected_legacy(p.name, agy_rule_names) or p.name.startswith("toolkit-"):
                 continue
             move_to_backup(p)
 
@@ -524,11 +733,30 @@ def install_agy():
     if changed:
         hdata["toolkit-claim-check"] = desired
         say(f"register Stop hook in {hooks_json} (previous file backed up)")
+    guard = toolkit / "hooks" / "guard-check" / "guard_check.py"
+    guard_dst = base / "hooks" / "toolkit" / "guard_check.py"
+    guard_changed = False
+    if guard.is_file():
+        say(f"copy {guard.relative_to(root)} -> {guard_dst}")
+        existing_agy = hdata.get("toolkit-guard-check", {}).get("PreToolUse", [])
+        existing_gcmds = [str(h.get("command", "")) for e in existing_agy for h in (e.get("hooks", []) if isinstance(e, dict) else [])]
+        eff_mode = _effective_guard_mode(existing_gcmds)
+        gcmd = _guard_cmd(guard_dst, eff_mode)
+        desired_guard = {
+            "PreToolUse": [{"matcher": "*", "hooks": [{"type": "command", "command": gcmd, "timeout": 10}]}]
+        }
+        guard_changed = hdata.get("toolkit-guard-check") != desired_guard
+        if guard_changed:
+            hdata["toolkit-guard-check"] = desired_guard
+            say(f"register PreToolUse hook ({eff_mode} mode for Tier 0/1; Rule 1 enforced) in {hooks_json} (previous file backed up)")
     if apply:
         hook_dst.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy(hook, hook_dst)
-        if changed:
+        if guard.is_file():
+            shutil.copy(guard, guard_dst)
+        if changed or guard_changed:
             backup_file(hooks_json)
+            hooks_json.parent.mkdir(parents=True, exist_ok=True)
             hooks_json.write_text(json.dumps(hdata, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
 
 
@@ -540,9 +768,6 @@ KNOWN_SKILL_AGENTS = set(SKILLS_AGENT_FOR_TOOL.values())
 def adapt_external_cmd(cmd: str, active_tools: set[str]) -> str:
     """Scope multi-provider external install commands to only the target tool(s) requested."""
     wanted_providers = {PROVIDER_FOR_TOOL[t] for t in active_tools}
-    if "agy" in active_tools:
-        # Keep `codex` so installers like `impeccable` populate ~/.agents/skills/ for AGY symlinks.
-        wanted_providers.add("codex")
     m = re.search(r"--providers=([A-Za-z0-9_,-]+)", cmd)
     if m:
         listed = [p for p in m.group(1).split(",") if p]
@@ -571,11 +796,7 @@ vendored_names = (
     {n for src in json.loads(vendored_path.read_text(encoding="utf-8"))["sources"].values() for n in src["skills"]}
     if vendored_path.is_file() else set()
 )
-skill_lock = home / ".agents" / ".skill-lock.json"
-try:
-    locked = set(json.loads(skill_lock.read_text(encoding="utf-8")).get("skills", {})) if skill_lock.is_file() else set()
-except (json.JSONDecodeError, AttributeError):
-    locked = set()
+locked = locked_skills()
 if vendored_names & locked:
     names = " ".join(sorted(vendored_names & locked))
     print(
@@ -590,6 +811,13 @@ failed = []
 for e in externals:
     active_tools = wanted & set(e["tools"])
     if not active_tools:
+        continue
+    if e.get("expired_trial"):
+        due = e.get("trial_review_by") or "unspecified date"
+        print(
+            f"  {e['name']} (BLOCKED — trial expired on {due}; adopt, absorb, or remove before auto-installing)",
+            file=sys.stderr,
+        )
         continue
     run = external and not e["optional"]
     label = (

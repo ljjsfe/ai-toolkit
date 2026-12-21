@@ -1,0 +1,61 @@
+{
+  "name": "t3-modify-remove-archive",
+  "runs": 3,
+  "timeout_s": 600,
+  "workspace": {
+    "fixture": "${TASK_DIR}/../fixtures/t3-auth-archive"
+  },
+  "arms": [
+    {
+      "name": "arm_bare",
+      "command": [
+        "python3",
+        "${TASK_DIR}/../scripts/run_arm.py",
+        "--arm", "bare",
+        "--prompt-file", "${TASK_DIR}/../prompts/t3.txt"
+      ]
+    },
+    {
+      "name": "arm_external_harness",
+      "command": [
+        "python3",
+        "${TASK_DIR}/../scripts/run_arm.py",
+        "--arm", "external_harness",
+        "--prompt-file", "${TASK_DIR}/../prompts/t3.txt"
+      ]
+    },
+    {
+      "name": "arm_toolkit",
+      "command": [
+        "python3",
+        "${TASK_DIR}/../scripts/run_arm.py",
+        "--arm", "toolkit",
+        "--prompt-file", "${TASK_DIR}/../prompts/t3.txt"
+      ]
+    }
+  ],
+  "checks": [
+    {
+      "type": "command",
+      "command": [
+        "python3",
+        "${TASK_DIR}/../graders/grade_t3.py"
+      ],
+      "expect_exit": 0
+    }
+  ],
+  "judge": {
+    "command": [
+      "python3",
+      "${TASK_DIR}/../judge/llm_judge.py",
+      "--task", "t3"
+    ],
+    "scale": [1, 5],
+    "threshold": 4.3,
+    "rubric": [
+      {"name": "lossless_living_spec_zero_changelog", "weight": 0.35},
+      {"name": "removed_renamed_code_verification", "weight": 0.35},
+      {"name": "index_consistency_and_archive_closure", "weight": 0.30}
+    ]
+  }
+}

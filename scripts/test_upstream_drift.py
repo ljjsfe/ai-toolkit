@@ -34,6 +34,14 @@ class ParseTests(unittest.TestCase):
         self.assertEqual(more["y"], {"skills/review/references/personas"})
         self.assertEqual(more["z"], {"plugins/p/skills"})
 
+    def test_credited_paths_with_version_and_multi_paths(self) -> None:
+        got = ud.credited_paths([
+            "upstream/fission-ai-openspec v2.4.1 docs/specs.md (MIT) — x [idea]",
+            "upstream/foo/skills/a/SKILL.md, skills/b/SKILL.md and docs/c.md (MIT) — y [idea]",
+        ])
+        self.assertEqual(got["fission-ai-openspec"], {"docs/specs.md"})
+        self.assertEqual(got["foo"], {"skills/a/SKILL.md", "skills/b/SKILL.md", "docs/c.md"})
+
 
 def fake_api(existing: set[str], commits: dict[str, list[dict]], fail_compare: bool = False):
     def api(args: list[str]) -> tuple[int, str]:
@@ -62,10 +70,32 @@ class DriftTests(unittest.TestCase):
         self.assertEqual(r["status"], "removed paths")
 
     def test_acknowledged_retirement_is_not_an_alarm(self) -> None:
-        entry = dict(self.entry, retired_paths={"investigate": "cut upstream"})
-        r = ud.drift("gstack", entry, {"investigate"}, fake_api(set(), {}))
+        entry = dict(self.entry, retired_paths={"investigate": "cut upstream", "old-dir": "moved"})
+        r = ud.drift("gstack", entry, {"investigate", "old-dir/sub/SKILL.md"}, fake_api(set(), {}))
         self.assertEqual(r["status"], "unchanged")
         self.assertEqual(r["paths"][0]["retired"], "cut upstream")
+        self.assertEqual(r["paths"][1]["retired"], "moved")
+
+    def test_subpath_queries_path_specific_commits_not_whole_repo(self) -> None:
+        calls: list[str] = []
+        def api(args: list[str]) -> tuple[int, str]:
+            q = args[0]
+            calls.append(q)
+            if "/contents/" in q:
+                return 0, "{}"
+            if "/compare/" in q:
+                return 0, json.dumps({
+                    "files": [{"filename": "review/SKILL.md"}, {"filename": "unrelated/foo.md"}],
+                    "commits": [commit("1", "unrelated commit"), commit("2", "review: specific fix")],
+                    "base_commit": {"commit": {"committer": {"date": "2026-11-14T08:00:00Z"}}},
+                })
+            if "&path=review" in q:
+                return 0, json.dumps([commit("2", "review: specific fix")])
+            return 0, "[]"
+        r = ud.drift("gstack", self.entry, {"review"}, api)
+        self.assertEqual(r["status"], "changed")
+        self.assertEqual([c["subject"] for c in r["paths"][0]["commits"]], ["review: specific fix"])
+        self.assertTrue(any("&path=review" in q for q in calls), calls)
 
     def test_changed_and_unchanged(self) -> None:
         api = fake_api({"review"}, {"review": [commit("a", "review: add enum check")]})
@@ -110,6 +140,47 @@ class ExternalTests(unittest.TestCase):
         h = next(r for r in rows if r["name"] == "impeccable")
         self.assertEqual(h["release"]["tag"], "v4.0.0")
         self.assertEqual(h["commits"][0]["subject"], "Release 4.0.0")
+
+    def test_externals_watch_filter_and_include_optional(self) -> None:
+        queries: list[str] = []
+        def api(args: list[str]) -> tuple[int, str]:
+            q = args[0]
+            queries.append(q)
+            if q.endswith("/releases/latest"):
+                return 0, json.dumps({"tag_name": "v1.0.0", "published_at": "2026-11-10T00:00:00Z", "body": ""})
+            return 0, json.dumps([commit("b", "scoped change")])
+        rows = ud.external_changes("2026-11-01", api, include_optional=True)
+        names = {r["name"] for r in rows}
+        self.assertIn("taste-skill", names)
+        self.assertTrue(any("&path=skills/webapp-testing" in q for q in queries), queries)
+
+    def test_http_fallback_api_uses_github_token(self) -> None:
+        from unittest import mock
+
+        captured: dict[str, object] = {}
+
+        class _FakeResp:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+            def read(self):
+                return b'{"ok": true}'
+
+        def _fake_urlopen(req, timeout=15):
+            captured["url"] = req.full_url
+            captured["auth"] = req.get_header("Authorization")
+            return _FakeResp()
+
+        with mock.patch.dict("os.environ", {"GITHUB_TOKEN": "ghp_test_token_123"}, clear=False):
+            with mock.patch.object(ud, "urlopen", side_effect=_fake_urlopen):
+                rc, body = ud.github_http_api(["repos/o/r/commits"])
+        self.assertEqual(rc, 0)
+        self.assertEqual(body, '{"ok": true}')
+        self.assertEqual(captured["url"], "https://api.github.com/repos/o/r/commits")
+        self.assertEqual(captured["auth"], "Bearer ghp_test_token_123")
 
 
 if __name__ == "__main__":

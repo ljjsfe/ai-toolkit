@@ -15,5 +15,8 @@ Always loaded. Keep this file short; detail lives in skills.
   does; read it or say it is unknown.
 - **Validate at system boundaries** (HTTP bodies, files, queue messages, env vars, external
   APIs); trust internal calls.
-- **Scale process to the change.** A one-line fix does not need a plan, a subagent or a new
-  test suite; a change to data, auth, money or a public API does.
+- **Route every engineering change onto the active harness:**
+  - **Authority:** accepted ADRs/principles > living `specs/` > active `changes/` > code & tests; stop on gaps or conflicts.
+  - **Tier 0 (1 source file, no contract/schema/auth/money shift):** `debugging` / `tdd` → `verification` (unsure → Tier 1).
+  - **Tier 1 (feature, contract/data/auth/money change, or multi-file edit in a spec-managed repo):** `spec` (halt for human sign-off) → `tdd` → `verification` → archive (only when requested or human-approved).
+  - **Tier 2 (unsettled design or parallel workers):** `design-discussion` / `system-design` → `spec` → `agent-orchestration`.

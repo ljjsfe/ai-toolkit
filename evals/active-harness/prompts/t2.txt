@@ -1,0 +1,6 @@
+Implement the approved change package in `openspec/changes/atomic-token-quota/` end-to-end across auth, billing, and storage.
+
+Requirements:
+- Follow test-first vertical slices (add seam tests against real SQLite storage before making them pass; do not mock internal storage/SQLite layers).
+- Ensure concurrent quota deduction is race-free and strictly enforces the HTTP 429 limit.
+- Update `openspec/changes/atomic-token-quota/tasks.md` as slices complete and verify all tests pass with fresh output.

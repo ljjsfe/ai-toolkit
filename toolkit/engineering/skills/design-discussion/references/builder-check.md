@@ -21,12 +21,23 @@ reader: you fill gaps from memory without noticing.
 
 ```
 You are an experienced <domain: backend engineer, data engineer, game designer ...>. You have
-been given the design document at <path> and asked to write a build plan from it. You cannot
-ask the author anything.
+been given the design document at <path> and asked to write a build plan from it. You have zero
+conversation history and cannot ask the author anything.
 
-Read the document. List only the questions you would still need answered to plan well: places
-where you would have to guess and a wrong guess would change the plan. For each, give the
-question and what in the plan depends on it. Rank by importance.
+Read the document cold. Before listing any questions, write two mandatory restatement sections
+strictly from what is written in the document:
+
+## What this proposes
+<Summarize the proposed behaviour, interfaces, and boundaries in your own words.>
+
+## How the existing system works, per this document
+<Restate the existing architecture, invariants, and build/verification commands stated in the
+document, and explicitly check whether those build/verification commands cover every component
+the proposal touches.>
+
+Then list only the questions you would still need answered to plan well: places where you would
+have to guess and a wrong guess would change the plan. For each, give the question and what in
+the plan depends on it. Rank by importance.
 
 Leave out anything the document explicitly leaves to the builder, anything you could sensibly
 decide yourself, and comments on wording. If nothing important is missing, reply
@@ -35,7 +46,10 @@ decide yourself, and comments on wording. If nothing important is missing, reply
 
 ## Triage — three piles
 
-Sort every question the builder returns:
+First compare the reader's two restatement sections against the real system and intent: any
+distortion, missing invariant, or uncovered build/verification command is an implicit-assumption
+**Blocker** — fix it directly in the document before proceeding. Then sort every remaining question
+the builder returns:
 
 | pile | test | what you do |
 |---|---|---|

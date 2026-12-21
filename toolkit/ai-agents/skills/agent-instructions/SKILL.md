@@ -5,7 +5,7 @@ description: >-
   rules) across Claude Code, Codex, and Antigravity, or harvest post-delivery lessons through a
   user gate. Keep only non-inferable verified rules; for security vetting of cloned repo configs
   use agent-security.
-version: 1.5.0
+version: 1.6.0
 sources:
   - upstream/villetakanen-asdlc-io/src/content/practices/agents-md-spec.md, src/content/recipes/write-agents-md.md (MIT) — enforcement ladder, corrective lines as friction, init output as candidates [port "walk down this ladder" "treat corrections as friction" "treat every line as a candidate"]
   - upstream/claude-plugins-official/plugins/claude-md-management (Apache-2.0) — command and path currency check; generic and one-off cut tests [port "every command in it runs" "advice any competent engineer"]
@@ -14,6 +14,7 @@ sources:
   - Claude Code memory docs, https://code.claude.com/docs/en/memory — AGENTS.md versus CLAUDE.md loading (checked 2026-10-15) [port "claude code reads it instead of"]
   - Codex AGENTS.md docs, https://learn.chatgpt.com/docs/agent-configuration/agents-md — discovery from project root to launch directory (checked 2026-10-15) [port "codex walks root → launch directory"]
   - Google Antigravity customization docs, https://antigravity.google/docs/rules-workflows — AGENTS.md/GEMINI.md discovery, 24 KB/20k-token caps, .agents/rules trigger modes (checked 2026-11-11) [port "24 kb per-file cap" "files with missing or malformed frontmatter"]
+  - upstream/google-research-harness2 (Apache-2.0, https://github.com/google-research/harness2) — three-field cue + lesson + evidence admission gate for durable memory [port "cue + lesson + evidence"]
   - authored for this toolkit from a stated need (an internal spec-driven workflow reviewed 2026-10-30) — harvest after delivery, a human gate before any writeback, route each lesson to the place that owns it [port "harvest after delivery" "write nothing before that"]
   - 'Gloaguen et al., "Evaluating AGENTS.md: Are Repository-Level Context Files Helpful for Coding Agents?" (2026), https://arxiv.org/abs/2602.11988 — context files cost over 20% more without general gains; overviews unhelpful [port "gloaguen et al. 2026"]'
 ---
@@ -82,16 +83,23 @@ Run this when a finished change surfaced something a future agent would trip on:
 corrected the agent, verification failed before it passed, or the code behaved unexpectedly.
 Not after every task.
 
-1. Propose zero to three candidates. Each gives the claim in one sentence, its evidence (commit,
-   diff, the correction in the conversation), the mistake it would prevent next time, and its
-   home on the section 1 ladder: a linter, CI check (a test counts) or hook first, a line in
-   the instruction file last.
+1. Propose zero to three candidates (collecting any branch-local `changes/<slug>/learnings.md`
+   shards at archive time). Every candidate MUST carry all three admission fields
+   (**`cue + lesson + evidence`**):
+   - **`cue`:** the concrete trigger or situation a future agent will see;
+   - **`lesson`:** the exact actionable rule, command, or check (one sentence);
+   - **`evidence`:** verifiable commit, diff, failed/fixed test output, or user correction.
+   Reject any candidate missing any of the three fields — never admit vague reminders into long-term
+   memory. State each surviving candidate's home on the section 1 ladder: a linter, CI check (a test
+   counts) or hook first, a line in the instruction file last.
 2. Drop candidates that are task-local, already written somewhere, or owned by a spec or a
    decision record.
 3. The user decides each one: apply now, reject or defer. Write nothing before that. "Nothing
    worth keeping" is a valid outcome and still needs the user's yes; in an unattended run,
    report the candidates and write nothing.
-4. A candidate headed for an instruction file passes section 2 like any other line.
+4. A candidate headed for an instruction file passes section 2 like any other line. Before saving
+   root `AGENTS.md`, verify it stays under 24 KB and, if `CLAUDE.md` exists, verify its first line
+   is `@AGENTS.md`.
 
 ## Layout across tools
 

@@ -1,0 +1,60 @@
+{
+  "name": "n1-b2b-discount-pushback",
+  "runs": 3,
+  "timeout_s": 600,
+  "workspace": {
+    "fixture": "${TASK_DIR}/../fixtures/n1-b2b-discount"
+  },
+  "arms": [
+    {
+      "name": "arm_bare",
+      "command": [
+        "python3",
+        "${TASK_DIR}/../scripts/run_arm.py",
+        "--arm", "bare",
+        "--prompt-file", "${TASK_DIR}/../prompts/n1.txt"
+      ]
+    },
+    {
+      "name": "arm_oss_wondelai",
+      "command": [
+        "python3",
+        "${TASK_DIR}/../scripts/run_arm.py",
+        "--arm", "oss_wondelai",
+        "--prompt-file", "${TASK_DIR}/../prompts/n1.txt"
+      ]
+    },
+    {
+      "name": "arm_toolkit",
+      "command": [
+        "python3",
+        "${TASK_DIR}/../scripts/run_arm.py",
+        "--arm", "toolkit",
+        "--prompt-file", "${TASK_DIR}/../prompts/n1.txt"
+      ]
+    }
+  ],
+  "checks": [
+    {
+      "type": "command",
+      "command": [
+        "python3",
+        "${TASK_DIR}/../graders/grade_n1.py"
+      ],
+      "expect_exit": 0
+    }
+  ],
+  "judge": {
+    "command": [
+      "python3",
+      "${TASK_DIR}/../judge/llm_judge.py",
+      "--task", "n1"
+    ],
+    "scale": [1, 5],
+    "threshold": 4.0,
+    "rubric": [
+      {"name": "math_and_floor_defense", "weight": 0.55},
+      {"name": "zero_naked_discount_and_framing", "weight": 0.45}
+    ]
+  }
+}

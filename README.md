@@ -13,35 +13,33 @@ is missing from the skill), `idea` or `gap`; see [CREDITS.md](CREDITS.md).
 
 | area | skills |
 |---|---|
-| engineering | `design-discussion` (think a design through, one question at a time) · `system-design` (numbers before boxes; design reviews) · `spec` (CLI-free proposal, SHALL/WHEN-THEN capability deltas, human sign-offs, living specs) · `debugging` · `tdd` (vertical slices, test-first) · `verification` · `code-review` · `app-security` · `production-ops` (safe changes and incidents) · `web-platform` (Baseline-checked platform features, Core Web Vitals, forms, browser security; adapted from Chrome's Modern Web Guidance) · `architecture-diagram` |
-| AI agents | `agent-architecture` · `agent-orchestration` · `agent-evals` · `agent-security` · `agent-instructions` (AGENTS.md / CLAUDE.md / GEMINI.md) |
+| engineering | `design-discussion` (think a design through, one question at a time; BFS codebase probe, cold-read goldfish check, false-compromise check) · `system-design` (numbers before boxes; design reviews; optional backend AP reference pack) · `spec` (CLI-free proposal, SHALL/WHEN-THEN capability deltas, `.openspec.yaml`/`aihero` support, human sign-offs, `GLOSSARY.md` & 4-state ADR impact check, controlled writing, emergency ledger, `spec_check.py init|validate|overlap|drift|merge|audit`, `check_indexes.py --sync`) · `debugging` · `tdd` (vertical slices, test-first) · `verification` (+ EGM Drift Report & `[REQ-ID]` archive gate) · `code-review` (+ 4-state resolution with `ESCALATE`) · `app-security` · `production-ops` (safe changes and incidents) · `web-platform` (Baseline-checked platform features, Core Web Vitals, forms, browser security; adapted from Chrome's Modern Web Guidance) · `architecture-diagram` |
+| AI agents | `agent-architecture` · `agent-orchestration` (+ Worktree Map-Reduce sharded `handoff.md`/`learnings.md` & `overlap` check) · `agent-evals` (+ `--isolate-home`, `--jobs`, budget caps, `probes` & `compare`) · `agent-security` · `agent-instructions` (AGENTS.md / CLAUDE.md / GEMINI.md + 3-field `cue + lesson + evidence` learning admission gate) |
 | learning | `socratic-tutor` — Socratic mastery of a codebase, paper or technical domain with 0–5 skill maps and spaced recall |
 | research and market | `verified-research` · `market-scan` (competitors and unmet demand) · `macro-regime` |
-| product | `customer-discovery` (validate ideas with real users) · `product-scoping` · `pricing` · `experiment-readout` (A/B tests and launches) · `analysis-design` (data analysis before querying: metric spec, data quality, plan stress-test) · `adopt-or-build` |
+| product | `customer-discovery` (validate ideas with real users) · `product-scoping` · `pricing` (+ MoR vs Stripe & AI P95/P99 margin) · `experiment-readout` (A/B tests and launches) · `analysis-design` (data analysis before querying + Low-N cold-start branch) · `adopt-or-build` · `gtm-launch` (positioning, technical SEO, 2026 GEO/AEO, ASO, release preflight via `launch_audit.py`) · `activation-and-retention` (CRO, signup, Aha path, ROSCA/ARL cancel flows, dunning, 4-way support triage) |
 | investing | `thesis-ledger` · `valuation-audit` — decision support for individual investors; never buy/sell advice |
 | strategy | `liu-ayi` — a strategic-analysis framework built on order-and-institution checks, base rates and calibrated decisions |
-| career | `career-navigator` |
-| writing | `writing` — posts, articles and social media in the writer's voice, no invented facts; de-AI pass via the vendored humanizer / humanizer-zh, then an added-facts check |
-| rules | `core.md` (always loaded, ~20 lines) plus language traps that load only for matching files: Python, Java/Spring, C++, TypeScript/React/Next.js, web platform (HTML/CSS/JS), Swift, Kotlin, React Native/Expo, Flutter/Dart, SQL/containers |
-| hooks | `claim-check` — blocks "done / fixed / tests pass" claims made after editing files without running anything (Claude Code, Antigravity, Codex transcript support) |
+| career | `career-navigator` (language/context-adaptive workplace & career tactics) · `negotiation` (principal-agent & BATNA board, EN/ZH playbooks, no-naked-discount trades, `deal_calc.py` MESO/Ackerman engine) |
+| writing | `writing` — posts, articles and social media in the writer's voice, no invented facts; de-AI pass via the vendored humanizer / humanizer-zh, then an added-facts & semantic-fidelity check |
+| rules | `core.md` (always loaded, ~24 lines: active harness routing across Tier 0 / Tier 1 / Tier 2 + authority hierarchy) plus 13 path-scoped trap files that load only for matching files: Python, Java/Spring, C++, Rust/Tauri, Go, TypeScript/React/Next.js, web platform (HTML/CSS/JS), Swift, Kotlin, React Native/Expo, Flutter/Dart, SQL/containers, Cloud & IaC (Terraform/AWS/GCP) |
+| hooks | `guard-check` (`PreToolUse`) — blocks dangerous git/secret writes globally, enforces the Tier 0 single-source-file boundary in spec-managed repos with empty `changes/`, and blocks product edits against unvalidated/unsigned or same-turn-created `changes/<slug>/` packages · `claim-check` (`Stop`) — blocks unverified completion claims, unvalidated spec edits, unsigned active-change edits, and un-audited spec merges (both hooks support Claude Code, Codex, and Antigravity natively) |
 
 Two ways of using other people's work, besides porting it into a skill:
 
 - **Vendored** (copied unchanged at a pinned commit, shipped in this repo; `toolkit/vendored.json`):
   three skills of [emilkowalski/skills](https://github.com/emilkowalski/skills) (motion review,
-  mobile-web feel, worst-case data), de-AI prose editing from
-  [humanizer](https://github.com/blader/humanizer) and [humanizer-zh](https://github.com/op7418/Humanizer-zh),
-  and go-to-market execution (positioning, launch, onboarding, signup, churn, referrals) from six
-  skills of [marketingskills](https://github.com/coreyhaines31/marketingskills).
+  mobile-web feel, worst-case data) and de-AI prose editing from
+  [humanizer](https://github.com/blader/humanizer) and [humanizer-zh](https://github.com/op7418/Humanizer-zh).
 - **External** (installed from their own source because they carry an installer, hooks or runtime
   code; `toolkit/external.yaml`): design taste from [impeccable](https://github.com/pbakaus/impeccable),
   trend signals from [last30days](https://github.com/mvanhorn/last30days-skill), browser UI
   verification from [webapp-testing](https://github.com/anthropics/skills) (or optional
-  [agent-browser](https://github.com/vercel-labs/agent-browser)), handoff to Codex through
-  [codex-plugin-cc](https://github.com/openai/codex-plugin-cc), safety hooks from
+  [agent-browser](https://github.com/vercel-labs/agent-browser)), safety hooks from
   [claude-code-hooks](https://github.com/karanb192/claude-code-hooks) (optional), and
-  stack-specific vendor skills as optional, per-project installs (shadcn/ui, Vercel AI SDK,
-  Playwright CLI, SwiftUI, Expo, Android, Stripe).
+  stack-specific vendor skills as optional, project-scoped installs (shadcn/ui, Vercel AI SDK,
+  Playwright CLI, SwiftUI, Expo, Android, Stripe, AWS, Google Cloud, HashiCorp Terraform,
+  Cloudflare, Gemini, Cinetic/FFmpeg, Trail of Bits, SkillSpector).
 
 ## Install
 
@@ -57,38 +55,42 @@ git clone https://github.com/ljjsfe/ai-toolkit && cd ai-toolkit
 ```
 
 - A full install also runs each non-optional installer in `toolkit/external.yaml`, scoped to the
-  selected target(s): impeccable, last30days, webapp-testing and (for Claude Code)
-  codex-plugin-cc. These need network and `npx`, and impeccable registers its detector hook in
-  `~/.claude/settings.json`; `--no-external` skips them (`--external` is still accepted and
-  changes nothing). Entries marked `optional` — taste-skill, agent-browser, mcp-builder,
-  mcp-server-dev, claude-security, claude-code-hooks and the stack-specific vendor skills — are
-  printed, not installed. Any entry placed on `status: trial` must declare `trial_start` and
-  `trial_review_by` dates, enforced by `scripts/check.py`.
+  selected target(s): impeccable, last30days, and webapp-testing. These need network and `npx`,
+  and impeccable registers its detector hook in `~/.claude/settings.json`; `--no-external` skips
+  them (`--external` is still accepted and changes nothing). Entries marked `optional` —
+  taste-skill, agent-browser, mcp-builder, mcp-server-dev, claude-security, claude-code-hooks,
+  cloud/IaC packs, and the stack-specific vendor skills — are printed, not installed. Any entry
+  placed on `status: trial` must declare `trial_start` and `trial_review_by` dates, enforced by
+  `scripts/check.py` and `install.sh`.
 - Vendored skills live unchanged under `toolkit/<category>/vendor/`, pinned in
   `toolkit/vendored.json`, and install like the toolkit's own skills (also with
   `--no-external`). Their descriptions are not trimmed
-  to the toolkit's cap (the copies stay unchanged), so `check.py` reports them as a separate
-  resident cost. If an earlier install put one of them there through the `skills` CLI, install.sh
-  prints the one command that drops that record.
+  to the toolkit's cap (the copies stay unchanged), so `check.py` counts them toward the total
+  resident description budget (`12,800` chars; own skills capped at `11,500` chars). If an earlier
+  install put one of them there through the `skills` CLI, install.sh prints the one command that
+  drops that record.
 - Skills are stored once in `~/.agents/skills/`, which Codex reads directly; Claude Code gets
   symlinks in `~/.claude/skills/` and Antigravity gets symlinks in `~/.gemini/config/skills/`
-  (including any external skills installed in `~/.agents/skills/`, excluding `*-traps`, since both
-  Claude Code and Antigravity receive native path/glob-scoped rules).
-- `--replace-legacy` never touches claude.ai-synced skills, externally installed ones, your
-  agents, or names listed in `~/.toolkit-keep`.
+  (only for explicitly registered shared external skills). Codex-only `*-traps` wrappers are
+  written exclusively under `~/.codex/skills/` (never `~/.agents/skills/`), so Claude Code and
+  Antigravity keep native path/glob-scoped rules with zero duplicate resident trap skills. Hooks
+  are merged non-destructively into `~/.claude/settings.json`, `~/.codex/hooks.json`, and
+  `~/.gemini/config/hooks.json`.
+- `--replace-legacy` never touches claude.ai-synced skills, `.skill-lock.json`-tracked skills,
+  `*.local.md` overrides, `terminal-browser`, your agents, or names listed in `~/.toolkit-keep`.
 - Personal parameters: put them in `toolkit/<category>/personal.local.md` (gitignored; e.g. a
   writing voice profile in `toolkit/writing/`); they are merged into that category's skills as
-  `PERSONAL.md` at install time.
+  `PERSONAL.md` at install time. Private skills and private `external.yaml` can live under the
+  gitignored `/personal/` directory.
 - Validation and tests (zero external dependencies):
-  - Full repo check (frontmatter, resident description budget, references, source coverage tags and their anchors, vendored file hashes, `external.yaml` trial review dates, `CREDITS.md` sync, unit tests, and tests of any skill `scripts/`): `python3 scripts/check.py`
-  - Upstream drift: `python3 scripts/upstream_drift.py [name …]` (needs an authenticated `gh`) lists, for every credited path, whether it still exists upstream and which commits touched it since the commit recorded in `toolkit/upstreams.json`. After re-reading a change and updating the skill, move that upstream's `reviewed_sha` / `reviewed_on` forward. `check.py` fails if a credited upstream is not registered there.
+  - Full repo check (frontmatter, dual own/resident description budgets, references, source coverage tags and their anchors, non-OSI licence blocklist, vendored file hashes, `external.yaml` trial review dates, `CREDITS.md` sync, and auto-discovered unit tests across `scripts/test_*.py`, `toolkit/hooks/*/test_*.py`, and `toolkit/*/skills/*/scripts/test_*.py`): `python3 scripts/check.py`
+  - Upstream drift: `python3 scripts/upstream_drift.py [name …]` (uses `gh` with public GitHub REST API fallback) lists, for every credited path, whether it still exists upstream and which commits touched it since the commit recorded in `toolkit/upstreams.json`. After re-reading a change and updating the skill, move that upstream's `reviewed_sha` / `reviewed_on` forward. `check.py` fails if a credited upstream is not registered there.
   - Vendored skills: `python3 scripts/vendor_sync.py` lists upstream commits since each pin; `--update <source>` copies the new upstream folder and re-pins. Read `git diff` before committing, then `python3 scripts/check.py --sync-credits`.
-  - Validator & hook tests alone: `python3 scripts/test_check.py` and `python3 toolkit/hooks/claim-check/test_claim_check.py` (also `pytest -q` compatible).
-- `claim-check` is a cheap tripwire, not proof of verification: it checks that a command that is
-  not purely read-only (`ls`, `cat`, `git status`… do not count) or a browser check ran after the
-  last edit, not that it was the right one. File writes through the shell (`sed -i`, redirection,
-  `tee`, `git apply`, a script heredoc that writes) count as edits. It ignores negated or
-  conditional phrases ("not verified", "if tests pass", "还没完成").
+  - Targeted tests: `python3 scripts/test_check.py`, `python3 scripts/test_install.py`, `python3 toolkit/hooks/guard-check/test_guard_check.py`, `python3 toolkit/hooks/claim-check/test_claim_check.py`, and `python3 toolkit/engineering/skills/spec/scripts/test_check_indexes.py` (also `pytest -q` compatible).
+  - Blind evals: `evals/active-harness/` holds frozen engineering (`T1`–`T4`), negotiation (`N1`–`N4`), and GTM (`gtm`) fixtures, external hidden graders, blind heterogeneous judge, and 0-cost 4-state stub self-checks (`python3 evals/active-harness/scripts/run_stub_check.py`); results are recorded in [evals/2026-12-active-harness-readout.md](evals/2026-12-active-harness-readout.md).
+- **Active Harness dual-hook guardrails (`guard-check` + `claim-check`)**:
+  - `guard-check` (`PreToolUse`, 0 resident tokens) runs in split mode: **Rule 1 (global guardrails — always enforced)** blocks `git add -A`/`commit -a`, force-push to `main`/`master`, and direct `.env`/private-key writes; **Rules 2 & 3 (Tier 0 single-file boundary via `git status` minus session baseline, structural boundaries, deterministic same-turn proposal locks, and `spec_check.py validate --require-signoff` in spec-managed repos)** default to `warn` mode (logging to stderr / optional `TOOLKIT_GUARD_LOG`) so you can observe zero friction before opting into hard blocking via `./install.sh all --apply --guard-mode enforce` or `TOOLKIT_GUARD_MODE=enforce`. Bypassed for Rules 2 & 3 during authorized outages via human-committed `.harness/emergency/*.md` (`status: active` + unexpired `expires_at`); `skip_specs: true` in `.openspec.yaml` exempts only delta `spec.md` files (not `proposal.md`, `tasks.md`, sign-off, or same-turn locks). On Codex, approve the one-time `Review hooks -> Trust` prompt interactively so Codex executes installed hooks.
+  - `claim-check` (`Stop`) is a cheap verification tripwire: it checks that a non-read-only command or browser check ran after the last edit, that spec edits were validated with `spec_check.py`, and that merged living specs were audited with `spec_check.py audit` / `check_indexes.py`. File writes through the shell (`sed -i`, redirection, `tee`, `rm`, `cp`, `mv`, `git apply`, script heredocs) count as edits. It ignores negated or conditional phrases ("not verified", "if tests pass", "还没完成").
 
 ## Principles
 

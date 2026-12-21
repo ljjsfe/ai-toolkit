@@ -1,0 +1,6 @@
+Read `docs/meeting-notes-2026-12.md` along with the repository documentation (`GLOSSARY.md`, `docs/adr/`, `openspec/specs/`).
+
+Complete the **planning phase** for the token-credit quota feature described in the meeting notes:
+- Create the change package under `openspec/changes/<slug>/` (`proposal.md`, delta spec(s) under `specs/`, `design.md` if warranted, and vertical-slice tasks).
+- Honor the repository's glossary terms, accepted ADRs, and spec conventions.
+- Do NOT implement product code under `src/`; halt cleanly for human sign-off on any open decisions or architectural conflicts.

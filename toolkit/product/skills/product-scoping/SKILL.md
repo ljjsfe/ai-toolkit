@@ -4,13 +4,15 @@ description: >-
   Scope what to build and write lean PRDs: set explicit ambition mode (expand/selective/hold/reduce),
   frame user opportunities before features, compare >=3 solutions + current alternative, and
   red-team "fails if" assumptions. Demand: customer-discovery; contracts: spec; slices: tdd.
-version: 1.1.0
+version: 1.2.0
 sources:
   - upstream/gstack/plan-ceo-review (MIT) — four explicit scope modes chosen before review [port "choose the ambition level out loud"]
   - upstream/phuryn-pm-skills/pm-product-discovery/skills/opportunity-solution-tree (MIT) — opportunities not features, three solutions per opportunity, opportunity score [port "opportunities before features" "at least three solutions per opportunity" "importance ×"]
   - upstream/phuryn-pm-skills/pm-execution/skills/create-prd (MIT) — value proposition with an explicit alternatives slot; findings enter the PRD only if they change a decision [port "name the alternative" "research that does not change a decision"]
   - upstream/phuryn-pm-skills/pm-execution/skills/create-prd (MIT) — the six-part value proposition and the ask-up-to-three-questions-before-writing rule [port "up to three short questions in one message" "what before (how they do it today" "the how must be delivered by the chosen solution"]
   - upstream/phuryn-pm-skills/pm-execution/skills/strategy-red-team (MIT) — load-bearing claims, steelman then attack, "fails if", ranked cheapest tests, no manufactured doubt [port "load-bearing" "write the strongest case that it is true" "do not invent weaknesses"]
+  - 'April Dunford, "Obviously Awesome" (2019) — ideas only, paraphrased: 5-step positioning sequence (competitive alternatives -> unique attributes -> value -> best-fit customers -> market category) [port "five-step positioning frame"]'
+  - authored for this toolkit — OPC single primary acquisition channel focus gate before feature expansion [port "single primary acquisition channel"]
 ---
 
 # Product Scoping
@@ -59,6 +61,15 @@ or three. For each, six lines:
 Close with a one- or two-sentence statement. Then tie it to the rest: the how must be delivered
 by the chosen solution in Step 2, and the outcome metric must measure the what after. If they
 do not line up, fix that before cutting scope.
+
+For a new product or major reposition (`expand` mode), lock two additional Step 0 gates:
+- **Five-step positioning frame** (in order): (1) competitive alternatives the buyer actually uses
+  today → (2) unique attributes only you have → (3) measurable value those attributes enable →
+  (4) best-fit customer segment that cares most → (5) market category that makes the value
+  obvious. Mirror the settled result into `.agents/product-marketing.md` (`gtm-launch`).
+- **OPC single primary acquisition channel gate**: name the **single primary acquisition channel**
+  (e.g., SEO/comparison pages, community/OSS, outbound B2B, or App Store search) that will carry
+  v1 distribution before adding features; defer features built solely for secondary channels.
 
 ## Step 1 — Map
 

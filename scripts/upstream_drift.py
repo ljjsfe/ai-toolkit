@@ -16,15 +16,23 @@ reviewed_sha / reviewed_on in toolkit/upstreams.json. Nothing here edits the rep
 from __future__ import annotations
 
 import argparse
+import concurrent.futures as cf
 import json
+import os
 import re
+import shutil
 import subprocess
 import sys
 from pathlib import Path
+from urllib.error import HTTPError, URLError
+from urllib.request import Request, urlopen
 
 ROOT = Path(__file__).resolve().parent.parent
 LOCK = ROOT / "toolkit" / "upstreams.json"
-UPSTREAM_RE = re.compile(r"upstream/(\{[^}]+\}|[A-Za-z0-9._-]+)(/[^\s(]*)?")
+UPSTREAM_RE = re.compile(r"upstream/(\{[^}]+\}|[A-Za-z0-9._-]+)")
+VERSION_PREFIX_RE = re.compile(r"^\s+v\d[\w.–—-]*(?=\s|$)")
+PATH_STOP_RE = re.compile(r"\s*(?:\(|—|--|\[|upstream/)")
+MULTI_PATH_SPLIT_RE = re.compile(r"(?:\s*,\s*(?![^{]*\})|\s+and\s+)")
 
 sys.path.insert(0, str(ROOT / "scripts"))
 import check  # noqa: E402
@@ -58,11 +66,28 @@ def credited_paths(sources: list[str]) -> dict[str, set[str]]:
         text = re.sub(r"\{[^}]*\}", lambda m: re.sub(r",\s+", ",", m.group(0)), text)  # "{a, b}" -> "{a,b}"
         for m in UPSTREAM_RE.finditer(text):
             names = expand_braces(m.group(1))
-            rest = (m.group(2) or "").lstrip("/").rstrip(",;")
-            # trailing words like "and skills/..." are separate paths; keep the first token only
-            paths = [glob_root(p.rstrip(".,;")) for p in expand_braces(rest)] if rest else [""]
+            tail = text[m.end() :]
+            stop = PATH_STOP_RE.search(tail)
+            head = tail[: stop.start()] if stop else tail
+            raw_tokens: list[str] = []
+            if head.startswith("/"):
+                raw_tokens = [t.strip() for t in MULTI_PATH_SPLIT_RE.split(head[1:]) if t.strip()]
+            else:
+                vm = VERSION_PREFIX_RE.match(head)
+                after_ver = head[vm.end() :].strip() if vm else ""
+                if after_ver:
+                    raw_tokens = [t.strip() for t in MULTI_PATH_SPLIT_RE.split(after_ver) if t.strip()]
+            paths: list[str] = []
+            for tok in raw_tokens:
+                tok = tok.lstrip("/").rstrip(".,;")
+                if not tok:
+                    continue
+                for expanded in expand_braces(tok):
+                    paths.append(glob_root(expanded.rstrip(".,;")))
+            if not paths:
+                paths = [""]
             for n in names:
-                out.setdefault(n, set()).update(p for p in paths)
+                out.setdefault(n, set()).update(paths)
     return out
 
 
@@ -77,9 +102,47 @@ def all_sources() -> list[str]:
     return srcs
 
 
+def github_http_api(args: list[str]) -> tuple[int, str]:
+    """Public GitHub REST API fallback via urllib.request (uses GITHUB_TOKEN / GH_TOKEN if set)."""
+    endpoint = next((a for a in args if not a.startswith("-")), "")
+    if not endpoint:
+        return 1, "missing endpoint"
+    url = f"https://api.github.com/{endpoint.lstrip('/')}"
+    headers = {
+        "Accept": "application/vnd.github+json",
+        "User-Agent": "ai-toolkit-upstream-drift",
+    }
+    token = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN")
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    req = Request(url, headers=headers)
+    try:
+        with urlopen(req, timeout=15) as resp:  # noqa: S310
+            return 0, resp.read().decode("utf-8", errors="replace")
+    except HTTPError as e:
+        body = e.read().decode("utf-8", errors="replace") if e.fp else str(e)
+        return 1, f"HTTP {e.code}: {body[:120]}"
+    except (URLError, OSError, TimeoutError) as e:
+        return 1, str(e)[:120]
+
+
 def gh(args: list[str]) -> tuple[int, str]:
-    p = subprocess.run(["gh", "api", *args], capture_output=True, text=True)
-    return p.returncode, p.stdout if p.returncode == 0 else p.stderr
+    if shutil.which("gh"):
+        p = subprocess.run(["gh", "api", *args], capture_output=True, text=True)
+        if p.returncode == 0:
+            return 0, p.stdout
+        err = p.stderr or ""
+        if re.search(r"HTTP 404|\b404\b|Not Found", err, re.I):
+            return p.returncode, err
+    return github_http_api(args)
+
+
+def _format_commit(c: dict) -> dict:
+    return {
+        "sha": c["sha"][:10],
+        "date": c["commit"]["committer"]["date"][:10],
+        "subject": c["commit"]["message"].splitlines()[0][:90],
+    }
 
 
 def drift(name: str, entry: dict, paths: set[str], api=gh) -> dict:
@@ -97,47 +160,73 @@ def drift(name: str, entry: dict, paths: set[str], api=gh) -> dict:
             compare = json.loads(body or "{}")
         else:
             report["error"] = body.strip()[:120]
+    since_date = (
+        (compare or {}).get("base_commit", {}).get("commit", {}).get("committer", {}).get("date")
+        or (f"{since}T00:00:00Z" if since else "")
+    )
     for path in sorted(paths):
         row: dict = {"path": path or "(whole repo)"}
         if path:
-            code, _ = api([f"repos/{repo}/contents/{path}", "--silent"])
-            row["exists"] = code == 0
-        truncated = compare is not None and len(compare.get("files", [])) >= 300
-        if base and truncated:
-            # GitHub lists at most 300 changed files per compare: fall back to this path's history
-            since_date = (compare.get("base_commit", {}).get("commit", {}).get("committer", {}).get("date")
-                          or f"{since}T00:00:00Z")
-            code, body = api([f"repos/{repo}/commits?per_page=20&since={since_date}" + (f"&path={path}" if path else "")])
-            if code != 0:
-                row["error"] = body.strip()[:120]
+            code, body = api([f"repos/{repo}/contents/{path}", "--silent"])
+            if code == 0:
+                row["exists"] = True
+            elif re.search(r"HTTP 404|\b404\b|Not Found", body or "", re.I):
+                row["exists"] = False
             else:
-                row["commits"] = [{"sha": c["sha"][:10], "date": c["commit"]["committer"]["date"][:10],
-                                   "subject": c["commit"]["message"].splitlines()[0][:90]}
-                                  for c in json.loads(body or "[]") if not c["sha"].startswith(base)]
-        elif base:
+                row["exists"] = None
+                row["error"] = (body or "contents check failed").strip()[:120]
+        truncated = compare is not None and len(compare.get("files", [])) >= 300
+        if base:
             if compare is None:
                 row["error"] = report.get("error", "compare failed")
             else:
-                touched = any(not path or f["filename"] == path or f["filename"].startswith(path.rstrip("/") + "/")
-                              for f in compare.get("files", []))
-                row["commits"] = [] if not touched else [
-                    {"sha": c["sha"][:10], "date": c["commit"]["committer"]["date"][:10],
-                     "subject": c["commit"]["message"].splitlines()[0][:90]}
-                    for c in compare.get("commits", [])][-20:]
+                touched = truncated or any(
+                    not path or f["filename"] == path or f["filename"].startswith(path.rstrip("/") + "/")
+                    for f in compare.get("files", [])
+                )
+                if not touched:
+                    row["commits"] = []
+                elif path:
+                    # Query path-scoped commits so unrelated repo commits are never misattributed to this path.
+                    q = f"repos/{repo}/commits?per_page=10"
+                    if since_date:
+                        q += f"&since={since_date}"
+                    q += f"&path={path}"
+                    code, body = api([q])
+                    if code != 0:
+                        row["error"] = body.strip()[:120]
+                    else:
+                        row["commits"] = [
+                            _format_commit(c)
+                            for c in json.loads(body or "[]")
+                            if c.get("sha") != base
+                        ]
+                        if not row["commits"] and not truncated:
+                            # Merged PR branch commits can carry author/committer dates older than `since_date`.
+                            compare_commits = compare.get("commits", [])
+                            if compare_commits:
+                                row["commits"] = [_format_commit(compare_commits[-1])]
+                else:
+                    row["commits"] = [_format_commit(c) for c in compare.get("commits", [])][-10:]
         else:
-            q = f"repos/{repo}/commits?per_page=20" + (f"&path={path}" if path else "")
+            q = f"repos/{repo}/commits?per_page=10" + (f"&path={path}" if path else "")
             code, body = api([q])
             if code != 0:
                 row["error"] = body.strip()[:120]
             else:
-                row["commits"] = [{"sha": c["sha"][:10], "date": c["commit"]["committer"]["date"][:10],
-                                   "subject": c["commit"]["message"].splitlines()[0][:90]}
-                                  for c in json.loads(body or "[]")]
+                row["commits"] = [_format_commit(c) for c in json.loads(body or "[]")]
         report["paths"].append(row)
     retired = entry.get("retired_paths", {})
     for r in report["paths"]:
-        if r.get("exists") is False and r["path"] in retired:
-            r["exists"], r["retired"] = None, retired[r["path"]]
+        if r.get("exists") is False:
+            reason = retired.get(r["path"])
+            if reason is None:
+                reason = next(
+                    (val for rp, val in retired.items() if r["path"].startswith(rp.rstrip("/") + "/")),
+                    None,
+                )
+            if reason is not None:
+                r["exists"], r["retired"] = None, reason
     removed = [r["path"] for r in report["paths"] if r.get("exists") is False]
     changed = [r["path"] for r in report["paths"] if r.get("commits")]
     errored = [r["path"] for r in report["paths"] if r.get("error")]
@@ -146,31 +235,65 @@ def drift(name: str, entry: dict, paths: set[str], api=gh) -> dict:
     return report
 
 
-def external_changes(since: str, api=gh) -> list[dict]:
-    """For each installed (non-optional) external: latest release and commits since `since`."""
+def _external_watches(path: Path) -> dict[str, list[str]]:
+    watches: dict[str, list[str]] = {}
+    cur_name: str | None = None
+    for line in path.read_text(encoding="utf-8").splitlines():
+        if line.startswith("- name:"):
+            cur_name = check.strip_inline_comment(line.split(":", 1)[1])
+        elif cur_name and line.startswith("  watch:"):
+            val = check.strip_inline_comment(line.split(":", 1)[1])
+            watches[cur_name] = [p.strip() for p in val.split(",") if p.strip()]
+    return watches
+
+
+def external_changes(since: str, api=gh, include_optional: bool = False) -> list[dict]:
+    """For each external: latest release and commits since `since` (filtered by watch: when set)."""
     errors: list[str] = []
-    out = []
-    for e in check.parse_external_yaml(ROOT / "toolkit" / "external.yaml", errors):
-        if str(e.get("optional", "")).lower() == "true":
+    ext_path = ROOT / "toolkit" / "external.yaml"
+    watches = _external_watches(ext_path)
+    targets = []
+    for e in check.parse_external_yaml(ext_path, errors):
+        if not include_optional and str(e.get("optional", "")).lower() == "true":
             continue
         m = re.search(r"github\.com/([^/\s]+/[^/\s]+?)(?:\.git)?/?$", e.get("repo", ""))
-        if not m:
-            continue
-        repo = m.group(1)
+        if m:
+            targets.append((e, m.group(1), watches.get(e["name"], [])))
+
+    def _check_one(item: tuple[dict, str, list[str]]) -> dict:
+        e, repo, watch_paths = item
         row: dict = {"name": e["name"], "repo": repo}
         code, body = api([f"repos/{repo}/releases/latest"])
         if code == 0:
             rel = json.loads(body or "{}")
-            row["release"] = {"tag": rel.get("tag_name"), "date": (rel.get("published_at") or "")[:10],
-                              "notes": (rel.get("body") or "").strip().splitlines()[:3]}
-        code, body = api([f"repos/{repo}/commits?per_page=10&since={since}T00:00:00Z"])
-        if code != 0:
-            row["error"] = body.strip()[:120]
-        row["commits"] = [] if code != 0 else [
-            {"date": c["commit"]["committer"]["date"][:10], "subject": c["commit"]["message"].splitlines()[0][:90]}
-            for c in json.loads(body or "[]")]
-        out.append(row)
-    return out
+            row["release"] = {
+                "tag": rel.get("tag_name"),
+                "date": (rel.get("published_at") or "")[:10],
+                "notes": (rel.get("body") or "").strip().splitlines()[:3],
+            }
+        commits: list[dict] = []
+        seen_keys: set[tuple[str, str]] = set()
+        paths_to_query = watch_paths or [""]
+        for wp in paths_to_query:
+            q = f"repos/{repo}/commits?per_page=10&since={since}T00:00:00Z" + (f"&path={wp}" if wp else "")
+            code, body = api([q])
+            if code != 0:
+                row["error"] = body.strip()[:120]
+            else:
+                for c in json.loads(body or "[]"):
+                    entry_c = {
+                        "date": c["commit"]["committer"]["date"][:10],
+                        "subject": c["commit"]["message"].splitlines()[0][:90],
+                    }
+                    k = (c.get("sha", ""), entry_c["subject"])
+                    if k not in seen_keys:
+                        seen_keys.add(k)
+                        commits.append(entry_c)
+        row["commits"] = commits
+        return row
+
+    with cf.ThreadPoolExecutor(max_workers=8) as ex:
+        return list(ex.map(_check_one, targets))
 
 
 def main(argv: list[str] | None = None, api=gh) -> int:
@@ -178,12 +301,13 @@ def main(argv: list[str] | None = None, api=gh) -> int:
     ap.add_argument("names", nargs="*")
     ap.add_argument("--json", action="store_true")
     ap.add_argument("--externals", action="store_true", help="report installed externals instead of credits")
+    ap.add_argument("--include-optional", action="store_true", help="include optional: true entries with --externals")
     ap.add_argument("--since", default="", help="YYYY-MM-DD for --externals (default: 30 days ago)")
     a = ap.parse_args(argv)
     if a.externals:
         from datetime import date, timedelta
         since = a.since or (date.today() - timedelta(days=30)).isoformat()
-        rows = external_changes(since, api)
+        rows = external_changes(since, api, include_optional=a.include_optional)
         if a.json:
             print(json.dumps(rows, indent=2))
         for r in rows if not a.json else []:
@@ -203,7 +327,8 @@ def main(argv: list[str] | None = None, api=gh) -> int:
     if unknown:
         print(f"error: not in toolkit/upstreams.json: {', '.join(unknown)}", file=sys.stderr)
         return 2
-    reports = [drift(n, lock[n], credited.get(n, {""}), api) for n in names]
+    with cf.ThreadPoolExecutor(max_workers=8) as ex:
+        reports = list(ex.map(lambda n: drift(n, lock[n], credited.get(n, {""}), api), names))
     if a.json:
         print(json.dumps(reports, indent=2))
     else:

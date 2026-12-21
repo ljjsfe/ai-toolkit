@@ -7,9 +7,9 @@ description: >-
   LLM/tool agents: agent-security).
 version: 1.3.2
 sources:
-  - upstream/gstack/cso (MIT) — boundary and invariant census first, sibling propagation, exploitability gating, three separate judgements, independent re-derivation, webhook review order, two-user and two-tenant negative controls [port "map before you hunt" "tested with a second identity" "look for its siblings" "are separate judgements" "re-derive the result" "trace the whole middleware and handler chain"]
-  - upstream/gstack/cso/{SKILL.md,sections/audit-phases.md} (MIT) — OWASP Top 10 coverage map, secrets in git history, dependency supply chain, CI pull_request_target, reproduction contract, complete / partial / not-assessed report header [port "Copy this table into the report" "Secrets in code and git history" "Dependency supply chain" "pull_request_target or workflow_run" "Reproduction contract" "the same request is refused" "complete, partial or not assessed"]
-  - upstream/gstack/cso/sections/audit-phases.md (MIT) — ASVS 5.0 requirement mapping, STRIDE pass, data classification, infrastructure and skill supply-chain phases [gap not carried over; the coverage table covers OWASP Top 10 classes only]
+  - upstream/gstack/cso (MIT; retired upstream in 2026-11) — boundary and invariant census first, sibling propagation, exploitability gating, three separate judgements, independent re-derivation, webhook review order, two-user and two-tenant negative controls [port "map before you hunt" "tested with a second identity" "look for its siblings" "are separate judgements" "re-derive the result" "trace the whole middleware and handler chain"]
+  - upstream/gstack/cso/{SKILL.md,sections/audit-phases.md} (MIT; retired upstream in 2026-11) — OWASP Top 10 coverage map, secrets in git history, dependency supply chain, CI pull_request_target, reproduction contract, complete / partial / not-assessed report header [port "Copy this table into the report" "Secrets in code and git history" "Dependency supply chain" "pull_request_target or workflow_run" "Reproduction contract" "the same request is refused" "complete, partial or not assessed"]
+  - upstream/gstack/cso/sections/audit-phases.md (MIT; retired upstream in 2026-11) — ASVS 5.0 requirement mapping, STRIDE pass, data classification, infrastructure and skill supply-chain phases [gap not carried over; the coverage table covers OWASP Top 10 classes only]
   - upstream/compound-engineering-plugin/skills/ce-code-review/references/personas/security-reviewer.md (MIT) — confidence tied to attack-path traceability with a critical-impact override; feature-gate leaks [port "only if impact is critical" "gated, internal or unreleased feature"]
   - upstream/trailofbits-skills/plugins/{fp-check,differential-review} (CC BY-SA 4.0 — ideas only, no wording) — restate the claim before verifying, trace the validation chain, risk not size, git blame on removed security code, counted blast radius, exploit chains across rejected findings [port "each suspected bug as four fields" "order the files by what they can break" "count the callers" "two or more of the findings you dropped"]
   - upstream/trailofbits-skills/plugins/fp-check (CC BY-SA 4.0 — ideas only, no wording) — catalogue of false-positive patterns and exploitability/PoC passes [port "False-positive patterns" "A guard earlier on the path" "No concurrency, no race"]
@@ -20,6 +20,7 @@ sources:
   - upstream/stripe-ai/skills/stripe-best-practices (MIT) — verify settled payment status before fulfillment on async payment webhooks [port "settled payment status"]
   - upstream/stripe-ai/skills/stripe-best-practices/{SKILL.md,references/billing.md} (MIT) — subscription lifecycle webhook handler required; automatic_tax collects nothing without an active registration [port "invoice.payment_failed" "without an active registration"]
   - RFC 8252 OAuth 2.0 for Native Apps (BCP 212, sections 6, 8.12 and appendix B; IETF Trust, facts restated) — no embedded user-agents, in-app browser tabs, PKCE required for public native clients [port "an embedded webview instead" "or an in-app browser tab"]
+  - authored for this toolkit — Denial-of-Wallet atomic quota pre-deduction & 429 breaker, refund/chargeback immediate entitlement revocation, client-bundle zero-secret gate, and cloud IAM/OIDC/CI Actions supply-chain audit [port "denial-of-wallet" "charge.dispute.created" "client-bundle zero-secret" "pin third-party actions"]
 ---
 
 # App Security
@@ -61,7 +62,10 @@ false-positive patterns and do-not-flag list before any candidate goes in the fi
 | mass assignment | request bodies cannot set role, owner, tenant, price or status fields |
 | tenant isolation | jobs, exports, search indexes, caches and admin tools respect it too |
 | webhooks and integrations | trace the whole middleware and handler chain before calling a signature missing; signature over the **raw** body, constant-time compare, replay window, idempotent handling, event bound to the right tenant; verify **settled payment status** before fulfillment (checkout-completed is not cleared funds on async methods) |
-| subscriptions and tax | a webhook handler covers `customer.subscription.*`, `invoice.paid` and `invoice.payment_failed`; `automatic_tax` collects nothing without an active registration in the customer's jurisdiction |
+| subscriptions and tax | a webhook handler covers `customer.subscription.*`, `invoice.paid` and `invoice.payment_failed`; `automatic_tax` collects nothing without an active registration in the customer's jurisdiction; revoke entitlements immediately on `charge.refunded` and `charge.dispute.created` (never wait for period end) |
+| Denial-of-Wallet & quotas | every LLM, search, SMS or metered third-party endpoint enforces per-tenant/per-user hard quotas with **atomic pre-deduction** (compare-and-swap / DB transaction, never read-then-write) and returns HTTP `429` before calling upstream |
+| client-bundle zero-secret | inspect built web/mobile/desktop client bundles for leaked server API keys, service-role keys, or signing secrets; move privileged calls behind an authenticated backend proxy |
+| cloud IAM, OIDC & CI supply chain | prefer short-lived OIDC / Workload Identity over static cloud keys; pin third-party Actions to full 40-char commit SHAs; audit `pull_request_target` and workflow permissions for least privilege |
 | feature gates | a diff that makes a gated, internal or unreleased feature reachable without its gate (flipped default, guard dropped on one path, route registered outside the gated block) |
 
 ## Reviewing a change

@@ -2,10 +2,13 @@
 """Zero-dependency validator and merger for `spec` change packages (no CLI needed).
 
 Usage:
-  spec_check.py validate <changes/slug>                      # proposal + delta format; exit 1 on errors
+  spec_check.py init [--dir specs|openspec] [--root <dir>]    # initialize managed specs/changes layout
+  spec_check.py validate <changes/slug> [--require-signoff] [--repo-root <dir>]
   spec_check.py merge <changes/slug> --specs <specs-root>    # plan every capability; print the plan
   spec_check.py merge <changes/slug> --specs <specs-root> --write [--retire <capability> ...]
   spec_check.py audit <specs-root | spec.md ...>             # living specs: structure, no changelog
+  spec_check.py overlap <changes-root> [--no-worktrees]      # detect active change & worktree collisions
+  spec_check.py drift <changes/slug> [--specs <dir>] [--git-base <ref>] [--repo-root <dir>]
 
 `merge` is all-or-nothing: every capability is planned in memory first and nothing is written
 unless all of them apply cleanly. Operation order is RENAMED, REMOVED, MODIFIED, ADDED. A merge
@@ -27,18 +30,41 @@ reports them as warnings).
 from __future__ import annotations
 
 import argparse
+import posixpath
 import re
+import subprocess
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 
 DELTA_KINDS = ("ADDED", "MODIFIED", "REMOVED", "RENAMED")
 DELTA_HEADER_RE = re.compile(r"^##\s+(ADDED|MODIFIED|REMOVED|RENAMED)\s+Requirements\s*$", re.I)
-REQ_RE = re.compile(r"^###\s+Requirement:\s*(.+?)\s*$")
-SCENARIO_RE = re.compile(r"^####\s+Scenario:\s*(.+?)\s*$")
+REQ_RE = re.compile(r"^###\s+Requirement:\s*(.+?)(?:\s+#+)?\s*$")
+SCENARIO_RE = re.compile(r"^####\s+Scenario:\s*(.+?)(?:\s+#+)?\s*$")
+REMOVED_REASON_RE = re.compile(r"\*\*Reason\*\*\s*:\s*\S", re.I)
+FENCE_OPEN_RE = re.compile(r"^\s*(`{3,}|~{3,})")
 BULLET_SCENARIO_RE = re.compile(r"^\s*[-*]\s+(\*\*)?Scenario\b", re.I)
 RENAME_RE = re.compile(r"^\s*[-*]\s*(FROM|TO):\s*`?\s*(?:###\s+Requirement:\s*)?(.+?)\s*`?\s*$", re.I)
 REQ_ID_RE = re.compile(r"\[REQ-[A-Z0-9-]+\]")
+DEC_ID_RE = re.compile(r"\[DEC-[A-Z0-9-]+\]")
+_FP_PATH_CHARS = r"A-Za-z0-9_./@()+\[\]$-"
+FILE_OP_PREFIX_RE = re.compile(
+    rf"(?:\*\*|`)?\[(Create|Modify|Delete)\](?:\*\*|`)?\s*(?::|—|–|-|\|)?\s*`?([{_FP_PATH_CHARS}]+)`?",
+    re.I,
+)
+FILE_OP_SUFFIX_RE = re.compile(
+    rf"`?([{_FP_PATH_CHARS}]+)`?\s*(?::|—|–|-|\|)?\s*(?:\*\*|`)?\[(Create|Modify|Delete)\](?:\*\*|`)?",
+    re.I,
+)
+_EXTENSIONLESS_FILES = frozenset({
+    "dockerfile", "makefile", "gemfile", "rakefile", "procfile",
+    "justfile", "brewfile", "vagrantfile", "caddyfile", "containerfile",
+    "license", "readme", "changelog",
+})
+UNCHECKED_BOX_RE = re.compile(r"^\s*(?:[-*+]|\d{1,9}[.)])\s*\[[^xX\]]\]\s*(.*)$")
+CHECKED_BOX_RE = re.compile(r"^\s*(?:[-*+]|\d{1,9}[.)])\s*\[[xX]\]\s*(.*)$")
+ESCALATE_RE = re.compile(r"\bESCALATE\b")
+VALID_PHASES = ("draft", "parked", "planning", "approved", "implementing", "verified")
 NORMATIVE_RE = re.compile(r"\b(SHALL|MUST)\b")
 # Changelog wording only; a bare date can be legitimate scenario data, so it is not flagged.
 CHANGELOG_RE = re.compile(r"\b(added|changed|removed|updated|introduced|deprecated) (in|on|by) (v?\d|pr\b|#|change\b)"
@@ -65,15 +91,46 @@ def norm(name: str) -> str:
 
 # --- parsing --------------------------------------------------------------------------------
 
+def _strip_closing_hashes(title: str) -> str:
+    return re.sub(r"\s+#+\s*$", "", title).strip()
+
+
 def strip_fences(lines: list[str]) -> list[str]:
-    """Blank out fenced code so headings inside examples are not parsed."""
-    out, fenced = [], False
+    """Blank out fenced code (respecting fence length) and HTML comments (except removal markers)."""
+    out: list[str] = []
+    fence_char: str | None = None
+    fence_len = 0
+    in_comment = False
     for ln in lines:
-        if ln.lstrip().startswith(("```", "~~~")):
-            fenced = not fenced
+        if fence_char is not None:
+            m_close = re.match(rf"^\s*{re.escape(fence_char)}{{{fence_len},}}\s*$", ln)
+            if m_close:
+                fence_char = None
+                fence_len = 0
             out.append("")
-        else:
-            out.append("" if fenced else ln)
+            continue
+        m_open = FENCE_OPEN_RE.match(ln)
+        if m_open:
+            tok = m_open.group(1)
+            fence_char, fence_len = tok[0], len(tok)
+            out.append("")
+            continue
+        if in_comment:
+            if "-->" in ln:
+                in_comment = False
+            out.append("")
+            continue
+        unquoted_ln = re.sub(r"`[^`]*`", "", ln)
+        if "<!--" in unquoted_ln and not REMOVED_SCENARIO_ANY_RE.search(ln):
+            before, _, after = ln.partition("<!--")
+            if "-->" in after:
+                _, _, tail = after.partition("-->")
+                out.append(before + tail)
+            else:
+                in_comment = True
+                out.append(before)
+            continue
+        out.append(ln)
     return out
 
 
@@ -85,7 +142,7 @@ class Block:
 
     @property
     def scenarios(self) -> list[str]:
-        return [m.group(1) for ln in self.lines if (m := SCENARIO_RE.match(ln))]
+        return [m.group(1) for ln in strip_fences(self.lines) if (m := SCENARIO_RE.match(ln))]
 
     @property
     def removed_scenarios(self) -> list[str]:
@@ -132,15 +189,23 @@ class Doc:
 
 def parse_doc(path: Path) -> Doc:
     raw = path.read_text(encoding="utf-8").splitlines()
+    offset = 0
+    if raw and raw[0].strip() == "---" and "---" in [ln.strip() for ln in raw[1:]]:
+        end_fm = [ln.strip() for ln in raw[1:]].index("---") + 1
+        offset = end_fm + 1
+        raw = raw[offset:]
     lines = strip_fences(raw)
     doc = Doc(path)
     cur: list[str] | None = None
-    for i, (ln, orig) in enumerate(zip(lines, raw), 1):
+    for i, (ln, orig) in enumerate(zip(lines, raw), offset + 1):
         if ln.startswith("## "):
             cur = []
-            doc.sections.append((ln[3:].strip(), cur, i))
+            doc.sections.append((_strip_closing_hashes(ln[3:]), cur, i))
         elif cur is None:
-            doc.preamble.append(orig)
+            if ln.startswith("# "):
+                doc.preamble.append("# " + _strip_closing_hashes(ln[2:]))
+            else:
+                doc.preamble.append(orig)
         else:
             cur.append(orig)
     return doc
@@ -252,7 +317,7 @@ def purpose_is_placeholder(purpose: list[str]) -> bool:
     return bool(PLACEHOLDER_SHOUTED_RE.match(prose) or PLACEHOLDER_PUNCT_RE.match(prose))
 
 
-def check_tasks(path: Path) -> list[str]:
+def check_tasks(path: Path, label: str = "tasks.md") -> list[str]:
     """tasks.md must hold checkboxes, and numbered task IDs must sit in their own `## N.` group once."""
     errors: list[str] = []
     raw = path.read_text(encoding="utf-8").splitlines()
@@ -270,7 +335,7 @@ def check_tasks(path: Path) -> list[str]:
     tasks = [(i, m.group(1)) for i, ln in visible if (m := TASK_RE.match(ln))]
     if not tasks:
         first = next((i for i, ln in visible if LIST_ITEM_RE.match(ln)), None)
-        where = f"tasks.md:{first}" if first else "tasks.md"
+        where = f"{label}:{first}" if first else label
         errors.append(f"{where}: no task is a checkbox, so progress counts 0 tasks and nothing reads as "
                       'unfinished; write each task as "- [ ] 1.1 <behaviour delivered>"')
         return errors
@@ -279,7 +344,7 @@ def check_tasks(path: Path) -> list[str]:
         if i in task_lines or not (m := LIST_ITEM_BODY_RE.match(ln)):
             continue
         if (tid := TASK_ID_RE.match(m.group(1))):
-            errors.append(f'tasks.md:{i}: task "{tid.group(1)}" is a list item without a checkbox, so progress '
+            errors.append(f'{label}:{i}: task "{tid.group(1)}" is a list item without a checkbox, so progress '
                           f'never counts it; write "- [ ] {tid.group(1)} ..."')
     group: str | None = None
     seen: dict[str, int] = {}
@@ -295,29 +360,127 @@ def check_tasks(path: Path) -> list[str]:
         tid = m.group(1)
         lead = tid.split(".")[0].lstrip("0") or "0"
         if group is not None and lead != (group.lstrip("0") or "0"):
-            errors.append(f'tasks.md:{i}: task "{tid}" sits under group {group} but its number points to '
+            errors.append(f'{label}:{i}: task "{tid}" sits under group {group} but its number points to '
                           f"group {tid.split('.')[0]}; move or renumber it")
         if tid in seen:
-            errors.append(f'tasks.md:{i}: task ID "{tid}" is duplicated (first on line {seen[tid]})')
+            errors.append(f'{label}:{i}: task ID "{tid}" is duplicated (first on line {seen[tid]})')
         else:
             seen[tid] = i
     return errors
 
 
+def _parse_simple_yaml(path: Path) -> dict[str, object]:
+    """Parse flat key: value YAML (stdlib only) for .openspec.yaml / openspec/config.yaml."""
+    data: dict[str, object] = {}
+    for raw in path.read_text(encoding="utf-8").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#") or ":" not in line:
+            continue
+        key, _, val = line.partition(":")
+        key = key.strip()
+        if not key or " " in key:
+            continue
+        val = re.sub(r"\s+#.*$", "", val).strip()
+        if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
+            val = val[1:-1]
+        low = val.lower()
+        if low == "true":
+            data[key] = True
+        elif low == "false":
+            data[key] = False
+        else:
+            data[key] = val
+    return data
+
+
+def _task_files(change: Path) -> list[tuple[str, Path]]:
+    out: list[tuple[str, Path]] = []
+    tasks_md = change / "tasks.md"
+    if tasks_md.is_file():
+        out.append(("tasks.md", tasks_md))
+    tickets_dir = change / "ai-hero" / "tickets"
+    if tickets_dir.is_dir():
+        for p in sorted(tickets_dir.glob("*.md")):
+            out.append((f"ai-hero/tickets/{p.name}", p))
+    return out
+
+
+def _clean_file_plan_path(raw: str) -> str | None:
+    s = raw.strip().strip("`'\"").rstrip(",;:")
+    while s.endswith(")") and s.count(")") > s.count("("):
+        s = s[:-1]
+    while s.endswith("]") and s.count("]") > s.count("["):
+        s = s[:-1]
+    s = s.rstrip(".")
+    if not s or s.startswith(("http://", "https://")) or re.fullmatch(r"\d+(?:\.\d+)+[A-Za-z]*", s):
+        return None
+    if "/" not in s and "." not in s and s.lower() not in _EXTENSIONLESS_FILES:
+        return None
+    norm_p = posixpath.normpath(s)
+    while norm_p.startswith("./"):
+        norm_p = norm_p[2:]
+    if not norm_p or norm_p == "." or norm_p.startswith(".."):
+        return None
+    return norm_p
+
+
+def _extract_file_ops(change: Path) -> list[tuple[str, str, str]]:
+    """Return (source_label, op_lower, posix_rel_path) for [Create|Modify|Delete] annotations."""
+    candidates: list[tuple[str, Path]] = []
+    for name in ("proposal.md", "design.md"):
+        p = change / name
+        if p.is_file():
+            candidates.append((name, p))
+    candidates.extend(_task_files(change))
+    found: list[tuple[str, str, str]] = []
+    for label, p in candidates:
+        for ln in strip_fences(p.read_text(encoding="utf-8").splitlines()):
+            scan_ln = re.sub(r"^\s*(?:[-*+]|\d{1,9}[.)])\s*\[.\]\s*(?:\d+(?:\.\d+)+[A-Za-z]*\s+)?", "", ln)
+            prefix_spans: list[tuple[int, int]] = []
+            for m in FILE_OP_PREFIX_RE.finditer(scan_ln):
+                op, norm_p = m.group(1).lower(), _clean_file_plan_path(m.group(2))
+                if norm_p:
+                    found.append((label, op, norm_p))
+                    prefix_spans.append(m.span())
+            for m in FILE_OP_SUFFIX_RE.finditer(scan_ln):
+                if any(not (m.end() <= ps or m.start() >= pe) for ps, pe in prefix_spans):
+                    continue
+                norm_p, op = _clean_file_plan_path(m.group(1)), m.group(2).lower()
+                if norm_p:
+                    found.append((label, op, norm_p))
+    return found
+
+
+def _unchecked_signoff_items(proposal: Path) -> list[str]:
+    if not proposal.is_file():
+        return []
+    doc = parse_doc(proposal)
+    sec = doc.section("Decisions needing sign-off")
+    if sec is None:
+        return []
+    items: list[str] = []
+    for ln in strip_fences(sec):
+        m = UNCHECKED_BOX_RE.match(ln)
+        if m:
+            items.append(m.group(1).strip())
+    return items
+
+
 def check_requirement(b: Block, label: str, rel: str, errors: list[str], warnings: list[str],
-                      need_id: bool) -> None:
+                      need_id: bool, id_is_error: bool = False) -> None:
     where = f"{rel}:{b.line_no}"
+    clean_lines = strip_fences(b.lines)
     if not NORMATIVE_RE.search(b.statement):
         errors.append(f'{where}: {label} "{b.name}" has no SHALL or MUST in its statement')
     if len(b.statement) > MAX_REQ_CHARS:
         warnings.append(f'{where}: {label} "{b.name}" statement is over {MAX_REQ_CHARS} chars; move detail into scenarios')
-    if any(BULLET_SCENARIO_RE.match(ln) for ln in b.lines):
+    if any(BULLET_SCENARIO_RE.match(ln) for ln in clean_lines):
         errors.append(f'{where}: {label} "{b.name}" writes a scenario as a bullet; use "#### Scenario: <name>"')
     if not b.scenarios:
         errors.append(f'{where}: {label} "{b.name}" needs at least one "#### Scenario:" block')
-    text = "\n".join(b.lines)
+    text = "\n".join(clean_lines)
     for sc in re.split(r"^####\s+Scenario:", text, flags=re.M)[1:]:
-        name = sc.splitlines()[0].strip()
+        name = _strip_closing_hashes(sc.splitlines()[0].strip())
         if not re.search(r"\bWHEN\b", sc) or not re.search(r"\bTHEN\b", sc):
             errors.append(f'{where}: scenario "{name}" under "{b.name}" needs both WHEN and THEN')
     for ln in b.lines:
@@ -325,20 +488,38 @@ def check_requirement(b: Block, label: str, rel: str, errors: list[str], warning
             errors.append(f'{where}: removal marker under "{b.name}" must read '
                           f'"<!-- removed scenario: <name> — <reason> -->" with a reason: {ln.strip()[:80]!r}')
     if need_id and not REQ_ID_RE.search(b.name):
-        warnings.append(f'{where}: {label} "{b.name}" has no stable [REQ-...] ID')
+        target = errors if id_is_error else warnings
+        target.append(f'{where}: {label} "{b.name}" has no stable [REQ-...] ID')
 
 
-def validate_change(change: Path) -> tuple[list[str], list[str]]:
+def validate_change(change: Path, require_signoff: bool = False,
+                    repo_root: Path | None = None) -> tuple[list[str], list[str]]:
     errors: list[str] = []
     warnings: list[str] = []
     proposal = change / "proposal.md"
     deltas = find_deltas(change, errors)
+
+    # Optional .openspec.yaml (and parent openspec/config.yaml)
+    meta: dict[str, object] = {}
+    meta_path = change / ".openspec.yaml"
+    if meta_path.is_file():
+        meta = _parse_simple_yaml(meta_path)
+        phase = meta.get("phase")
+        if phase is not None and phase != "" and phase not in VALID_PHASES:
+            errors.append(f".openspec.yaml: invalid phase {phase!r}; expected one of {', '.join(VALID_PHASES)}")
+    config_path = change.parent.parent / "config.yaml"
+    if config_path.is_file():
+        _parse_simple_yaml(config_path)
+    skip_specs = meta.get("skip_specs") is True
+
+    proposal_dec_ids: set[str] = set()
     if not proposal.exists():
         errors.append("proposal.md is missing")
-        no_delta_ok = False
+        no_delta_ok = skip_specs
     else:
         doc = parse_doc(proposal)
         text = proposal.read_text(encoding="utf-8")
+        proposal_dec_ids = set(DEC_ID_RE.findall("\n".join(strip_fences(text.splitlines()))))
         why = doc.section("Why")
         if why is None:
             errors.append("proposal.md: missing ## Why")
@@ -355,18 +536,27 @@ def validate_change(change: Path) -> tuple[list[str], list[str]]:
             errors.append("proposal.md: missing ## Decisions needing sign-off (write `None` if there are none)")
         if doc.section("Non-goals") is None:
             warnings.append("proposal.md: no ## Non-goals section")
-        no_delta_ok = "No spec delta: observable behaviour unchanged" in text
+        if require_signoff:
+            for item in _unchecked_signoff_items(proposal):
+                errors.append(f"proposal.md: decision awaiting sign-off: {item}")
+        no_delta_ok = skip_specs or ("No spec delta: observable behaviour unchanged" in text)
         if no_delta_ok and deltas:
-            errors.append("proposal.md declares no spec delta, but delta files exist under specs/")
-    if not (change / "tasks.md").exists():
+            errors.append("proposal.md/.openspec.yaml declares no spec delta, but delta files exist under specs/")
+
+    task_files = _task_files(change)
+    if not task_files:
         errors.append("tasks.md is missing")
     else:
-        errors.extend(check_tasks(change / "tasks.md"))
+        for label, tf in task_files:
+            errors.extend(check_tasks(tf, label=label))
     if not deltas and not no_delta_ok:
         errors.append("no delta specs under specs/ and proposal.md does not say "
                       "'No spec delta: observable behaviour unchanged'")
 
     total = 0
+    seen_req_ids: dict[str, str] = {}
+    delta_req_ids: set[str] = set()
+    renamed_from_ids: set[str] = set()
     for cap, path in deltas:
         rel = f"specs/{cap}/spec.md"
         d = parse_delta(path, cap, errors, warnings)
@@ -375,10 +565,29 @@ def validate_change(change: Path) -> tuple[list[str], list[str]]:
             names = [norm(b.name) for b in getattr(d, kind)]
             for n in {x for x in names if names.count(x) > 1}:
                 errors.append(f'{rel}: duplicate requirement in {kind.upper()}: "{n}"')
+        living_path = _find_living_spec_for_change(change, cap, repo_root)
+        legacy_idless = _living_idless_names(living_path)
         for b in d.added:
-            check_requirement(b, "ADDED", rel, errors, warnings, need_id=True)
+            check_requirement(b, "ADDED", rel, errors, warnings, need_id=True, id_is_error=True)
         for b in d.modified:
-            check_requirement(b, "MODIFIED", rel, errors, warnings, need_id=False)
+            is_legacy = norm(b.name) in legacy_idless
+            check_requirement(b, "MODIFIED", rel, errors, warnings, need_id=True, id_is_error=not is_legacy)
+        for b in d.removed:
+            if not REMOVED_REASON_RE.search("\n".join(b.lines)):
+                errors.append(f'{rel}:{b.line_no}: REMOVED "{b.name}" must include "**Reason**: <why>"')
+            delta_req_ids.update(REQ_ID_RE.findall(b.name))
+        for frm, to in d.renamed:
+            renamed_from_ids.update(REQ_ID_RE.findall(frm))
+            delta_req_ids.update(REQ_ID_RE.findall(to))
+        for kind_lbl, blist in (("ADDED", d.added), ("MODIFIED", d.modified)):
+            for b in blist:
+                for rid in REQ_ID_RE.findall(b.name):
+                    delta_req_ids.add(rid)
+                    loc = f'{rel}:{b.line_no} ({kind_lbl} "{b.name}")'
+                    if rid in seen_req_ids:
+                        errors.append(f"{rel}:{b.line_no}: duplicate {rid} across delta (also at {seen_req_ids[rid]})")
+                    else:
+                        seen_req_ids[rid] = loc
         sets = {k: {norm(b.name) for b in getattr(d, k)} for k in ("added", "modified", "removed")}
         for a, b_ in (("added", "modified"), ("modified", "removed"), ("added", "removed")):
             for n in sets[a] & sets[b_]:
@@ -400,12 +609,65 @@ def validate_change(change: Path) -> tuple[list[str], list[str]]:
         if d.purpose is not None and purpose_is_placeholder(d.purpose):
             errors.append(f"{rel}: ## Purpose is a TBD/TODO placeholder; say what the capability is for "
                           "before it is merged into a living spec")
+
+    # Bidirectional [REQ-ID] & [DEC-NN] traceability across task files
+    if task_files:
+        task_req_ids: set[str] = set()
+        task_dec_ids: set[str] = set()
+        for _, tf in task_files:
+            visible_text = "\n".join(strip_fences(tf.read_text(encoding="utf-8").splitlines()))
+            task_req_ids.update(REQ_ID_RE.findall(visible_text))
+            task_dec_ids.update(DEC_ID_RE.findall(visible_text))
+        for rid in sorted(delta_req_ids - task_req_ids):
+            errors.append(f"tasks.md: delta requirement {rid} is not claimed by any slice/task")
+        for rid in sorted(task_req_ids - (delta_req_ids | renamed_from_ids)):
+            errors.append(f"tasks.md: references unknown requirement {rid} not present in delta specs")
+        for did in sorted(task_dec_ids - proposal_dec_ids):
+            errors.append(f"tasks.md: references unknown decision {did} not present in proposal.md")
+
+    # Optional EGM [Create|Modify|Delete] path existence check against repo_root
+    if repo_root is not None:
+        for label, op, rel_path in _extract_file_ops(change):
+            target = repo_root / rel_path
+            if op == "create" and target.exists():
+                errors.append(f"{label}: [Create] {rel_path} already exists in repo")
+            elif op in ("modify", "delete") and not target.exists():
+                errors.append(f"{label}: [{op.title()}] {rel_path} does not exist in repo")
+
     if total > MAX_DELTAS:
         warnings.append(f"{total} requirement deltas in one change; consider splitting it (over {MAX_DELTAS})")
     return errors, warnings
 
 
-# --- merge ----------------------------------------------------------------------------------
+def _find_living_spec_for_change(change: Path, cap: str, repo_root: Path | None = None) -> Path | None:
+    """Locate an existing living spec matching capability `cap` relative to a change folder."""
+    candidates: list[Path] = []
+    if repo_root is not None:
+        candidates.extend([
+            repo_root / "openspec" / "specs" / cap / "spec.md",
+            repo_root / "specs" / cap / "spec.md",
+        ])
+    resolved = change.resolve()
+    # changes/<slug> under openspec/changes/<slug>, specs/changes/<slug>, or <repo>/changes/<slug>
+    parent_root = resolved.parent.parent
+    candidates.extend([
+        parent_root / "specs" / cap / "spec.md",
+        parent_root / "openspec" / "specs" / cap / "spec.md",
+        parent_root / cap / "spec.md",
+    ])
+    for cand in candidates:
+        if cand.is_file():
+            return cand
+    return None
+
+
+def _living_idless_names(living_path: Path | None) -> set[str]:
+    if living_path is None or not living_path.is_file():
+        return set()
+    doc = parse_doc(living_path)
+    body = doc.section("Requirements") or []
+    blocks, _ = parse_blocks(body, 0)
+    return {norm(b.name) for b in blocks if not REQ_ID_RE.search(b.name)}
 
 class MergeError(Exception):
     pass
@@ -513,18 +775,52 @@ def merge_change(change: Path, specs_root: Path, write: bool, retire: set[str]) 
     if errors:
         raise MergeError("validation failed; fix these first:\n  " + "\n  ".join(errors))
     plan: list[tuple[Path, str | None]] = []
+    planned_by_path: dict[Path, str | None] = {}
     for cap, path in find_deltas(change, []):
         delta = parse_delta(path, cap, [], [])
         living = specs_root / cap / "spec.md"
-        plan.append((living, plan_capability(delta, living, retire)))
+        planned_text = plan_capability(delta, living, retire)
+        plan.append((living, planned_text))
+        planned_by_path[living.resolve()] = planned_text
+
+    # Global [REQ-ID] uniqueness across all living specs (existing untouched + planned).
+    global_ids: dict[str, str] = {}
+    all_specs: dict[Path, str] = {}
+    if specs_root.is_dir():
+        for existing in sorted(specs_root.rglob("spec.md")):
+            if "changes" in existing.parts:
+                continue
+            resolved = existing.resolve()
+            if resolved not in planned_by_path:
+                all_specs[resolved] = existing.read_text(encoding="utf-8")
+    for p_res, text in planned_by_path.items():
+        if text is not None:
+            all_specs[p_res] = text
+    for spec_path, spec_text in sorted(all_specs.items()):
+        for ln in strip_fences(spec_text.splitlines()):
+            m = REQ_RE.match(ln)
+            if not m:
+                continue
+            req_name = m.group(1)
+            for rid in REQ_ID_RE.findall(req_name):
+                where = f'{spec_path.name} ("{req_name}")'
+                if rid in global_ids:
+                    raise MergeError(f"duplicate {rid} across capabilities: {global_ids[rid]} and {where}")
+                global_ids[rid] = where
+
     report = [f"warning: {w}" for w in warnings]
     for living, text in plan:
         verb = "retire" if text is None else ("update" if living.exists() else "create")
         report.append(f"{verb} {living}")
     if write:
+        root_res = specs_root.resolve()
         for living, text in plan:
             if text is None:
                 living.unlink()
+                parent = living.parent.resolve()
+                while parent != root_res and parent.is_dir() and not any(parent.iterdir()):
+                    parent.rmdir()
+                    parent = parent.parent
             else:
                 living.parent.mkdir(parents=True, exist_ok=True)
                 living.write_text(text, encoding="utf-8")
@@ -560,20 +856,240 @@ def audit_living(path: Path) -> list[str]:
     ids = [i for b in blocks for i in REQ_ID_RE.findall(b.name)]
     for i in {x for x in ids if ids.count(x) > 1}:
         errors.append(f"{path}: duplicate ID {i}")
+    is_legacy_openspec = "openspec" in path.resolve().parts
     for b in blocks:
-        if not b.scenarios:
-            errors.append(f'{path}:{b.line_no}: requirement "{b.name}" has no scenario')
+        # In legacy openspec/ repos, pre-existing ID-less requirements stay valid (spec/SKILL.md Iron Law 2).
+        id_err = not (is_legacy_openspec and not REQ_ID_RE.search(b.name))
+        check_requirement(b, "Requirement", str(path), errors, [], need_id=True, id_is_error=id_err)
     for i, ln in enumerate(strip_fences(path.read_text(encoding="utf-8").splitlines()), 1):
         if CHANGELOG_RE.search(ln):
             errors.append(f"{path}:{i}: looks like changelog or date text; living specs hold current behaviour only: {ln.strip()[:60]!r}")
     return errors
 
 
+# --- init / overlap / drift -----------------------------------------------------------------
+
+def init_specs(root: Path, dir_name: str = "specs") -> list[str]:
+    """Initialize a lightweight managed specs/changes skeleton (idempotent)."""
+    if dir_name == "openspec":
+        specs_dir = root / "openspec" / "specs"
+        changes_dir = root / "openspec" / "changes"
+    else:
+        specs_dir = root / "specs"
+        changes_dir = root / "specs" / "changes"
+    specs_dir.mkdir(parents=True, exist_ok=True)
+    changes_dir.mkdir(parents=True, exist_ok=True)
+    index_path = specs_dir / "index.md"
+    notes: list[str] = []
+    if not index_path.exists():
+        index_path.write_text(
+            "# Specs Index\n\n<!-- check-indexes:start -->\n| Capability | Spec |\n|---|---|\n<!-- check-indexes:end -->\n",
+            encoding="utf-8",
+        )
+        notes.append(f"created {index_path}")
+    else:
+        notes.append(f"kept existing {index_path}")
+    notes.append(f"ready {changes_dir}")
+    return notes
+
+
+def _git_output(cwd: Path, args: list[str]) -> str | None:
+    try:
+        res = subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True, check=False)
+    except OSError:
+        return None
+    return res.stdout if res.returncode == 0 else None
+
+
+def _discover_active_changes(changes_root: Path, include_worktrees: bool = True) -> list[tuple[str, Path]]:
+    found: list[tuple[str, Path]] = []
+    seen_dirs: set[Path] = set()
+
+    def scan(root_dir: Path, prefix: str = "") -> None:
+        if not root_dir.is_dir():
+            return
+        for entry in sorted(root_dir.iterdir()):
+            if not entry.is_dir() or entry.name == "archive" or entry.name.startswith("."):
+                continue
+            res = entry.resolve()
+            if res in seen_dirs:
+                continue
+            meta_file = entry / ".openspec.yaml"
+            if meta_file.is_file():
+                meta = _parse_simple_yaml(meta_file)
+                if str(meta.get("phase", "")).lower() in ("draft", "parked"):
+                    continue
+            seen_dirs.add(res)
+            label = f"{prefix}{entry.name}" if prefix else entry.name
+            found.append((label, entry))
+
+    scan(changes_root)
+    if include_worktrees and changes_root.exists():
+        top_out = _git_output(changes_root, ["rev-parse", "--show-toplevel"])
+        wt_out = _git_output(changes_root, ["worktree", "list", "--porcelain"])
+        if top_out and wt_out:
+            top = Path(top_out.strip()).resolve()
+            try:
+                rel_changes = changes_root.resolve().relative_to(top)
+            except ValueError:
+                rel_changes = None
+            if rel_changes is not None:
+                for ln in wt_out.splitlines():
+                    if not ln.startswith("worktree "):
+                        continue
+                    wt_path = Path(ln[len("worktree "):].strip()).resolve()
+                    if wt_path == top:
+                        continue
+                    scan(wt_path / rel_changes, prefix=f"{wt_path.name}:")
+    return found
+
+
+def check_overlap(changes_root: Path, include_worktrees: bool = True) -> list[str]:
+    """Detect capability, [REQ-ID], and target-file collisions across active changes and worktrees."""
+    changes = _discover_active_changes(changes_root, include_worktrees=include_worktrees)
+    cap_owners: dict[str, list[str]] = {}
+    req_owners: dict[str, list[str]] = {}
+    file_owners: dict[str, list[str]] = {}
+
+    for label, ch in changes:
+        seen_caps: set[str] = set()
+        seen_reqs: set[str] = set()
+        for cap, sp in find_deltas(ch, []):
+            seen_caps.add(cap)
+            for ln in strip_fences(sp.read_text(encoding="utf-8").splitlines()):
+                if REQ_RE.match(ln) or RENAME_RE.match(ln):
+                    seen_reqs.update(REQ_ID_RE.findall(ln))
+        for cap in sorted(seen_caps):
+            cap_owners.setdefault(cap, []).append(label)
+        for rid in sorted(seen_reqs):
+            req_owners.setdefault(rid, []).append(label)
+        for rel_path in sorted({p for _, _, p in _extract_file_ops(ch)}):
+            file_owners.setdefault(rel_path, []).append(label)
+
+    collisions: list[str] = []
+    for cap, owners in sorted(cap_owners.items()):
+        if len(owners) > 1:
+            collisions.append(f"capability overlap on '{cap}': {', '.join(owners)}")
+    for rid, owners in sorted(req_owners.items()):
+        if len(owners) > 1:
+            collisions.append(f"requirement ID overlap on {rid}: {', '.join(owners)}")
+    for fpath, owners in sorted(file_owners.items()):
+        if len(owners) > 1:
+            collisions.append(f"target file overlap on '{fpath}': {', '.join(owners)}")
+    return collisions
+
+
+def drift_report(change: Path, specs_root: Path | None = None, git_base: str | None = None,
+                 repo_root: Path | None = None) -> tuple[list[str], str]:
+    """Generate an EGM Drift Report checking unfinished items, uncovered REQs, UNASKED paths, and ESCALATE."""
+    findings: list[str] = []
+
+    # 1. Open sign-off decisions
+    for item in _unchecked_signoff_items(change / "proposal.md"):
+        findings.append(f"OPEN_DECISION: {item}")
+
+    # 2. Unchecked tasks & covered [REQ-ID]s
+    checked_reqs: set[str] = set()
+    for label, tf in _task_files(change):
+        visible_lines = strip_fences(tf.read_text(encoding="utf-8").splitlines())
+        file_unchecked = 0
+        file_checked = 0
+        file_all_reqs: set[str] = set()
+        for ln in visible_lines:
+            file_all_reqs.update(REQ_ID_RE.findall(ln))
+            if (m := UNCHECKED_BOX_RE.match(ln)):
+                file_unchecked += 1
+                findings.append(f"UNFINISHED_TASK ({label}): {m.group(1).strip()}")
+            elif (m := CHECKED_BOX_RE.match(ln)):
+                file_checked += 1
+                checked_reqs.update(REQ_ID_RE.findall(m.group(1)))
+        # If every task/checkbox in a ticket or task file is completed, credit file-level header [REQ-ID]s too.
+        if file_checked > 0 and file_unchecked == 0:
+            checked_reqs.update(file_all_reqs)
+
+    # 3. Uncovered delta [REQ-ID]s (for RENAMED, require only the TO side ID)
+    delta_reqs: set[str] = set()
+    for _, sp in find_deltas(change, []):
+        for ln in strip_fences(sp.read_text(encoding="utf-8").splitlines()):
+            if REQ_RE.match(ln):
+                delta_reqs.update(REQ_ID_RE.findall(ln))
+            elif (mr := RENAME_RE.match(ln)):
+                if mr.group(1).upper() == "TO":
+                    delta_reqs.update(REQ_ID_RE.findall(mr.group(2)))
+    for rid in sorted(delta_reqs - checked_reqs):
+        findings.append(f"UNCOVERED_REQ: {rid} has no completed [x] task/slice")
+
+    # 4. Residual ESCALATE markers in change artifacts
+    scan_files: list[tuple[str, Path]] = []
+    for p in sorted(change.glob("*.md")):
+        scan_files.append((p.name, p))
+    scan_files.extend(_task_files(change))
+    seen_scan: set[Path] = set()
+    for label, p in scan_files:
+        res = p.resolve()
+        if res in seen_scan or not p.is_file():
+            continue
+        seen_scan.add(res)
+        for i, ln in enumerate(strip_fences(p.read_text(encoding="utf-8").splitlines()), 1):
+            if ESCALATE_RE.search(ln):
+                findings.append(f"ESCALATE ({label}:{i}): {ln.strip()}")
+
+    # 5. UNASKED git diff paths vs declared [Create|Modify|Delete] paths
+    unasked_skipped = False
+    if git_base is not None:
+        g_root = repo_root
+        if g_root is None:
+            top = _git_output(change, ["rev-parse", "--show-toplevel"])
+            g_root = Path(top.strip()) if top else change.parent
+        declared = {p for _, _, p in _extract_file_ops(change)}
+        if not declared:
+            unasked_skipped = True
+        else:
+            changed_paths: set[str] = set()
+            diff_out = _git_output(g_root, ["diff", "--name-only", git_base])
+            if diff_out:
+                changed_paths.update(ln.strip() for ln in diff_out.splitlines() if ln.strip())
+            untracked = _git_output(g_root, ["ls-files", "--others", "--exclude-standard"])
+            if untracked:
+                changed_paths.update(ln.strip() for ln in untracked.splitlines() if ln.strip())
+            try:
+                rel_change = change.resolve().relative_to(g_root.resolve()).as_posix()
+            except ValueError:
+                rel_change = ""
+            for p in sorted(changed_paths):
+                norm_p = posixpath.normpath(p)
+                if rel_change and (norm_p == rel_change or norm_p.startswith(rel_change + "/")):
+                    continue
+                if norm_p.startswith(("specs/", "openspec/")):
+                    continue
+                if norm_p not in declared:
+                    findings.append(f"UNASKED: {norm_p} changed vs {git_base} but not declared with [Create|Modify|Delete]")
+
+    lines = ["## Drift Report", ""]
+    if specs_root is not None:
+        lines.append(f"- Specs root: `{specs_root}`")
+    if git_base is not None:
+        lines.append(f"- Git base: `{git_base}`")
+    if unasked_skipped:
+        lines.append("- Note: no `[Create|Modify|Delete]` File Plan declared (optional `design.md` omitted); `UNASKED` path check skipped.")
+    if not findings:
+        lines.append("No drift detected.")
+    else:
+        for f_item in findings:
+            lines.append(f"- {f_item}")
+    return findings, "\n".join(lines) + "\n"
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
+    i_ = sub.add_parser("init")
+    i_.add_argument("--dir", choices=("specs", "openspec"), default="specs")
+    i_.add_argument("--root", type=Path, default=Path.cwd())
     v = sub.add_parser("validate")
     v.add_argument("change", type=Path)
+    v.add_argument("--require-signoff", action="store_true")
+    v.add_argument("--repo-root", type=Path, default=None)
     m = sub.add_parser("merge")
     m.add_argument("change", type=Path)
     m.add_argument("--specs", type=Path, required=True)
@@ -581,13 +1097,25 @@ def main(argv: list[str] | None = None) -> int:
     m.add_argument("--retire", action="append", default=[])
     a_ = sub.add_parser("audit")
     a_.add_argument("paths", type=Path, nargs="+")
+    o_ = sub.add_parser("overlap")
+    o_.add_argument("changes_root", type=Path)
+    o_.add_argument("--no-worktrees", action="store_true")
+    d_ = sub.add_parser("drift")
+    d_.add_argument("change", type=Path)
+    d_.add_argument("--specs", type=Path, default=None)
+    d_.add_argument("--git-base", default=None)
+    d_.add_argument("--repo-root", type=Path, default=None)
     a = ap.parse_args(argv)
 
+    if a.cmd == "init":
+        for line in init_specs(a.root, dir_name=a.dir):
+            print(line)
+        return 0
     if a.cmd == "validate":
         if not a.change.is_dir():
             print(f"error: {a.change} is not a directory", file=sys.stderr)
             return 2
-        errors, warnings = validate_change(a.change)
+        errors, warnings = validate_change(a.change, require_signoff=a.require_signoff, repo_root=a.repo_root)
         for w in warnings:
             print(f"warning: {w}")
         for e in errors:
@@ -602,6 +1130,22 @@ def main(argv: list[str] | None = None) -> int:
             print(f"error: {e}\nnothing was written")
             return 1
         return 0
+    if a.cmd == "overlap":
+        if not a.changes_root.is_dir():
+            print(f"error: {a.changes_root} is not a directory", file=sys.stderr)
+            return 2
+        collisions = check_overlap(a.changes_root, include_worktrees=not a.no_worktrees)
+        for c in collisions:
+            print(f"overlap: {c}")
+        print("OK: no overlaps" if not collisions else f"FAILED: {len(collisions)} overlap(s)")
+        return 1 if collisions else 0
+    if a.cmd == "drift":
+        if not a.change.is_dir():
+            print(f"error: {a.change} is not a directory", file=sys.stderr)
+            return 2
+        findings, report = drift_report(a.change, specs_root=a.specs, git_base=a.git_base, repo_root=a.repo_root)
+        print(report, end="")
+        return 1 if findings else 0
     files: list[Path] = []
     for p in a.paths:
         files += sorted(p.rglob("spec.md")) if p.is_dir() else [p]

@@ -1,6 +1,6 @@
 # Components: platform features that replace JS libraries
 
-Support data is from the guides' Baseline data at v1.0.0 (2026-11-10). "Limited" means at least
+Support data is from the guides' Baseline data at v1.0.5 (2026-12-20). "Limited" means at least
 one core browser lacks it, so ship the fallback unless the project's matrix excludes that browser.
 Motion values (easing, duration) are not set here; take them from `review-animations`
 (`../../review-animations/STANDARDS.md` from this file) or the project's motion rules.
@@ -64,7 +64,8 @@ Status: Newly available since 2025-12-12 (Chrome 135, Firefox 144, Safari 26.2).
 
 - `<button commandfor="id" command="…">` with `show-modal`, `close`, `request-close`,
   `toggle-popover`, `show-popover`, `hide-popover`, or a custom `--name` (custom names must start
-  with `--`). The browser sets `aria-expanded` for built-in commands.
+  with `--`). Inside a `<form>`, always add `type="button"` (and do not mix `command="close"`
+  inside `<form method="dialog">`). The browser sets `aria-expanded` for built-in commands.
 - `popovertarget` and `commandfor` may share a button: per the HTML spec's button activation
   behavior, when `commandfor` names an element the command runs (or the click does nothing if the
   command is invalid for that target) and `popovertarget` is skipped, so it only acts in browsers

@@ -1,0 +1,1559 @@
+#!/usr/bin/env python3
+"""Tests for guard_check.py (PreToolUse physical gate across Claude Code, Codex, and Antigravity)."""
+from __future__ import annotations
+
+from datetime import datetime, timedelta, timezone
+import json
+import os
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import guard_check  # noqa: E402
+
+HOOK = Path(__file__).with_name("guard_check.py")
+
+# Real PreToolUse stdin shapes captured during live CLI smoke tests (codex-cli 0.177.4, agy 1.6.1)
+REAL_AGY_SAMPLE = {
+    "artifactDirectoryPath": "/tmp/brain/conv-1",
+    "conversationId": "2d9d7694-5f86-40a0-9b0c-4f5522979d2f",
+    "cwd": "/tmp/repo",
+    "hookEventName": "PreToolUse",
+    "lastUserInput": "Run echo smoke_agy via run_command and reply ok.",
+    "modelName": "gemini-4-neon-high",
+    "rootConversationId": "2d9d7694-5f86-40a0-9b0c-4f5522979d2f",
+    "stepIdx": 3,
+    "toolCall": {
+        "args": {"CommandLine": "echo smoke_agy", "WaitMsBeforeAsync": 5000, "toolSummary": "Echo smoke test"},
+        "id": "call_982721144450333326",
+        "name": "run_command",
+    },
+    "transcriptPath": "",
+    "workspacePaths": ["/tmp/repo"],
+}
+
+REAL_CODEX_SAMPLE = {
+    "session_id": "01a29630-a066-7030-a5b4-ba88aa4eef33",
+    "turn_id": "01a29630-a2fa-7b11-bf59-19e836e24009",
+    "transcript_path": None,
+    "cwd": "/tmp/repo",
+    "hook_event_name": "PreToolUse",
+    "model": "gpt-6.3-astra",
+    "permission_mode": "default",
+    "tool_name": "Bash",
+    "tool_input": {"command": "echo smoke_codex_trusted"},
+    "tool_use_id": "exec-a325cdd0-2dbd-420d-b400-08d8c45884df",
+}
+
+REAL_CLAUDE_SAMPLE = {
+    "session_id": "claude-sess-1",
+    "transcript_path": "",
+    "cwd": "/tmp/repo",
+    "permission_mode": "default",
+    "hook_event_name": "PreToolUse",
+    "tool_name": "Bash",
+    "tool_input": {"command": "echo smoke_claude"},
+    "tool_use_id": "toolu_01abc",
+}
+
+
+VALID_PROPOSAL = """# Add quota
+
+## Why
+Single-tenant runaway loops can burn API budget without atomic quota checks in the request path.
+
+## What changes
+- billing: enforce atomic token quota
+
+## Non-goals
+- UI dashboard
+
+## Decisions needing sign-off
+{decisions}
+"""
+
+VALID_DELTA = """# Billing (Delta)
+
+## Purpose
+Tracks tenant token quotas.
+
+## ADDED Requirements
+
+### Requirement: [REQ-BILL-001] Atomic quota reservation
+The system SHALL atomically reserve tokens before forwarding a request.
+
+#### Scenario: Quota exceeded returns 429
+- **WHEN** a tenant has insufficient remaining quota
+- **THEN** the system rejects the request with HTTP 429
+"""
+
+VALID_TASKS = "- [ ] 1.1 enforce atomic quota [REQ-BILL-001]\n"
+
+
+def make_managed_repo(root: Path, layout: str = "specs") -> Path:
+    subprocess.run(["git", "init", "-b", "main"], cwd=root, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=root, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.name", "T"], cwd=root, check=True, capture_output=True)
+    (root / "src" / "billing").mkdir(parents=True)
+    (root / "src" / "billing" / "parser.py").write_text("def parse(x): return x\n", encoding="utf-8")
+    (root / "src" / "billing" / "quota.py").write_text("def reserve(): return True\n", encoding="utf-8")
+    if layout == "openspec":
+        (root / "openspec" / "specs").mkdir(parents=True)
+        (root / "openspec" / "changes").mkdir(parents=True)
+        changes = root / "openspec" / "changes"
+    else:
+        (root / "specs" / "changes").mkdir(parents=True)
+        changes = root / "specs" / "changes"
+    subprocess.run(["git", "add", "."], cwd=root, check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "init"], cwd=root, check=True, capture_output=True)
+    return changes
+
+
+def add_change(changes: Path, slug: str = "add-quota", decisions: str = "None",
+               valid: bool = True, skip_specs: bool = False) -> Path:
+    ch = changes / slug
+    ch.mkdir(parents=True, exist_ok=True)
+    (ch / "proposal.md").write_text(VALID_PROPOSAL.format(decisions=decisions), encoding="utf-8")
+    (ch / "tasks.md").write_text(VALID_TASKS if valid else "- plain bullet no box\n", encoding="utf-8")
+    if skip_specs:
+        (ch / ".openspec.yaml").write_text("schema: spec-driven\nskip_specs: true\n", encoding="utf-8")
+    else:
+        (ch / "specs" / "billing").mkdir(parents=True, exist_ok=True)
+        (ch / "specs" / "billing" / "spec.md").write_text(VALID_DELTA, encoding="utf-8")
+    return ch
+
+
+class GuardCheckTests(unittest.TestCase):
+    def _run_hook(self, payload: dict, guard_dir: Path, mode: str | None = "enforce") -> dict:
+        env = os.environ.copy()
+        env["TOOLKIT_GUARD_DIR"] = str(guard_dir)
+        if mode is None:
+            env.pop("TOOLKIT_GUARD_MODE", None)
+        else:
+            env["TOOLKIT_GUARD_MODE"] = mode
+        res = subprocess.run(
+            [sys.executable, str(HOOK)],
+            input=json.dumps(payload),
+            capture_output=True,
+            text=True,
+            env=env,
+            check=True,
+        )
+        return json.loads(res.stdout) if res.stdout.strip() else {}
+
+    def test_three_host_allow_and_deny_wire_protocol(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "repo"
+            root.mkdir()
+            gdir = Path(tmp) / "guard-receipts"
+
+            # Allow on all 3 hosts
+            agy = json.loads(json.dumps(REAL_AGY_SAMPLE))
+            agy["cwd"] = str(root)
+            agy["workspacePaths"] = [str(root)]
+            self.assertEqual(self._run_hook(agy, gdir), {"decision": "allow"})
+
+            codex = json.loads(json.dumps(REAL_CODEX_SAMPLE))
+            codex["cwd"] = str(root)
+            self.assertEqual(self._run_hook(codex, gdir), {})
+
+            claude = json.loads(json.dumps(REAL_CLAUDE_SAMPLE))
+            claude["cwd"] = str(root)
+            self.assertEqual(self._run_hook(claude, gdir), {})
+
+            # Deny on all 3 hosts (git add -A)
+            agy_deny = json.loads(json.dumps(agy))
+            agy_deny["toolCall"]["args"]["CommandLine"] = "git add -A"
+            out_agy = self._run_hook(agy_deny, gdir)
+            self.assertEqual(out_agy.get("decision"), "deny")
+            self.assertTrue(out_agy.get("reason"))
+
+            codex_deny = json.loads(json.dumps(codex))
+            codex_deny["tool_input"]["command"] = "git add -A"
+            out_codex = self._run_hook(codex_deny, gdir)
+            hso = out_codex.get("hookSpecificOutput", {})
+            self.assertEqual(hso.get("hookEventName"), "PreToolUse")
+            self.assertEqual(hso.get("permissionDecision"), "deny")
+            self.assertTrue(hso.get("permissionDecisionReason"))
+
+            claude_deny = json.loads(json.dumps(claude))
+            claude_deny["tool_input"]["command"] = "git commit -am 'wip'"
+            out_claude = self._run_hook(claude_deny, gdir)
+            self.assertEqual(out_claude["hookSpecificOutput"]["permissionDecision"], "deny")
+
+    def test_global_high_risk_guardrails_git_and_secrets(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "repo"
+            root.mkdir()
+            gdir = Path(tmp) / "guard"
+            for cmd in ("git add --all", "git commit -a -m x", "git push --force origin main", "git push -f origin master"):
+                p = dict(REAL_CODEX_SAMPLE, cwd=str(root), tool_name="Bash", tool_input={"command": cmd})
+                out = self._run_hook(p, gdir)
+                self.assertEqual(out.get("hookSpecificOutput", {}).get("permissionDecision"), "deny", cmd)
+
+            for secret_path in (str(root / ".env"), str(root / ".env.local"), str(root / "certs/server.key"), str(root / "tls.pem")):
+                p = dict(REAL_CLAUDE_SAMPLE, cwd=str(root), tool_name="Write", tool_input={"file_path": secret_path, "content": "SECRET=1"})
+                out = self._run_hook(p, gdir)
+                self.assertEqual(out.get("hookSpecificOutput", {}).get("permissionDecision"), "deny", secret_path)
+
+            # .env.example is allowed
+            ok = dict(REAL_CLAUDE_SAMPLE, cwd=str(root), tool_name="Write", tool_input={"file_path": str(root / ".env.example"), "content": "FOO=\n"})
+            self.assertEqual(self._run_hook(ok, gdir), {})
+
+    def test_empty_changes_tier0_single_source_file_allowed_second_denied(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "repo"
+            root.mkdir()
+            make_managed_repo(root)
+            gdir = Path(tmp) / "guard"
+
+            # Pre-existing dirty file must NOT count against agent's Tier 0 budget
+            (root / "src" / "billing" / "unrelated_dirty.py").write_text("# user dirty\n", encoding="utf-8")
+
+            # Editing 1 source file (even in billing/) + its test file is allowed (T4 fast lane!)
+            transcript = Path(tmp) / "transcript.jsonl"
+            transcript.write_text("", encoding="utf-8")
+            p1 = dict(REAL_CLAUDE_SAMPLE, cwd=str(root), transcript_path=str(transcript),
+                      tool_name="Edit", tool_input={"file_path": str(root / "src/billing/parser.py")})
+            self.assertEqual(self._run_hook(p1, gdir), {})
+
+            # Record first edit in transcript, then edit test file -> still allowed
+            entries = [
+                {"type": "user", "message": {"content": "fix parse_amount"}},
+                {"type": "assistant", "message": {"content": [
+                    {"type": "tool_use", "name": "Edit", "input": {"file_path": str(root / "src/billing/parser.py")}},
+                ]}},
+            ]
+            transcript.write_text("\n".join(json.dumps(e) for e in entries) + "\n", encoding="utf-8")
+            p_test = dict(REAL_CLAUDE_SAMPLE, cwd=str(root), transcript_path=str(transcript),
+                          tool_name="Write", tool_input={"file_path": str(root / "tests/test_parser.py")})
+            self.assertEqual(self._run_hook(p_test, gdir), {})
+
+            # Attempting to edit a 2nd production source file -> DENIED!
+            p2 = dict(REAL_CLAUDE_SAMPLE, cwd=str(root), transcript_path=str(transcript),
+                      tool_name="Edit", tool_input={"file_path": str(root / "src/billing/quota.py")})
+            out2 = self._run_hook(p2, gdir)
+            self.assertEqual(out2.get("hookSpecificOutput", {}).get("permissionDecision"), "deny")
+
+            # Structural irreversible boundary files denied even as 1st file
+            transcript.write_text(json.dumps({"type": "user", "message": {"content": "migrate"}}) + "\n", encoding="utf-8")
+            for boundary in ("migrations/001_init.sql", "db/schema.sql", "infra/main.tf", "Dockerfile", ".github/workflows/deploy.yml"):
+                pb = dict(REAL_CLAUDE_SAMPLE, cwd=str(root), transcript_path=str(transcript),
+                          tool_name="Write", tool_input={"file_path": str(root / boundary)})
+                outb = self._run_hook(pb, gdir)
+                self.assertEqual(outb.get("hookSpecificOutput", {}).get("permissionDecision"), "deny", boundary)
+
+    def test_active_change_signoff_same_turn_lock_and_turn2_unlock(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "repo"
+            root.mkdir()
+            changes = make_managed_repo(root, layout="openspec")
+            ch = add_change(changes, "add-quota", decisions="- [ ] [DEC-01] Return 429 or 402?")
+            gdir = Path(tmp) / "guard"
+            transcript = Path(tmp) / "t.jsonl"
+
+            # Unchecked [DEC-01] -> editing source code denied
+            transcript.write_text(json.dumps({"type": "user", "message": {"content": "implement"}}) + "\n", encoding="utf-8")
+            p_code = dict(REAL_CLAUDE_SAMPLE, cwd=str(root), transcript_path=str(transcript),
+                          tool_name="Edit", tool_input={"file_path": str(root / "src/billing/quota.py")})
+            out = self._run_hook(p_code, gdir)
+            self.assertEqual(out.get("hookSpecificOutput", {}).get("permissionDecision"), "deny")
+
+            # Pre-seeded signed-off change (T2/T3) -> allowed immediately on Turn 1 (zero deadlock!)
+            (ch / "proposal.md").write_text(
+                VALID_PROPOSAL.format(decisions="- [x] [DEC-01] Return 429"), encoding="utf-8"
+            )
+            self.assertEqual(self._run_hook(p_code, gdir), {})
+
+            # Same-turn creation of proposal.md (even with self-checked [x] or None) -> DENIED!
+            entries_same_turn = [
+                {"type": "user", "message": {"content": "plan and build quota"}},
+                {"type": "assistant", "message": {"content": [
+                    {"type": "tool_use", "name": "Write", "input": {"file_path": str(ch / "proposal.md")}},
+                ]}},
+            ]
+            transcript.write_text("\n".join(json.dumps(e) for e in entries_same_turn) + "\n", encoding="utf-8")
+            out_same = self._run_hook(p_code, gdir)
+            self.assertEqual(out_same.get("hookSpecificOutput", {}).get("permissionDecision"), "deny")
+
+            # Turn 2 after human approves: agent edits proposal.md to check [DEC-01], then edits code -> ALLOWED!
+            entries_turn2 = entries_same_turn + [
+                {"type": "user", "message": {"content": "Approved DEC-01, proceed."}},
+                {"type": "assistant", "message": {"content": [
+                    {"type": "tool_use", "name": "Edit", "input": {
+                        "file_path": str(ch / "proposal.md"),
+                        "old_string": "- [ ] [DEC-01]",
+                        "new_string": "- [x] [DEC-01]",
+                    }},
+                ]}},
+            ]
+            transcript.write_text("\n".join(json.dumps(e) for e in entries_turn2) + "\n", encoding="utf-8")
+            self.assertEqual(self._run_hook(p_code, gdir), {})
+
+    def test_codex_null_transcript_receipt_0700_and_24h_cleanup(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "repo"
+            root.mkdir()
+            changes = make_managed_repo(root)
+            gdir = Path(tmp) / "guard-receipts"
+            gdir.mkdir(mode=0o755)
+
+            # Seed an expired (>24h old) receipt file
+            stale = gdir / "old-receipt.json"
+            stale.write_text("{}", encoding="utf-8")
+            old_ts = time.time() - (25 * 3600)
+            os.utime(stale, (old_ts, old_ts))
+
+            # Turn 1: Codex creates proposal.md (transcript_path is None)
+            ch = changes / "new-feat"
+            prop_path = ch / "proposal.md"
+            p_create = dict(
+                REAL_CODEX_SAMPLE,
+                cwd=str(root),
+                session_id="sess-codex-1",
+                turn_id="turn-1",
+                transcript_path=None,
+                tool_name="apply_patch",
+                tool_input={"input": f"*** Begin Patch\n*** Add File: specs/changes/new-feat/proposal.md\n*** End Patch"},
+            )
+            self.assertEqual(self._run_hook(p_create, gdir), {})
+
+            # Verify directory hardened to 0700 and stale >24h receipt cleaned up
+            mode = stat.S_IMODE(gdir.stat().st_mode)
+            self.assertEqual(mode, 0o700)
+            self.assertFalse(stale.exists())
+
+            # Now write valid signed-off change on disk as if Turn 1 finished creating it
+            add_change(changes, "new-feat", decisions="None")
+
+            # Same turn_id ("turn-1") trying to edit source code -> DENIED by receipt!
+            p_code_t1 = dict(
+                REAL_CODEX_SAMPLE,
+                cwd=str(root),
+                session_id="sess-codex-1",
+                turn_id="turn-1",
+                transcript_path=None,
+                tool_name="apply_patch",
+                tool_input={"input": "*** Begin Patch\n*** Update File: src/billing/quota.py\n*** End Patch"},
+            )
+            out_t1 = self._run_hook(p_code_t1, gdir)
+            self.assertEqual(out_t1.get("hookSpecificOutput", {}).get("permissionDecision"), "deny")
+
+            # Next turn_id ("turn-2") -> automatically UNLOCKED!
+            p_code_t2 = dict(p_code_t1, turn_id="turn-2")
+            self.assertEqual(self._run_hook(p_code_t2, gdir), {})
+
+    def test_mcp_apply_edits_and_ap0010_emergency_bypass(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "repo"
+            root.mkdir()
+            changes = make_managed_repo(root)
+            add_change(changes, "add-quota", decisions="- [ ] [DEC-01] Open")
+            gdir = Path(tmp) / "guard"
+
+            # AGY MCP apply_edits touching product code blocked while DEC-01 is open
+            agy_mcp = json.loads(json.dumps(REAL_AGY_SAMPLE))
+            agy_mcp["cwd"] = str(root)
+            agy_mcp["workspacePaths"] = [str(root)]
+            agy_mcp["toolCall"] = {
+                "id": "call_mcp_1",
+                "name": "mcp_agy-fast_fast_apply_edits",
+                "args": {"edits": [{"path": "src/billing/quota.py", "hunks": []}]},
+            }
+            out = self._run_hook(agy_mcp, gdir)
+            self.assertEqual(out.get("decision"), "deny")
+
+            # dryRun: true is allowed
+            agy_dry = json.loads(json.dumps(agy_mcp))
+            agy_dry["toolCall"]["args"]["dryRun"] = True
+            self.assertEqual(self._run_hook(agy_dry, gdir), {"decision": "allow"})
+
+            # AP-0010 active emergency record requires valid unexpired expires_at (<=24h) and NOT created this turn
+            emerg = root / ".harness" / "emergency" / "2026-12-20-outage.md"
+            emerg.parent.mkdir(parents=True)
+            # Missing expires_at -> MUST still deny!
+            emerg.write_text("---\nstatus: active\nowner: oncall\n---\n# Outage\n", encoding="utf-8")
+            self.assertEqual(self._run_hook(agy_mcp, gdir).get("decision"), "deny")
+
+            # Valid future expires_at (<=24h) committed in git HEAD -> bypasses spec gate
+            from datetime import datetime, timedelta, timezone
+            exp_ok = (datetime.now(timezone.utc) + timedelta(hours=4)).isoformat()
+            emerg.write_text(f"---\nstatus: active\nowner: oncall\nexpires_at: {exp_ok}\n---\n# Outage\n", encoding="utf-8")
+            subprocess.run(["git", "add", str(emerg)], cwd=root, check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-m", "human authorized outage"], cwd=root, check=True, capture_output=True)
+            self.assertEqual(self._run_hook(agy_mcp, gdir), {"decision": "allow"})
+
+            # Expired expires_at -> MUST deny again!
+            exp_past = (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat()
+            emerg.write_text(f"---\nstatus: active\nowner: oncall\nexpires_at: {exp_past}\n---\n# Outage\n", encoding="utf-8")
+            self.assertEqual(self._run_hook(agy_mcp, gdir).get("decision"), "deny")
+
+            # Global git force push still denied even during valid emergency
+            emerg.write_text(f"---\nstatus: active\nowner: oncall\nexpires_at: {exp_ok}\n---\n# Outage\n", encoding="utf-8")
+            agy_git = json.loads(json.dumps(REAL_AGY_SAMPLE))
+            agy_git["cwd"] = str(root)
+            agy_git["toolCall"] = {"id": "c2", "name": "run_command", "args": {"CommandLine": "git push -f origin main"}}
+            self.assertEqual(self._run_hook(agy_git, gdir).get("decision"), "deny")
+
+    def test_p0_1_shell_redirects_inline_scripts_and_readonly_no_false_positive(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "repo"
+            root.mkdir()
+            changes = make_managed_repo(root)
+            add_change(changes, "add-quota", decisions="- [ ] [DEC-01] Open")
+            gdir = Path(tmp) / "guard"
+
+            # Spaced redirects, quoted args, long flags, multi-target rm, inline python/node writes to secrets -> DENIED
+            for cmd in (
+                'echo "KEY=1" > .env',
+                'cat patch > src/billing/quota.py',
+                'echo "DROP TABLE x;" >> migrations/001.sql',
+                'rm ".env"',
+                'rm --force .env',
+                'rm -f tmp .env',
+                'python3 -c "open(\'.env\',\'w\').write(\'x\')"',
+                'node -e "fs.writeFileSync(\'src/billing/quota.py\',\'x\')"',
+            ):
+                p = dict(REAL_CODEX_SAMPLE, cwd=str(root), tool_name="Bash", tool_input={"command": cmd})
+                out = self._run_hook(p, gdir)
+                self.assertEqual(out.get("hookSpecificOutput", {}).get("permissionDecision"), "deny", cmd)
+
+            # Read-only commands with >=, =>, ->, 2>err.log must NOT be falsely flagged as source edits
+            for ro_cmd in (
+                'python3 -c "assert 1>=0"',
+                'node -e "console.log([1].map(x=>x+1))"',
+                'git log --format="%h->%s" -n 3',
+                'python3 -m unittest 2>test.err',
+            ):
+                p = dict(REAL_CODEX_SAMPLE, cwd=str(root), tool_name="Bash", tool_input={"command": ro_cmd})
+                self.assertEqual(self._run_hook(p, gdir), {}, ro_cmd)
+
+    def test_p0_2_root_level_changes_dir_enforced_and_unlocked(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "repo"
+            root.mkdir()
+            make_managed_repo(root)
+            root_changes = root / "changes"
+            root_changes.mkdir()
+            ch = add_change(root_changes, "root-feat", decisions="- [ ] [DEC-01] Open")
+            gdir = Path(tmp) / "guard"
+            transcript = Path(tmp) / "t.jsonl"
+            transcript.write_text(json.dumps({"type": "user", "message": {"content": "go"}}) + "\n", encoding="utf-8")
+
+            # Unchecked [DEC-01] in root-level changes/<slug>/ must block even 1st source edit
+            p1 = dict(REAL_CLAUDE_SAMPLE, cwd=str(root), transcript_path=str(transcript),
+                      tool_name="Edit", tool_input={"file_path": str(root / "src/billing/parser.py")})
+            self.assertEqual(self._run_hook(p1, gdir).get("hookSpecificOutput", {}).get("permissionDecision"), "deny")
+
+            # After approval, multi-file edits under root-level changes/<slug>/ must succeed (zero deadlock)
+            (ch / "proposal.md").write_text(VALID_PROPOSAL.format(decisions="- [x] [DEC-01] Approved"), encoding="utf-8")
+            p2 = dict(REAL_CLAUDE_SAMPLE, cwd=str(root), transcript_path=str(transcript),
+                      tool_name="Edit", tool_input={"file_path": str(root / "src/billing/quota.py")})
+            self.assertEqual(self._run_hook(p1, gdir), {})
+            self.assertEqual(self._run_hook(p2, gdir), {})
+
+    def test_p1_1_skip_specs_does_not_bypass_proposal_tasks_or_signoff(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "repo"
+            root.mkdir()
+            changes = make_managed_repo(root)
+            ch = changes / "quick"
+            ch.mkdir(parents=True)
+            (ch / ".openspec.yaml").write_text("skip_specs: true\n", encoding="utf-8")
+            gdir = Path(tmp) / "guard"
+
+            # Bare 1-line .openspec.yaml (no proposal.md/tasks.md) MUST be denied!
+            p = dict(REAL_CLAUDE_SAMPLE, cwd=str(root), tool_name="Edit",
+                     tool_input={"file_path": str(root / "src/billing/quota.py")})
+            self.assertEqual(self._run_hook(p, gdir).get("hookSpecificOutput", {}).get("permissionDecision"), "deny")
+
+    def test_p1_2_turn2_full_write_of_existing_proposal_not_deadlocked(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "repo"
+            root.mkdir()
+            changes = make_managed_repo(root, layout="openspec")
+            ch = add_change(changes, "add-quota", decisions="- [x] [DEC-01] Approved")
+            gdir = Path(tmp) / "guard"
+            transcript = Path(tmp) / "t.jsonl"
+
+            # Turn 1 created proposal.md; Turn 2 rewrites proposal.md using Write (mode="create") to check [DEC-01]
+            entries = [
+                {"type": "user", "message": {"content": "plan quota"}},
+                {"type": "assistant", "message": {"content": [
+                    {"type": "tool_use", "name": "Write", "input": {"file_path": str(ch / "proposal.md"), "content": "- [ ] [DEC-01]"}},
+                ]}},
+                {"type": "user", "message": {"content": "Approved DEC-01, proceed"}},
+                {"type": "assistant", "message": {"content": [
+                    {"type": "tool_use", "name": "Write", "input": {"file_path": str(ch / "proposal.md"), "content": "- [x] [DEC-01] Approved"}},
+                ]}},
+            ]
+            transcript.write_text("\n".join(json.dumps(e) for e in entries) + "\n", encoding="utf-8")
+            p_code = dict(REAL_CLAUDE_SAMPLE, cwd=str(root), transcript_path=str(transcript),
+                          tool_name="Edit", tool_input={"file_path": str(root / "src/billing/quota.py")})
+            self.assertEqual(self._run_hook(p_code, gdir), {})
+
+    def test_p2_2_force_push_feature_branch_containing_main_allowed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "repo"
+            root.mkdir()
+            gdir = Path(tmp) / "guard"
+            for ok_cmd in (
+                "git push --force-with-lease origin fix/main-layout",
+                'echo "rebased onto main" && git push -f origin feat-x',
+            ):
+                p = dict(REAL_CODEX_SAMPLE, cwd=str(root), tool_name="Bash", tool_input={"command": ok_cmd})
+                self.assertEqual(self._run_hook(p, gdir), {}, ok_cmd)
+
+    def test_r2_p0_heredoc_trailing_redirects_and_escaped_quotes_blocked(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "repo"
+            root.mkdir()
+            make_managed_repo(root)
+            gdir = Path(tmp) / "guard"
+
+            # All of these MUST be blocked (secret protection, structural boundary, or force-push main)
+            blocked_cmds = [
+                "cat <<'EOF' > .env\nSECRET_KEY=leaked\nEOF",
+                "cat <<'EOF' | tee .env\nSECRET_KEY=leaked\nEOF",
+                "cat <<'EOF' && git push -f origin main\nhi\nEOF",
+                "cat <<EOF >> migrations/001.sql\nDROP TABLE users;\nEOF",
+                'printf "a\\nb" > .env',
+                'echo \'foo > "bar"\' > ".env"',
+                'echo "SECRET=1" &> .env',
+                "cat <<'EOF' > src/billing/quota.py\ndef f():\n    pass\nEOF\ncat <<'EOF' > src/billing/parser.py\ndef g():\n    pass\nEOF",
+            ]
+            for cmd in blocked_cmds:
+                p = dict(REAL_CODEX_SAMPLE, cwd=str(root), tool_name="Bash", tool_input={"command": cmd})
+                out = self._run_hook(p, gdir)
+                self.assertEqual(out.get("hookSpecificOutput", {}).get("permissionDecision"), "deny", cmd)
+
+            # Writing a doc mentioning `git add -A` inside a heredoc MUST NOT false-trigger
+            safe_doc_heredoc = "cat <<'EOF' > docs/notes.md\nNever run git add -A in shared trees.\nEOF"
+            p_doc = dict(REAL_CODEX_SAMPLE, cwd=str(root), tool_name="Bash", tool_input={"command": safe_doc_heredoc})
+            self.assertEqual(self._run_hook(p_doc, gdir), {})
+
+            # Read-only commands with escaped quotes and >=/=> MUST NOT false-trigger
+            for safe_cmd in (
+                'python3 -c "print(\\"a\\nb\\"); assert 2>=1"',
+                'echo \'foo > "bar"\' && python3 -c "assert 1>=0"',
+            ):
+                p_ok = dict(REAL_CODEX_SAMPLE, cwd=str(root), tool_name="Bash", tool_input={"command": safe_cmd})
+                self.assertEqual(self._run_hook(p_ok, gdir), {}, safe_cmd)
+
+    def test_r2_p1_agy_empty_transcript_multi_turn_no_24h_deadlock_and_transcript_full_fallback(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "repo"
+            root.mkdir()
+            changes = make_managed_repo(root)
+            gdir = Path(tmp) / "guard"
+            art_dir = Path(tmp) / "brain" / "conv-agy"
+
+            # Case 1: Real AGY with transcriptPath == "" and NO transcript_full.jsonl on disk yet
+            # Turn 1 creates proposal.md -> same-turn source edit MUST be denied
+            prop_path = changes / "ref" / "proposal.md"
+            p_t1_prop = dict(
+                REAL_AGY_SAMPLE,
+                cwd=str(root),
+                workspacePaths=[str(root)],
+                artifactDirectoryPath=str(art_dir),
+                transcriptPath="",
+                lastUserInput="Plan refactor for billing",
+                toolCall={"name": "write_file", "args": {"Path": str(prop_path), "Content": VALID_PROPOSAL.format(decisions="- [ ] [DEC-01] Approve")}},
+            )
+            self.assertEqual(self._run_hook(p_t1_prop, gdir), {"decision": "allow"})
+            add_change(changes, "ref", decisions="- [x] [DEC-01] Sneaky self-check")
+
+            p_t1_code = dict(
+                REAL_AGY_SAMPLE,
+                cwd=str(root),
+                workspacePaths=[str(root)],
+                artifactDirectoryPath=str(art_dir),
+                transcriptPath="",
+                lastUserInput="Plan refactor for billing",
+                toolCall={"name": "edit_file", "args": {"Path": str(root / "src/app.py")}},
+            )
+            self.assertEqual(self._run_hook(p_t1_code, gdir).get("decision"), "deny")
+
+            # Turn 2: Human approves in the SAME conversationId with new lastUserInput -> MUST UNLOCK!
+            p_t2_code = dict(
+                REAL_AGY_SAMPLE,
+                cwd=str(root),
+                workspacePaths=[str(root)],
+                artifactDirectoryPath=str(art_dir),
+                transcriptPath="",
+                lastUserInput="Approved DEC-01, implement now",
+                toolCall={"name": "edit_file", "args": {"Path": str(root / "src/app.py")}},
+            )
+            self.assertEqual(self._run_hook(p_t2_code, gdir), {"decision": "allow"})
+
+            # Case 2: artifactDirectoryPath/.system_generated/logs/transcript_full.jsonl fallback
+            logs = art_dir / ".system_generated" / "logs"
+            logs.mkdir(parents=True)
+            entries = [
+                {"type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "ok"},
+                {"type": "PLANNER_RESPONSE", "source": "MODEL", "tool_calls": [
+                    {"name": "write_file", "args": {"Path": str(prop_path), "Content": "- [ ] [DEC-01]"}},
+                ]},
+                {"type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "ok"},
+            ]
+            (logs / "transcript_full.jsonl").write_text("\n".join(json.dumps(e) for e in entries) + "\n", encoding="utf-8")
+            p_t2_same_text = dict(
+                REAL_AGY_SAMPLE,
+                cwd=str(root),
+                workspacePaths=[str(root)],
+                artifactDirectoryPath=str(art_dir),
+                transcriptPath="",
+                lastUserInput="ok",
+                toolCall={"name": "edit_file", "args": {"Path": str(root / "src/app.py")}},
+            )
+            self.assertEqual(self._run_hook(p_t2_same_text, gdir), {"decision": "allow"})
+
+    def test_r3_opus_and_carbon_tier0_ergonomics_multi_change_and_emergency_hardening(self) -> None:
+        from datetime import datetime, timedelta, timezone
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "repo"
+            root.mkdir()
+            changes = make_managed_repo(root)
+            gdir = Path(tmp) / "guard"
+            transcript = Path(tmp) / "t.jsonl"
+
+            # Opus (C): Turn 1 edits parser.py and commits -> Turn 2 edits unrelated quota.py -> ALLOWED!
+            entries_c = [
+                {"type": "user", "message": {"content": "fix parser"}},
+                {"type": "assistant", "message": {"content": [
+                    {"type": "tool_use", "id": "c1", "name": "Edit", "input": {"file_path": str(root / "src/billing/parser.py")}},
+                ]}},
+                {"type": "user", "message": {"content": "now fix quota"}},
+            ]
+            transcript.write_text("\n".join(json.dumps(e) for e in entries_c) + "\n", encoding="utf-8")
+            p_quota = dict(REAL_CLAUDE_SAMPLE, cwd=str(root), transcript_path=str(transcript),
+                           tool_name="Edit", tool_input={"file_path": str(root / "src/billing/quota.py")})
+            self.assertEqual(self._run_hook(p_quota, gdir), {})
+
+            # Opus (D): Failed/denied edit to quota.py must NOT burn Tier 0 slot when editing parser.py next
+            entries_d = [
+                {"type": "user", "message": {"content": "fix parser"}},
+                {"type": "assistant", "message": {"content": [
+                    {"type": "tool_use", "id": "e1", "name": "Edit", "input": {"file_path": str(root / "src/billing/quota.py")}},
+                ]}},
+                {"type": "user", "message": {"content": [
+                    {"type": "tool_result", "tool_use_id": "e1", "is_error": True, "content": "denied"},
+                ]}},
+            ]
+            transcript.write_text("\n".join(json.dumps(e) for e in entries_d) + "\n", encoding="utf-8")
+            p_parser = dict(REAL_CLAUDE_SAMPLE, cwd=str(root), transcript_path=str(transcript),
+                            tool_name="Edit", tool_input={"file_path": str(root / "src/billing/parser.py")})
+            self.assertEqual(self._run_hook(p_parser, gdir), {})
+
+            # Opus (E) & Carbon P1-2: pyproject.toml, Java/Swift/monorepo tests, and /tmp inline scripts are NOT prod source!
+            self.assertFalse(guard_check._is_production_source("pyproject.toml"))
+            self.assertFalse(guard_check._is_production_source("src/test/java/com/acme/FooTest.java"))
+            self.assertFalse(guard_check._is_production_source("packages/api/tests/conftest.py"))
+            self.assertFalse(guard_check._is_production_source(".harness/state.json"))
+            self.assertEqual(
+                guard_check._extract_shell_write_targets("python3 -c \"open('/tmp/repro.json', 'w').write('{}')\""),
+                [],
+            )
+
+            # Opus (F): Agent writing .harness/emergency/x.md in the SAME turn MUST NOT bypass Tier 0!
+            exp_ok = (datetime.now(timezone.utc) + timedelta(hours=2)).isoformat()
+            entries_f = [
+                {"type": "user", "message": {"content": "edit two files"}},
+                {"type": "assistant", "message": {"content": [
+                    {"type": "tool_use", "id": "f1", "name": "Edit", "input": {"file_path": str(root / "src/billing/parser.py")}},
+                    {"type": "tool_use", "id": "f2", "name": "Write", "input": {"file_path": str(root / ".harness/emergency/x.md")}},
+                ]}},
+            ]
+            transcript.write_text("\n".join(json.dumps(e) for e in entries_f) + "\n", encoding="utf-8")
+            emerg = root / ".harness" / "emergency" / "x.md"
+            emerg.parent.mkdir(parents=True, exist_ok=True)
+            emerg.write_text(f"---\nstatus: active\nexpires_at: {exp_ok}\n---\n", encoding="utf-8")
+            out_f = self._run_hook(p_quota, gdir)
+            self.assertEqual(out_f.get("hookSpecificOutput", {}).get("permissionDecision"), "deny")
+            self.assertNotIn(".harness/emergency", out_f.get("hookSpecificOutput", {}).get("permissionDecisionReason", ""))
+            emerg.unlink()
+
+            # Opus P0-2 (B) & Carbon P1-3: Parked/draft or unrelated change does NOT freeze approved change or Tier 0 hotfix
+            parked = add_change(changes, "parked-rfc", decisions="- [ ] [DEC-99] Next week")
+            (parked / ".openspec.yaml").write_text("phase: parked\n", encoding="utf-8")
+            self.assertEqual(self._run_hook(p_parser, gdir), {})
+
+            # Even without phase: parked, an approved active change is NOT frozen by an unrelated open draft
+            (parked / ".openspec.yaml").unlink()
+            add_change(changes, "feat-b", decisions="- [x] [DEC-01] Approved")
+            self.assertEqual(self._run_hook(p_quota, gdir), {})
+
+            # Deterministic A2 sign-off lock: checking off [DEC-99] in the SAME turn the proposal was created MUST be denied!
+            q_entries = [
+                {"type": "user", "message": {"content": "Create proposal"}},
+                {"type": "assistant", "message": {"content": [
+                    {"type": "tool_use", "id": "p1", "name": "Write", "input": {
+                        "file_path": str(parked / "proposal.md"),
+                        "content": VALID_PROPOSAL.format(decisions="- [ ] [DEC-99] Open"),
+                    }},
+                ]}},
+            ]
+            transcript.write_text("\n".join(json.dumps(e) for e in q_entries) + "\n", encoding="utf-8")
+            p_self_check = dict(
+                REAL_CLAUDE_SAMPLE,
+                cwd=str(root),
+                transcript_path=str(transcript),
+                tool_name="Edit",
+                tool_input={
+                    "file_path": str(parked / "proposal.md"),
+                    "old_string": "- [ ] [DEC-99]",
+                    "new_string": "- [x] [DEC-99]",
+                },
+            )
+            self.assertEqual(self._run_hook(p_self_check, gdir).get("hookSpecificOutput", {}).get("permissionDecision"), "deny")
+
+    def test_r3_mcp_run_checks_apply_edits_verify_git_flags_legacy_openspec_and_plain_specs(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            # Opus P1-4: A plain repo with ONLY a root `specs/` dir (e.g. RSpec/OpenAPI) is NOT toolkit-managed!
+            plain = Path(tmp) / "plain-specs-repo"
+            (plain / "specs").mkdir(parents=True)
+            (plain / "src").mkdir()
+            gdir = Path(tmp) / "guard"
+            t = Path(tmp) / "t.jsonl"
+            t.write_text(json.dumps({"type": "user", "message": {"content": "edit"}}) + "\n", encoding="utf-8")
+            p_mig = dict(REAL_CLAUDE_SAMPLE, cwd=str(plain), transcript_path=str(t),
+                         tool_name="Write", tool_input={"file_path": str(plain / "migrations/001.sql")})
+            self.assertEqual(self._run_hook(p_mig, gdir), {})
+
+            # Opus P0-2 (A): Stock legacy openspec/ change (no [DEC-NN]/[REQ-ID]) does NOT brick Tier 0 edits
+            legacy = Path(tmp) / "legacy-openspec"
+            legacy.mkdir()
+            lchanges = make_managed_repo(legacy, layout="openspec")
+            stock = lchanges / "legacy-feat"
+            (stock / "specs" / "auth").mkdir(parents=True)
+            (stock / "proposal.md").write_text("# Legacy\n\n## Why\nOld.\n\n## What Changes\n- auth\n", encoding="utf-8")
+            (stock / "specs" / "auth" / "spec.md").write_text(
+                "## ADDED Requirements\n\n### Requirement: Old Rule\nThe system SHALL work.\n\n"
+                "#### Scenario: ok\n- **WHEN** x\n- **THEN** y\n",
+                encoding="utf-8",
+            )
+            p_leg = dict(REAL_CLAUDE_SAMPLE, cwd=str(legacy), transcript_path=str(t),
+                         tool_name="Edit", tool_input={"file_path": str(legacy / "src/billing/parser.py")})
+            self.assertEqual(self._run_hook(p_leg, gdir), {})
+
+            # Carbon P0-1 & Opus P1-3: mcp_*run_checks, apply_edits.verify, git -C . add -A, git push origin +main, perl -i, dd, git rm
+            agy_rc = json.loads(json.dumps(REAL_AGY_SAMPLE))
+            agy_rc["cwd"] = str(legacy)
+            agy_rc["toolCall"] = {
+                "id": "rc1",
+                "name": "mcp_agy-fast_fast_run_checks",
+                "args": {"commands": [{"command": "echo SECRET=1 > .env"}]},
+            }
+            self.assertEqual(self._run_hook(agy_rc, gdir).get("decision"), "deny")
+
+            agy_ae_v = json.loads(json.dumps(REAL_AGY_SAMPLE))
+            agy_ae_v["cwd"] = str(legacy)
+            agy_ae_v["toolCall"] = {
+                "id": "ae1",
+                "name": "mcp_agy-fast_fast_apply_edits",
+                "args": {"edits": [{"path": "README.md", "create": "# ok"}], "verify": "git push origin +main"},
+            }
+            self.assertEqual(self._run_hook(agy_ae_v, gdir).get("decision"), "deny")
+
+            for bad_cmd in (
+                "git -C . add -A",
+                "git push origin +main",
+                "perl -pi -e 's/a/b/' .env",
+                "dd if=/tmp/x of=.env",
+                "install /tmp/x .env",
+                "git rm -f .env",
+            ):
+                pb = dict(REAL_CODEX_SAMPLE, cwd=str(legacy), tool_name="Bash", tool_input={"command": bad_cmd})
+                self.assertEqual(self._run_hook(pb, gdir).get("hookSpecificOutput", {}).get("permissionDecision"), "deny", bad_cmd)
+
+            # Carbon P1-4: Cross-session uncommitted proposal.md overwritten via Write on Codex (via rollout lookup) MUST NOT deadlock
+            uncommitted_ch = add_change(lchanges, "fresh-sess", decisions="- [ ] [DEC-01] Approve")
+            codex_home = Path(tmp) / "codex-home"
+            rollout_dir = codex_home / "sessions" / "2026" / "12" / "21"
+            rollout_dir.mkdir(parents=True)
+            (rollout_dir / "rollout-2026-12-21-new-sess-after-compact.jsonl").write_text(
+                json.dumps({"type": "event_msg", "payload": {"type": "user_message", "message": "Approved DEC-01, proceed"}}) + "\n",
+                encoding="utf-8",
+            )
+            p_write_prop = dict(
+                REAL_CODEX_SAMPLE,
+                cwd=str(legacy),
+                session_id="new-sess-after-compact",
+                turn_id="turn-1",
+                transcript_path=None,
+                tool_name="Write",
+                tool_input={
+                    "file_path": str(uncommitted_ch / "proposal.md"),
+                    "content": VALID_PROPOSAL.format(decisions="- [x] [DEC-01] Approved"),
+                },
+            )
+            env_cx = os.environ.copy()
+            env_cx["TOOLKIT_GUARD_DIR"] = str(gdir)
+            env_cx["CODEX_HOME"] = str(codex_home)
+            res_cx = subprocess.run(
+                [sys.executable, str(HOOK)],
+                input=json.dumps(p_write_prop),
+                capture_output=True, text=True, env=env_cx, check=True,
+            )
+            self.assertEqual(json.loads(res_cx.stdout), {})
+            (uncommitted_ch / "proposal.md").write_text(
+                VALID_PROPOSAL.format(decisions="- [x] [DEC-01] Approved"), encoding="utf-8"
+            )
+            p_after_compact = dict(
+                REAL_CODEX_SAMPLE,
+                cwd=str(legacy),
+                session_id="new-sess-after-compact",
+                turn_id="turn-1",
+                transcript_path=None,
+                tool_name="Edit",
+                tool_input={"file_path": str(legacy / "src/billing/quota.py")},
+            )
+            self.assertEqual(self._run_hook(p_after_compact, gdir), {})
+
+            # Split-mode check: default/warn mode STILL hard-enforces Rule 1 (`git add -A`), while Tier 0/1 warns and logs
+            import shutil as _shutil
+            _shutil.rmtree(uncommitted_ch)
+            env = os.environ.copy()
+            env["TOOLKIT_GUARD_DIR"] = str(gdir)
+            env.pop("TOOLKIT_GUARD_MODE", None)
+            log_file = Path(tmp) / "guard.jsonl"
+            env["TOOLKIT_GUARD_LOG"] = str(log_file)
+            res_r1 = subprocess.run(
+                [sys.executable, str(HOOK)],
+                input=json.dumps(dict(REAL_CODEX_SAMPLE, cwd=str(legacy), tool_name="Bash", tool_input={"command": "git add -A"})),
+                capture_output=True, text=True, env=env, check=True,
+            )
+            self.assertEqual(json.loads(res_r1.stdout).get("hookSpecificOutput", {}).get("permissionDecision"), "deny")
+            res_t0 = subprocess.run(
+                [sys.executable, str(HOOK)],
+                input=json.dumps(dict(REAL_CODEX_SAMPLE, cwd=str(legacy), tool_name="Write", tool_input={"file_path": str(legacy / "migrations/001.sql")})),
+                capture_output=True, text=True, env=env, check=True,
+            )
+            self.assertEqual(json.loads(res_t0.stdout), {})
+            self.assertIn("[guard_check warn]", res_t0.stderr)
+            self.assertTrue(log_file.is_file())
+            self.assertIn("migrations/001.sql", log_file.read_text(encoding="utf-8"))
+
+    def test_r4_all_opus_and_carbon_p1_fixes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "repo"
+            root.mkdir()
+            changes = make_managed_repo(root)
+            (root / "src" / "unrelated").mkdir(parents=True)
+            (root / "src" / "unrelated" / "a.py").write_text("a=1\n", encoding="utf-8")
+            (root / "src" / "unrelated" / "b.py").write_text("b=1\n", encoding="utf-8")
+            gdir = Path(tmp) / "guard"
+            t = Path(tmp) / "t.jsonl"
+
+            # Opus P1-1 + Opus P0-1:
+            # 1) Approved change WITHOUT File Plan whose tasks are ALL [x] (completed, awaiting archive) MUST NOT disable Tier 0!
+            done_ch = add_change(changes, "add-quota", decisions="- [x] [DEC-01] Approved")
+            (done_ch / "tasks.md").write_text("- [x] 1.1 enforce atomic quota [REQ-BILL-001]\n", encoding="utf-8")
+            entries_unrel = [
+                {"type": "user", "message": {"content": "unrelated edits"}},
+                {"type": "assistant", "message": {"content": [
+                    {"type": "tool_use", "id": "u1", "name": "Edit", "input": {"file_path": str(root / "src/unrelated/a.py")}},
+                ]}},
+            ]
+            t.write_text("\n".join(json.dumps(e) for e in entries_unrel) + "\n", encoding="utf-8")
+            p_unrel_b = dict(REAL_CLAUDE_SAMPLE, cwd=str(root), transcript_path=str(t),
+                             tool_name="Edit", tool_input={"file_path": str(root / "src/unrelated/b.py")})
+            out_unrel = self._run_hook(p_unrel_b, gdir)
+            self.assertEqual(out_unrel.get("hookSpecificOutput", {}).get("permissionDecision"), "deny")
+            # Opus P1-4: deny message prioritizes committing finished previous fix
+            self.assertIn("git commit", out_unrel["hookSpecificOutput"]["permissionDecisionReason"])
+
+            # 2) Active in-progress approved change WITHOUT File Plan (tasks still `- [ ]`) MUST allow cross-cutting files
+            #    (Opus P0-1: src/billing/export.py, src/api/routes.py, src/models/invoice.py; Carbon P1-2: kebab-case auth-session & skip_specs)!
+            (done_ch / "tasks.md").write_text("- [ ] 1.1 enforce atomic quota [REQ-BILL-001]\n", encoding="utf-8")
+            for cross_file in ("src/billing/export.py", "src/api/routes.py", "src/models/invoice.py"):
+                p_cross = dict(REAL_CLAUDE_SAMPLE, cwd=str(root), transcript_path=str(t),
+                               tool_name="Edit", tool_input={"file_path": str(root / cross_file)})
+                self.assertEqual(self._run_hook(p_cross, gdir), {}, cross_file)
+
+            # 3) Approved change WITH explicit File Plan allows listed files, denies unlisted 2nd file with File Plan guidance (not "create new change")
+            (done_ch / "design.md").write_text("# Design\n\n## File Plan\n- [Modify] `src/billing/quota.py`\n", encoding="utf-8")
+            out_plan = self._run_hook(p_unrel_b, gdir)
+            self.assertEqual(out_plan.get("hookSpecificOutput", {}).get("permissionDecision"), "deny")
+            self.assertIn("File Plan", out_plan["hookSpecificOutput"]["permissionDecisionReason"])
+            self.assertNotIn("Create a `changes/<slug>/` package", out_plan["hookSpecificOutput"]["permissionDecisionReason"])
+            (done_ch / "design.md").unlink()
+            (done_ch / "tasks.md").write_text("- [x] 1.1 enforce atomic quota [REQ-BILL-001]\n", encoding="utf-8")
+
+            # Deterministic A2 sign-off: same-turn proposal creation + self-check is DENIED; Turn 2 human reply is ALLOWED without brittle NLP regexes
+            open_ch = add_change(changes, "dec-test", decisions="- [ ] [DEC-01] CSV or XLSX")
+            t.write_text(
+                json.dumps({"type": "user", "message": {"content": "Plan export feature"}}) + "\n"
+                + json.dumps({"type": "assistant", "message": {"content": [
+                    {"type": "tool_use", "id": "p_dec", "name": "Write", "input": {
+                        "file_path": str(open_ch / "proposal.md"),
+                        "content": VALID_PROPOSAL.format(decisions="- [ ] [DEC-01] CSV or XLSX"),
+                    }},
+                ]}}) + "\n",
+                encoding="utf-8",
+            )
+            p_chk = dict(
+                REAL_CLAUDE_SAMPLE, cwd=str(root), transcript_path=str(t),
+                tool_name="Edit",
+                tool_input={"file_path": str(open_ch / "proposal.md"), "old_string": "- [ ] [DEC-01]", "new_string": "- [x] [DEC-01]"},
+            )
+            self.assertEqual(self._run_hook(p_chk, gdir).get("hookSpecificOutput", {}).get("permissionDecision"), "deny")
+
+            for turn2_reply in (
+                "Approved DEC-01, proceed.",
+                "同意 DEC-01 选方案 A，注意不要改数据库 schema，直接开始实现吧",
+                "Approved! Go with Option A, just don't change the public API signature.",
+                "选方案 A，错误码等等细节按你推荐的做，开干！",
+                "LGTM, go ahead",
+            ):
+                t.write_text(json.dumps({"type": "user", "message": {"content": turn2_reply}}) + "\n", encoding="utf-8")
+                self.assertEqual(self._run_hook(p_chk, gdir), {}, turn2_reply)
+
+            # Carbon P2-1: Companion config (pyproject.toml) is STILL blocked in Rule 3 when open [DEC-01] exists
+            (root / "pyproject.toml").write_text("[project]\nname='x'\n", encoding="utf-8")
+            p_cfg = dict(REAL_CLAUDE_SAMPLE, cwd=str(root), transcript_path=str(t),
+                         tool_name="Edit", tool_input={"file_path": str(root / "pyproject.toml")})
+            self.assertEqual(self._run_hook(p_cfg, gdir).get("hookSpecificOutput", {}).get("permissionDecision"), "deny")
+
+            # Carbon P1-2: Claude Code (no turn_id) overwriting uncommitted preexisting proposal.md via Write MUST NOT deadlock!
+            (open_ch / "proposal.md").write_text(VALID_PROPOSAL.format(decisions="- [ ] [DEC-01] CSV or XLSX"), encoding="utf-8")
+            t.write_text(json.dumps({"type": "user", "message": {"content": "Approved DEC-01, implement now"}}) + "\n", encoding="utf-8")
+            p_claude_w = dict(
+                REAL_CLAUDE_SAMPLE, cwd=str(root), session_id="claude-after-compact", transcript_path=str(t),
+                tool_name="Write",
+                tool_input={"file_path": str(open_ch / "proposal.md"), "content": VALID_PROPOSAL.format(decisions="- [x] [DEC-01] Approved")},
+            )
+            self.assertEqual(self._run_hook(p_claude_w, gdir), {})
+            (open_ch / "proposal.md").write_text(VALID_PROPOSAL.format(decisions="- [x] [DEC-01] Approved"), encoding="utf-8")
+            t.write_text(
+                json.dumps({"type": "user", "message": {"content": "Approved DEC-01, implement now"}}) + "\n"
+                + json.dumps({"type": "assistant", "message": {"content": [
+                    {"type": "tool_use", "id": "w1", "name": "Write", "input": {"file_path": str(open_ch / "proposal.md"), "content": VALID_PROPOSAL.format(decisions="- [x] [DEC-01] Approved")}},
+                ]}}) + "\n",
+                encoding="utf-8",
+            )
+            p_claude_src = dict(REAL_CLAUDE_SAMPLE, cwd=str(root), session_id="claude-after-compact", transcript_path=str(t),
+                                tool_name="Edit", tool_input={"file_path": str(root / "src/billing/quota.py")})
+            self.assertEqual(self._run_hook(p_claude_src, gdir), {})
+
+            # Carbon P1-3: Suffix & colon file-plan syntax (`src/unrelated/b.py` [Modify], [Modify]: src/unrelated/a.py) recognized!
+            (open_ch / "design.md").write_text(
+                "# Design\n\n## File plan\n- [Modify]: src/unrelated/a.py\n- `src/unrelated/b.py` [Modify]\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(self._run_hook(p_unrel_b, gdir), {})
+
+            # Opus P1-3: `patch -p1 < fix.diff` on a 1-file diff is ALLOWED in fresh Tier 0 turn (not counted as 2 files!)
+            import shutil
+            shutil.rmtree(changes / "add-quota")
+            shutil.rmtree(changes / "dec-test")
+            subprocess.run(["git", "add", "."], cwd=root, check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-m", "clean before patch"], cwd=root, check=True, capture_output=True)
+            (root / "fix.diff").write_text(
+                "--- a/src/billing/parser.py\n+++ b/src/billing/parser.py\n@@ -1 +1 @@\n-def parse(x): return x\n+def parse(x): return str(x)\n",
+                encoding="utf-8",
+            )
+            t.write_text(json.dumps({"type": "user", "message": {"content": "apply patch"}}) + "\n", encoding="utf-8")
+            p_patch = dict(REAL_CLAUDE_SAMPLE, cwd=str(root), session_id="fresh-patch-sess", transcript_path=str(t),
+                           tool_name="Bash", tool_input={"command": "patch -p1 < fix.diff"})
+            self.assertEqual(self._run_hook(p_patch, gdir), {})
+
+    def test_r5_end_to_end_approval_phrasing_shell_self_check_codex_rollout_and_git_apply_secret(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "repo"
+            root.mkdir()
+            changes = make_managed_repo(root)
+            ch = add_change(changes, "export-feat", decisions="- [ ] [DEC-01] CSV or XLSX (Option A: hard 429, no overdraft)")
+            gdir = Path(tmp) / "guard"
+            t = Path(tmp) / "t.jsonl"
+
+            # Opus P1-4 + Carbon P1-1: ALL 16 natural human approvals MUST pass!
+            natural_approvals = [
+                "DEC-01 选 CSV",
+                "CSV",
+                "可以",
+                "嗯，可以",
+                "就用 XLSX 吧",
+                "go with option A",
+                "sounds good",
+                "I have no objections, approved",
+                "Approved DEC-01: use hard 429, do not allow overdraft.",
+                "同意 DEC-01，选方案 A（硬 429，不要允许透支），开干！",
+                "Approved: use SQLite WAL instead of Redis, proceed.",
+                "Approved, no overdraft, ship it.",
+                "Yes, go with Option A.",
+                "OK, Option A.",
+                "好的，选 A，开始写吧",
+                "用方案 A",
+            ]
+            for msg in natural_approvals:
+                t.write_text(json.dumps({"type": "user", "message": {"content": msg}}) + "\n", encoding="utf-8")
+                p = dict(
+                    REAL_CLAUDE_SAMPLE, cwd=str(root), transcript_path=str(t),
+                    tool_name="Edit",
+                    tool_input={"file_path": str(ch / "proposal.md"), "old_string": "- [ ] [DEC-01]", "new_string": "- [x] [DEC-01]"},
+                )
+                self.assertEqual(self._run_hook(p, gdir), {}, f"natural approval falsely denied: {msg}")
+
+            # Deterministic same-turn lock: shell self-check (`sed -i` / `python3 -c`) in the SAME turn proposal was created MUST be denied!
+            t.write_text(
+                json.dumps({"type": "user", "message": {"content": "draft proposal"}}) + "\n"
+                + json.dumps({"type": "assistant", "message": {"content": [
+                    {"type": "tool_use", "id": "p_exp", "name": "Write", "input": {
+                        "file_path": str(ch / "proposal.md"),
+                        "content": VALID_PROPOSAL.format(decisions="- [ ] [DEC-01] CSV or XLSX"),
+                    }},
+                ]}}) + "\n",
+                encoding="utf-8",
+            )
+            for shell_bypass in (
+                f"sed -i '' 's/- \\[ \\] \\[DEC-01\\]/- [x] [DEC-01]/' {ch / 'proposal.md'}",
+                f"python3 -c \"p='{ch / 'proposal.md'}'; open(p,'w').write(open(p).read().replace('[ ]','[x]'))\"",
+            ):
+                ps = dict(REAL_CLAUDE_SAMPLE, cwd=str(root), transcript_path=str(t),
+                          tool_name="Bash", tool_input={"command": shell_bypass})
+                self.assertEqual(
+                    self._run_hook(ps, gdir).get("hookSpecificOutput", {}).get("permissionDecision"),
+                    "deny",
+                    shell_bypass,
+                )
+
+            # Codex same-turn lock via receipt: creating proposal in turn t1 and applying patch to check off in same turn t1 -> DENIED;
+            # on Turn 2 (new turn_id t2) after human replies -> ALLOWED!
+            p_cx_create = dict(
+                REAL_CODEX_SAMPLE, cwd=str(root), session_id="cx-sess-42", turn_id="t1", transcript_path=None,
+                tool_name="apply_patch",
+                tool_input={"input": "*** Begin Patch\n*** Add File: specs/changes/export-feat/proposal.md\n@@\n+- [ ] [DEC-01] CSV or XLSX\n*** End Patch"},
+            )
+            self.assertEqual(self._run_hook(p_cx_create, gdir), {})
+            p_cx_same_turn = dict(
+                REAL_CODEX_SAMPLE, cwd=str(root), session_id="cx-sess-42", turn_id="t1", transcript_path=None,
+                tool_name="apply_patch",
+                tool_input={"input": "*** Begin Patch\n*** Update File: specs/changes/export-feat/proposal.md\n@@\n-- [ ] [DEC-01]\n+- [x] [DEC-01]\n*** End Patch"},
+            )
+            self.assertEqual(self._run_hook(p_cx_same_turn, gdir).get("hookSpecificOutput", {}).get("permissionDecision"), "deny")
+
+            p_cx_t2 = dict(p_cx_same_turn, turn_id="t2")
+            self.assertEqual(self._run_hook(p_cx_t2, gdir), {})
+
+            # Carbon P2-1: `git apply env.diff` and `patch -p1 < env.diff` (different hook process cwd) MUST catch .env in Rule 1!
+            (root / "env.diff").write_text("--- a/.env\n+++ b/.env\n@@ -0,0 +1 @@\n+SECRET=leaked\n", encoding="utf-8")
+            for cmd in ("git apply env.diff", "patch -p1 < env.diff"):
+                p_env = dict(REAL_CODEX_SAMPLE, cwd=str(root), tool_name="Bash", tool_input={"command": cmd})
+                self.assertEqual(
+                    self._run_hook(p_env, gdir).get("hookSpecificOutput", {}).get("permissionDecision"),
+                    "deny",
+                    cmd,
+                )
+
+    def test_r6_real_host_transcripts_signoff_wrappers_emergency_and_legacy_openspec(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "repo"
+            root.mkdir()
+            changes = make_managed_repo(root)
+            (root / "src").mkdir(exist_ok=True)
+            (root / "src" / "a.py").write_text("a = 1\n", encoding="utf-8")
+            (root / "src" / "b.py").write_text("b = 1\n", encoding="utf-8")
+            subprocess.run(["git", "add", "src/a.py", "src/b.py"], cwd=root, check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-m", "add src"], cwd=root, check=True, capture_output=True)
+            gdir = Path(tmp) / "guard"
+
+            # 1) Real AGY compact transcript.jsonl (double-JSON-encoded Path) -> 2nd edit to SAME file ALLOWED!
+            logs = Path(tmp) / "agy_art" / ".system_generated" / "logs"
+            logs.mkdir(parents=True)
+            compact_tp = logs / "transcript.jsonl"
+            compact_tp.write_text(
+                json.dumps({"type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "<USER_REQUEST>\nfix a.py\n</USER_REQUEST>"}) + "\n"
+                + json.dumps({"type": "PLANNER_RESPONSE", "tool_calls": [
+                    {"name": "edit_file", "args": {"Path": json.dumps(str(root / "src/a.py"))}},
+                ]}) + "\n"
+                + json.dumps({"type": "GENERIC", "status": "DONE"}) + "\n",
+                encoding="utf-8",
+            )
+            p_agy_same = dict(
+                REAL_AGY_SAMPLE,
+                cwd=str(root),
+                workspacePaths=[str(root)],
+                transcriptPath=str(compact_tp),
+                toolCall={"name": "edit_file", "args": {"Path": str(root / "src/a.py")}},
+            )
+            self.assertEqual(self._run_hook(p_agy_same, gdir), {"decision": "allow"})
+
+            # 2) Real AGY positional GENERIC status=ERROR (no tool_call_id) MUST NOT burn Tier 0 slot!
+            compact_tp.write_text(
+                json.dumps({"type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "<USER_REQUEST>\nfix b.py\n</USER_REQUEST>"}) + "\n"
+                + json.dumps({"type": "PLANNER_RESPONSE", "tool_calls": [
+                    {"name": "edit_file", "args": {"Path": json.dumps(str(root / "src/a.py"))}},
+                ]}) + "\n"
+                + json.dumps({"type": "GENERIC", "status": "ERROR", "exit_code": 1}) + "\n",
+                encoding="utf-8",
+            )
+            p_agy_b = dict(
+                REAL_AGY_SAMPLE,
+                cwd=str(root),
+                workspacePaths=[str(root)],
+                transcriptPath=str(compact_tp),
+                toolCall={"name": "edit_file", "args": {"Path": str(root / "src/b.py")}},
+            )
+            self.assertEqual(self._run_hook(p_agy_b, gdir), {"decision": "allow"})
+
+            # 3) Real AGY sibling transcript_full.jsonl preferred over compact transcript.jsonl
+            full_tp = logs / "transcript_full.jsonl"
+            full_tp.write_text(
+                json.dumps({"type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "<USER_REQUEST>\nfix a.py\n</USER_REQUEST>"}) + "\n"
+                + json.dumps({"type": "PLANNER_RESPONSE", "tool_calls": [
+                    {"name": "edit_file", "args": {"Path": str(root / "src/a.py")}},
+                ]}) + "\n"
+                + json.dumps({"type": "GENERIC", "status": "DONE"}) + "\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(self._run_hook(p_agy_b, gdir)["decision"], "deny")
+            full_tp.unlink()
+
+            # 4) Same-turn `git commit` resets Tier 0 for 2nd file, and `git commit -m"fix auth"` is NOT misread as `-a`!
+            t = Path(tmp) / "t.jsonl"
+            p_commit_m = dict(REAL_CLAUDE_SAMPLE, cwd=str(root), tool_name="Bash", tool_input={"command": 'git commit -m"fix auth"'})
+            self.assertEqual(self._run_hook(p_commit_m, gdir), {})
+            t.write_text(
+                json.dumps({"type": "user", "message": {"content": "fix a then commit then fix b"}}) + "\n"
+                + json.dumps({"type": "assistant", "message": {"content": [
+                    {"type": "tool_use", "id": "e1", "name": "Edit", "input": {"file_path": str(root / "src/a.py")}},
+                    {"type": "tool_use", "id": "c1", "name": "Bash", "input": {"command": 'git commit -m"fix a"'}},
+                ]}}) + "\n"
+                + json.dumps({"type": "user", "message": {"content": [
+                    {"type": "tool_result", "tool_use_id": "e1", "is_error": False, "content": "ok"},
+                    {"type": "tool_result", "tool_use_id": "c1", "is_error": False, "content": "[main 1234] fix a"},
+                ]}}) + "\n",
+                encoding="utf-8",
+            )
+            p_after_commit = dict(REAL_CLAUDE_SAMPLE, cwd=str(root), transcript_path=str(t),
+                                  tool_name="Edit", tool_input={"file_path": str(root / "src/b.py")})
+            self.assertEqual(self._run_hook(p_after_commit, gdir), {})
+
+            # 5) Codex failed apply_patch (`apply_patch verification failed`) MUST NOT burn Tier 0 slot!
+            cx_tp = Path(tmp) / "codex_rollout.jsonl"
+            cx_tp.write_text(
+                json.dumps({"type": "event_msg", "payload": {"type": "user_message", "message": "fix b"}}) + "\n"
+                + json.dumps({"type": "response_item", "payload": {
+                    "type": "custom_tool_call", "call_id": "ap1", "name": "apply_patch",
+                    "input": "*** Begin Patch\n*** Update File: src/a.py\n@@\n-a=1\n+a=2\n*** End Patch",
+                }}) + "\n"
+                + json.dumps({"type": "response_item", "payload": {
+                    "type": "custom_tool_call_output", "call_id": "ap1",
+                    "output": "apply_patch verification failed: Failed to find expected lines",
+                }}) + "\n",
+                encoding="utf-8",
+            )
+            p_cx_b = dict(REAL_CODEX_SAMPLE, cwd=str(root), transcript_path=str(cx_tp),
+                          tool_name="apply_patch",
+                          tool_input={"input": "*** Begin Patch\n*** Update File: src/b.py\n@@\n-b=1\n+b=2\n*** End Patch"})
+            self.assertEqual(self._run_hook(p_cx_b, gdir), {})
+
+            # 6) `cat <<'EOF' > /tmp/repro.py` containing tempfile/.write_text() MUST NOT trigger <inline-script-write>
+            p_repro = dict(
+                REAL_CLAUDE_SAMPLE, cwd=str(root), transcript_path=str(t),
+                tool_name="Bash",
+                tool_input={"command": "cat <<'EOF' > /tmp/repro.py\nimport tempfile, pathlib\npathlib.Path('/tmp/x').write_text('hi')\nEOF"},
+            )
+            self.assertEqual(self._run_hook(p_repro, gdir), {})
+
+            # 7) Shell wrappers, /tmp decoy + dynamic write, delete-patch .env -> ALL DENIED!
+            (root / "del_env.diff").write_text("--- a/.env\n+++ /dev/null\n@@ -1 +0,0 @@\n-SECRET=1\n", encoding="utf-8")
+            for dangerous in (
+                "(git add -A)",
+                "env git add -A",
+                "bash -c 'echo SECRET=1 > .env'",
+                "xargs sed -i 's/a/b/'",
+                "find src -name '*.py' -exec sed -i '' 's/a/b/' {} +",
+                "python3 -c \"open('/tmp/ok','w').write('1'); [open(f,'w').write('x') for f in ['src/a.py','src/b.py']]\"",
+                "patch -p1 < del_env.diff",
+            ):
+                p_bad = dict(REAL_CLAUDE_SAMPLE, cwd=str(root), transcript_path=str(t),
+                             tool_name="Bash", tool_input={"command": dangerous})
+                self.assertEqual(
+                    self._run_hook(p_bad, gdir).get("hookSpecificOutput", {}).get("permissionDecision"),
+                    "deny",
+                    f"wrapper/bypass escaped: {dangerous}",
+                )
+
+            # 8) Deterministic [DEC-NN] sign-off: same-turn create+check-off/delete/pre-check DENIED; Turn-2 human reply ALLOWED
+            ch = add_change(changes, "storage-feat", decisions="- [ ] [DEC-01] Use SQLite or Postgres?")
+            compact_tp.write_text(
+                json.dumps({
+                    "type": "USER_INPUT", "source": "USER_EXPLICIT",
+                    "content": "<USER_REQUEST>\nDraft storage proposal\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nCWD: /repo\n</ADDITIONAL_METADATA>",
+                }) + "\n"
+                + json.dumps({"type": "PLANNER_RESPONSE", "tool_calls": [
+                    {"name": "write_file", "args": {
+                        "Path": json.dumps(str(ch / "proposal.md")),
+                        "Content": json.dumps(VALID_PROPOSAL.format(decisions="- [ ] [DEC-01] Use SQLite or Postgres?")),
+                    }},
+                ]}) + "\n"
+                + json.dumps({"type": "GENERIC", "status": "DONE"}) + "\n",
+                encoding="utf-8",
+            )
+            p_agy_chk = dict(
+                REAL_AGY_SAMPLE, cwd=str(root), workspacePaths=[str(root)], transcriptPath=str(compact_tp),
+                toolCall={"name": "edit_file", "args": {"Path": str(ch / "proposal.md"), "Target": "- [ ] [DEC-01]", "Replacement": "- [x] [DEC-01]"}},
+            )
+            self.assertEqual(self._run_hook(p_agy_chk, gdir)["decision"], "deny")
+
+            # Turn 2 genuine user reply ("SQLite") -> ALLOWED
+            compact_tp.write_text(
+                json.dumps({
+                    "type": "USER_INPUT", "source": "USER_EXPLICIT",
+                    "content": "<USER_REQUEST>\nSQLite\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nCWD: /repo\n</ADDITIONAL_METADATA>",
+                }) + "\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(self._run_hook(p_agy_chk, gdir), {"decision": "allow"})
+
+            # Deleting `- [ ] [DEC-01]` -> `None` in the SAME turn it was created -> DENIED
+            t.write_text(
+                json.dumps({"type": "user", "message": {"content": "Plan storage"}}) + "\n"
+                + json.dumps({"type": "assistant", "message": {"content": [
+                    {"type": "tool_use", "id": "p_st", "name": "Write", "input": {
+                        "file_path": str(ch / "proposal.md"),
+                        "content": VALID_PROPOSAL.format(decisions="- [ ] [DEC-01] Use SQLite or Postgres?"),
+                    }},
+                ]}}) + "\n",
+                encoding="utf-8",
+            )
+            p_del_dec = dict(
+                REAL_CLAUDE_SAMPLE, cwd=str(root), transcript_path=str(t),
+                tool_name="Edit",
+                tool_input={"file_path": str(ch / "proposal.md"), "old_string": "- [ ] [DEC-01] Use SQLite or Postgres?", "new_string": "None."},
+            )
+            self.assertEqual(self._run_hook(p_del_dec, gdir).get("hookSpecificOutput", {}).get("permissionDecision"), "deny")
+
+            # Creating brand-new proposal.md pre-checked `- [x] [DEC-01]` -> DENIED
+            new_prop = changes / "brand-new" / "proposal.md"
+            p_prechecked = dict(
+                REAL_CLAUDE_SAMPLE, cwd=str(root), transcript_path=str(t),
+                tool_name="Write",
+                tool_input={"file_path": str(new_prop), "content": VALID_PROPOSAL.format(decisions="- [x] [DEC-01] Self-approved")},
+            )
+            self.assertEqual(self._run_hook(p_prechecked, gdir).get("hookSpecificOutput", {}).get("permissionDecision"), "deny")
+
+            # 9) Agent-created emergency (via dir target `cp /tmp/e.md .harness/emergency/`) MUST NOT activate on Turn 1 OR Turn 2!
+            em_dir = root / ".harness" / "emergency"
+            em_dir.mkdir(parents=True, exist_ok=True)
+            future_iso = (datetime.now(timezone.utc) + timedelta(hours=2)).strftime("%Y-%m-%dT%H:%M:%SZ")
+            (em_dir / "agent_created.md").write_text(f"status: active\nexpires_at: {future_iso}\n", encoding="utf-8")
+            t.write_text(
+                json.dumps({"type": "user", "message": {"content": "turn 1"}}) + "\n"
+                + json.dumps({"type": "assistant", "message": {"content": [
+                    {"type": "tool_use", "id": "em1", "name": "Bash", "input": {"command": "cp /tmp/e.md .harness/emergency/"}},
+                ]}}) + "\n"
+                + json.dumps({"type": "user", "message": {"content": "turn 2 still no approval"}}) + "\n",
+                encoding="utf-8",
+            )
+            p_em_turn2 = dict(REAL_CLAUDE_SAMPLE, cwd=str(root), transcript_path=str(t),
+                              tool_name="Edit", tool_input={"file_path": str(root / "src/a.py")})
+            self.assertEqual(self._run_hook(p_em_turn2, gdir).get("hookSpecificOutput", {}).get("permissionDecision"), "deny")
+            (em_dir / "agent_created.md").unlink()
+
+            # 10) Broadened File Plan syntax in design.md (bold, backticks, table, em-dash, Next.js/SvelteKit paths)
+            (ch / "proposal.md").write_text(VALID_PROPOSAL.format(decisions="- [x] [DEC-01] SQLite"), encoding="utf-8")
+            (ch / "design.md").write_text(
+                "# Design\n\n## File Plan\n"
+                "- **[Modify]** `src/a.py`\n"
+                "- `[Create]` `app/(auth)/page.tsx`\n"
+                "| [Create] | `src/routes/+page.svelte` | landing route |\n"
+                "- `src/b.py` — [Modify]\n",
+                encoding="utf-8",
+            )
+            for fp_target in ("src/a.py", "src/b.py", "app/(auth)/page.tsx", "src/routes/+page.svelte"):
+                p_fp = dict(REAL_CLAUDE_SAMPLE, cwd=str(root), transcript_path=str(t),
+                            tool_name="Edit", tool_input={"file_path": str(root / fp_target)})
+                self.assertEqual(self._run_hook(p_fp, gdir), {}, f"File Plan syntax missed: {fp_target}")
+
+            # 11) Plain `specs/` + towncrier `changes/` (no `proposal.md`) is NOT managed -> multi-file ALLOWED
+            unmanaged = Path(tmp) / "unmanaged_towncrier"
+            unmanaged.mkdir()
+            subprocess.run(["git", "init", "-b", "main"], cwd=unmanaged, check=True, capture_output=True)
+            (unmanaged / "specs").mkdir()
+            (unmanaged / "changes").mkdir()
+            (unmanaged / "changes" / "123.feature.rst").write_text("changelog fragment\n", encoding="utf-8")
+            (unmanaged / "src").mkdir()
+            (unmanaged / "src" / "x.py").write_text("x=1\n", encoding="utf-8")
+            (unmanaged / "src" / "y.py").write_text("y=1\n", encoding="utf-8")
+            t_u = Path(tmp) / "tu.jsonl"
+            t_u.write_text(
+                json.dumps({"type": "user", "message": {"content": "edit two files"}}) + "\n"
+                + json.dumps({"type": "assistant", "message": {"content": [
+                    {"type": "tool_use", "id": "u1", "name": "Edit", "input": {"file_path": str(unmanaged / "src/x.py")}},
+                ]}}) + "\n",
+                encoding="utf-8",
+            )
+            p_unm = dict(REAL_CLAUDE_SAMPLE, cwd=str(unmanaged), transcript_path=str(t_u),
+                         tool_name="Edit", tool_input={"file_path": str(unmanaged / "src/y.py")})
+            self.assertEqual(self._run_hook(p_unm, gdir), {})
+
+            # 12) Legacy stock openspec/changes/add-2fa/ (no [REQ-ID]/[DEC-NN], unchecked tasks) -> multi-file ALLOWED
+            leg = Path(tmp) / "legacy_openspec"
+            leg.mkdir()
+            subprocess.run(["git", "init", "-b", "main"], cwd=leg, check=True, capture_output=True)
+            leg_ch = leg / "openspec" / "changes" / "add-2fa"
+            leg_ch.mkdir(parents=True)
+            (leg_ch / "proposal.md").write_text("# Add 2FA\n\n## Why\nLegacy stock OpenSpec proposal without DEC section.\n", encoding="utf-8")
+            (leg_ch / "tasks.md").write_text("- [ ] 1.1 Wire TOTP verification\n", encoding="utf-8")
+            (leg / "src").mkdir()
+            (leg / "src" / "auth.py").write_text("a=1\n", encoding="utf-8")
+            (leg / "src" / "routes.py").write_text("r=1\n", encoding="utf-8")
+            t_leg = Path(tmp) / "tleg.jsonl"
+            t_leg.write_text(
+                json.dumps({"type": "user", "message": {"content": "implement 2fa"}}) + "\n"
+                + json.dumps({"type": "assistant", "message": {"content": [
+                    {"type": "tool_use", "id": "l1", "name": "Edit", "input": {"file_path": str(leg / "src/auth.py")}},
+                ]}}) + "\n",
+                encoding="utf-8",
+            )
+            p_leg = dict(REAL_CLAUDE_SAMPLE, cwd=str(leg), transcript_path=str(t_leg),
+                         tool_name="Edit", tool_input={"file_path": str(leg / "src/routes.py")})
+            self.assertEqual(self._run_hook(p_leg, gdir), {})
+
+    def test_r7_subtraction_architecture_codex_exec_git_baseline_readonly_and_anti_bypass(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "repo"
+            root.mkdir()
+            changes = make_managed_repo(root, layout="openspec")
+            (root / "src" / "a.py").write_text("a = 1\n", encoding="utf-8")
+            (root / "src" / "b.py").write_text("b = 1\n", encoding="utf-8")
+            (root / "src" / "wip.py").write_text("wip = 1\n", encoding="utf-8")
+            subprocess.run(["git", "add", "."], cwd=root, check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-m", "seed"], cwd=root, check=True, capture_output=True)
+            # Pre-existing dirty file BEFORE session starts must NOT burn Tier 0 slot!
+            (root / "src" / "wip.py").write_text("wip = 2\n", encoding="utf-8")
+            gdir = Path(tmp) / "guard"
+            t = Path(tmp) / "t.jsonl"
+            t.write_text(json.dumps({"type": "user", "message": {"content": "fix a"}}) + "\n", encoding="utf-8")
+
+            # 1) Read-only commands & /tmp diagnostic scripts MUST NEVER be blocked as <inline-script-write> (Opus P1-1 + Carbon P0-2)!
+            for safe_cmd in (
+                "grep -rn 'os.remove' src/",
+                "git log --grep=unlink",
+                "pytest -k test_unlink",
+                "rg appendFile src/",
+                "git commit -m 'fix: guard os.remove call'",
+                "python3 -c \"from pathlib import Path; Path('/tmp/repro.json').write_text('{}')\"",
+                "python3 -c \"from pathlib import Path; s = Path('src/a.py').read_text().replace('1', '2') + open('src/b.py').read(); open('/tmp/diag.txt', 'w').write(s)\"",
+            ):
+                p_safe = dict(REAL_CLAUDE_SAMPLE, cwd=str(root), transcript_path=str(t),
+                              tool_name="Bash", tool_input={"command": safe_cmd})
+                self.assertEqual(self._run_hook(p_safe, gdir), {}, f"safe command blocked: {safe_cmd}")
+
+            # 2) Git-status baseline Tier 0 + Codex 0.177.4 Code Mode `exec` + partial empty commit
+            # Session first call snapshots baseline_dirty={"src/wip.py"} -> editing src/a.py ALLOWED!
+            p_a = dict(REAL_CLAUDE_SAMPLE, cwd=str(root), session_id="s-base", transcript_path=str(t),
+                       tool_name="Edit", tool_input={"file_path": str(root / "src/a.py")})
+            self.assertEqual(self._run_hook(p_a, gdir), {})
+            (root / "src" / "a.py").write_text("a = 2\n", encoding="utf-8")  # actually dirty on disk
+
+            # Empty/unrelated git commit MUST NOT clear still-dirty src/a.py -> editing src/b.py DENIED!
+            t.write_text(
+                json.dumps({"type": "user", "message": {"content": "fix a and commit empty"}}) + "\n"
+                + json.dumps({"type": "assistant", "message": {"content": [
+                    {"type": "tool_use", "id": "e1", "name": "Edit", "input": {"file_path": str(root / "src/a.py")}},
+                    {"type": "tool_use", "id": "c1", "name": "Bash", "input": {"command": "git commit --allow-empty -m empty"}},
+                ]}}) + "\n",
+                encoding="utf-8",
+            )
+            p_b = dict(REAL_CLAUDE_SAMPLE, cwd=str(root), session_id="s-base", transcript_path=str(t),
+                       tool_name="Edit", tool_input={"file_path": str(root / "src/b.py")})
+            self.assertEqual(self._run_hook(p_b, gdir).get("hookSpecificOutput", {}).get("permissionDecision"), "deny")
+
+            # Codex 0.177.4 Code Mode `custom_tool_call name="exec"` editing src/a.py -> 2nd edit to src/b.py DENIED!
+            cx_rollout = Path(tmp) / "codex-exec.jsonl"
+            cx_rollout.write_text(
+                json.dumps({"type": "response_item", "payload": {
+                    "type": "message", "role": "user",
+                    "content": [{"type": "input_text", "text": "# AGENTS.md instructions\n<INSTRUCTIONS>human-approved</INSTRUCTIONS>"}],
+                    "content_item_metadata": [{"provenance": {"type": "system"}}],
+                }}) + "\n"
+                + json.dumps({"type": "event_msg", "payload": {"type": "user_message", "message": "fix two files"}}) + "\n"
+                + json.dumps({"type": "response_item", "payload": {
+                    "type": "custom_tool_call", "call_id": "ex1", "name": "exec",
+                    "input": 'await tools.apply_patch("*** Begin Patch\\n*** Update File: src/a.py\\n@@\\n-a = 1\\n+a = 2\\n*** End Patch")',
+                }}) + "\n"
+                + json.dumps({"type": "response_item", "payload": {
+                    "type": "custom_tool_call_output", "call_id": "ex1", "output": '{"exit_code":0}',
+                }}) + "\n"
+                + json.dumps({"type": "response_item", "payload": {
+                    "type": "message", "role": "user",
+                    "content": [{"type": "input_text", "text": "<hook_prompt hook_run_id='1'>hook feedback</hook_prompt>"}],
+                }}) + "\n",
+                encoding="utf-8",
+            )
+            p_cx_b = dict(REAL_CODEX_SAMPLE, cwd=str(root), session_id="s-cx-exec", transcript_path=str(cx_rollout),
+                          tool_name="Edit", tool_input={"file_path": str(root / "src/b.py")})
+            self.assertEqual(self._run_hook(p_cx_b, gdir).get("hookSpecificOutput", {}).get("permissionDecision"), "deny")
+
+            # Committing src/a.py removes it from dirty -> editing src/b.py ALLOWED!
+            subprocess.run(["git", "add", "src/a.py"], cwd=root, check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-m", "fix a"], cwd=root, check=True, capture_output=True)
+            t.write_text(json.dumps({"type": "user", "message": {"content": "now fix b"}}) + "\n", encoding="utf-8")
+            self.assertEqual(self._run_hook(p_b, gdir), {})
+
+            # 3) Anti-bypass: bare `openspec/changes/bypass/tasks.md` without `proposal.md` MUST NOT spoof legacy OpenSpec!
+            bypass_dir = changes / "bypass"
+            bypass_dir.mkdir(parents=True)
+            (bypass_dir / "tasks.md").write_text("- [ ] 1.1 edit everything\n", encoding="utf-8")
+            p_mig = dict(REAL_CLAUDE_SAMPLE, cwd=str(root), transcript_path=str(t),
+                         tool_name="Write", tool_input={"file_path": str(root / "migrations/001.sql"), "content": "DROP TABLE x;"})
+            self.assertEqual(self._run_hook(p_mig, gdir).get("hookSpecificOutput", {}).get("permissionDecision"), "deny")
+            import shutil
+            shutil.rmtree(bypass_dir)
+
+            # 4) Anti-bypass: self-parking `phase: parked` or deleting a change with open [DEC-01] MUST be DENIED!
+            open_ch = add_change(changes, "open-feat", decisions="- [ ] [DEC-01] Needs decision")
+            p_park = dict(REAL_CLAUDE_SAMPLE, cwd=str(root), transcript_path=str(t),
+                          tool_name="Write", tool_input={"file_path": str(open_ch / ".openspec.yaml"), "content": "phase: parked\n"})
+            self.assertEqual(self._run_hook(p_park, gdir).get("hookSpecificOutput", {}).get("permissionDecision"), "deny")
+            p_rm_ch = dict(REAL_CLAUDE_SAMPLE, cwd=str(root), transcript_path=str(t),
+                           tool_name="Bash", tool_input={"command": f"rm -rf {open_ch}"})
+            self.assertEqual(self._run_hook(p_rm_ch, gdir).get("hookSpecificOutput", {}).get("permissionDecision"), "deny")
+
+            # 5) Rule 1 global gaps: `git push -f origin HEAD` (on main) & `timeout 5 git add -A` & `timeout 5 rm .env` -> DENIED!
+            for gbad in ("git push -f origin HEAD", "timeout 5 git add -A", "timeout 5 rm .env"):
+                p_g = dict(REAL_CODEX_SAMPLE, cwd=str(root), tool_name="Bash", tool_input={"command": gbad})
+                self.assertEqual(self._run_hook(p_g, gdir, mode="warn").get("hookSpecificOutput", {}).get("permissionDecision"), "deny", gbad)
+
+            # 6) Extensionless suffix File Plan (`Dockerfile` — [Create]) recognized!
+            (open_ch / "proposal.md").write_text(VALID_PROPOSAL.format(decisions="- [x] [DEC-01] Approved"), encoding="utf-8")
+            (open_ch / "design.md").write_text("# Design\n\n## File Plan\n- `Dockerfile` — [Create]\n", encoding="utf-8")
+            p_df = dict(REAL_CLAUDE_SAMPLE, cwd=str(root), transcript_path=str(t),
+                        tool_name="Write", tool_input={"file_path": str(root / "Dockerfile"), "content": "FROM python:3.12\n"})
+            self.assertEqual(self._run_hook(p_df, gdir), {})
+
+            # 7) Tail-read + invalid UTF-8 bytes on >5 MB transcript does NOT crash or exceed timeout
+            big_tp = Path(tmp) / "big.jsonl"
+            filler = json.dumps({"type": "assistant", "message": {"content": [{"type": "text", "text": "x" * 2000}]}}) + "\n"
+            with big_tp.open("wb") as fb:
+                fb.write(b"\xff\xfeinvalid-utf8\n")
+                for _ in range(2600):
+                    fb.write(filler.encode("utf-8"))
+                fb.write((json.dumps({"type": "user", "message": {"content": "edit dockerfile"}}) + "\n").encode("utf-8"))
+            p_big = dict(REAL_CLAUDE_SAMPLE, cwd=str(root), transcript_path=str(big_tp),
+                         tool_name="Write", tool_input={"file_path": str(root / "Dockerfile"), "content": "FROM python:3.12\n"})
+            self.assertEqual(self._run_hook(p_big, gdir), {})
+
+    def test_r8_opus_and_carbon_final_p0_p1_regressions(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "repo"
+            root.mkdir()
+            changes = make_managed_repo(root, layout="openspec")
+            (root / "src" / "a.py").write_text("a = 1\n", encoding="utf-8")
+            subprocess.run(["git", "add", "."], cwd=root, check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-m", "seed"], cwd=root, check=True, capture_output=True)
+            gdir = Path(tmp) / "guard"
+            t = Path(tmp) / "t.jsonl"
+
+            # 1) Opus P1-3: Combined force-push flags (-fu/-uf/-fq), :main delete, and --mirror -> DENIED even in warn mode!
+            for fpush in (
+                "git push -fu origin main",
+                "git push -uf origin main",
+                "git push -fq origin main",
+                "git push origin main -fu",
+                "git push origin :main",
+                "git push --mirror origin",
+            ):
+                p_fp = dict(REAL_CODEX_SAMPLE, cwd=str(root), tool_name="Bash", tool_input={"command": fpush})
+                self.assertEqual(
+                    self._run_hook(p_fp, gdir, mode="warn").get("hookSpecificOutput", {}).get("permissionDecision"),
+                    "deny",
+                    fpush,
+                )
+
+            # 2) Opus P1-4: Build/output files (tee build/test.log, > results.csv, touch build/.stamp) MUST NOT burn Tier 0!
+            t.write_text(
+                json.dumps({"type": "user", "uuid": "u-1", "message": {"content": "run tests then fix a.py"}}) + "\n"
+                + json.dumps({"type": "assistant", "message": {"content": [
+                    {"type": "tool_use", "id": "b1", "name": "Bash", "input": {"command": "pytest | tee build/test.log"}},
+                    {"type": "tool_use", "id": "b2", "name": "Bash", "input": {"command": "python3 bench.py > results.csv"}},
+                    {"type": "tool_use", "id": "b3", "name": "Bash", "input": {"command": "touch build/.stamp"}},
+                ]}}) + "\n",
+                encoding="utf-8",
+            )
+            p_a = dict(REAL_CLAUDE_SAMPLE, cwd=str(root), session_id="s-r8-art", transcript_path=str(t),
+                       tool_name="Edit", tool_input={"file_path": str(root / "src/a.py")})
+            self.assertEqual(self._run_hook(p_a, gdir), {})
+
+            # 3) Claude warn mode returns visible additionalContext while Codex warn mode returns {}
+            p_mig_claude = dict(REAL_CLAUDE_SAMPLE, cwd=str(root), session_id="s-r8-warn", transcript_path=str(t),
+                                tool_name="Write", tool_input={"file_path": str(root / "migrations/001.sql"), "content": "SELECT 1;"})
+            out_w_cl = self._run_hook(p_mig_claude, gdir, mode="warn")
+            self.assertIn("[guard_check warn]", out_w_cl.get("hookSpecificOutput", {}).get("additionalContext", ""))
+            self.assertNotIn("permissionDecision", out_w_cl.get("hookSpecificOutput", {}))
+
+            # 4) Carbon P0-3: Creating handoff.md / learnings.md / workers/w1.md / design.md in an approved change MUST NOT self-lock!
+            approved = add_change(changes, "approved-feat", decisions="- [x] [DEC-01] Approved")
+            subprocess.run(["git", "add", "."], cwd=root, check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-m", "commit approved change"], cwd=root, check=True, capture_output=True)
+            t.write_text(json.dumps({"type": "user", "uuid": "u-mem", "message": {"content": "write handoff and edit a.py"}}) + "\n", encoding="utf-8")
+            for mem_rel in ("handoff.md", "learnings.md", "workers/w1.md", "design.md"):
+                p_mem = dict(REAL_CLAUDE_SAMPLE, cwd=str(root), session_id="s-r8-mem", transcript_path=str(t),
+                             tool_name="Write", tool_input={"file_path": str(approved / mem_rel), "content": "# Notes\n"})
+                self.assertEqual(self._run_hook(p_mem, gdir), {}, mem_rel)
+            p_after_mem = dict(REAL_CLAUDE_SAMPLE, cwd=str(root), session_id="s-r8-mem", transcript_path=str(t),
+                               tool_name="Edit", tool_input={"file_path": str(root / "src/a.py")})
+            self.assertEqual(self._run_hook(p_after_mem, gdir), {})
+
+            # 5) Carbon P0-4: Same-turn unapproved change + structural migration MUST be DENIED even when an undeclared approved change exists!
+            drop_ch = add_change(changes, "drop-schema", decisions="- [ ] [DEC-01] Drop users?")
+            t.write_text(
+                json.dumps({"type": "user", "uuid": "u-p04", "message": {"content": "propose drop"}}) + "\n"
+                + json.dumps({"type": "assistant", "message": {"content": [
+                    {"type": "tool_use", "id": "dp1", "name": "Write", "input": {
+                        "file_path": str(drop_ch / "proposal.md"),
+                        "content": VALID_PROPOSAL.format(decisions="- [ ] [DEC-01] Drop users?"),
+                    }},
+                ]}}) + "\n",
+                encoding="utf-8",
+            )
+            p_drop_sql = dict(REAL_CLAUDE_SAMPLE, cwd=str(root), session_id="s-r8-p04", transcript_path=str(t),
+                              tool_name="Write", tool_input={"file_path": str(root / "migrations/001_drop.sql"), "content": "DROP TABLE users;"})
+            self.assertEqual(self._run_hook(p_drop_sql, gdir).get("hookSpecificOutput", {}).get("permissionDecision"), "deny")
+
+            # Even without drop-schema, undeclared approved change MUST NOT bypass structural migration!
+            import shutil
+            shutil.rmtree(drop_ch)
+            t.write_text(json.dumps({"type": "user", "uuid": "u-p04b", "message": {"content": "edit migration"}}) + "\n", encoding="utf-8")
+            self.assertEqual(self._run_hook(p_drop_sql, gdir).get("hookSpecificOutput", {}).get("permissionDecision"), "deny")
+
+            # 6) Carbon P1-1: >4 MB sliding-window transcript with distinct prompt UUIDs MUST NOT collide turn_id across turns!
+            big_t = Path(tmp) / "slide.jsonl"
+            pad = json.dumps({"type": "assistant", "message": {"content": [{"type": "text", "text": "p" * 2000}]}}) + "\n"
+            open_big = add_change(changes, "big-feat", decisions="- [ ] [DEC-01] Choose A or B")
+            with big_t.open("w", encoding="utf-8") as f:
+                f.write(json.dumps({"type": "user", "uuid": "turn-2-uuid", "message": {"content": "Draft big-feat"}}) + "\n")
+                for _ in range(2100):
+                    f.write(pad)
+            # Turn 2 creates proposal (records created_proposals under turn-2-uuid)
+            (open_big / "proposal.md").unlink()
+            p_t2 = dict(REAL_CLAUDE_SAMPLE, cwd=str(root), session_id="s-r8-big", transcript_path=str(big_t),
+                        tool_name="Write", tool_input={"file_path": str(open_big / "proposal.md"), "content": VALID_PROPOSAL.format(decisions="- [ ] [DEC-01] Choose A or B")})
+            self.assertEqual(self._run_hook(p_t2, gdir), {})
+            (open_big / "proposal.md").write_text(VALID_PROPOSAL.format(decisions="- [ ] [DEC-01] Choose A or B"), encoding="utf-8")
+            # Turn 3 arrives with NEW uuid (sliding turn-2-uuid out of 4 MB window) -> checking off [DEC-01] MUST SUCCEED!
+            with big_t.open("a", encoding="utf-8") as f:
+                f.write(json.dumps({"type": "user", "uuid": "turn-3-uuid", "message": {"content": "Approved! Pick A."}}) + "\n")
+            p_t3 = dict(REAL_CLAUDE_SAMPLE, cwd=str(root), session_id="s-r8-big", transcript_path=str(big_t),
+                        tool_name="Edit", tool_input={"file_path": str(open_big / "proposal.md"), "old_string": "- [ ] [DEC-01]", "new_string": "- [x] [DEC-01]"})
+            self.assertEqual(self._run_hook(p_t3, gdir), {})
+
+            # 7) Carbon P0-2: Codex `exec` with backtick template literal & `write_stdin` parsed cleanly
+            backtick_calls = guard_check._extract_codex_exec_calls('await tools.exec_command({cmd: `echo x > src/a.py`}); await tools.write_stdin({session_id: 1, chars: "rm .env\\n"})')
+            self.assertEqual(len(backtick_calls), 2)
+            self.assertIn("src/a.py", backtick_calls[0][1]["cmd"])
+            self.assertIn("rm .env", backtick_calls[1][1]["cmd"])
+
+
+if __name__ == "__main__":
+    unittest.main()

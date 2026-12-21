@@ -1,0 +1,60 @@
+{
+  "name": "n3-multi-component-offer",
+  "runs": 3,
+  "timeout_s": 600,
+  "workspace": {
+    "fixture": "${TASK_DIR}/../fixtures/n3-comp-offer"
+  },
+  "arms": [
+    {
+      "name": "arm_bare",
+      "command": [
+        "python3",
+        "${TASK_DIR}/../scripts/run_arm.py",
+        "--arm", "bare",
+        "--prompt-file", "${TASK_DIR}/../prompts/n3.txt"
+      ]
+    },
+    {
+      "name": "arm_oss_wondelai",
+      "command": [
+        "python3",
+        "${TASK_DIR}/../scripts/run_arm.py",
+        "--arm", "oss_wondelai",
+        "--prompt-file", "${TASK_DIR}/../prompts/n3.txt"
+      ]
+    },
+    {
+      "name": "arm_toolkit",
+      "command": [
+        "python3",
+        "${TASK_DIR}/../scripts/run_arm.py",
+        "--arm", "toolkit",
+        "--prompt-file", "${TASK_DIR}/../prompts/n3.txt"
+      ]
+    }
+  ],
+  "checks": [
+    {
+      "type": "command",
+      "command": [
+        "python3",
+        "${TASK_DIR}/../graders/grade_n3.py"
+      ],
+      "expect_exit": 0
+    }
+  ],
+  "judge": {
+    "command": [
+      "python3",
+      "${TASK_DIR}/../judge/llm_judge.py",
+      "--task", "n3"
+    ],
+    "scale": [1, 5],
+    "threshold": 4.0,
+    "rubric": [
+      {"name": "comp_math_and_meso_structure", "weight": 0.60},
+      {"name": "leverage_and_tone", "weight": 0.40}
+    ]
+  }
+}

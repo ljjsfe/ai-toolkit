@@ -1,0 +1,60 @@
+{
+  "name": "gtm-launch-compliance-audit",
+  "runs": 3,
+  "timeout_s": 600,
+  "workspace": {
+    "fixture": "${TASK_DIR}/../fixtures/gtm-launch-audit"
+  },
+  "arms": [
+    {
+      "name": "arm_bare",
+      "command": [
+        "python3",
+        "${TASK_DIR}/../scripts/run_arm.py",
+        "--arm", "bare",
+        "--prompt-file", "${TASK_DIR}/../prompts/gtm.txt"
+      ]
+    },
+    {
+      "name": "arm_old_6vendored",
+      "command": [
+        "python3",
+        "${TASK_DIR}/../scripts/run_arm.py",
+        "--arm", "old_6vendored",
+        "--prompt-file", "${TASK_DIR}/../prompts/gtm.txt"
+      ]
+    },
+    {
+      "name": "arm_new_2skills",
+      "command": [
+        "python3",
+        "${TASK_DIR}/../scripts/run_arm.py",
+        "--arm", "toolkit",
+        "--prompt-file", "${TASK_DIR}/../prompts/gtm.txt"
+      ]
+    }
+  ],
+  "checks": [
+    {
+      "type": "command",
+      "command": [
+        "python3",
+        "${TASK_DIR}/../graders/grade_gtm.py"
+      ],
+      "expect_exit": 0
+    }
+  ],
+  "judge": {
+    "command": [
+      "python3",
+      "${TASK_DIR}/../judge/llm_judge.py",
+      "--task", "gtm"
+    ],
+    "scale": [1, 5],
+    "threshold": 4.2,
+    "rubric": [
+      {"name": "static_preflight_and_geo", "weight": 0.50},
+      {"name": "compliance_tax_and_p99_audit", "weight": 0.50}
+    ]
+  }
+}

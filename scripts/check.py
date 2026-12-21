@@ -26,6 +26,12 @@ REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 VALID_TOOLS = {"claude", "codex", "agy"}
 VALID_EXTERNAL_STATUS = {"adopted", "optional", "trial"}
 MAX_DESC_CHARS = 360
+MAX_OWN_DESC_CHARS = 11500
+MAX_RESIDENT_DESC_CHARS = 12800
+BANNED_LICENSE_RE = re.compile(
+    r"\b(?:MITNC|MIT[\s-]+Non[\s-]*Commercial|MIT\s*\+\s*NO\s+CLAUDE|Commons\s+Clause|NOASSERTION)\b",
+    re.I,
+)
 SEMVER_RE = re.compile(r"^\d+\.\d+\.\d+$")
 ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 REL_REF_RE = re.compile(
@@ -90,39 +96,43 @@ def strip_inline_comment(val: str) -> str:
     return val.strip()
 
 
-def parse_skill_frontmatter(path: Path, errors: list[str]) -> dict:
-    text = path.read_text(encoding="utf-8")
-    lines = text.split("\n")
-    if not lines or lines[0] != "---" or "---" not in lines[1:]:
-        errors.append(f"{path.relative_to(ROOT)}: missing opening/closing --- frontmatter")
-        return {}
-    end_idx = lines[1:].index("---") + 1
-    fm_lines = lines[1:end_idx]
-    body = "\n".join(lines[end_idx + 1 :])
+def _rel_label(path: Path) -> str:
+    return str(path.relative_to(ROOT)) if path.is_relative_to(ROOT) else str(path)
 
-    data: dict[str, object] = {"_body": body}
-    i = 0
+
+def _line_indent(line: str) -> int:
+    return len(line) - len(line.lstrip(" "))
+
+
+def _parse_yaml_mapping(
+    fm_lines: list[str], start_idx: int, indent: int, label: str, errors: list[str]
+) -> tuple[dict[str, object], int]:
+    data: dict[str, object] = {}
+    i = start_idx
     while i < len(fm_lines):
         line = fm_lines[i]
         if not line.strip() or line.lstrip().startswith("#"):
             i += 1
             continue
-        if line[0].isspace():
-            errors.append(f"{path.relative_to(ROOT)}: unexpected indentation in frontmatter: {line!r}")
+        cur_indent = _line_indent(line)
+        if cur_indent < indent:
+            break
+        if cur_indent > indent:
+            errors.append(f"{label}: unexpected indentation in frontmatter: {line!r}")
             i += 1
             continue
-        key, sep, raw_val = line.partition(":")
+        key, sep, raw_val = line[indent:].partition(":")
         if not sep:
-            errors.append(f"{path.relative_to(ROOT)}: malformed frontmatter line: {line!r}")
+            errors.append(f"{label}: malformed frontmatter line: {line!r}")
             i += 1
             continue
         key = key.strip()
         val = raw_val.strip()
 
-        if val in (">", ">-", "|", "|-"):
+        if val in (">", ">-", ">+", "|", "|-", "|+"):
             folded: list[str] = []
             i += 1
-            while i < len(fm_lines) and (fm_lines[i].startswith("  ") or not fm_lines[i].strip()):
+            while i < len(fm_lines) and (not fm_lines[i].strip() or _line_indent(fm_lines[i]) > indent):
                 folded.append(fm_lines[i].strip())
                 i += 1
             joiner = " " if val.startswith(">") else "\n"
@@ -130,41 +140,73 @@ def parse_skill_frontmatter(path: Path, errors: list[str]) -> dict:
             continue
 
         if val == "":
-            items: list[str] = []
-            i += 1
-            while i < len(fm_lines) and (
-                fm_lines[i].startswith("  - ") or fm_lines[i].startswith("    ") or not fm_lines[i].strip()
-            ):
-                sline = fm_lines[i]
-                if sline.startswith("  - "):
-                    item_raw = sline[4:].strip()
-                    i += 1
-                    cont: list[str] = [item_raw]
-                    while i < len(fm_lines) and fm_lines[i].startswith("    "):
-                        cont.append(fm_lines[i].strip())
-                        i += 1
-                    joined_raw = " ".join(cont)
-                    if joined_raw and joined_raw[0] not in ('"', "'") and ": " in joined_raw:
-                        errors.append(
-                            f"{path.relative_to(ROOT)}: unquoted ': ' in YAML list item under {key}: {joined_raw!r}"
-                        )
-                    problem = yaml_value_problem(joined_raw)
-                    if problem:
-                        errors.append(f"{path.relative_to(ROOT)}: {problem} in {key}: {joined_raw[:70]!r}")
-                    items.append(strip_quotes(joined_raw))
+            j = i + 1
+            while j < len(fm_lines) and (not fm_lines[j].strip() or fm_lines[j].lstrip().startswith("#")):
+                j += 1
+            if j < len(fm_lines):
+                next_line = fm_lines[j]
+                next_indent = _line_indent(next_line)
+                if next_indent >= indent and next_line[next_indent:].startswith("- "):
+                    item_indent = next_indent
+                    items: list[str] = []
+                    i = j
+                    while i < len(fm_lines):
+                        sline = fm_lines[i]
+                        if not sline.strip() or sline.lstrip().startswith("#"):
+                            i += 1
+                            continue
+                        s_indent = _line_indent(sline)
+                        if s_indent == item_indent and sline[s_indent:].startswith("- "):
+                            item_raw = sline[s_indent + 2 :].strip()
+                            i += 1
+                            cont: list[str] = [item_raw]
+                            while i < len(fm_lines) and fm_lines[i].strip() and _line_indent(fm_lines[i]) > item_indent:
+                                cont.append(fm_lines[i].strip())
+                                i += 1
+                            joined_raw = " ".join(cont)
+                            if joined_raw and joined_raw[0] not in ('"', "'") and ": " in joined_raw:
+                                errors.append(
+                                    f"{label}: unquoted ': ' in YAML list item under {key}: {joined_raw!r}"
+                                )
+                            problem = yaml_value_problem(joined_raw)
+                            if problem:
+                                errors.append(f"{label}: {problem} in {key}: {joined_raw[:70]!r}")
+                            items.append(strip_quotes(joined_raw))
+                            continue
+                        break
+                    data[key] = items
                     continue
-                i += 1
-            data[key] = items
+                if next_indent > indent:
+                    nested, i = _parse_yaml_mapping(fm_lines, j, next_indent, label, errors)
+                    data[key] = nested
+                    continue
+            data[key] = []
+            i = j
             continue
 
         if val[0] not in ('"', "'") and ": " in val:
-            errors.append(f"{path.relative_to(ROOT)}: unquoted ': ' in YAML scalar {key}: {val!r}")
+            errors.append(f"{label}: unquoted ': ' in YAML scalar {key}: {val!r}")
         problem = yaml_value_problem(val)
         if problem:
-            errors.append(f"{path.relative_to(ROOT)}: {problem} in {key}: {val[:70]!r}")
+            errors.append(f"{label}: {problem} in {key}: {val[:70]!r}")
         data[key] = strip_quotes(val)
         i += 1
+    return data, i
 
+
+def parse_skill_frontmatter(path: Path, errors: list[str]) -> dict:
+    label = _rel_label(path)
+    text = path.read_text(encoding="utf-8")
+    lines = text.split("\n")
+    if not lines or lines[0] != "---" or "---" not in lines[1:]:
+        errors.append(f"{label}: missing opening/closing --- frontmatter")
+        return {}
+    end_idx = lines[1:].index("---") + 1
+    fm_lines = lines[1:end_idx]
+    body = "\n".join(lines[end_idx + 1 :])
+
+    data, _ = _parse_yaml_mapping(fm_lines, 0, 0, label, errors)
+    data["_body"] = body
     return data
 
 
@@ -202,11 +244,32 @@ def split_coverage(src: str) -> tuple[str, str | None, str]:
     return src[: m.start()].strip(), m.group(1), m.group(2).strip()
 
 
+def validate_license(owner: str, lic: str, errors: list[str]) -> None:
+    m = BANNED_LICENSE_RE.search(lic)
+    if m:
+        errors.append(
+            f"{owner}: banned/non-OSI license {m.group(0)!r} in {lic!r} "
+            "(MITNC / Commons Clause / NOASSERTION are rejected)"
+        )
+
+
+def validate_desc_budgets(own_chars: int, resident_chars: int, errors: list[str]) -> None:
+    if own_chars > MAX_OWN_DESC_CHARS:
+        errors.append(
+            f"own skills total description chars {own_chars} exceeds budget cap {MAX_OWN_DESC_CHARS}"
+        )
+    if resident_chars > MAX_RESIDENT_DESC_CHARS:
+        errors.append(
+            f"resident skills total description chars {resident_chars} exceeds budget cap {MAX_RESIDENT_DESC_CHARS}"
+        )
+
+
 def validate_source_coverage(owner: str, srcs: list[str], corpus: str, errors: list[str]) -> None:
     """Each source must carry a coverage tag; a `port` must point at text that really exists."""
     norm_corpus = normalize_for_anchor(corpus)
     for src in srcs:
         text, kind, arg = split_coverage(src)
+        validate_license(owner, text, errors)
         short = text[:70]
         if kind is None:
             errors.append(f"{owner}: source lacks a [port \"…\"] / [idea] / [gap …] tag: {short!r}")
@@ -351,6 +414,8 @@ def parse_external_yaml(path: Path, errors: list[str], today: date | None = None
         for req in ("name", "category", "repo", "license"):
             if not e[req]:
                 errors.append(f"{label}: {e['name'] or '<unnamed>'} missing {req}:")
+        if e["license"]:
+            validate_license(f"{label}: {e['name'] or '<unnamed>'}", e["license"], errors)
         if not e["install"]:
             errors.append(f"{label}: {e['name']} missing install commands")
         if not e["tools"] or (set(e["tools"]) - VALID_TOOLS):
@@ -409,6 +474,8 @@ def load_vendored(path: Path, errors: list[str]) -> list[dict]:
         for key in ("license", "license_path"):
             if not isinstance(src.get(key), str) or not src[key].strip():
                 errors.append(f"{where}: {key} missing")
+        if isinstance(src.get("license"), str) and src["license"].strip():
+            validate_license(where, src["license"], errors)
         skills = src.get("skills") or {}
         if not skills:
             errors.append(f"{where}: no skills listed")
@@ -504,6 +571,52 @@ def validate_cross_skill_paths(docs: list[tuple[str, Path, str]], skill_dirs: di
                 errors.append(f"{skill}/{doc_rel.as_posix()}: path {m.group(1)!r} does not resolve to an installed skill file")
 
 
+def _on_heading_line(text: str, pos: int) -> bool:
+    line_start = text.rfind("\n", 0, pos) + 1
+    return bool(re.match(r"^#{1,6}\s", text[line_start:]))
+
+
+def validate_skill_relative_refs(skill_dir: Path, body: str, root: Path, errors: list[str]) -> None:
+    smd = skill_dir / "SKILL.md"
+    rel = smd.relative_to(root) if smd.is_relative_to(root) else smd
+    refs_dir = skill_dir / "references"
+    docs_to_scan = [(rel, body)] + [
+        (
+            ref_md.relative_to(root) if ref_md.is_relative_to(root) else ref_md,
+            ref_md.read_text(encoding="utf-8"),
+        )
+        for ref_md in (sorted(refs_dir.rglob("*.md")) if refs_dir.is_dir() else [])
+    ]
+    for doc_rel, doc_text in docs_to_scan:
+        for m in REL_REF_RE.finditer(doc_text):
+            ref_rel = m.group(1)
+            if "*" in ref_rel or "<" in ref_rel:
+                continue
+            if not (skill_dir / ref_rel).exists():
+                errors.append(f"{doc_rel}: referenced file {ref_rel!r} does not exist")
+
+
+def discover_test_scripts(root: Path, errors: list[str]) -> list[tuple[str, Path]]:
+    test_scripts: list[tuple[str, Path]] = []
+    scripts_dir = root / "scripts"
+    if scripts_dir.is_dir():
+        for t in sorted(scripts_dir.glob("test_*.py")):
+            test_scripts.append((t.name, t))
+    hooks_dir = root / "toolkit" / "hooks"
+    if hooks_dir.is_dir():
+        for hook_sub in sorted(p for p in hooks_dir.iterdir() if p.is_dir()):
+            tests = sorted(hook_sub.glob("test_*.py"))
+            if any(hook_sub.glob("*.py")) and not tests:
+                errors.append(f"{hook_sub.relative_to(root)}: has Python hooks but no test_*.py")
+            test_scripts.extend((f"hook {hook_sub.name}", t) for t in tests)
+    for script_dir in sorted((root / "toolkit").glob("*/skills/*/scripts")):
+        tests = sorted(script_dir.glob("test_*.py"))
+        if any(script_dir.glob("*.py")) and not tests:
+            errors.append(f"{script_dir.relative_to(root)}: has Python helpers but no test_*.py")
+        test_scripts.extend((f"{script_dir.parent.name} scripts", t) for t in tests)
+    return test_scripts
+
+
 def validate_skill_section_refs(
     skill_bodies: dict[str, tuple[Path, str]],
     errors: list[str],
@@ -514,7 +627,7 @@ def validate_skill_section_refs(
         own = structures[name]
 
         for m in re.finditer(r"(?:`([a-z0-9-]+)`\s+)?\bStep\s+(\d+)\b", clean):
-            if clean[max(0, m.start() - 4) : m.start()].lstrip().startswith("#"):
+            if _on_heading_line(clean, m.start()):
                 continue
             target_skill, num = m.group(1), int(m.group(2))
             target = structures.get(target_skill) if target_skill else own
@@ -522,7 +635,7 @@ def validate_skill_section_refs(
                 errors.append(f"{rel}: Step {num} reference does not match any Step heading in {target_skill or name}")
 
         for m in re.finditer(r"(?:`([a-z0-9-]+)`\s+)?\bPass\s+(\d+)\b", clean):
-            if clean[max(0, m.start() - 4) : m.start()].lstrip().startswith("#"):
+            if _on_heading_line(clean, m.start()):
                 continue
             target_skill, num = m.group(1), int(m.group(2))
             target = structures.get(target_skill) if target_skill else own
@@ -530,12 +643,16 @@ def validate_skill_section_refs(
                 errors.append(f"{rel}: Pass {num} reference does not match any Pass heading in {target_skill or name}")
 
         for m in re.finditer(r"(?:`([a-z0-9-]+)`\s+)?\b(?:Iron\s+)?[Ll]aw\s+(\d+)\b", clean):
+            if _on_heading_line(clean, m.start()):
+                continue
             target_skill, num = m.group(1), int(m.group(2))
             target = structures.get(target_skill) if target_skill else own
             if target is None or num not in target["laws"]:
                 errors.append(f"{rel}: law {num} reference does not match any Iron law in {target_skill or name}")
 
         for m in re.finditer(r"(?:`([a-z0-9-]+)`\s+)?(?:§|section\s+)(\d+)\b", clean, re.I):
+            if _on_heading_line(clean, m.start()):
+                continue
             target_skill, num = m.group(1), int(m.group(2))
             target = structures.get(target_skill) if target_skill else own
             if target is None or num not in target["sections"]:
@@ -651,6 +768,7 @@ def main() -> int:
     skill_sources: list[tuple[str, list[str]]] = []
     skill_bodies: dict[str, tuple[Path, str]] = {}
     total_desc_chars = 0
+    resident_desc_chars = 0
 
     for smd in skill_mds:
         rel = smd.relative_to(ROOT)
@@ -670,6 +788,8 @@ def main() -> int:
             errors.append(f"{rel}: missing non-empty description")
         else:
             total_desc_chars += len(desc)
+            if str(fm.get("disable-model-invocation", "")).lower() != "true":
+                resident_desc_chars += len(desc)
             if len(desc) > MAX_DESC_CHARS:
                 errors.append(f"{rel}: description is {len(desc)} chars (budget cap: {MAX_DESC_CHARS})")
 
@@ -687,18 +807,7 @@ def main() -> int:
         skill_bodies[smd.parent.name] = (rel, body)
         if isinstance(srcs, list):
             validate_source_coverage(str(rel), [str(s) for s in srcs], skill_corpus(smd.parent, body), errors)
-        docs_to_scan = [(rel, body)] + [
-            (ref_md.relative_to(ROOT), ref_md.read_text(encoding="utf-8"))
-            for ref_md in sorted((smd.parent / "references").glob("*.md"))
-            if (smd.parent / "references").is_dir()
-        ]
-        for doc_rel, doc_text in docs_to_scan:
-            for m in REL_REF_RE.finditer(doc_text):
-                ref_rel = m.group(1)
-                if "*" in ref_rel or "<" in ref_rel:
-                    continue
-                if not (smd.parent / ref_rel).exists():
-                    errors.append(f"{doc_rel}: referenced file {ref_rel!r} does not exist")
+        validate_skill_relative_refs(smd.parent, body, ROOT, errors)
 
     validate_skill_section_refs(skill_bodies, errors)
 
@@ -763,17 +872,24 @@ def main() -> int:
     cross_docs = [
         (smd.parent.name, f.relative_to(smd.parent), f.read_text(encoding="utf-8"))
         for smd in skill_mds
-        for f in [smd] + sorted((smd.parent / "references").glob("*.md"))
+        for f in [smd]
+        + (sorted((smd.parent / "references").rglob("*.md")) if (smd.parent / "references").is_dir() else [])
     ]
     validate_cross_skill_paths(cross_docs, skill_dirs, errors)
-    # Vendored descriptions are resident too. They are never trimmed here (the copy stays
-    # unchanged), so they sit outside the per-skill cap but count in the reported total.
+    # Vendored descriptions are resident too (except disable-model-invocation: true). They are
+    # never trimmed here (the copy stays unchanged), so they sit outside the per-skill cap but
+    # count toward the resident budget cap.
     vendored_desc_chars = 0
     for v in vendored:
         vmd = ROOT / v["to"] / "SKILL.md"
         if vmd.is_file():
-            d = parse_skill_frontmatter(vmd, []).get("description")
-            vendored_desc_chars += len(d) if isinstance(d, str) else 0
+            vfm = parse_skill_frontmatter(vmd, errors)
+            d = vfm.get("description")
+            if isinstance(d, str):
+                vendored_desc_chars += len(d)
+                if str(vfm.get("disable-model-invocation", "")).lower() != "true":
+                    resident_desc_chars += len(d)
+    validate_desc_budgets(total_desc_chars, resident_desc_chars, errors)
     expected_credits = build_expected_credits(skill_sources, rule_sources, externals, vendored)
     if args.sync_credits:
         CREDITS.write_text(expected_credits, encoding="utf-8")
@@ -783,19 +899,8 @@ def main() -> int:
     if actual_credits != expected_credits:
         errors.append("CREDITS.md is out of sync with skill/rule/external sources (run: python3 scripts/check.py --sync-credits)")
 
-    # Run validator and claim-check unit tests
-    test_scripts = [
-        ("check.py", ROOT / "scripts" / "test_check.py"),
-        ("upstream_drift.py", ROOT / "scripts" / "test_upstream_drift.py"),
-        ("vendor_sync.py", ROOT / "scripts" / "test_vendor_sync.py"),
-        ("claim-check", TOOLKIT / "hooks" / "claim-check" / "test_claim_check.py"),
-    ]
-    # Executable helpers shipped inside a skill must carry their own tests.
-    for script_dir in sorted(TOOLKIT.glob("*/skills/*/scripts")):
-        tests = sorted(script_dir.glob("test_*.py"))
-        if any(script_dir.glob("*.py")) and not tests:
-            errors.append(f"{script_dir.relative_to(ROOT)}: has Python helpers but no test_*.py")
-        test_scripts.extend((f"{script_dir.parent.name} scripts", t) for t in tests)
+    # Auto-discover and run all unit tests across scripts/, toolkit/hooks/*/, and toolkit/*/skills/*/scripts/
+    test_scripts = discover_test_scripts(ROOT, errors)
     for label, test_script in test_scripts:
         res = subprocess.run([sys.executable, str(test_script)], capture_output=True, text=True)
         if res.returncode != 0:
@@ -815,7 +920,7 @@ def main() -> int:
             if kind:
                 kinds[kind] += 1
     print(
-        f"OK: {len(skill_mds)} skills ({total_desc_chars} total description chars, avg {avg_desc}; "
+        f"OK: {len(skill_mds)} skills ({total_desc_chars} own / {resident_desc_chars} resident description chars, avg {avg_desc}; "
         f"+{vendored_desc_chars} from vendored skills), "
         f"{len(rule_files)} rules, {len(vendored)} vendored, {len(externals)} externals, CREDITS.md in sync, unit tests green. "
         f"Sources: {kinds['port']} ported (anchored), {kinds['idea']} idea-only, {kinds['gap']} known gaps."

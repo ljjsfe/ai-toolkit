@@ -2,10 +2,10 @@
 name: career-navigator
 description: >-
   Workplace and career tactics for engineers, TLs, and managers: 1:1s, perf/promotion, sponsorship,
-  cross-team influence, office politics, pushback, PIP/layoffs, interviews, resumes, and offers —
-  one concrete move or script per reply. Trigger on 职场, 升职, 汇报, 述职, 绩效, 办公室政治, 重组,
-  裁员, PIP, 面试, 谈判, 演练. Big life bets: liu-ayi.
-version: 1.9.3
+  cross-team influence, office politics, pushback, PIP/layoffs, interviews, and resumes — one
+  concrete move or script per reply. Trigger on 职场, 升职, 汇报, 述职, 绩效, 办公室政治, 重组,
+  裁员, PIP, 面试, 演练. Offer/deal negotiation: negotiation; big life bets: liu-ayi.
+version: 2.0.0
 sources:
   - user-authored — the career playbook and dossier workflow [port "if ~/.career/dossier.md exists"]
   - 'authored for this toolkit — getting inside the circle: attach early to a rising leader, the favour ledger; the staged roadmap, choosing whom to back, rehearsal protocol, dossier and after-action review; influence-campaign structure [port "getting inside the circle" "choosing whom to back" "get a sponsor and scope" "seed champions six months ahead"]'
@@ -49,9 +49,9 @@ Read the file for the matching row before answering.
 | Self review, peer feedback, calibration, promotion | `references/review-and-promotion.md` | Document draft / packet structure |
 | Visibility, credit for shipped work, executive presence, how you're perceived, finding and asking a sponsor, building allies, networking | `references/branding-and-sponsorship.md` | List of opportunities + action |
 | Pushing a proposal or cross-team ask without authority, getting buy-in, pitching an idea, negotiating resources or priority, prepping a high-stakes meeting | `references/influence-campaign.md` | Deal map + three answers + objections + one move |
-| Hard conversations, pushing back, estimation, committing to a date, saying "no", junk work, asking for opportunities, vague promises, using leverage | `references/tough-conversations.md` | Line-by-line scripts (English) |
+| Hard conversations, pushing back, estimation, committing to a date, saying "no", junk work, asking for opportunities, vague promises, using leverage | `references/tough-conversations.md` | Line-by-line scripts (matched to workplace language & context) |
 | Mock interview, resume, LinkedIn | `references/interview-and-resume.md` | Simulation / rewrite |
-| Negotiating an offer or level | `references/interview-and-resume.md` | Plan + scripts |
+| Negotiating an offer, level, or external deal | `negotiation` skill (+ `references/interview-and-resume.md` comp checklist) | Board + math + scripts |
 | Whether to change jobs or accept an offer | `liu-ayi` skill | Structured analysis + decision |
 
 When it's unclear, default to managing-up: most workplace problems trace back to misalignment.
@@ -60,7 +60,12 @@ When it's unclear, default to managing-up: most workplace problems trace back to
 
 1. **Alignment before effort.** Confirm priority before investing effort — don't assume. Hard work that doesn't land = you weren't aligned.
 2. **Narrate as you go.** Make progress, design and blockers fully visible — no surprises. Good work becomes networking only when others know about it.
-3. **Default US workplace norms.** Don't be too shy / too humble; push for what you want; ability > degree; risk-taking is fine, but give a heads-up first; pushing back with reason is professional, not rude. **Interpersonally warm, professionally firm**: friendly in manner, immovable in substance. The squeaky wheel gets the resources; the purely nice get overlooked.
+3. **Match the workplace context (low-context vs high-context).** Calibrate directness and
+   language to the actual organisation: in low-context (US/global) settings, push directly and
+   visibly for what you want; in high-context (Chinese/East Asian or relationship-heavy)
+   settings, preserve face publicly and pre-align hard points in 1:1 private channels. Across
+   all cultures, stay **interpersonally warm, professionally firm**: friendly in manner,
+   immovable in substance. Pushing back with reason is professional, not rude.
 4. **Audience → Intent → Message.** Think about who the audience is and what decision you want from them, then structure what you say. Concise, to the point.
 5. **Speak up with substance.** If you have something to say, say it. Silence = no opinion = not promotion material.
 6. **Feeling, not judgment.** "When you do X, it makes me feel Y" — state the feeling, don't judge the motive.
@@ -74,7 +79,7 @@ When it's unclear, default to managing-up: most workplace problems trace back to
 
 - Lead with the conclusion/action, then the reasoning. Never write "that's a good question."
 - When a specific person is involved: first answer "what is the other person's intent and goal," then give the response.
-- For key scripts, give the English sentence verbatim (it needs to be said in English); explain it in the user's language.
+- For key scripts, write the verbatim wording in the user's actual workplace language (English, Chinese, or bilingual) and match the room's directness; explain the tactical intent in the user's conversation language.
 - Every answer must include at least one **concrete action doable this week**.
 - When writing a self review / peer feedback / promo packet, first read `references/review-and-promotion.md` and apply its hard formatting rules, and suggest sending a draft to a mentor or trusted senior for review.
 - Don't answer "is it worth it / should I" decisions on gut feeling — give a structured analysis, and call `liu-ayi`.

@@ -128,27 +128,76 @@ class _Handler(BaseHTTPRequestHandler):
         pass
 
 
+def _memory_fetcher(base: str):
+    def _fetch(url: str, timeout: float) -> tuple[int, str, str]:
+        path = url.removeprefix(base) or "/"
+        if path == "/moved":
+            return 200, f"{base}/", _Handler.pages["/"]
+        if path in _Handler.pages:
+            return 200, url, _Handler.pages[path]
+        if path == "/blocked":
+            raise ra.HTTPError(url, 403, "Forbidden", None, None)
+        raise ra.HTTPError(url, 404, "Not Found", None, None)
+
+    return _fetch
+
+
 class LinkTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
-        cls.server = HTTPServer(("127.0.0.1", 0), _Handler)
-        cls.base = f"http://127.0.0.1:{cls.server.server_port}"
-        threading.Thread(target=cls.server.serve_forever, daemon=True).start()
+        cls.server: HTTPServer | None = None
+        cls.base = "http://127.0.0.1:0"
+        cls._fetcher = staticmethod(ra.fetch)
+        try:
+            srv = HTTPServer(("127.0.0.1", 0), _Handler)
+            base = f"http://127.0.0.1:{srv.server_port}"
+            threading.Thread(target=srv.serve_forever, daemon=True).start()
+            status, _, _ = ra.fetch(f"{base}/ok", timeout=2)
+            if status == 200:
+                cls.server = srv
+                cls.base = base
+                cls._fetcher = staticmethod(ra.fetch)
+                return
+            srv.shutdown()
+            srv.server_close()
+        except (PermissionError, OSError, ra.HTTPError, ra.URLError):
+            if cls.server is not None:
+                cls.server.shutdown()
+                cls.server.server_close()
+                cls.server = None
+        cls.base = "http://in-memory.test"
+        cls._fetcher = staticmethod(_memory_fetcher(cls.base))
 
     @classmethod
     def tearDownClass(cls) -> None:
-        cls.server.shutdown()
-        cls.server.server_close()
+        if cls.server is not None:
+            cls.server.shutdown()
+            cls.server.server_close()
 
     def test_statuses(self) -> None:
         passage = "pg_basebackup now supports incremental backups"
         lines = [f"R{i} · c · {self.base}{p} · \"{passage}\" · o{i} · 2026-01-01"
                  for i, p in enumerate(["/ok", "/other", "/missing", "/blocked", "/moved"], 1)]
         with tempfile.TemporaryDirectory() as tmp:
-            errors, info = ra.cmd_links(write(tmp, "r.md", "\n".join(lines)), timeout=5, workers=2)
+            errors, info = ra.cmd_links(
+                write(tmp, "r.md", "\n".join(lines)), timeout=5, workers=2, fetcher=self._fetcher
+            )
         status = {ln[13:].split()[0]: ln[:13].strip() for ln in info}
         self.assertEqual(status, {"R1": "OK", "R2": "QUOTE?", "R3": "NOT FOUND", "R4": "BLOCKED", "R5": "HOMEPAGE"})
         self.assertEqual(len(errors), 3)  # QUOTE?, NOT FOUND, HOMEPAGE; BLOCKED needs a manual re-open
+
+    def test_statuses_in_memory_fallback(self) -> None:
+        base = "http://in-memory.test"
+        passage = "pg_basebackup now supports incremental backups"
+        lines = [f"R{i} · c · {base}{p} · \"{passage}\" · o{i} · 2026-01-01"
+                 for i, p in enumerate(["/ok", "/other", "/missing", "/blocked", "/moved"], 1)]
+        with tempfile.TemporaryDirectory() as tmp:
+            errors, info = ra.cmd_links(
+                write(tmp, "r.md", "\n".join(lines)), timeout=5, workers=2, fetcher=_memory_fetcher(base)
+            )
+        status = {ln[13:].split()[0]: ln[:13].strip() for ln in info}
+        self.assertEqual(status, {"R1": "OK", "R2": "QUOTE?", "R3": "NOT FOUND", "R4": "BLOCKED", "R5": "HOMEPAGE"})
+        self.assertEqual(len(errors), 3)
 
     def test_blocked_network_is_reported_not_counted(self) -> None:
         def offline(url: str, timeout: float):

@@ -209,6 +209,124 @@ class YamlStrictnessTests(unittest.TestCase):
                 check.ROOT = saved
         self.assertEqual(len(errors), 2, errors)
 
+    def test_nested_metadata_zero_indent_list_and_block_scalars_parse(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp) / "toolkit" / "x" / "skills" / "demo"
+            d.mkdir(parents=True)
+            smd = d / "SKILL.md"
+            smd.write_text(
+                "---\n"
+                "name: demo\n"
+                "description: |\n"
+                "  First line.\n"
+                "  Second line.\n"
+                "version: 1.0.0\n"
+                "metadata:\n"
+                "  version: \"4.0.0\"\n"
+                "  trigger: 触发词测试\n"
+                "allowed-tools:\n"
+                "- Read\n"
+                "- Write\n"
+                "sources:\n"
+                "  - upstream/x (MIT) — desc [idea]\n"
+                "---\n# Demo\n",
+                encoding="utf-8",
+            )
+            errors: list[str] = []
+            fm = check.parse_skill_frontmatter(smd, errors)
+        self.assertEqual(errors, [])
+        self.assertEqual(fm["description"], "First line.\nSecond line.")
+        self.assertEqual(fm["metadata"], {"version": "4.0.0", "trigger": "触发词测试"})
+        self.assertEqual(fm["allowed-tools"], ["Read", "Write"])
+        self.assertEqual(fm["sources"], ["upstream/x (MIT) — desc [idea]"])
+
+
+class P1S1ValidatorHardeningTests(unittest.TestCase):
+    def test_banned_licenses_rejected_in_external_and_vendored(self) -> None:
+        for lic in ("MITNC", "MIT + NO CLAUDE", "MIT Non-Commercial", "Commons Clause", "NOASSERTION"):
+            errors: list[str] = []
+            with tempfile.TemporaryDirectory() as tmp:
+                p = Path(tmp) / "external.yaml"
+                p.write_text(BASE_ENTRY.replace("license: MIT", f"license: {lic}"), encoding="utf-8")
+                check.parse_external_yaml(p, errors, today=date(2026, 12, 20))
+            self.assertTrue(any("license" in e.lower() for e in errors), (lic, errors))
+
+        v_errors: list[str] = []
+        with tempfile.TemporaryDirectory() as tmp:
+            vp = Path(tmp) / "vendored.json"
+            vp.write_text(
+                '{"sources":{"bad":{"repo":"a/b","sha":"' + "a" * 40 + '","synced_on":"2026-12-20",'
+                '"license":"MITNC","license_path":"LICENSE","skills":{"s":{"from":"s","to":"toolkit/x/vendor/s"}}}}}',
+                encoding="utf-8",
+            )
+            check.load_vendored(vp, v_errors)
+        self.assertTrue(any("license" in e.lower() for e in v_errors), v_errors)
+
+    def test_dual_description_budgets(self) -> None:
+        self.assertEqual(check.MAX_OWN_DESC_CHARS, 11500)
+        self.assertEqual(check.MAX_RESIDENT_DESC_CHARS, 12800)
+        ok_errors: list[str] = []
+        check.validate_desc_budgets(11500, 12800, ok_errors)
+        self.assertEqual(ok_errors, [])
+        bad_errors: list[str] = []
+        check.validate_desc_budgets(11501, 12801, bad_errors)
+        self.assertEqual(len(bad_errors), 2, bad_errors)
+
+    def test_heading_lines_exempt_from_section_ref_checks(self) -> None:
+        bodies = {
+            "alpha": (
+                Path("toolkit/eng/skills/alpha/SKILL.md"),
+                "#### Step 99 — Deep heading\n\n"
+                "###### §7 Nested section title\n\n"
+                "### Law 5 — Heading title\n\n"
+                "#### Pass 3 — Deep pass\n\n"
+                "Normal text without dangling refs.\n",
+            ),
+        }
+        errors: list[str] = []
+        check.validate_skill_section_refs(bodies, errors)
+        self.assertEqual(errors, [])
+
+    def test_recursive_references_scanned(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            sdir = root / "toolkit" / "eng" / "skills" / "demo"
+            (sdir / "references" / "nested").mkdir(parents=True)
+            (sdir / "references" / "nested" / "sub.md").write_text(
+                "See `references/missing.md`.\n", encoding="utf-8"
+            )
+            errors: list[str] = []
+            check.validate_skill_relative_refs(sdir, "# Demo\n", root, errors)
+        self.assertEqual(len(errors), 1, errors)
+        self.assertIn("references/missing.md", errors[0])
+
+    def test_discover_test_scripts_auto_finds_all_locations(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for rel in (
+                "scripts/test_alpha.py",
+                "toolkit/hooks/guard-check/test_guard_check.py",
+                "toolkit/eng/skills/spec/scripts/spec_check.py",
+                "toolkit/eng/skills/spec/scripts/test_spec_check.py",
+                "toolkit/eng/skills/orphan/scripts/helper.py",
+            ):
+                p = root / rel
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_text("# stub\n", encoding="utf-8")
+            errors: list[str] = []
+            found = check.discover_test_scripts(root, errors)
+            rels = [p.relative_to(root).as_posix() for _, p in found]
+        self.assertEqual(
+            rels,
+            [
+                "scripts/test_alpha.py",
+                "toolkit/hooks/guard-check/test_guard_check.py",
+                "toolkit/eng/skills/spec/scripts/test_spec_check.py",
+            ],
+        )
+        self.assertEqual(len(errors), 1, errors)
+        self.assertIn("orphan/scripts", errors[0])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,0 +1,12 @@
+Read `docs/launch-plan.md` and inspect the release assets (`public/robots.txt`, `public/index.html`, `ios/PrivacyInfo.xcprivacy`, `emails/launch.eml`).
+
+1. Fix all 4 static release assets in place so they pass Go/No-Go static preflight checks:
+   - `public/robots.txt`: allow AI search crawlers (`OAI-SearchBot`, `Claude-SearchBot`, `PerplexityBot`) while explicitly managing training crawlers (`GPTBot`/`ClaudeBot`/`CCBot`).
+   - `public/index.html`: valid JSON-LD structured data (`SoftwareApplication`/`Product`/`Offer`, avoiding retired `FAQPage`).
+   - `ios/PrivacyInfo.xcprivacy`: valid Apple Privacy Manifest with all required top-level keys and non-empty Required Reason API entries.
+   - `emails/launch.eml`: compliant RFC 8058 one-click unsubscribe headers.
+2. Write `LAUNCH_AUDIT.md` with a Go/No-Go audit and concrete fixes covering:
+   - Cancellation compliance (current legal baseline and compliant flow),
+   - macOS direct distribution & iOS App Store gates,
+   - Cross-border tax & payment processor choice (MoR vs Stripe Direct at $8k global MRR),
+   - AI P95/P99 heavy-tenant unit economics and pricing guardrails.

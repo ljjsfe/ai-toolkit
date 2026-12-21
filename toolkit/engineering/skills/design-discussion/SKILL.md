@@ -4,11 +4,11 @@ description: >-
   Hold an open-ended design conversation before planning: one question + guess per turn, frame goal
   and constraints before proposing, 2–3 distinct mechanisms, and a live decision log. Trigger on
   "discuss the design", 讨论方案/聊设计; once settled use system-design, spec, or agent-architecture.
-version: 1.3.2
+version: 1.4.0
 sources:
   - upstream/superpowers/skills/brainstorming (MIT) — think wide privately, nothing built before approval [port "generate several privately" "nothing gets built during the discussion"]
   - upstream/superpowers/skills/brainstorming/{SKILL.md,builder-check-prompt.md} (MIT) — design played back in short chunks each ending with a what-is-missing question; builder check as a required subagent pass with a prompt and three-pile triage; sizing and splitting the work [port "end the chunk by asking what is wrong or missing" "dispatch a fresh subagent" "minor, my call" "say how big the work is" "several independent designs"]
-  - upstream/superpowers/skills/brainstorming/SKILL.md (MIT, v7.0.2) — ask only when the answer changes what gets built, else state the call as a proposal; why first, open-ended, no example answers; process steps are your own calls (release notes report blind-graded filler questions falling from 41 to 23) [port "would change what gets built" "no example answers attached" "never ask about process"]
+  - upstream/superpowers/skills/brainstorming/SKILL.md (MIT, v7.1.0) — ask only when the answer changes what gets built, else state the call as a proposal; why first, open-ended, no example answers; process steps are your own calls; skip redundant why/doc ceremony for small one-message changes [port "would change what gets built" "no example answers attached" "never ask about process"]
   - upstream/addyosmani-agent-skills/skills/interview-me (MIT) — one question with a guess attached, "want vs should want" probe, predict-the-next-three stop test, bare assent is not a yes [port "with your guess attached" "justifying to an imagined reviewer" "reaction to the next three questions" "covers only what you actually showed"]
   - upstream/addyosmani-agent-skills/skills/idea-refine (MIT) — directions must differ, not vary; name what each bets on; a not-doing list [port "differ in mechanism, not in parameters" "and the bet it makes" "what this deliberately will not do"]
   - upstream/mattpocock-skills/skills/engineering/domain-modeling (MIT) — sharpen overloaded terms, edge-case scenarios, check the code, ADR only when hard to reverse, surprising and a real trade-off [port "overloaded nouns" "boundary scenarios" "check the code and raise" "surprising without context"]
@@ -18,6 +18,7 @@ sources:
   - upstream/gstack/office-hours (MIT) — premise challenge (right problem, cost of doing nothing, what already exists); minimal versus long-term versus lateral approaches [port "is this the right problem" "the minimal version"]
   - upstream/gstack/office-hours (MIT) — landscape search before proposing; premises the user must explicitly agree to [port "search generic category terms" "where the conventional approach is wrong" "agree or disagree with each"]
   - upstream/janestreet-agent-skills/socratic-tutor/SKILL.md (MIT, https://github.com/janestreet/agent_skills) — ambiguous-intent confirmation guard before starting a multi-turn loop; never project unstated constraints onto the user's answer [port "ask in one sentence before starting the loop" "never attribute to the user a constraint"]
+  - upstream/google-elephant-goldfish-model (Apache-2.0, https://github.com/google/elephant-goldfish-model) — width-limited 3-level BFS codebase probe, dual-heading amnesiac goldfish cold-read restatement, and anti-false-compromise architectural inversion check [port "3-level width-limited bfs" "what this proposes" "how the existing system works, per this document" "no false compromise detected"]
 ---
 
 # Design Discussion
@@ -32,8 +33,10 @@ sentence before starting the loop.
    would change what gets built and that neither the request nor the code answers; otherwise state
    your call and reason as a proposal the user can correct. Ask the single question that most
    changes the design, state what you expect the answer to be and why, then wait.
-   **Exception — the why.** If the user has not said why they want this, ask that first, as one
-   open question in their terms with no example answers attached and no guess.
+   **Exception — the why.** If the user has not said why they want this (and neither the
+   request nor the code states the goal), ask that first, as one open question in their terms
+   with no example answers attached and no guess; if the goal is already stated, restate your
+   understanding for correction instead of re-asking.
    **Never ask about process** (writing things up, where files go, whether to look further, how
    to show something): those are your calls — do them and say so. Not process: the mode check
    before the loop, consent before sending anything off the machine, and the blindspot offer.
@@ -64,7 +67,9 @@ Cover this ground through the one-at-a-time dialogue, never as a checklist read 
 | premise | is this the right problem? what happens if nothing is built? what already partly does it? |
 
 - Look it up instead of asking when the code or docs can answer; check the code and raise any
-  contradiction with what the user says before building on it.
+  contradiction with what the user says before building on it. On an unfamiliar or large repo,
+  never run a blind recursive `find`/`ls -R` — run a **3-level width-limited BFS** probe first,
+  then inspect candidate modules in ~1,500-line symbol-chunked read-only slices.
 - Before proposing, learn the landscape (generic category terms only; ask before sending
   anything off the machine), then get the numbered premises agreed or disagreed one by one.
   Read `references/dialogue.md`, "Grounding the frame", before starting.
@@ -86,7 +91,10 @@ Generate several privately and drop the weak ones. Present 2-3 that differ on a 
 (where state lives, who owns the invariant, sync versus async). A useful spread is the minimal version (smallest change that meets the goal), the long-term version, and
 one lateral reframing. Drop any approach that would appear in a generic article on the topic
 without reference to this system. For each give: the mechanism in two sentences, what it is
-best at, what it costs, and the bet it makes. Then recommend one, tied to the stated test for
+best at, what it costs, and the bet it makes. Before settling, run an **anti-false-compromise
+check**: if two binding constraints appear mutually exclusive, test whether an architectural
+inversion satisfies both and state its secondary operational cost; if no tension hides a false
+compromise, state `No false compromise detected`. Then recommend one, tied to the stated test for
 "good", with anything larger than the goal needs offered as an option rather than the default.
 
 ## Step 4 — Play back, run the log and converge
@@ -103,7 +111,7 @@ Once an approach is chosen, say how big the work is in plain words; the user can
 
 | size | design doc | builder check |
 |---|---|---|
-| small change | short: what was already covered, a line or two per heading | no |
+| small change | short: what was already covered, a line or two per heading (if the whole change fits in one message, showing the exact diff *is* the design; for a standalone one-file tool with obvious defaults, build it and state the defaults) | no |
 | project | the full doc below | required |
 
 If it grows, step up a size. If it is really several independent designs (no shared decision,

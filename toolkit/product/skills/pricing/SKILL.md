@@ -4,7 +4,7 @@ description: >-
   Set, test, and change pricing from willingness-to-pay evidence: pick value metric before tiers,
   segment distributions (never average WTP), sort leader/filler/killer features, and stage price
   increases to new cohorts first. Trigger on 定价, 涨价, 收费方案. Competitor prices: market-scan.
-version: 1.2.1
+version: 1.3.0
 sources:
   - upstream/wondelai-skills/monetizing-innovation/SKILL.md (MIT) — value metric before level, segment by willingness to pay, zero pushback as the under-pricing signature [port "value metric, then packaging, then the number" "never average willingness to pay" "zero pushback means too cheap"]
   - upstream/wondelai-skills/monetizing-innovation/references/wtp-conversations.md (MIT) — top-box scoring, haircut stated numbers, curve not average, red flags in answers [port "count only 5s" "haircut them" "quoting the market back"]
@@ -14,6 +14,7 @@ sources:
   - upstream/marketingskills/skills/pricing/SKILL.md (MIT) — new-customers-first rollout, small existing cohort, grandfathering as a transition, the ultra-low-price trap [port "new sign-ups only" "small existing cohort" "price the grandfathering" "ultra-low entry price"]
   - upstream/marketingskills/skills/pricing/references/pricing-page-teardown.md (MIT) — reviewing the page for AI agents as well as humans [port "ai agents that shortlist tools"]
   - upstream/marketingskills/skills/pricing/{SKILL.md,references/research-methods.md} (MIT) — Van Westendorp measures price perception, not demand [port "measure price perception and do not forecast demand"]
+  - authored for this toolkit — Merchant of Record (Paddle/Polar/Lemon Squeezy) vs Stripe direct cross-border tax trade-off and AI P95/P99 heavy-tenant gross-margin stress test [port "merchant of record" "p95/p99 heavy-tenant"]
 ---
 
 # Pricing
@@ -96,6 +97,12 @@ does not survive a budget review. Resist an ultra-low entry price to reduce fric
 buys sign-ups from people who would never pay a real price and is far harder to raise
 later than to start higher. If choosing the number does not make the founder slightly
 uneasy, check law 4.
+
+For AI-powered SaaS or global indie/OPC products, check `references/mor-and-unit-economics.md`
+before finalizing the price floor and checkout stack: verify **P95/P99 heavy-tenant** gross
+margin (never price flat unlimited plans off average token usage alone) and choose **Merchant of
+Record** (Paddle / Polar / Lemon Squeezy) vs Stripe direct based on cross-border VAT/sales-tax
+compliance break-even.
 
 ## Step 5 — Changing a price
 

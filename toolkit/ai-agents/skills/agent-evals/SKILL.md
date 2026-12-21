@@ -5,7 +5,7 @@ description: >-
   deterministic checks, artifact-based live grading, and piloted spend caps. Use for LLM/agent
   benchmarks and regression suites; not for product A/B experiments (use experiment-readout) or
   one-change completion checks (use verification).
-version: 1.4.0
+version: 1.5.0
 sources:
   - upstream/everything-claude-code/skills/{eval-harness,agent-eval,gan-style-harness} (MIT) — pass@k and pass^k, worktree per run, cost per run [port "pass^k — all k tries succeed" "a git worktree per run" "record tokens and cost per run"]
   - upstream/everything-claude-code/{skills/agent-eval,skills/gan-style-harness,scripts/eval-harness.js} (MIT) — YAML task and judge schema, a runner, a results layout, weighted rubric with an iterate-to-threshold loop [port "Use the runner instead of ad-hoc scripts" "Results layout" "Judge contract" "Iterate to a threshold, not forever" "Iterate-to-threshold loop" "Σ(weight × score) / Σ(weight)" "pass_hat_k (chance all k pass)"]
@@ -18,6 +18,7 @@ sources:
   - upstream/anthropics-skills/skills/claude-api/shared/evals/{eval-audit,build-eval,eval-hillclimb}.md (Apache-2.0) — grade the end state, start from real failures, report spread, held-out split drawn at random, gold never from a compared model, noise floor before the full run, failure classes kept out of the score, judge agreement bar, the eval-audit checklist and stall categorisation [port "graded from artifacts, not narration" "start from real failures" "report the spread" "hold some cases out" "never by baseline score" "never come from a model under comparison" "noise floor before the full run" "classify every failed run" "recommend not shipping" "90% agreement on clear-cut cases" "Plumbing failures never land as model failures" "Check which model served the request" "When an optimisation loop stalls"]
   - upstream/compound-engineering-plugin/docs (MIT) — blinded arms, small-n paired evals [port "blind the grader" "small n is directional"]
   - upstream/compound-engineering-plugin/docs/solutions/skill-design/callee-skill-evals-need-caller-shaped-tasks.md (MIT) — caller-shaped tasks, overreach grading, pre-existing items in touched files [port "tested the way it is called" "grade overreach" "put pre-existing items inside the files"]
+  - upstream/google-research-harness2 (Apache-2.0, https://github.com/google-research/harness2) — Propose-Probe-Compose behavioral trajectory probes and contrastive paired arm comparison [port "behavioral trajectory probes" "eval_run.py compare"]
 ---
 
 # Agent Evals
@@ -79,9 +80,12 @@ that step.
   described; justification before the score. Read `references/judge-calibration.md` when
   writing or auditing a judge prompt.
 - **Use the runner instead of ad-hoc scripts:** `scripts/eval_run.py run` on a JSON task file
-  (arms, deterministic checks, optional weighted-rubric judge) runs interleaved arms in fresh
-  worktrees and writes `results.json` with pass@k, pass^k and min/median/max time, tokens and
-  score. Read `references/eval-task-format.md` when writing a task file or reading results.
+  (arms, deterministic checks, optional **behavioral trajectory probes** in `probes`, optional
+  weighted-rubric judge) runs interleaved arms in fresh worktrees (with `--isolate-home`,
+  `--jobs N`, and `--max-cost-usd`/`--max-tokens` spend caps) and writes `results.json` with
+  pass@k, pass^k and min/median/max time, tokens and score. Use `eval_run.py compare` for paired
+  contrastive trajectory and token-ratio diffs across arms. Read `references/eval-task-format.md`
+  when writing a task file or reading results.
 - **Record tokens and cost per run.** A change that wins only by using more tokens has not been
   shown better; compare at an equal budget when possible.
 
@@ -90,7 +94,10 @@ that step.
 0. **Grade the graders before any paid run.** Every grader must pass a reference solution and
    fail the untouched start state, a naive answer and decoys (right shape, wrong content). When
    testing a hook, skill or prompt, add a placebo arm (same cost and shape, no real content) and
-   ablated arms (one part removed) so a win can be attributed.
+   ablated arms (one part removed) so a win can be attributed. For prompt/skill wording edits, a
+   cheap **prose read-back** (fresh agents state what they would do) catches misreadings before
+   paid runs, though it never replaces behavioral artifact evals. When evaluating a dispatched
+   persona standalone, inject all caller-resolved context (repo roots, scope, mode).
 1. Dry run on real input shapes with a stub model — zero cost, catches plumbing bugs.
 2. Pilot 3 cases per arm on the real model; read the actual usage, not an estimate.
 3. Set a spend cap from the pilot; get approval for anything above it.
@@ -114,7 +121,9 @@ run, when a result looks too good, or when an optimisation loop stalls.
   difference is within noise, say so and recommend not shipping.
 - **Report the spread (min / median / max), not just the mean.**
 - **Accept a change only if no split regresses beyond a tolerance set in advance:** it improves
-  the held-out split and the held-in split gets no worse than that tolerance.
+  the held-out split and the held-in split gets no worse than that tolerance. When picking a
+  winner from multiple candidate variants, rerun both winner and baseline on fresh trials to
+  eliminate selection bias.
 - **Feed the optimiser raw traces, not summaries.**
 - **Iterate to a threshold, not forever.** `eval_run.py iterate` stops at the frozen weighted
   threshold, on a plateau (hand it to a human), or at a round cap. The loop's own scores are not

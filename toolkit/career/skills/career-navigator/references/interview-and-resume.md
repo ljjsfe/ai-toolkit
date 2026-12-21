@@ -61,7 +61,9 @@ high-growth company in a role where you can swing for a home run.
 
 ## Negotiating an offer / level
 
-This skill owns how to negotiate; whether to accept or move at all is `liu-ayi`.
+Use the `negotiation` skill for bargaining strategy, BATNA/Open/Walk, MESO total-comp math, and
+counter-offer scripts; whether to accept or move at all is `liu-ayi`. Keep these comp-structure
+checks on the board:
 
 - Negotiate level before money: the level sets the band, and a band is hard to leave later.
 - Compare total compensation, not base: base, bonus target, equity (grant value, vesting

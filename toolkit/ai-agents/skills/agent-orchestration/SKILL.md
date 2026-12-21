@@ -4,18 +4,19 @@ description: >-
   Coordinate subagents or parallel workers: compaction-safe ledger, Oracle-and-blast-radius
   model tiering, disjoint file ownership, single-writer git/config ops, and independent
   artifact-verified completion. Not for designing agent products (use agent-architecture).
-version: 1.6.0
+version: 1.7.0
 sources:
   - upstream/superpowers/skills/{subagent-driven-development,dispatching-parallel-agents,executing-plans} (MIT) — explicit model per worker, fix rounds, a ledger that survives compaction [port "progress lives in a ledger file" "explicit tier / model" "fix loop — bounded escalation"]
   - upstream/superpowers/skills/subagent-driven-development (MIT) — two-stage review after every task (spec compliance, then code quality) plus a final whole-branch review; the DONE / DONE_WITH_CONCERNS / NEEDS_CONTEXT / BLOCKED worker status protocol; implementer and reviewer prompt templates and brief scripts [port "first spec compliance" "then code quality" "final whole-branch review on the Frontier tier" "DONE_WITH_CONCERNS" "NEEDS_CONTEXT" "never the same brief again" "Implementer brief" "Task reviewer brief (spec compliance, then code quality)" "Scoped re-review brief"]
   - upstream/oh-my-claudecode/skills/team (MIT) — staged plan, prd, exec, verify, fix pipeline with entry and exit gates; risk-based reviewer escalation; stuck-worker watchdog and reassignment; shutdown and resume protocol [port "an entry and exit gate per stage" "capped verify→fix loop" "Risk-based reviewer escalation" "Stuck-worker watchdog and reassignment" "check once, then reassign" "A worker fails two tasks" "Resume after a crash or compaction" "Stage handoff file" "Send each live worker a shutdown request"]
-  - upstream/oh-my-claudecode/skills/{team,autopilot}/SKILL.md (MIT) — subagent nesting depth and concurrency are Claude Code settings whose defaults changed across 2.1.217–2.1.219 [port "toolkit policy, not a runtime limit" "CLAUDE_CODE_MAX_SUBAGENT_SPAWN_DEPTH"]
+  - upstream/oh-my-claudecode/skills/{team/reference.md,autopilot/SKILL.md} (MIT) — subagent nesting depth and concurrency are Claude Code settings whose defaults changed across 2.1.217–2.1.219 [port "toolkit policy, not a runtime limit" "CLAUDE_CODE_MAX_SUBAGENT_SPAWN_DEPTH"]
   - upstream/muratcankoylan-agent-skills-for-context-engineering/skills/long-horizon-prompting/references/mass-handoff-contracts.md (MIT) — degenerate-value rejection at handoff gates, bounded recall orders, the reviser as bottleneck [port "reject degenerate results" "bounded recall order" "the reviser can be the bottleneck"]
   - upstream/compound-engineering-plugin/skills/ce-work/references/execution-strategy.md (MIT) — exclusive file ownership, orchestrator-only git, bounded batch concurrency [port "no file appears in two clusters" "single-writer operations" "keep concurrency small"]
   - upstream/anthropics-skills/skills/claude-api/shared/managed-agents-multiagent.md (Apache-2.0) — when delegation fits; in a many-item fan-out, failed items listed as uncovered and a second pass over every item when misses are costly [port "inline or delegate" "reported as not covered" "not only the flagged ones"]
-  - upstream/seanellyjames-deep-research-skill/SKILL.md (MIT) — concurrency cap and no nested spawning [port "workers do not spawn their own subagents"]
+  - authored for this toolkit — concurrency cap and no nested spawning [port "workers do not spawn their own subagents"]
   - upstream/villetakanen-asdlc-io (MIT) — declared dependencies and a divergence rule in the task brief [port "declared now, not discovered at merge" "if the brief or spec turns out wrong"]
-  - 'authored for this toolkit — Oracle-by-blast-radius model tiering (Fast / Workhorse / Frontier), subagent-only tier switching to preserve prompt cache, command-log redirection, two-strike escalation, and cross-family / cross-tier review order [port "route model tiers on subagent spawn" "redirect noisy commands" "a workhorse stalls twice" "prefer a different model family"]'
+  - upstream/google-elephant-goldfish-model (Apache-2.0, https://github.com/google/elephant-goldfish-model) — 3-level width-limited BFS exploration on unfamiliar large repos and four-state review disposition with ESCALATE [port "3-level width-limited bfs" "contest | propose fix | decline | escalate"]
+  - 'authored for this toolkit — Oracle-by-blast-radius model tiering (Fast / Workhorse / Frontier), subagent-only tier switching to preserve prompt cache, command-log redirection, two-strike escalation, cross-family / cross-tier review order, and conflict-free worktree Map-Reduce sharded memory [port "route model tiers on subagent spawn" "redirect noisy commands" "a workhorse stalls twice" "prefer a different model family" "changes/<slug>/handoff.md" "changes/<slug>/learnings.md"]'
 ---
 
 # Agent Orchestration
@@ -34,10 +35,17 @@ You own the plan, the state and the verdict; subagents do the work. Agent produc
 3. **Parallelise reading, serialise writing.** Editing workers run in parallel only on disjoint
    file sets. Single-writer operations — version bumps, changelog, tags, PRs, migrations,
    deploys, shared config — are done by the orchestrator, one at a time, never delegated.
-4. **Assign ownership before spawning.** Each worker gets an explicit file cluster; no file
-   appears in two clusters, and workers never pick their own tasks. Parallel writers also get
-   their own workspace or git worktree (they still share test databases and ports); fix shared
-   interfaces before fanning out.
+4. **Assign ownership before spawning (and guard `main`/`master`).** Before dispatching Task 1,
+   check `git branch --show-current`; if on `main`/`master`, create a feature branch or worktree
+   first without asking ("implement it" is not consent to commit on `main`). In spec-managed repos,
+   run `spec_check.py overlap <changes-root>` before fanning out parallel branches/worktrees to catch
+   capability, `[REQ-ID]`, or target-file collisions up front. On unfamiliar large repos, instruct
+   scouting workers to run a **3-level width-limited BFS** probe (never blind `find`/`ls -R`) and
+   read in ~1,500-line symbol-chunked slices. Each worker gets an explicit file cluster plus the
+   plan's global constraints; no file appears in two clusters, and workers never pick their own
+   tasks. Parallel writers also get their own workspace or git worktree (they still share test
+   databases and ports; use `.worktreeinclude` and idempotent `.env` sync when spinning up new
+   worktrees); fix shared interfaces before fanning out.
 5. **"Done" from a worker is a claim, not a fact.** Accept it only with a checkable artifact
    (test run, diff, file at a path) or a verdict from a fresh, read-only reviewer that did
    not do the work. Code-writing tasks under a plan need both review verdicts (below); other
@@ -97,10 +105,24 @@ they return only paths and summaries. Batch many small same-shape edits into one
 Each code-writing task under a plan gets a fresh read-only reviewer: **first spec
 compliance** (missing, extra, misunderstood), **then code quality** (errors, edge cases,
 behaviour-checking tests); both verdicts are required, and the implementer's self-review never
-replaces either. Minor findings go to the ledger; Critical/Important ones enter the fix loop,
+replaces either. Dispose of every finding with an explicit four-state tag
+(`CONTEST | PROPOSE FIX | DECLINE | ESCALATE` — escalate unwritten team conventions to the human
+rather than guessing). Minor findings go to the ledger; Critical/Important ones enter the fix loop,
 each round ending with a scoped re-review of the fix diff. When all tasks are done, run one
 final whole-branch review on the Frontier tier, send all its findings to one fixer, and
 re-review once. Read `references/briefs.md` when writing any implementer or reviewer brief.
+
+## Worktree Map-Reduce sharded memory (cmux / herdr Swarm)
+
+- **During execution (Map):** workers write short-term cross-tool relay state ONLY to branch-local
+  `changes/<slug>/handoff.md` and candidate lessons ONLY to `changes/<slug>/learnings.md` (when
+  multiple subagents share one worktree, each writes exclusively to `changes/<slug>/workers/<id>.md`).
+  Workers NEVER edit root `AGENTS.md`, `GLOSSARY.md`, or collection `index.md` files.
+- **At archive/close (Reduce — orchestrator single-writer):** run `check_indexes.py --sync` to
+  regenerate sorted collection indexes cleanly, present `cue + lesson + evidence` candidates from
+  `learnings.md` to the human (`agent-instructions` §5), and apply approved root doc updates in one
+  pass (verifying `AGENTS.md < 24KB`, and if `CLAUDE.md` exists, verifying its first line is
+  `@AGENTS.md`).
 
 ## Multi-stage team runs
 
@@ -133,5 +155,10 @@ Never poll async workers in a sleep loop; do independent work or yield with a on
 
 ## Closing a batch
 
-Before reporting: every ledger row resolved or explicitly open; every accepted result's
-artifact named; single-writer steps listed in order; anything skipped stated with the reason.
+Before reporting: run plan closing checks before the final whole-branch review; every ledger row
+resolved or explicitly open; copy ledger `Ruling:` entries and deferred minor items into the
+final summary or PR description so cleanup never erases them; every accepted result's artifact
+named; single-writer steps listed in order; anything skipped stated with the reason. Before
+deleting any worktree (`git worktree remove`), check for uncommitted/untracked files, unarchived
+`changes/<slug>/handoff.md` or `changes/<slug>/learnings.md` shards, and gitignored plan or
+brainstorm notes — list any at-risk files and ask before removing.
