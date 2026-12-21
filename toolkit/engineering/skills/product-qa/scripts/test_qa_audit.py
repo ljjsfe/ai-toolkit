@@ -1005,6 +1005,85 @@ RuntimeError: swallowed worker crash</system-err>
         rc_long, d_long, _ = run_audit("--mode", "web", "--report", str(pw_long), "--telemetry", str(tel_early))
         self.assertEqual(rc_long, 0, msg=d_long)
 
+    # 14. Final review regressions: Pytest hierarchical REQ prefix isolation, longest-match-wins,
+    #     non-capturing (?:...) allow-error, {m,n} quantifier bypass rejection, jest-junit naive UTC
+    def test_14_pytest_prefix_noncapturing_quantifier_and_naive_utc(self) -> None:
+        now = datetime.now(timezone.utc)
+
+        # 14a. Pytest test_REQ_PROJ_1_2_happy_path & test_REQ_PROJ_1_2fa & test_REQ_PROJ_1_AUTH_flow
+        #      must NOT credit shorter [REQ-PROJ-1]
+        spec_p = self.write_text(
+            "hier_spec.md",
+            "# Proj\n\n## Requirements\n\n"
+            "### Requirement: [REQ-PROJ-1] Parent\nThe system SHALL parent.\n\n"
+            "### Requirement: [REQ-PROJ-1-2] Child numeric\nThe system SHALL child.\n\n"
+            "### Requirement: [REQ-PROJ-1-AUTH] Child alpha\nThe system SHALL auth.\n",
+        )
+        pyt_xml = self.write_text(
+            "pyt_hier.xml",
+            f'<testsuite name="pytest" tests="3" timestamp="{iso(now)}">'
+            f'<testcase classname="test_proj" name="test_REQ_PROJ_1_2_happy_path"/>'
+            f'<testcase classname="test_proj" name="test_REQ_PROJ_1_2fa"/>'
+            f'<testcase classname="test_proj" name="test_REQ_PROJ_1_AUTH_flow"/>'
+            f'</testsuite>',
+            mtime=now,
+        )
+        rc_h, d_h, _ = run_audit("--mode", "api", "--report", str(pyt_xml), "--spec", str(spec_p))
+        self.assertEqual(rc_h, 1)
+        self.assertEqual(d_h["req_coverage"]["[REQ-PROJ-1]"]["status"], "uncovered")
+        self.assertEqual(d_h["req_coverage"]["[REQ-PROJ-1-2]"]["status"], "covered")
+        self.assertEqual(d_h["req_coverage"]["[REQ-PROJ-1-AUTH]"]["status"], "covered")
+
+        # 14b. Legitimate non-capturing (?:...) allow-error rules pass; .{42,999} quantifier bypass rejected
+        pw_ok = self.write_json(
+            "pw_nc.json",
+            make_playwright_report([{"title": "ok"}], start=now - timedelta(seconds=5)),
+            mtime=now - timedelta(seconds=3),
+        )
+        tel_nc = self.write_json(
+            "tel_nc.json",
+            make_telemetry(
+                started=now - timedelta(seconds=5),
+                collected=now - timedelta(seconds=3),
+                http_5xx=[{"url": "http://127.0.0.1:3000/api/v2/projects", "status": 500}],
+            ),
+            mtime=now - timedelta(seconds=3),
+        )
+        rc_nc, d_nc, _ = run_audit(
+            "--mode", "web", "--report", str(pw_ok), "--telemetry", str(tel_nc),
+            "--allow-error", r"(?:/api/v1/projects|/api/v2/projects).*500::intentional v1/v2 fault",
+        )
+        self.assertEqual(rc_nc, 0, msg=d_nc)
+        self.assertEqual(d_nc["exemptions_applied"][0]["matched_count"], 1)
+
+        for quant_bypass in [r".{42,999}::quantifier bypass", r".{38,99}::quantifier bypass2", r"(?P<abcd>.)::named dot"]:
+            rc_qb, d_qb, _ = run_audit(
+                "--mode", "web", "--report", str(pw_ok), "--telemetry", str(tel_nc),
+                "--allow-error", quant_bypass,
+            )
+            self.assertEqual(rc_qb, 2, msg=f"Expected exit 2 for {quant_bypass!r}, got {rc_qb}: {d_qb}")
+
+        # 14c. jest-junit naive UTC timestamp (no Z suffix) passes in any local timezone
+        naive_utc_ts = now.strftime("%Y-%m-%dT%H:%M:%S")
+        jest_xml = self.write_text(
+            "jest_junit.xml",
+            f'<testsuite name="jest" tests="1" timestamp="{naive_utc_ts}" time="0.5"><testcase name="api ok"/></testsuite>',
+            mtime=now,
+        )
+        rc_j, d_j, _ = run_audit("--mode", "api", "--report", str(jest_xml))
+        self.assertEqual(rc_j, 0, msg=d_j)
+
+        # 14d. Nested <testsuite> summary attributes without <testcase> do not double-count
+        nested_sum = self.write_text(
+            "nested_sum.xml",
+            f'<testsuite name="outer" tests="1" timestamp="{naive_utc_ts}">'
+            f'<testsuite name="inner" tests="1" failures="0"/></testsuite>',
+            mtime=now,
+        )
+        rc_ns, d_ns, _ = run_audit("--mode", "api", "--report", str(nested_sum))
+        self.assertEqual(rc_ns, 0, msg=d_ns)
+        self.assertEqual(d_ns["summary"]["total_tests"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()

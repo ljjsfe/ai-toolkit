@@ -54,12 +54,12 @@ CRASH_FINGERPRINT_RES: tuple[tuple[str, re.Pattern[str]], ...] = (
 SENTINELS = (
     "__QA_SENTINEL_ALPHA_9182__",
     "completely different beta text 404",
-    "https://example.invalid/zeta/7391?k=v",
-    '{"gamma": 503, "msg": "unexpected fault"}',
+    "https://example.invalid/zeta/7391/deep/synthetic/path/segment/alpha/beta/gamma/delta/epsilon/omega/1234567890?k=v&trace=9999999999",
+    '{"gamma": 503, "msg": "unexpected synthetic fault payload with extended diagnostic context for sentinel length coverage over 120 chars"}',
     "delta_omega_plain_token",
 )
 LITERAL_STRIP_RE = re.compile(
-    r"\\.|\[[^\]]*\]|\(\?[=!<:][^)]*\)|[.^$*+?{}|()]"
+    r"\\.|\[[^\]]*\]|\{\d+(?:,\d*)?\}|\(\?(?:[=!]|<[=!])[^)]*\)|\(\?(?:P<[^>]+>|[:a-zA-Z-]+)|[.^$*+?{}|()]"
 )
 
 XML_FORBIDDEN_RE = re.compile(r"<!\s*(?:DOCTYPE|ENTITY)\b", re.I)
@@ -118,7 +118,7 @@ def utc_from_ts(ts: float) -> datetime:
     return datetime.fromtimestamp(ts, tz=timezone.utc)
 
 
-def parse_iso_dt(value: Any, label: str) -> datetime:
+def parse_iso_dt(value: Any, label: str, reference_dt: datetime | None = None) -> datetime:
     if not isinstance(value, str) or not value.strip():
         raise InputContractError(f"{label}: expected non-empty ISO-8601 timestamp string")
     raw = value.strip()
@@ -129,7 +129,13 @@ def parse_iso_dt(value: Any, label: str) -> datetime:
     except ValueError as exc:
         raise InputContractError(f"{label}: invalid ISO-8601 timestamp {value!r} ({exc})") from exc
     if dt.tzinfo is None:
-        return dt.astimezone(timezone.utc)
+        as_local = dt.astimezone(timezone.utc)
+        if reference_dt is None:
+            return as_local
+        as_utc = dt.replace(tzinfo=timezone.utc)
+        if abs((as_utc - reference_dt).total_seconds()) < abs((as_local - reference_dt).total_seconds()):
+            return as_utc
+        return as_local
     return dt.astimezone(timezone.utc)
 
 
@@ -148,7 +154,24 @@ def compile_req_matcher(canonical_req: str) -> re.Pattern[str]:
     inner = canonical_req.strip("[]")
     parts = [re.escape(seg) for seg in inner.split("-") if seg]
     body = r"[-_]".join(parts)
-    return re.compile(rf"(?<![A-Za-z0-9-]){body}(?![A-Za-z0-9-]|_[0-9]+\b)", re.I)
+    return re.compile(rf"(?<![A-Za-z0-9-]){body}(?![A-Za-z0-9-]|_[0-9])", re.I)
+
+
+def match_spec_reqs_in_title(title: str, ordered_matchers: list[tuple[str, re.Pattern[str]]]) -> list[str]:
+    """Longest-match-wins matcher so [REQ-PROJ-1-AUTH] never credits shorter [REQ-PROJ-1]."""
+    claimed_spans: list[tuple[int, int]] = []
+    hits: list[str] = []
+    for rid, rx in ordered_matchers:
+        matched_here = False
+        for m in rx.finditer(title):
+            s, e = m.span()
+            if any(cs <= s and e <= ce for cs, ce in claimed_spans):
+                continue
+            claimed_spans.append((s, e))
+            matched_here = True
+        if matched_here:
+            hits.append(rid)
+    return hits
 
 
 def strip_fences_and_comments(lines: list[str]) -> list[str]:
@@ -440,7 +463,7 @@ def parse_junit_xml(path: Path, text: str, mtime: datetime) -> ParsedReport:
         ts_raw = suite.attrib.get("timestamp")
         if ts_raw:
             try:
-                s_dt = parse_iso_dt(ts_raw, f"{path}: testsuite@timestamp")
+                s_dt = parse_iso_dt(ts_raw, f"{path}: testsuite@timestamp", reference_dt=mtime)
                 dur_s = float(suite.attrib.get("time") or 0)
                 suite_times.append((s_dt, s_dt + timedelta(seconds=max(dur_s, 0.0))))
             except (InputContractError, ValueError):
@@ -478,7 +501,11 @@ def parse_junit_xml(path: Path, text: str, mtime: datetime) -> ParsedReport:
                     passed_titles.append(full_title)
 
     if not saw_testcase:
-        for suite in suites:
+        leaf_suites = [
+            s for s in suites
+            if not any(_strip_ns(c.tag).lower() == "testsuite" for c in s)
+        ]
+        for suite in leaf_suites:
             try:
                 t_cnt = int(suite.attrib.get("tests") or 0)
                 f_cnt = int(suite.attrib.get("failures") or 0) + int(suite.attrib.get("errors") or 0)
@@ -1033,13 +1060,15 @@ def run(argv: list[str]) -> tuple[int, dict[str, Any]]:
     req_coverage: dict[str, dict[str, Any]] = {}
     if args.spec is not None:
         spec_reqs = extract_spec_reqs(Path(args.spec), warnings)
-        matchers = {rid: compile_req_matcher(rid) for rid in spec_reqs}
+        ordered_matchers = [
+            (rid, compile_req_matcher(rid))
+            for rid in sorted(spec_reqs, key=len, reverse=True)
+        ]
         covered_by: dict[str, list[str]] = {}
         for rep in reports:
             for title in rep.passed_titles:
-                for rid, rx in matchers.items():
-                    if rx.search(title):
-                        covered_by.setdefault(rid, []).append(f"{rep.path.name}: {title}")
+                for rid in match_spec_reqs_in_title(title, ordered_matchers):
+                    covered_by.setdefault(rid, []).append(f"{rep.path.name}: {title}")
         missing_reqs: list[str] = []
         for rid in spec_reqs:
             if rid in covered_by:
