@@ -9,6 +9,7 @@ Usage:
   spec_check.py audit <specs-root | spec.md ...>             # living specs: structure, no changelog
   spec_check.py overlap <changes-root> [--no-worktrees]      # detect active change & worktree collisions
   spec_check.py drift <changes/slug> [--specs <dir>] [--git-base <ref>] [--repo-root <dir>]
+  spec_check.py status [--root <dir>] [--no-worktrees] [--json]  # concise repo status for HUDs/CI
 
 `merge` is all-or-nothing: every capability is planned in memory first and nothing is written
 unless all of them apply cleanly. Operation order is RENAMED, REMOVED, MODIFIED, ADDED. A merge
@@ -30,6 +31,7 @@ reports them as warnings).
 from __future__ import annotations
 
 import argparse
+import json
 import posixpath
 import re
 import subprocess
@@ -1120,6 +1122,98 @@ def drift_report(change: Path, specs_root: Path | None = None, git_base: str | N
     return findings, "\n".join(lines) + "\n"
 
 
+def _has_active_emergency(repo_root: Path) -> bool:
+    em_dir = repo_root / ".harness" / "emergency"
+    if not em_dir.is_dir():
+        return False
+    for p in sorted(em_dir.glob("*.md")):
+        if not p.is_file():
+            continue
+        try:
+            text = p.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            continue
+        if re.search(r"^\s*status\s*:\s*active\s*$", text, re.I | re.M):
+            return True
+    return False
+
+
+def repo_status(root: Path, include_worktrees: bool = True) -> dict[str, object]:
+    """Return concise machine-readable status for a repo (or unmanaged folder)."""
+    resolved = root.resolve()
+    top_out = _git_output(resolved, ["rev-parse", "--show-toplevel"])
+    repo_root = Path(top_out.strip()).resolve() if top_out else resolved
+
+    managed_dir: str | None = None
+    changes_root: Path | None = None
+    if (repo_root / "openspec" / "specs").is_dir() or (repo_root / "openspec" / "changes").is_dir():
+        managed_dir = "openspec"
+        changes_root = repo_root / "openspec" / "changes"
+    elif (
+        (repo_root / "specs" / "changes").is_dir()
+        or (repo_root / "specs" / "index.md").is_file()
+        or ((repo_root / "specs").is_dir() and any((repo_root / "specs").rglob("spec.md")))
+    ):
+        managed_dir = "specs"
+        changes_root = repo_root / "specs" / "changes"
+
+    emergency_active = _has_active_emergency(repo_root)
+    if managed_dir is None or changes_root is None:
+        return {
+            "managed": False,
+            "managed_dir": None,
+            "repo_root": str(repo_root),
+            "emergency_active": emergency_active,
+            "active_changes": [],
+            "overlaps": [],
+        }
+
+    active_changes: list[dict[str, object]] = []
+    if changes_root.is_dir():
+        for label, ch in _discover_active_changes(changes_root, include_worktrees=include_worktrees):
+            meta = _parse_simple_yaml(ch / ".openspec.yaml") if (ch / ".openspec.yaml").is_file() else {}
+            phase = str(meta.get("phase") or "planning").lower()
+            skip_specs = str(meta.get("skip_specs", "")).lower() in ("true", "1", "yes")
+            open_decisions = len(_unchecked_signoff_items(ch / "proposal.md"))
+            tasks_done = 0
+            tasks_total = 0
+            for _, tf in _task_files(ch):
+                for ln in strip_fences(tf.read_text(encoding="utf-8").splitlines()):
+                    if CHECKED_BOX_RE.match(ln):
+                        tasks_done += 1
+                        tasks_total += 1
+                    elif UNCHECKED_BOX_RE.match(ln):
+                        tasks_total += 1
+            errors, _ = validate_change(ch, require_signoff=False)
+            if ":" in label:
+                worktree, slug = label.split(":", 1)
+            else:
+                worktree, slug = None, label
+            active_changes.append({
+                "slug": slug,
+                "worktree": worktree,
+                "phase": phase,
+                "skip_specs": skip_specs,
+                "open_decisions": open_decisions,
+                "tasks_done": tasks_done,
+                "tasks_total": tasks_total,
+                "validate_ok": len(errors) == 0,
+                "error_count": len(errors),
+            })
+        overlaps = check_overlap(changes_root, include_worktrees=include_worktrees)
+    else:
+        overlaps = []
+
+    return {
+        "managed": True,
+        "managed_dir": managed_dir,
+        "repo_root": str(repo_root),
+        "emergency_active": emergency_active,
+        "active_changes": active_changes,
+        "overlaps": overlaps,
+    }
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -1145,6 +1239,10 @@ def main(argv: list[str] | None = None) -> int:
     d_.add_argument("--specs", type=Path, default=None)
     d_.add_argument("--git-base", default=None)
     d_.add_argument("--repo-root", type=Path, default=None)
+    s_ = sub.add_parser("status")
+    s_.add_argument("--root", type=Path, default=Path.cwd())
+    s_.add_argument("--no-worktrees", action="store_true")
+    s_.add_argument("--json", dest="as_json", action="store_true")
     a = ap.parse_args(argv)
 
     if a.cmd == "init":
@@ -1186,6 +1284,25 @@ def main(argv: list[str] | None = None) -> int:
         findings, report = drift_report(a.change, specs_root=a.specs, git_base=a.git_base, repo_root=a.repo_root)
         print(report, end="")
         return 1 if findings else 0
+    if a.cmd == "status":
+        if not a.root.is_dir():
+            print(f"error: {a.root} is not a directory", file=sys.stderr)
+            return 2
+        st = repo_status(a.root, include_worktrees=not a.no_worktrees)
+        if a.as_json:
+            print(json.dumps(st, ensure_ascii=False))
+        else:
+            if not st["managed"]:
+                print(f"unmanaged: {st['repo_root']}")
+            else:
+                changes = st["active_changes"]
+                overlaps = st["overlaps"]
+                em_tag = " [EMERGENCY]" if st["emergency_active"] else ""
+                print(f"managed ({st['managed_dir']}){em_tag}: {len(changes)} active change(s), {len(overlaps)} overlap(s)")
+                for ch in changes:
+                    wt = f"{ch['worktree']}:" if ch["worktree"] else ""
+                    print(f"  - {wt}{ch['slug']} [{ch['phase']}] tasks={ch['tasks_done']}/{ch['tasks_total']} open_dec={ch['open_decisions']} valid={ch['validate_ok']}")
+        return 0
     files: list[Path] = []
     for p in a.paths:
         files += sorted(p.rglob("spec.md")) if p.is_dir() else [p]

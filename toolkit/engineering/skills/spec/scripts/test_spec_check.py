@@ -975,6 +975,79 @@ class ActiveHarnessKernelTests(unittest.TestCase):
             spec_check.merge_change(ch, repo / "specs", write=True, retire=set())
             self.assertTrue((repo / "specs" / "billing" / "spec.md").exists())
 
+    def test_status_json_unmanaged_managed_emergency_and_worktrees(self) -> None:
+        import json as _json
+        with tempfile.TemporaryDirectory() as tmp:
+            # 1) Unmanaged directory -> managed=False, clean exit 0
+            plain = Path(tmp) / "plain"
+            plain.mkdir()
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = spec_check.main(["status", "--root", str(plain), "--json"])
+            self.assertEqual(rc, 0)
+            payload = _json.loads(buf.getvalue())
+            self.assertFalse(payload["managed"])
+            self.assertFalse(payload["emergency_active"])
+            self.assertEqual(payload["active_changes"], [])
+            self.assertEqual(payload["overlaps"], [])
+
+            # 2) Managed git repo with active change, open [DEC-01], partial tasks, emergency flag, and nested cwd
+            repo = Path(tmp) / "repo"
+            repo.mkdir()
+            subprocess.run(["git", "init", "-b", "main"], cwd=repo, check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=repo, check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.name", "T"], cwd=repo, check=True, capture_output=True)
+            (repo / "README.md").write_text("hi\n", encoding="utf-8")
+            subprocess.run(["git", "add", "README.md"], cwd=repo, check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-m", "init"], cwd=repo, check=True, capture_output=True)
+
+            spec_check.init_specs(repo, dir_name="specs")
+            ch = repo / "specs" / "changes" / "add-hud"
+            (ch / "specs" / "hud").mkdir(parents=True)
+            (ch / ".openspec.yaml").write_text("phase: implementing\nskip_specs: false\n", encoding="utf-8")
+            (ch / "proposal.md").write_text(
+                PROPOSAL.replace("None", "- [ ] [DEC-01] Pick HUD height"), encoding="utf-8"
+            )
+            (ch / "specs" / "hud" / "spec.md").write_text(
+                "# HUD (Delta)\n\n## Purpose\nShow status.\n\n## ADDED Requirements\n\n### Requirement: [REQ-HUD-001] Bar\n"
+                "The system SHALL render bar.\n\n#### Scenario: ok\n- **WHEN** opened\n- **THEN** shows bar\n",
+                encoding="utf-8",
+            )
+            (ch / "tasks.md").write_text(
+                "- [x] 1.1 Add status JSON [REQ-HUD-001]\n- [ ] 1.2 Render bar [REQ-HUD-001]\n",
+                encoding="utf-8",
+            )
+            em = repo / ".harness" / "emergency"
+            em.mkdir(parents=True)
+            (em / "001.md").write_text("---\nstatus: active\n---\nHotfix\n", encoding="utf-8")
+
+            # Also run from a nested subdirectory to verify git toplevel resolution
+            sub = repo / "src" / "nested"
+            sub.mkdir(parents=True)
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = spec_check.main(["status", "--root", str(sub), "--json"])
+            self.assertEqual(rc, 0)
+            st = _json.loads(buf.getvalue())
+            self.assertTrue(st["managed"])
+            self.assertEqual(st["managed_dir"], "specs")
+            self.assertTrue(st["emergency_active"])
+            self.assertEqual(len(st["active_changes"]), 1)
+            item = st["active_changes"][0]
+            self.assertEqual(item["slug"], "add-hud")
+            self.assertIsNone(item["worktree"])
+            self.assertEqual(item["phase"], "implementing")
+            self.assertFalse(item["skip_specs"])
+            self.assertEqual(item["open_decisions"], 1)
+            self.assertEqual(item["tasks_done"], 1)
+            self.assertEqual(item["tasks_total"], 2)
+            self.assertTrue(item["validate_ok"])
+            self.assertEqual(item["error_count"], 0)
+            self.assertEqual(st["overlaps"], [])
+
+            # Non-existent root returns exit 2
+            self.assertEqual(spec_check.main(["status", "--root", str(Path(tmp) / "nope"), "--json"]), 2)
+
 
 if __name__ == "__main__":
     unittest.main()

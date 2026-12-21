@@ -97,6 +97,7 @@ Scale it to the change: a small change is one slice, and its seams are stated, n
 | never seen red | written after the code and never observed failing | break the code or revert it, watch the test fail, restore; if you broke it by editing code or a fixture, diff it against an untouched copy first — an edit that did not take effect gives a fake red |
 | mock drift | a boundary mock returns, raises, or writes behaviour the real dependency never would | derive mock behaviour from an independent source of truth (recorded response, official schema/types, or a contract test) |
 | vacuous property | a generated-input test whose filters discard most or all inputs, or that restates the implementation | generate valid inputs directly; read `references/properties.md` and assert one of its rules |
+| bloated / redundant | duplicates existing coverage with heavy fixtures or slow repeated setup that stalls parallel worktree suites | prune overlapping cases; keep fast, high-signal seam tests covering distinct behaviours |
 
 ## Output
 
