@@ -38,7 +38,8 @@ Inspect the repository before creating directories:
   (root-level `changes/<change-slug>/` is also recognized by the hooks when a repository keeps
   changes at root alongside `specs/`).
 - If neither exists, ask the user before initializing a repo-wide `specs/` tree, then run
-  `python3 scripts/spec_check.py init [--dir specs|openspec]` to create `specs/index.md` and
+  `python3 ~/.agents/skills/spec/scripts/spec_check.py init [--dir specs|openspec]` (or
+  `scripts/spec_check.py` when working inside this skill directory) to create `specs/index.md` and
   `specs/changes/` (or `openspec/specs/index.md` and `openspec/changes/`) in one step.
 
 `<capability-path>` names a cohesive capability in `kebab-case` (`auth-session`,
@@ -96,8 +97,8 @@ Draft artifacts in dependency order (`proposal` → delta `specs` + `design` →
 | `tasks.md` (or `ai-hero/tickets/*.md`) | always | Vertical-slice checkboxes ordered by real blocking edges (`tdd`): `- [ ] 1.1 <behaviour delivered> [REQ-AUTH-001] — verify: <seam test or command>`. Every delta `[REQ-ID]` must be claimed by at least one slice, and every cited `[REQ-ID]`/`[DEC-NN]` must exist. For UI or public API/CLI slices, include a `product-qa` (`qa_audit.py`) verification step. When skipping `design.md`, include a compact `## File Plan` block (`- [Modify] \`src/path/file.py\`` / `- [Create] \`src/path/new.py\``) in `tasks.md` so the human approves explicit file boundaries up front. Each slice lands its own code, seam tests and doc updates; never push all tests or docs to a final phase |
 | `.openspec.yaml` | optional | Per-change metadata (`schema: spec-driven`, `phase: planning|approved|implementing|verified`, `skip_specs: true` for pure refactors with no observable delta, `created: YYYY-MM-DD`) |
 
-- **Controlled File Plan granularity**: declare exact paths or narrow globs with depth ≥ 2 (`src/orders/*.py`, `pkg/sub/**`). Broad wildcards (`*`, `**`, `src/**`, `app/**`) and wildcards on structural boundaries (`migrations/`, `*.sql`, `schema.*`, `*.tf`, `Dockerfile*`, `.github/workflows/*`) are rejected. Omitting `## File Plan` on a new change bounds edits to one non-structural file; once declared on an in-progress change, any unlisted production edit is blocked until tasks finish.
-- **Per-change scope & age limits**: soft warnings above 10 requirement deltas, 3 capabilities, or 7 days open; hard limits at 24 deltas (human-overridable via `max_deltas:` in `.openspec.yaml`) and 4 capabilities. Changes open >14 days or human-marked `legacy_unscoped: true` over-limit packages enter `[DRAIN-ONLY]` mode — existing fixes, code completion, and `merge --write` stay unblocked while new capabilities and new `### Requirement:` additions are blocked. Agents must never write `legacy_unscoped` or `max_deltas`.
+- **Controlled File Plan granularity**: declare exact paths or narrow globs with depth ≥ 2 (`src/orders/*.py`, `pkg/sub/**`). Broad wildcards (`*`, `**`, `src/**`, `app/**`) and wildcards on structural boundaries (`migrations/`, `*.sql`, `schema.*`, `*.tf`, `*.tf.json`, `Dockerfile*`, `.github/workflows/*`) are rejected. Omitting `## File Plan` on a new change emits an explicit `[NO-FILE-PLAN]` warning and bounds edits to one non-structural file; once declared on an in-progress change, any unlisted production edit is blocked until tasks finish.
+- **Per-change scope & age limits**: soft warnings above 10 requirement deltas, 3 capabilities, or 7 days open; hard limits at 24 deltas (human-overridable via `max_deltas:` in `.openspec.yaml`) and 4 capabilities. Changes open >14 days, pre-existing over-limit changes already committed in git `HEAD`, or human-marked `legacy_unscoped: true` packages automatically enter `[DRAIN-ONLY]` mode — existing fixes, code completion, and `merge --write` stay unblocked while new capabilities, new `### Requirement:` additions, and 1-for-1 `[REQ-ID]` swaps are blocked. Agents must never write `legacy_unscoped` or `max_deltas`.
 
 Before requesting sign-off on a non-trivial or multi-capability change, run a **cold-read goldfish check**
 (`../design-discussion/references/builder-check.md`) so a zero-context subagent restates the proposal
@@ -130,14 +131,15 @@ or a cleaner mechanism, **pause before letting code drift from the artifacts**:
   the delta under `changes/<slug>/specs/` and merge via `spec_check.py merge --write` (standalone
   typo fixes when no change is active must pass `spec_check.py audit`, plus `check_indexes.py` when
   `index.md` exists).
-- When editing multiple production files or touching rules/config/contracts/golden cases/registers
-  under an active spec-bearing change, update the delta spec, run `spec_check.py drift`, or state
-  `no spec delta` / cite the covered `[REQ-...]` before claiming completion.
+- When editing multiple production files (including across consecutive commits/turns) or touching
+  rules/config/contracts/golden cases/registers under an active spec-bearing change, update the
+  delta spec, run `spec_check.py drift`, or state `no spec delta` / `未改对外行为` when observable
+  behaviour is unchanged (citing `[REQ-...]` alone does not exempt spec-drift checks).
 
 ## Checking with the script
 
-`scripts/spec_check.py` and `scripts/check_indexes.py` (standard-library Python, no installs) do
-everything an OpenSpec + collection-index CLI would:
+`~/.agents/skills/spec/scripts/spec_check.py` and `~/.agents/skills/spec/scripts/check_indexes.py`
+(standard-library Python, no installs) do everything an OpenSpec + collection-index CLI would:
 
 - `spec_check.py init [--dir specs|openspec]` — initializes `specs/index.md` + `changes/` safely.
 - `spec_check.py validate changes/<slug> [--require-signoff] [--repo-root <root>]` — after drafting
@@ -150,10 +152,12 @@ everything an OpenSpec + collection-index CLI would:
   declared). Fix every error before sign-off.
 - `spec_check.py overlap <changes-root>` — checks all active changes (including other `git worktree`
   branches) for colliding capabilities, `[REQ-ID]`s, or declared target files before parallel dispatch.
-- `spec_check.py drift changes/<slug> [--specs <specs-root>] [--git-base <ref>]` — produces an EGM
-  `Drift Report` flagging open decisions, unfinished tasks, uncovered `[REQ-ID]`s, residual
-  `ESCALATE` markers, and undeclared `UNASKED` paths in `git diff`.
-- `spec_check.py merge changes/<slug> --specs <specs-root>` — the archive dry run (below).
+- `spec_check.py drift changes/<slug> [--specs <specs-root>] [--git-base <ref>] [--full] [--no-git]` —
+  produces an EGM `Drift Report` flagging open decisions, unfinished tasks, uncovered `[REQ-ID]`s,
+  residual `ESCALATE` markers, and undeclared `UNASKED` paths. Auto-detects git base when omitted
+  and folds unrelated backlog items on large changes unless `--full` is passed.
+- `spec_check.py merge changes/<slug> --specs <specs-root>` — runs inline drift checks (blocking
+  `ESCALATE` and `UNASKED`) and plans the archive dry run (below).
 - `spec_check.py audit <specs-root>` — the living-spec audit (below).
 - `check_indexes.py [--root <repo-root>] [--sync]` — verifies all 9 harness collection indexes plus
   `specs/index.md`; `check_indexes.py --sync` deterministically regenerates sorted `index.md` files
@@ -175,7 +179,11 @@ capability the deltas would empty is retired only with `--retire <capability>` a
 confirms.
 
 After `--write`, run `spec_check.py audit <specs-root>` and `check_indexes.py --sync` (when
-collection indexes exist), then move `changes/<slug>/` to `changes/archive/YYYY-MM-DD-<slug>/`.
+collection indexes exist), then move `changes/<slug>/` to `changes/archive/YYYY-MM-DD-<slug>/`
+and commit the archived change so subsequent single-file hotfixes start from a clean working tree.
+If a typo or scenario fix is needed after `--write` and before archiving, edit the delta under
+`changes/<slug>/specs/` and rerun `spec_check.py merge changes/<slug> --specs <specs-root> --write`
+(idempotent receipt-verified resync that preserves unrelated human edits) before running `audit`.
 If `changes/<slug>/learnings.md` collected candidate lessons, promote only items carrying all three
 fields (`cue + lesson + evidence`) after human approval (`agent-instructions` §5).
 

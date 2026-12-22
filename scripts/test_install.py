@@ -365,6 +365,54 @@ class InstallAndUpdateTests(unittest.TestCase):
             self.assertIn(name, by_name, f"missing optional external {name}")
             self.assertTrue(by_name[name]["optional"], f"{name} must be optional: true")
 
+    def test_version_manifest_session_start_and_isolated_tmp_home_spec_check(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp) / "iso_home"
+            home.mkdir()
+            res = _run(["./install.sh", "all", "--apply", "--no-external"], home)
+            self.assertEqual(res.returncode, 0, res.stdout + "\n" + res.stderr)
+
+            # Version manifest written for all 3 hosts + ~/.agents/.toolkit-version.json
+            for vp in (
+                home / ".agents" / ".toolkit-version.json",
+                home / ".claude" / "hooks" / "toolkit" / "version.json",
+                home / ".codex" / "hooks" / "toolkit" / "version.json",
+                home / ".gemini" / "config" / "hooks" / "toolkit" / "version.json",
+            ):
+                self.assertTrue(vp.is_file(), f"missing {vp}")
+                vdata = json.loads(vp.read_text(encoding="utf-8"))
+                self.assertEqual(vdata["source_repo"], str(ROOT.resolve()))
+                self.assertTrue(len(vdata["core_digest"]) == 16)
+
+            # Claude & AGY register SessionStart idempotently; Codex preserves PreToolUse without adding SessionStart
+            cl_s = json.loads((home / ".claude" / "settings.json").read_text(encoding="utf-8"))
+            self.assertTrue(any("guard_check.py" in h.get("command", "") for e in cl_s["hooks"].get("SessionStart", []) for h in e.get("hooks", [])))
+            agy_h = json.loads((home / ".gemini" / "config" / "hooks.json").read_text(encoding="utf-8"))
+            self.assertIn("SessionStart", agy_h["toolkit-guard-check"])
+            cx_h = json.loads((home / ".codex" / "hooks.json").read_text(encoding="utf-8"))
+            self.assertNotIn("SessionStart", cx_h["hooks"])
+
+            # Carbon P0-1 regression: running installed spec_check.py from a /tmp isolated HOME MUST be ALLOWED by guard_check!
+            proj = Path(tmp) / "proj"
+            (proj / "specs" / "changes" / "c1").mkdir(parents=True)
+            (proj / "specs" / "index.md").write_text("# Specs Index\n", encoding="utf-8")
+            spec_installed = home / ".agents" / "skills" / "spec" / "scripts" / "spec_check.py"
+            guard_installed = home / ".claude" / "hooks" / "toolkit" / "guard_check.py"
+            env = os.environ.copy()
+            env["HOME"] = str(home)
+            env["TOOLKIT_GUARD_DIR"] = str(Path(tmp) / "gstate")
+            p_g = subprocess.run(
+                [sys.executable, str(guard_installed)],
+                input=json.dumps({
+                    "tool_name": "Bash",
+                    "tool_input": {"command": f"python3 {spec_installed} validate specs/changes/c1"},
+                    "cwd": str(proj),
+                    "session_id": "s-iso",
+                }),
+                text=True, capture_output=True, env=env, check=True,
+            )
+            self.assertEqual(json.loads(p_g.stdout), {})
+
 
 if __name__ == "__main__":
     unittest.main()

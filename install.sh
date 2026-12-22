@@ -55,8 +55,8 @@ case "$TARGET" in
 esac
 
 exec python3 - "$ROOT" "$TARGET" "$APPLY" "$REPLACE" "$EXTERNAL" "$GUARD_MODE" <<'PY'
-import json, os, re, shlex, shutil, subprocess, sys, tempfile, time
-from datetime import date
+import hashlib, json, os, re, shlex, shutil, subprocess, sys, tempfile, time
+from datetime import date, datetime, timezone
 from pathlib import Path
 
 root, target, apply, replace = Path(sys.argv[1]), sys.argv[2], sys.argv[3] == "1", sys.argv[4] == "1"
@@ -565,6 +565,71 @@ def _upsert_guard_entry(entries: list, guard_dst: Path, gcmd: str, matcher: str)
     return True
 
 
+def _repo_head_sha() -> str:
+    git_entry = root / ".git"
+    if git_entry.is_file():
+        txt = git_entry.read_text(encoding="utf-8", errors="ignore").strip()
+        if txt.startswith("gitdir:"):
+            gd = Path(txt.split(":", 1)[1].strip())
+            git_entry = gd if gd.is_absolute() else (root / gd)
+    if not git_entry.is_dir():
+        return ""
+    try:
+        head = (git_entry / "HEAD").read_text(encoding="utf-8", errors="ignore").strip()
+    except OSError:
+        return ""
+    if not head.startswith("ref:"):
+        return head
+    ref_name = head.split(":", 1)[1].strip()
+    ref_file = git_entry / ref_name
+    if ref_file.is_file():
+        return ref_file.read_text(encoding="utf-8", errors="ignore").strip()
+    packed = git_entry / "packed-refs"
+    if packed.is_file():
+        for ln in packed.read_text(encoding="utf-8", errors="ignore").splitlines():
+            if ln and not ln.startswith(("#", "^")):
+                parts = ln.split()
+                if len(parts) >= 2 and parts[1] == ref_name:
+                    return parts[0]
+    return ""
+
+
+def _core_digest() -> str:
+    rel_files = (
+        "install.sh",
+        "toolkit/rules/core.md",
+        "toolkit/engineering/skills/spec/scripts/spec_check.py",
+        "toolkit/hooks/guard-check/guard_check.py",
+        "toolkit/hooks/claim-check/claim_check.py",
+    )
+    h = hashlib.sha256()
+    for rel in rel_files:
+        p = root / rel
+        if p.is_file():
+            h.update(rel.encode("utf-8"))
+            h.update(b"\x00")
+            h.update(p.read_bytes())
+    return h.hexdigest()[:16]
+
+
+def _write_version_manifest(target_name: str, hook_dir: Path) -> None:
+    if not apply:
+        return
+    payload = {
+        "source_repo": str(root.resolve()),
+        "head_sha": _repo_head_sha(),
+        "core_digest": _core_digest(),
+        "target": target_name,
+        "installed_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+    }
+    raw = json.dumps(payload, indent=2, ensure_ascii=False) + "\n"
+    hook_dir.mkdir(parents=True, exist_ok=True)
+    (hook_dir / "version.json").write_text(raw, encoding="utf-8")
+    agents_dir = home / ".agents"
+    agents_dir.mkdir(parents=True, exist_ok=True)
+    (agents_dir / ".toolkit-version.json").write_text(raw, encoding="utf-8")
+
+
 def install_claude():
     base = home / ".claude"
     settings = base / "settings.json"
@@ -612,13 +677,19 @@ def install_claude():
         eff_mode = _effective_guard_mode(existing_gcmds)
         gcmd = _guard_cmd(guard_dst, eff_mode)
         guard_changed = _upsert_guard_entry(pre, guard_dst, gcmd, "*")
+        ss = data.setdefault("hooks", {}).setdefault("SessionStart", [])
+        ss_cmd = f"python3 {shlex.quote(str(guard_dst))}"
+        if not any(str(guard_dst) in str(h.get("command", "")) for e in ss for h in e.get("hooks", [])):
+            ss.append({"hooks": [{"type": "command", "command": ss_cmd, "timeout": 5}]})
+            guard_changed = True
         if guard_changed:
-            say(f"register PreToolUse hook ({eff_mode} mode for Tier 0/1; Rule 1 enforced) in {settings} (previous file backed up)")
+            say(f"register PreToolUse + SessionStart hook ({eff_mode} mode for Tier 0/1; Rule 1 enforced) in {settings} (previous file backed up)")
     if apply:
         hook_dst.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy(hook, hook_dst)
         if guard.is_file():
             shutil.copy(guard, guard_dst)
+            _write_version_manifest("claude", guard_dst.parent)
         if changed or guard_changed:
             backup_file(settings)
             settings.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
@@ -677,6 +748,7 @@ def install_codex():
         shutil.copy(hook, hook_dst)
         if guard.is_file():
             shutil.copy(guard, guard_dst)
+            _write_version_manifest("codex", guard_dst.parent)
         if changed or guard_changed:
             backup_file(hooks_json)
             hooks_json.parent.mkdir(parents=True, exist_ok=True)
@@ -743,18 +815,21 @@ def install_agy():
         existing_gcmds = [str(h.get("command", "")) for e in existing_agy for h in (e.get("hooks", []) if isinstance(e, dict) else [])]
         eff_mode = _effective_guard_mode(existing_gcmds)
         gcmd = _guard_cmd(guard_dst, eff_mode)
+        ss_cmd = f"python3 {shlex.quote(str(guard_dst))}"
         desired_guard = {
-            "PreToolUse": [{"matcher": "*", "hooks": [{"type": "command", "command": gcmd, "timeout": 10}]}]
+            "PreToolUse": [{"matcher": "*", "hooks": [{"type": "command", "command": gcmd, "timeout": 10}]}],
+            "SessionStart": [{"type": "command", "command": ss_cmd, "timeout": 5}],
         }
         guard_changed = hdata.get("toolkit-guard-check") != desired_guard
         if guard_changed:
             hdata["toolkit-guard-check"] = desired_guard
-            say(f"register PreToolUse hook ({eff_mode} mode for Tier 0/1; Rule 1 enforced) in {hooks_json} (previous file backed up)")
+            say(f"register PreToolUse + SessionStart hook ({eff_mode} mode for Tier 0/1; Rule 1 enforced) in {hooks_json} (previous file backed up)")
     if apply:
         hook_dst.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy(hook, hook_dst)
         if guard.is_file():
             shutil.copy(guard, guard_dst)
+            _write_version_manifest("agy", guard_dst.parent)
         if changed or guard_changed:
             backup_file(hooks_json)
             hooks_json.parent.mkdir(parents=True, exist_ok=True)

@@ -33,11 +33,14 @@ from __future__ import annotations
 import argparse
 from datetime import date, datetime, timezone
 from functools import lru_cache
+import hashlib
 import json
+import os
 import posixpath
 import re
 import subprocess
 import sys
+import unicodedata
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -61,7 +64,12 @@ FILE_OP_SUFFIX_RE = re.compile(
     rf"(?:`([^`\n]+)`\s*(?::|—|–|-|\|)?\s*|([{_FP_PATH_CHARS}]+)(?:\s+(?:(?::|—|–|-|\|)\s*)?|\s*(?::|—|–|-|\|)\s*)){_FP_TAG_WRAP}\[(Create|Modify|Delete)\]{_FP_TAG_WRAP}",
     re.I,
 )
-_TABLE_OP_CELL_RE = re.compile(rf"^{_FP_TAG_WRAP}\[(Create|Modify|Delete)\]{_FP_TAG_WRAP}$", re.I)
+_TABLE_OP_CELL_RE = re.compile(rf"^{_FP_TAG_WRAP}\[?(Create|Modify|Delete)\]?{_FP_TAG_WRAP}$", re.I)
+_MD_LINK_RE = re.compile(r"\[([^\]\n]+)\]\(([^)\s\n]+)\)")
+_FILE_OP_CONT_RE = re.compile(
+    rf"^\s*(?:,|&|\band\b)\s*(?:`([^`\n]+)`|([{_FP_PATH_CHARS}]+))",
+    re.I,
+)
 _EXTENSIONLESS_FILES = frozenset({
     "dockerfile", "makefile", "gemfile", "rakefile", "procfile",
     "justfile", "brewfile", "vagrantfile", "caddyfile", "containerfile",
@@ -84,15 +92,28 @@ COMPANION_CONFIG_BASENAMES = frozenset({
     "credits.md", "readme", "conftest.py",
 })
 DOC_SUFFIXES = (".md", ".mdx", ".rst", ".adoc", ".diff", ".patch", ".log", ".out", ".err", ".csv", ".tsv", ".stamp")
+BACKUP_SUFFIXES = (".bak", ".orig", ".tmp")
+EPHEMERAL_ARTIFACT_DIRS = frozenset({
+    "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache",
+    ".tox", ".nox", ".cache", "htmlcov", ".nyc_output",
+})
+EPHEMERAL_ARTIFACT_BASENAME_RE = re.compile(
+    r"^(?:\.coverage(?:\..+)?|coverage\.xml|cobertura\.xml|junit[^/]*\.xml|test-results[^/]*\.xml|report\.xml|\.ds_store|thumbs\.db)$",
+    re.I,
+)
+CAPTURE_TXT_BASENAME_RE = re.compile(
+    r"^(?:results|test[-_]?results|pytest[-_]?out|test[-_]?out|output|stdout|stderr|benchmark|profile)[^/]*\.txt$",
+    re.I,
+)
 TEST_FILE_RE = re.compile(
     r"(?:^|/)(?:test_[^/]+|[^/]+_test\.[^/]+|[^/]+\.(?:test|spec)\.[^/]+|[A-Za-z0-9_]+(?:Test|Tests|IT|Spec)\.[^/]+)$",
 )
 STRUCTURAL_BOUNDARY_RE = re.compile(
-    r"(?:^|/)migrations/|\.sql$|(?:^|/)schema\.[^/]+$|\.tf(?:vars)?$|(?:^|/)Dockerfile[^/]*$|(?:^|/)\.github/workflows/",
+    r"(?:^|/)migrations/|\.sql$|(?:^|/)schema\.[^/]+$|\.tf(?:\.json|vars)?$|(?:^|/)Dockerfile[^/]*$|(?:^|/)\.github/workflows/",
     re.I,
 )
 STRUCTURAL_BOUNDARY_WILDCARD_RE = re.compile(
-    r"(?:^|/)migrations(?:/|$)|\.sql$|(?:^|/)schema(?:\.[^/]+|\*)$|\.tf(?:vars)?$|(?:^|/)Dockerfile[^/]*$|(?:^|/)\.github/workflows(?:/|$)",
+    r"(?:^|/)migrations(?:/|$)|\.sql$|(?:^|/)schema(?:\.[^/]+|\*)$|\.tf(?:\.json|vars)?$|(?:^|/)Dockerfile[^/]*$|(?:^|/)\.github/workflows(?:/|$)",
     re.I,
 )
 LIVING_SPEC_PATH_RE = re.compile(
@@ -209,11 +230,15 @@ class Block:
     @property
     def statement(self) -> str:
         body = []
-        for ln in self.lines[1:]:
+        for ln in self.without_markers()[1:]:
             if SCENARIO_RE.match(ln):
                 break
             body.append(ln)
         return " ".join(x.strip() for x in body if x.strip())
+
+    def canonical_body(self) -> list[str]:
+        """Normalized body lines (without removal markers or blank-line differences) including scenario bodies."""
+        return [re.sub(r"\s+", " ", ln.strip()) for ln in self.without_markers()[1:] if ln.strip()]
 
 
 @dataclass
@@ -229,8 +254,8 @@ class Doc:
         return None
 
 
-def parse_doc(path: Path) -> Doc:
-    raw = path.read_text(encoding="utf-8").splitlines()
+def parse_doc_text(raw_text: str, path: Path) -> Doc:
+    raw = raw_text.splitlines()
     offset = 0
     if raw and raw[0].strip() == "---" and "---" in [ln.strip() for ln in raw[1:]]:
         end_fm = [ln.strip() for ln in raw[1:]].index("---") + 1
@@ -251,6 +276,10 @@ def parse_doc(path: Path) -> Doc:
         else:
             cur.append(orig)
     return doc
+
+
+def parse_doc(path: Path) -> Doc:
+    return parse_doc_text(path.read_text(encoding="utf-8"), path)
 
 
 def parse_blocks(body: list[str], first_line: int) -> tuple[list[Block], list[tuple[int, str]]]:
@@ -307,8 +336,8 @@ class Delta:
     renamed: list[tuple[str, str]] = field(default_factory=list)
 
 
-def parse_delta(path: Path, capability: str, errors: list[str], warnings: list[str]) -> Delta:
-    doc = parse_doc(path)
+def parse_delta_text(text: str, path: Path, capability: str, errors: list[str], warnings: list[str]) -> Delta:
+    doc = parse_doc_text(text, path)
     delta = Delta(capability, path, doc.section("Purpose"))
     rel = f"specs/{capability}/spec.md"
     seen_delta = False
@@ -329,12 +358,16 @@ def parse_delta(path: Path, capability: str, errors: list[str], warnings: list[s
             errors.extend(f"{rel}: {e}" for e in errs)
             continue
         blocks, stray = parse_blocks(body, line_no)
-        for ln_no, text in stray:
-            warnings.append(f"{rel}:{ln_no}: text before the first requirement in {kind} is not merged: {text.strip()[:60]!r}")
+        for ln_no, stray_txt in stray:
+            warnings.append(f"{rel}:{ln_no}: text before the first requirement in {kind} is not merged: {stray_txt.strip()[:60]!r}")
         getattr(delta, kind.lower()).extend(blocks)
     if not seen_delta:
         errors.append(f"{rel}: no delta sections (## ADDED/MODIFIED/REMOVED/RENAMED Requirements)")
     return delta
+
+
+def parse_delta(path: Path, capability: str, errors: list[str], warnings: list[str]) -> Delta:
+    return parse_delta_text(path.read_text(encoding="utf-8"), path, capability, errors, warnings)
 
 
 # --- validate -------------------------------------------------------------------------------
@@ -411,10 +444,10 @@ def check_tasks(path: Path, label: str = "tasks.md") -> list[str]:
     return errors
 
 
-def _parse_simple_yaml(path: Path) -> dict[str, object]:
-    """Parse flat key: value YAML (stdlib only) for .openspec.yaml / openspec/config.yaml."""
+def parse_simple_yaml_text(raw_text: str) -> dict[str, object]:
+    """Parse flat key: value YAML (stdlib only, exact-case keys) for .openspec.yaml / openspec/config.yaml."""
     data: dict[str, object] = {}
-    for raw in path.read_text(encoding="utf-8").splitlines():
+    for raw in raw_text.splitlines():
         line = raw.strip()
         if not line or line.startswith("#") or ":" not in line:
             continue
@@ -435,6 +468,11 @@ def _parse_simple_yaml(path: Path) -> dict[str, object]:
     return data
 
 
+def _parse_simple_yaml(path: Path) -> dict[str, object]:
+    """Parse flat key: value YAML (stdlib only) for .openspec.yaml / openspec/config.yaml."""
+    return parse_simple_yaml_text(path.read_text(encoding="utf-8", errors="replace"))
+
+
 def _task_files(change: Path) -> list[tuple[str, Path]]:
     out: list[tuple[str, Path]] = []
     tasks_md = change / "tasks.md"
@@ -448,7 +486,8 @@ def _task_files(change: Path) -> list[tuple[str, Path]]:
 
 
 def _norm_repo_rel(raw: str) -> str:
-    norm_p = posixpath.normpath(raw.replace("\\", "/"))
+    s = unicodedata.normalize("NFC", raw.replace("\\", "/"))
+    norm_p = posixpath.normpath(s)
     while norm_p.startswith("./"):
         norm_p = norm_p[2:]
     return norm_p
@@ -472,7 +511,7 @@ def is_structural_boundary_pattern(pattern: str) -> bool:
         if last not in ("*", "**"):
             if (
                 re.search(r"\.sql(?:\*|$)", low)
-                or re.search(r"\.tf(?:vars)?(?:\*|$)", low)
+                or re.search(r"\.tf(?:\.json|vars)?(?:\*|$)", low)
                 or "dockerfile" in low
                 or re.match(r"^schema(?:[.*].*|\*.*)$", low)
             ):
@@ -480,16 +519,33 @@ def is_structural_boundary_pattern(pattern: str) -> bool:
     return False
 
 
+def is_ephemeral_artifact(rel_path: str) -> bool:
+    """True for cache/coverage/test-report/OS artifacts that must never count as production source or UNASKED drift."""
+    norm_p = _norm_repo_rel(rel_path)
+    parts = [p for p in norm_p.split("/") if p]
+    if any(p in EPHEMERAL_ARTIFACT_DIRS or p.endswith(".egg-info") for p in parts):
+        return True
+    base = posixpath.basename(norm_p)
+    if EPHEMERAL_ARTIFACT_BASENAME_RE.match(base):
+        return True
+    return norm_p.lower().endswith((".pyc", ".pyo"))
+
+
 def is_production_source(rel_path: str, allow_companion_configs: bool = True) -> bool:
     norm_p = _norm_repo_rel(rel_path)
     if norm_p.startswith(("/tmp/", "/private/tmp/")) or norm_p.startswith(NON_PROD_PREFIXES):
         return False
+    if is_ephemeral_artifact(norm_p):
+        return False
     if TEST_DIR_SEG_RE.search(norm_p):
         return False
     low = norm_p.lower()
-    if low.endswith(DOC_SUFFIXES):
+    if low.endswith(DOC_SUFFIXES) or low.endswith(BACKUP_SUFFIXES):
         return False
-    if allow_companion_configs and (low.endswith(".lock") or posixpath.basename(norm_p).lower() in COMPANION_CONFIG_BASENAMES):
+    base = posixpath.basename(norm_p)
+    if CAPTURE_TXT_BASENAME_RE.match(base):
+        return False
+    if allow_companion_configs and (low.endswith(".lock") or base.lower() in COMPANION_CONFIG_BASENAMES):
         return False
     return not TEST_FILE_RE.search(norm_p)
 
@@ -623,8 +679,21 @@ def file_plan_patterns_overlap(p1: str, p2: str) -> bool:
     return dfs(0, 0)
 
 
+def _unwrap_md_links(line: str) -> str:
+    """Replace Markdown file links `[label](src/foo.py)` with backticked target paths."""
+    def _rep(m: re.Match[str]) -> str:
+        lbl = m.group(1).strip()
+        tgt = m.group(2).strip()
+        if lbl.lower() in ("create", "modify", "delete"):
+            return m.group(0)
+        if tgt.startswith(("http://", "https://", "mailto:", "#")):
+            return m.group(0)
+        return f"`{tgt}`"
+    return _MD_LINK_RE.sub(_rep, line)
+
+
 def _clean_file_plan_path(raw: str, quoted: bool = False) -> str | None:
-    s = raw.strip().strip("`'\"").rstrip(",;:").replace("\\", "/")
+    s = unicodedata.normalize("NFC", raw.strip().strip("`'\"").rstrip(",;:").replace("\\", "/"))
     while s.endswith(")") and s.count(")") > s.count("("):
         s = s[:-1]
     while s.endswith("]") and s.count("]") > s.count("["):
@@ -651,13 +720,14 @@ def _clean_file_plan_path(raw: str, quoted: bool = False) -> str | None:
 
 def _extract_cell_path(cell: str) -> tuple[bool, str] | None:
     """Extract (is_quoted, normalized_path) from a Markdown table cell, rejecting multi-word prose."""
-    m_bt = re.search(r"`([^`\n]+)`", cell)
+    cell_u = _unwrap_md_links(cell)
+    m_bt = re.search(r"`([^`\n]+)`", cell_u)
     if m_bt:
         cleaned = _clean_file_plan_path(m_bt.group(1), quoted=True)
         if cleaned:
             return True, cleaned
         return None
-    toks = cell.strip().split()
+    toks = cell_u.strip().split()
     if len(toks) == 1:
         cleaned = _clean_file_plan_path(toks[0], quoted=False)
         if cleaned:
@@ -697,18 +767,33 @@ def _extract_file_ops(change: Path) -> list[tuple[str, str, str]]:
                         chosen = next((p_val for is_q, p_val in adj if is_q), adj[0][1])
                         found.append((label, op, chosen))
                 continue
-            scan_ln = re.sub(
-                r"^\s*(?:[-*+]|\d{1,9}[.)])\s+(?:\[.\]\s+(?:\d+(?:\.\d+)+[A-Za-z]*\s+)?)?",
-                "",
-                ln,
+            scan_ln = _unwrap_md_links(
+                re.sub(
+                    r"^\s*(?:[-*+]|\d{1,9}[.)])\s+(?:\[.\]\s+(?:\d+(?:\.\d+)+[A-Za-z]*\s+)?)?",
+                    "",
+                    ln,
+                )
             )
-            prefix_hits: list[tuple[tuple[int, int], bool, str, str]] = []
+            prefix_hits: list[tuple[tuple[int, int], bool, str, list[str]]] = []
             for m in FILE_OP_PREFIX_RE.finditer(scan_ln):
                 quoted = m.group(2) is not None
                 raw_p = m.group(2) if quoted else m.group(3)
                 norm_p = _clean_file_plan_path(raw_p, quoted=quoted)
                 if norm_p:
-                    prefix_hits.append((m.span(), quoted, m.group(1).lower(), norm_p))
+                    paths = [norm_p]
+                    end_pos = m.end()
+                    while True:
+                        mc = _FILE_OP_CONT_RE.match(scan_ln[end_pos:])
+                        if not mc:
+                            break
+                        c_quoted = mc.group(1) is not None
+                        c_raw = mc.group(1) if c_quoted else mc.group(2)
+                        c_norm = _clean_file_plan_path(c_raw, quoted=c_quoted)
+                        if not c_norm:
+                            break
+                        paths.append(c_norm)
+                        end_pos += mc.end()
+                    prefix_hits.append(((m.start(), end_pos), quoted, m.group(1).lower(), paths))
             suffix_hits: list[tuple[tuple[int, int], bool, str, str]] = []
             for m in FILE_OP_SUFFIX_RE.finditer(scan_ln):
                 quoted = m.group(1) is not None
@@ -722,10 +807,11 @@ def _extract_file_ops(change: Path) -> list[tuple[str, str, str]]:
                 if s_quoted and overlapping_p and all(not p[1] for p in overlapping_p):
                     found.append((label, s_op, s_path))
                     accepted_spans.append(s_span)
-            for p_span, _p_quoted, p_op, p_path in prefix_hits:
+            for p_span, _p_quoted, p_op, p_paths in prefix_hits:
                 if any(not (p_span[1] <= a[0] or p_span[0] >= a[1]) for a in accepted_spans):
                     continue
-                found.append((label, p_op, p_path))
+                for p_path in p_paths:
+                    found.append((label, p_op, p_path))
                 accepted_spans.append(p_span)
             for s_span, _s_quoted, s_op, s_path in suffix_hits:
                 if any(not (s_span[1] <= a[0] or s_span[0] >= a[1]) for a in accepted_spans):
@@ -817,8 +903,113 @@ def _count_change_tasks(change: Path) -> tuple[int, int]:
     return done, total
 
 
-def change_capacity_status(change: Path, today: date | None = None) -> dict[str, object]:
-    """Compute requirement/capability/file counts, age_days, drain-only/ratchet status, and split_hint."""
+def _git_show_head_file(path: Path, ref: str = "HEAD") -> str | None:
+    """Read `path` from git `ref` (returns None if outside git or path not in `ref`)."""
+    probe = path.parent
+    while not probe.exists() and probe != probe.parent:
+        probe = probe.parent
+    if not probe.exists():
+        return None
+    top_out = _git_output(probe, ["rev-parse", "--show-toplevel"])
+    if not top_out or not top_out.strip():
+        return None
+    top = Path(top_out.strip()).resolve()
+    try:
+        git_rel = path.resolve().relative_to(top).as_posix()
+    except (ValueError, OSError, RuntimeError):
+        return None
+    return _git_output(top, ["show", f"{ref}:{git_rel}"])
+
+
+def _git_baseline_capacity(change: Path, baseline_ref: str = "HEAD") -> dict[str, object] | None:
+    """Read historical capacity high-water mark (reqs, caps, req_ids, cap_names) for `change` at `baseline_ref`."""
+    probe = change if change.exists() else change.parent
+    while not probe.exists() and probe != probe.parent:
+        probe = probe.parent
+    if not probe.exists():
+        return None
+    top_out = _git_output(probe, ["rev-parse", "--show-toplevel"])
+    if not top_out or not top_out.strip():
+        return None
+    top = Path(top_out.strip()).resolve()
+    try:
+        rel_change = change.resolve().relative_to(top).as_posix()
+    except (ValueError, OSError, RuntimeError):
+        return None
+    tree_out = _git_output(top, ["ls-tree", "-r", "--name-only", baseline_ref, "--", rel_change])
+    if tree_out is None:
+        return None
+    entries = [ln.strip() for ln in tree_out.splitlines() if ln.strip()]
+    if not entries:
+        return {"in_baseline": False, "reqs": 0, "caps": 0, "req_ids": set(), "cap_names": set()}
+    specs_prefix = f"{rel_change}/specs/"
+    spec_paths = [
+        p for p in entries
+        if p.startswith(specs_prefix) and p.endswith("/spec.md") and len(p[len(specs_prefix):].split("/")) >= 2
+    ]
+    reqs = 0
+    req_ids: set[str] = set()
+    cap_names: set[str] = set()
+    if spec_paths:
+        batch_in = ("\n".join(f"{baseline_ref}:{p}" for p in spec_paths) + "\n").encode("utf-8")
+        try:
+            proc = subprocess.run(
+                ["git", "cat-file", "--batch"],
+                cwd=top, input=batch_in, capture_output=True, check=False, timeout=5,
+            )
+            if proc.returncode == 0:
+                buf = proc.stdout
+                pos = 0
+                for sp in spec_paths:
+                    nl = buf.find(b"\n", pos)
+                    if nl == -1:
+                        break
+                    hdr = buf[pos:nl].decode("utf-8", errors="replace").split()
+                    pos = nl + 1
+                    if len(hdr) < 3 or hdr[1] != "blob":
+                        continue
+                    size = int(hdr[2])
+                    blob = buf[pos : pos + size].decode("utf-8", errors="replace")
+                    pos += size + 1
+                    cap = sp[len(specs_prefix) : -len("/spec.md")]
+                    cap_names.add(cap)
+                    d = parse_delta_text(blob, Path(sp), cap, [], [])
+                    reqs += len(d.added) + len(d.modified) + len(d.removed) + len(d.renamed)
+                    for b in d.added + d.modified + d.removed:
+                        req_ids.update(REQ_ID_RE.findall(b.name))
+                    for _, to in d.renamed:
+                        req_ids.update(REQ_ID_RE.findall(to))
+        except (OSError, subprocess.SubprocessError, ValueError):
+            pass
+    return {
+        "in_baseline": True,
+        "reqs": reqs,
+        "caps": len(cap_names),
+        "req_ids": req_ids,
+        "cap_names": cap_names,
+    }
+
+
+def file_plan_status(
+    change: Path,
+    repo_root: Path | None = None,
+    cap_status: dict[str, object] | None = None,
+) -> str:
+    """Three-state File Plan status: `enforced` | `degraded_single_file` | `disabled_legacy`."""
+    if _extract_file_ops(change):
+        return "enforced"
+    cap = cap_status if cap_status is not None else change_capacity_status(change)
+    if is_grandfathered_change(change, repo_root) or bool(cap.get("hist_over")):
+        return "disabled_legacy"
+    return "degraded_single_file"
+
+
+def change_capacity_status(
+    change: Path,
+    today: date | None = None,
+    baseline_ref: str | None = "HEAD",
+) -> dict[str, object]:
+    """Compute requirement/capability/file counts, age_days, git HWM baseline, drain-only/ratchet status, and split_hint."""
     meta = parse_change_meta(change)
     legacy_unscoped = meta.get("legacy_unscoped") is True
 
@@ -841,21 +1032,44 @@ def change_capacity_status(change: Path, today: date | None = None) -> dict[str,
     created_invalid: str | None = None
     age_days: int | None = None
     raw_created = meta.get("created")
+    ref_today = today if today is not None else datetime.now(timezone.utc).date()
     if raw_created is not None and raw_created != "":
         cdate = _parse_created_date(raw_created)
         if cdate is None:
             created_invalid = str(raw_created)
         else:
-            ref_today = today if today is not None else datetime.now(timezone.utc).date()
             age_days = max(0, (ref_today - cdate).days)
+    else:
+        # Fallback to git first-added date of proposal.md (or change dir) so omitting `created:` cannot evade the 14d ratchet.
+        git_added = _git_output(change, ["log", "--diff-filter=A", "--follow", "--format=%cs", "-1", "--", "proposal.md"])
+        if not (git_added and git_added.strip()):
+            git_added = _git_output(change, ["log", "--diff-filter=A", "--format=%cs", "-1", "--", "."])
+        if git_added and git_added.strip():
+            gdate = _parse_created_date(git_added.strip().splitlines()[-1])
+            if gdate is not None:
+                age_days = max(0, (ref_today - gdate).days)
 
     deltas = find_deltas(change, [])
     caps = len(deltas)
     reqs = 0
+    cur_req_ids: set[str] = set()
+    cur_cap_names: set[str] = set()
     for cap, path in deltas:
+        cur_cap_names.add(cap)
         d = parse_delta(path, cap, [], [])
         reqs += len(d.added) + len(d.modified) + len(d.removed) + len(d.renamed)
+        for b in d.added + d.modified + d.removed:
+            cur_req_ids.update(REQ_ID_RE.findall(b.name))
+        for _, to in d.renamed:
+            cur_req_ids.update(REQ_ID_RE.findall(to))
     declared_files = len({p for _, _, p in _extract_file_ops(change)})
+
+    base = _git_baseline_capacity(change, baseline_ref) if baseline_ref else None
+    base_in = bool(base and base.get("in_baseline"))
+    base_reqs = int(base["reqs"]) if base_in else 0
+    base_caps = int(base["caps"]) if base_in else 0
+    base_req_ids: set[str] = set(base["req_ids"]) if base_in else set()
+    base_cap_names: set[str] = set(base["cap_names"]) if base_in else set()
 
     over_reqs_soft = reqs > MAX_DELTAS
     over_reqs_hard = reqs > max_deltas_limit
@@ -863,8 +1077,28 @@ def change_capacity_status(change: Path, today: date | None = None) -> dict[str,
     over_caps_hard = caps > MAX_CAPABILITIES_HARD
     over_age_soft = age_days is not None and age_days > MAX_AGE_DAYS_SOFT
     over_age_hard = age_days is not None and age_days > MAX_AGE_DAYS_HARD
-    drain_only = over_age_hard or (legacy_unscoped and (over_reqs_hard or over_caps_hard))
-    ratchet_locked = over_reqs_hard or over_caps_hard or over_age_hard
+
+    hist_over_reqs = base_in and base_reqs > max_deltas_limit
+    hist_over_caps = base_in and base_caps > MAX_CAPABILITIES_HARD
+    hist_over = hist_over_reqs or hist_over_caps
+
+    ratchet_exceeded_reasons: list[str] = []
+    if base_in and (hist_over or over_age_hard or (legacy_unscoped and (over_reqs_hard or over_caps_hard))):
+        if hist_over_reqs and reqs > base_reqs:
+            ratchet_exceeded_reasons.append(f"reqs={reqs} exceeds historical baseline {base_reqs}")
+        if hist_over_caps and caps > base_caps:
+            ratchet_exceeded_reasons.append(f"caps={caps} exceeds historical baseline {base_caps}")
+        new_ids = sorted(cur_req_ids - base_req_ids) if base_req_ids else []
+        if new_ids and (hist_over or over_age_hard):
+            ratchet_exceeded_reasons.append(f"new requirement ID(s) {', '.join(new_ids[:5])} added under [DRAIN-ONLY]")
+        new_caps = sorted(cur_cap_names - base_cap_names) if base_cap_names else []
+        if new_caps and (hist_over or over_age_hard):
+            ratchet_exceeded_reasons.append(f"new capability(ies) {', '.join(new_caps[:5])} added under [DRAIN-ONLY]")
+
+    drain_only = (
+        over_age_hard or hist_over or (legacy_unscoped and (over_reqs_hard or over_caps_hard))
+    ) and not ratchet_exceeded_reasons
+    ratchet_locked = over_reqs_hard or over_caps_hard or over_age_hard or hist_over
 
     reasons: list[str] = []
     if over_reqs_hard:
@@ -900,6 +1134,17 @@ def change_capacity_status(change: Path, today: date | None = None) -> dict[str,
         "over_caps_hard": over_caps_hard,
         "over_age_soft": over_age_soft,
         "over_age_hard": over_age_hard,
+        "base_in": base_in,
+        "base_reqs": base_reqs,
+        "base_caps": base_caps,
+        "base_req_ids": sorted(base_req_ids),
+        "base_cap_names": sorted(base_cap_names),
+        "cur_req_ids": sorted(cur_req_ids),
+        "cur_cap_names": sorted(cur_cap_names),
+        "hist_over": hist_over,
+        "hist_over_reqs": hist_over_reqs,
+        "hist_over_caps": hist_over_caps,
+        "ratchet_exceeded_reasons": ratchet_exceeded_reasons,
         "drain_only": drain_only,
         "ratchet_locked": ratchet_locked,
         "split_hint": split_hint,
@@ -959,17 +1204,240 @@ def _strip_req_id(name: str) -> str:
     return re.sub(r"\s+", " ", REQ_ID_RE.sub("", name)).strip()
 
 
-def _living_blocks(living_path: Path | None) -> list[Block]:
-    if living_path is None or not living_path.is_file():
-        return []
-    doc = parse_doc(living_path)
+def _parse_living_blocks_from_text(raw_text: str, path: Path) -> list[Block]:
+    doc = parse_doc_text(raw_text, path)
     body = doc.section("Requirements") or []
     blocks, _ = parse_blocks(body, 0)
     return blocks
 
 
+def _living_blocks(living_path: Path | None) -> list[Block]:
+    if living_path is None or not living_path.is_file():
+        return []
+    return _parse_living_blocks_from_text(living_path.read_text(encoding="utf-8"), living_path)
+
+
+def _sha256_text(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def _merge_receipts_dir(probe_path: Path) -> Path:
+    probe = probe_path
+    while not probe.exists() and probe != probe.parent:
+        probe = probe.parent
+    if probe.exists():
+        gdir = _git_output(probe, ["rev-parse", "--git-common-dir"])
+        if gdir and gdir.strip():
+            gp = Path(gdir.strip())
+            if not gp.is_absolute():
+                gp = (probe / gp).resolve()
+            return gp / "spec-merge-receipts"
+    return Path(f"/tmp/toolkit-spec-merge-{os.getuid()}")
+
+
+def _merge_receipt_path(change: Path, living_path: Path) -> Path:
+    """Locate private merge receipt (in .git/spec-merge-receipts/ when in git, else /tmp/toolkit-spec-merge-<uid>/)."""
+    ch_res = str(change.resolve())
+    liv_res = str(living_path.resolve())
+    key = hashlib.sha256(f"{ch_res}|{liv_res}".encode("utf-8")).hexdigest()[:24]
+    return _merge_receipts_dir(living_path.parent) / f"{key}.json"
+
+
+def _list_change_receipts(change: Path, specs_root: Path | None = None) -> list[tuple[Path, dict[str, object]]]:
+    """Return all merge receipts belonging to `change` (catches capability deltas deleted after a prior merge)."""
+    ch_res = str(change.resolve())
+    probe = specs_root if specs_root is not None else change
+    rdir = _merge_receipts_dir(probe)
+    if not rdir.is_dir():
+        return []
+    out: list[tuple[Path, dict[str, object]]] = []
+    try:
+        for fp in sorted(rdir.glob("*.json")):
+            try:
+                data = json.loads(fp.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                continue
+            if isinstance(data, dict) and str(data.get("change_dir") or "") == ch_res:
+                out.append((fp, data))
+    except OSError:
+        return []
+    return out
+
+
+def change_deltas_merged(
+    change: Path,
+    specs_root: Path | None = None,
+    repo_root: Path | None = None,
+) -> list[str]:
+    """Return capability names whose delta spec is NOT yet reflected in the living spec (for pre-archive verification)."""
+    meta = parse_change_meta(change)
+    if meta.get("skip_specs") is True:
+        return []
+    deltas = find_deltas(change, [])
+    if not deltas:
+        return []
+    unmerged: list[str] = []
+    for cap, path in deltas:
+        d = parse_delta(path, cap, [], [])
+        if not (d.added or d.modified or d.removed or d.renamed):
+            continue
+        living = (specs_root / cap / "spec.md") if specs_root is not None else _find_living_spec_for_change(change, cap, repo_root)
+        if living is None or not living.is_file():
+            # Capability could have been cleanly retired if delta only had REMOVED; otherwise unmerged
+            if d.added or d.modified or d.renamed:
+                unmerged.append(cap)
+            continue
+        living_blocks = _living_blocks(living)
+        if not _delta_already_merged(d, living_blocks):
+            unmerged.append(cap)
+    return unmerged
+
+
+def _read_merge_receipt(change: Path, living_path: Path) -> dict[str, object] | None:
+    p = _merge_receipt_path(change, living_path)
+    if not p.is_file():
+        return None
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else None
+    except (OSError, json.JSONDecodeError):
+        return None
+
+
+def _write_merge_receipt(change: Path, living_path: Path, data: dict[str, object]) -> None:
+    p = _merge_receipt_path(change, living_path)
+    try:
+        p.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        p.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+        os.chmod(p, 0o600)
+    except OSError:
+        pass
+
+
+def _delete_merge_receipt(change: Path, living_path: Path) -> None:
+    p = _merge_receipt_path(change, living_path)
+    try:
+        p.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def _reconstruct_base_from_receipt(
+    living_path: Path, cur_text: str, receipt: dict[str, object]
+) -> tuple[bool, bool, str | None, list[str]]:
+    """Verify whether `cur_text` can safely rewind using `receipt` WITHOUT clobbering any human edits.
+
+    Returns (can_resync, base_exists, base_text_or_None, orphaned_req_names_unused).
+    - Exact match (`sha256(cur_text) == receipt['merged_sha256']`): safe full rewind to original `base_text`.
+    - Non-exact match: ONLY safe if human did NOT modify any requirement touched by the prior merge;
+      in that case reconstruct a hybrid base from `cur_text` (preserving human's `## Purpose` and
+      human's unrelated added/edited requirements!) by reverting ONLY the prior merge's own blocks.
+    """
+    merged_sha = str(receipt.get("merged_sha256") or "")
+    base_exists = bool(receipt.get("base_exists"))
+    base_text = receipt.get("base_text") if isinstance(receipt.get("base_text"), str) else None
+    if merged_sha and _sha256_text(cur_text) == merged_sha:
+        return True, base_exists, base_text, []
+
+    merged_text = receipt.get("merged_text")
+    if not isinstance(merged_text, str):
+        return False, True, cur_text, []
+
+    cur_blocks = _parse_living_blocks_from_text(cur_text, living_path)
+    merged_blocks = _parse_living_blocks_from_text(merged_text, living_path)
+    base_blocks = _parse_living_blocks_from_text(base_text, living_path) if (base_exists and base_text is not None) else []
+
+    added_names = [str(x) for x in (receipt.get("added_names") or [])]
+    modified_names = [str(x) for x in (receipt.get("modified_names") or [])]
+    renamed_pairs = [(str(p[0]), str(p[1])) for p in (receipt.get("renamed_pairs") or []) if isinstance(p, list) and len(p) == 2]
+    removed_names = [str(x) for x in (receipt.get("removed_names") or [])]
+    touched_after_norms = {norm(x) for x in added_names + modified_names} | {norm(to) for _, to in renamed_pairs}
+
+    cur_by_norm = {norm(b.name): b for b in cur_blocks}
+    merged_by_norm = {norm(b.name): b for b in merged_blocks}
+    base_by_norm = {norm(b.name): b for b in base_blocks}
+
+    # Abort if a human modified or deleted ANY requirement block that our prior merge wrote!
+    for tn in touched_after_norms:
+        mb = merged_by_norm.get(tn)
+        cb = cur_by_norm.get(tn)
+        if mb is None or cb is None or cb.canonical_body() != mb.canonical_body():
+            return False, True, cur_text, []
+
+    # Abort if a human re-added a requirement that our prior merge removed
+    for rn in removed_names:
+        if norm(rn) in cur_by_norm:
+            return False, True, cur_text, []
+
+    # Reconstruct hybrid base on top of `cur_text` (preserving human's ## Purpose and human's extra requirements!)
+    rename_to_from = {norm(to): frm for frm, to in renamed_pairs}
+    added_norms = {norm(x) for x in added_names}
+    modified_norms = {norm(x) for x in modified_names}
+
+    rebuilt: list[Block] = []
+    for cb in cur_blocks:
+        cn = norm(cb.name)
+        if cn in added_norms:
+            continue
+        if cn in rename_to_from:
+            orig_name = rename_to_from[cn]
+            ob = base_by_norm.get(norm(orig_name))
+            if ob is not None:
+                rebuilt.append(ob)
+            continue
+        if cn in modified_norms:
+            ob = base_by_norm.get(cn)
+            if ob is not None:
+                rebuilt.append(ob)
+            continue
+        rebuilt.append(cb)
+    for rn in removed_names:
+        ob = base_by_norm.get(norm(rn))
+        if ob is not None:
+            rebuilt.append(ob)
+
+    if not rebuilt and not base_exists:
+        cur_doc = parse_doc_text(cur_text, living_path)
+        merged_doc = parse_doc_text(merged_text, living_path)
+        if _trim(cur_doc.section("Purpose") or []) == _trim(merged_doc.section("Purpose") or []):
+            return True, False, None, []
+        # Human edited ## Purpose on a newly created capability: preserve cur_text's Purpose!
+        try:
+            hybrid_empty = _replace_requirements_blocks(cur_text, [])
+            return True, True, hybrid_empty, []
+        except MergeError:
+            return False, True, cur_text, []
+    try:
+        hybrid_text = _replace_requirements_blocks(cur_text, rebuilt)
+    except MergeError:
+        return False, True, cur_text, []
+    return True, True, hybrid_text, []
+
+
+def _receipt_orphaned_added(d: Delta, living_blocks: list[Block], receipt: dict[str, object]) -> list[str]:
+    """Return requirement names previously ADDED by this change's merge that were removed from delta but remain in living spec."""
+    added_before = [str(x) for x in (receipt.get("added_names") or [])]
+    if not added_before:
+        return []
+    cur_living_norms = {norm(b.name) for b in living_blocks}
+    cur_delta_norms = {norm(b.name) for b in d.added + d.modified} | {norm(to) for _, to in d.renamed}
+    cur_delta_ids = {rid for b in d.added + d.modified for rid in REQ_ID_RE.findall(b.name)} | {
+        rid for _, to in d.renamed for rid in REQ_ID_RE.findall(to)
+    }
+    orphans: list[str] = []
+    for name in added_before:
+        nn = norm(name)
+        if nn not in cur_living_norms:
+            continue
+        n_ids = REQ_ID_RE.findall(name)
+        if nn in cur_delta_norms or any(rid in cur_delta_ids for rid in n_ids):
+            continue
+        orphans.append(name)
+    return orphans
+
+
 def _delta_already_merged(d: Delta, living_blocks: list[Block]) -> bool:
-    """True when every operation in `d` is already identically reflected in `living_blocks` (post-merge, pre-archive)."""
+    """True when every operation in `d` is already identically reflected in `living_blocks` (incl. scenario bodies)."""
     if not (d.added or d.modified or d.removed or d.renamed):
         return False
     by_name = {norm(b.name): b for b in living_blocks}
@@ -981,18 +1449,20 @@ def _delta_already_merged(d: Delta, living_blocks: list[Block]) -> bool:
             return False
     for b in d.added:
         lb = by_name.get(norm(b.name))
-        if lb is None or lb.statement != b.statement or [norm(s) for s in lb.scenarios] != [norm(s) for s in b.scenarios]:
+        if lb is None or lb.canonical_body() != b.canonical_body():
             return False
     for b in d.modified:
         lb = by_name.get(norm(b.name))
-        if lb is None or lb.statement != b.statement or [norm(s) for s in lb.scenarios] != [norm(s) for s in b.scenarios]:
+        if lb is None or lb.canonical_body() != b.canonical_body():
             return False
     return True
 
 
 def validate_change(change: Path, require_signoff: bool = False,
                     repo_root: Path | None = None,
-                    today: date | None = None) -> tuple[list[str], list[str]]:
+                    today: date | None = None,
+                    allow_resync: bool = False,
+                    baseline_ref: str | None = "HEAD") -> tuple[list[str], list[str]]:
     errors: list[str] = []
     warnings: list[str] = []
     proposal = change / "proposal.md"
@@ -1008,7 +1478,7 @@ def validate_change(change: Path, require_signoff: bool = False,
     if config_path.is_file():
         _parse_simple_yaml(config_path)
     skip_specs = meta.get("skip_specs") is True
-    cap_status = change_capacity_status(change, today=today)
+    cap_status = change_capacity_status(change, today=today, baseline_ref=baseline_ref)
     if cap_status["max_deltas_invalid"] is not None:
         errors.append(f".openspec.yaml: invalid max_deltas {cap_status['max_deltas_invalid']!r}; expected a positive integer")
     if cap_status["created_invalid"] is not None:
@@ -1108,15 +1578,37 @@ def validate_change(change: Path, require_signoff: bool = False,
             if t in sets["added"]:
                 errors.append(f'{rel}: RENAMED TO "{t}" collides with an ADDED requirement')
 
-        # H4: early living-spec collision & Purpose warning before archive/merge time
+        # H4: early living-spec collision & Purpose warning before archive/merge time (receipt-verified for safe resync)
         if living_path is not None and living_path.is_file():
-            if _delta_already_merged(d, living_blocks):
+            receipt = _read_merge_receipt(change, living_path)
+            orphans = _receipt_orphaned_added(d, living_blocks, receipt) if receipt is not None else []
+            if orphans:
+                for oname in orphans:
+                    msg_o = (
+                        f'{rel}: living spec still retains requirement "{oname}" previously merged from this change '
+                        "but now removed from delta; rerun `spec_check.py merge --write` to resync before archiving"
+                    )
+                    if allow_resync:
+                        warnings.append(msg_o)
+                    else:
+                        errors.append(msg_o)
+            if not orphans and _delta_already_merged(d, living_blocks):
                 warnings.append(
                     f"{rel}: delta is already merged into living spec; archive changes/{change.name}/ to changes/archive/"
                 )
             else:
+                check_blocks = living_blocks
+                pending_resync = False
+                resync_base_exists = True
+                if receipt is not None:
+                    cur_txt = living_path.read_text(encoding="utf-8", errors="replace")
+                    can_resync, base_ex, base_txt, _ = _reconstruct_base_from_receipt(living_path, cur_txt, receipt)
+                    if can_resync:
+                        check_blocks = _parse_living_blocks_from_text(base_txt, living_path) if (base_ex and base_txt is not None) else []
+                        pending_resync = True
+                        resync_base_exists = base_ex
                 removed_or_renamed = sets["removed"] | set(froms)
-                surviving_living = [lb for lb in living_blocks if norm(lb.name) not in removed_or_renamed]
+                surviving_living = [lb for lb in check_blocks if norm(lb.name) not in removed_or_renamed]
                 for b in d.added:
                     b_norm = norm(b.name)
                     b_title = norm(_strip_req_id(b.name))
@@ -1136,7 +1628,12 @@ def validate_change(change: Path, require_signoff: bool = False,
                                     f'{rel}:{b.line_no}: ADDED "{b.name}" collides with existing {rid} '
                                     f'in living spec ("{lb.name}")'
                                 )
-                if d.purpose is not None:
+                if pending_resync and not orphans:
+                    warnings.append(
+                        f"{rel}: living spec is out of sync with prior merge of this delta; "
+                        "rerun `spec_check.py merge --write` to resync before archiving"
+                    )
+                if d.purpose is not None and not (pending_resync and not resync_base_exists):
                     warnings.append(f"{rel}: ## Purpose belongs only in a delta that creates a new capability")
         elif d.purpose is not None and (d.modified or d.removed or d.renamed):
             warnings.append(f"{rel}: ## Purpose belongs only in a delta that creates a new capability")
@@ -1159,8 +1656,43 @@ def validate_change(change: Path, require_signoff: bool = False,
         for did in sorted(task_dec_ids - proposal_dec_ids):
             errors.append(f"tasks.md: references unknown decision {did} not present in proposal.md")
 
-    # Controlled File Plan validation (always) + H3 repo_root existence check (only pre-impl for Create/Delete)
+    # Carbon P0-3B: Detect capability delta files removed AFTER a prior merge --write (orphaned living spec)
+    cur_delta_caps = {cap for cap, _ in deltas}
+    for _rpath, rdata in _list_change_receipts(change):
+        rcap = str(rdata.get("capability") or "")
+        rliv_s = str(rdata.get("living_path") or "")
+        if not rcap or rcap in cur_delta_caps or not rliv_s:
+            continue
+        rliv = Path(rliv_s)
+        if not rliv.is_file():
+            continue
+        base_ex = bool(rdata.get("base_exists"))
+        base_txt = rdata.get("base_text") if isinstance(rdata.get("base_text"), str) else None
+        cur_liv_txt = rliv.read_text(encoding="utf-8", errors="replace")
+        if base_ex and base_txt is not None and cur_liv_txt == base_txt:
+            continue
+        msg_oc = (
+            f'living spec "{rliv.name}" (capability "{rcap}") was previously merged from this change '
+            "but its delta spec has since been removed; rerun `spec_check.py merge --write` to roll it back before archiving"
+        )
+        if allow_resync:
+            warnings.append(msg_oc)
+        else:
+            errors.append(msg_oc)
+
+    # Controlled File Plan validation (always) + explicit [NO-FILE-PLAN] warning + H3 repo_root existence check
     file_ops = _extract_file_ops(change)
+    fp_mode = file_plan_status(change, repo_root=repo_root, cap_status=cap_status)
+    if fp_mode == "degraded_single_file":
+        warnings.append(
+            "[NO-FILE-PLAN] scope check degraded to 1 non-structural production file; "
+            "declare `## File Plan` (`- [Create|Modify|Delete] <path>`) in `design.md` or `tasks.md` before multi-file edits"
+        )
+    elif fp_mode == "disabled_legacy":
+        warnings.append(
+            "[NO-FILE-PLAN] file-scope whitelist NOT active for historical/drain-only change "
+            "(only structural boundaries remain guarded)"
+        )
     tasks_done, _ = _count_change_tasks(change)
     pre_impl_existence = tasks_done == 0 and phase not in ("implementing", "verified")
     for label, op, rel_path in file_ops:
@@ -1177,18 +1709,28 @@ def validate_change(change: Path, require_signoff: bool = False,
             elif op == "modify" and not target.exists():
                 errors.append(f"{label}: [Modify] {rel_path} does not exist in repo")
 
-    # [DEC-03] Per-change scope & age soft warnings / hard limits / [DRAIN-ONLY]
+    # [DEC-03] Per-change scope & age soft warnings / hard limits / Git HWM [DRAIN-ONLY]
     legacy_unscoped = bool(cap_status["legacy_unscoped"])
+    hist_over_reqs = bool(cap_status["hist_over_reqs"])
+    hist_over_caps = bool(cap_status["hist_over_caps"])
+    base_reqs = int(cap_status["base_reqs"])
+    base_caps = int(cap_status["base_caps"])
+    ratchet_exceeded = list(cap_status["ratchet_exceeded_reasons"])
     max_deltas_limit = int(cap_status["max_deltas_limit"])
     caps_count = len(deltas)
     age_days = cap_status["age_days"]
+
+    for r_err in ratchet_exceeded:
+        errors.append(f"[DRAIN-ONLY] ratchet exceeded: {r_err}; split new scope into a new change package")
+
     if total > max_deltas_limit:
-        if legacy_unscoped:
+        if legacy_unscoped or (hist_over_reqs and not ratchet_exceeded):
+            base_note = f" (historical baseline={base_reqs})" if hist_over_reqs else ""
             warnings.append(
-                f"[DRAIN-ONLY] {total} requirement deltas exceed limit {max_deltas_limit}; "
+                f"[DRAIN-ONLY] {total} requirement deltas exceed limit {max_deltas_limit}{base_note}; "
                 "finish existing tasks and archive without adding new requirements"
             )
-        else:
+        elif not ratchet_exceeded:
             errors.append(
                 f"{total} requirement deltas in one change exceed hard limit of {max_deltas_limit}; "
                 "split into smaller changes (or have a human set `max_deltas:` in .openspec.yaml)"
@@ -1197,12 +1739,13 @@ def validate_change(change: Path, require_signoff: bool = False,
         warnings.append(f"{total} requirement deltas in one change; consider splitting it (over {MAX_DELTAS})")
 
     if caps_count > MAX_CAPABILITIES_HARD:
-        if legacy_unscoped:
+        if legacy_unscoped or (hist_over_caps and not ratchet_exceeded):
+            base_note = f" (historical baseline={base_caps})" if hist_over_caps else ""
             warnings.append(
-                f"[DRAIN-ONLY] {caps_count} capabilities exceed limit {MAX_CAPABILITIES_HARD}; "
+                f"[DRAIN-ONLY] {caps_count} capabilities exceed limit {MAX_CAPABILITIES_HARD}{base_note}; "
                 "finish existing tasks and archive without adding new capabilities"
             )
-        else:
+        elif not ratchet_exceeded:
             errors.append(
                 f"{caps_count} capabilities in one change exceed hard limit of {MAX_CAPABILITIES_HARD}; "
                 "split into focused capability changes (or have a human mark `legacy_unscoped: true` for pre-existing packages)"
@@ -1218,6 +1761,13 @@ def validate_change(change: Path, require_signoff: bool = False,
             )
         elif age_days > MAX_AGE_DAYS_SOFT:
             warnings.append(f"change has been open {age_days} days (over {MAX_AGE_DAYS_SOFT}d); consider finishing and archiving")
+
+    # Freezing a change (`phase: verified`) requires zero ESCALATE markers and zero uncovered [REQ-ID]s
+    if phase == "verified" and not allow_resync:
+        v_drift, _ = drift_report(change, repo_root=repo_root, git_base=None, auto_git=False)
+        for df in v_drift:
+            if df.startswith(("ESCALATE", "UNCOVERED_REQ:")):
+                errors.append(f"phase=verified requires clean drift before freezing: {df}")
 
     return errors, warnings
 
@@ -1306,11 +1856,28 @@ def _find(blocks: list[Block], name: str, cap: str, op: str) -> int:
     raise MergeError(f'{cap}: {op} target "{name}" not found in the living spec')
 
 
-def plan_capability(delta: Delta, living_path: Path, retire: set[str]) -> str | None:
-    """Return the new living-spec text, or None when the capability is retired."""
+def _plan_capability_with_base(
+    delta: Delta, living_path: Path, retire: set[str], change: Path | None = None
+) -> tuple[str | None, bool, str | None]:
+    """Plan capability merge; returns (new_text_or_None, base_exists, base_text).
+
+    Only rewinds via an explicit merge receipt whose merged output still matches the living spec
+    (never clobbers uncommitted human edits to Purpose or requirements!).
+    """
     cap = delta.capability
-    if living_path.exists():
-        doc = parse_doc(living_path)
+    base_exists = living_path.exists()
+    base_text: str | None = living_path.read_text(encoding="utf-8") if base_exists else None
+    receipt: dict[str, object] | None = None
+    if change is not None and base_exists and base_text is not None:
+        receipt = _read_merge_receipt(change, living_path)
+        if receipt is not None:
+            can_resync, r_base_exists, r_base_text, _ = _reconstruct_base_from_receipt(living_path, base_text, receipt)
+            if can_resync:
+                base_exists = r_base_exists
+                base_text = r_base_text
+
+    if base_exists and base_text is not None:
+        doc = parse_doc_text(base_text, living_path)
         title = next((ln[2:].strip() for ln in doc.preamble if ln.startswith("# ")), cap)
         purpose = doc.section("Purpose") or []
         req_body = doc.section("Requirements")
@@ -1327,6 +1894,7 @@ def plan_capability(delta: Delta, living_path: Path, retire: set[str]) -> str | 
                       if ln.startswith("# ")), cap)
         purpose, blocks = delta.purpose, []
 
+    orig_by_norm = {norm(b.name): b for b in blocks}
     blocks = list(blocks)
     for frm, to in delta.renamed:
         i = _find(blocks, frm, cap, "RENAMED")
@@ -1356,6 +1924,22 @@ def plan_capability(delta: Delta, living_path: Path, retire: set[str]) -> str | 
                              + '; copy the full block (law 4) or mark each intended removal with '
                              '"<!-- removed scenario: <name> — <reason> -->"')
         blocks[i] = Block(blocks[i].name, mod.without_markers(), blocks[i].line_no)
+
+    # Carbon P0-3A: On first merge (no receipt), refuse to silently clobber uncommitted local edits to targeted blocks
+    if receipt is None and base_exists and base_text is not None and (delta.modified or delta.removed or delta.renamed):
+        head_text = _git_show_head_file(living_path)
+        if head_text is not None and head_text != base_text:
+            head_by_norm = {norm(b.name): b for b in _parse_living_blocks_from_text(head_text, living_path)}
+            targeted = [m.name for m in delta.modified] + [r.name for r in delta.removed] + [f for f, _ in delta.renamed]
+            for tname in targeted:
+                tn = norm(tname)
+                cb = orig_by_norm.get(tn)
+                hb = head_by_norm.get(tn)
+                if cb is not None and (hb is None or cb.canonical_body() != hb.canonical_body()):
+                    raise MergeError(
+                        f'{cap}: living spec has uncommitted local edits to "{cb.name}" vs git HEAD; '
+                        "reconcile or commit those edits before merging so they are not overwritten"
+                    )
     for add in delta.added:
         for b in blocks:
             if norm(b.name) == norm(add.name):
@@ -1371,24 +1955,66 @@ def plan_capability(delta: Delta, living_path: Path, retire: set[str]) -> str | 
         if cap not in retire:
             raise MergeError(f"{cap}: these deltas remove every requirement; rerun with --retire {cap} "
                              "after confirming the capability should be deleted")
-        return None
-    if living_path.exists():
-        return _replace_requirements_blocks(living_path.read_text(encoding="utf-8"), blocks)
-    return render_living(title, purpose, blocks)
+        return None, base_exists, base_text
+    if base_exists and base_text is not None:
+        return _replace_requirements_blocks(base_text, blocks), base_exists, base_text
+    return render_living(title, purpose, blocks), base_exists, base_text
+
+
+def plan_capability(delta: Delta, living_path: Path, retire: set[str], change: Path | None = None) -> str | None:
+    """Return the new living-spec text, or None when the capability is retired."""
+    text, _, _ = _plan_capability_with_base(delta, living_path, retire, change=change)
+    return text
 
 
 def merge_change(change: Path, specs_root: Path, write: bool, retire: set[str]) -> list[str]:
-    errors, warnings = validate_change(change, require_signoff=True)
+    errors, warnings = validate_change(change, require_signoff=True, allow_resync=True)
     if errors:
         raise MergeError("validation failed; fix these first:\n  " + "\n  ".join(errors))
-    plan: list[tuple[Path, str | None]] = []
+
+    # Inline drift check (Carbon Design #5): hard-block ESCALATE / UNASKED; surface remaining gaps as concise warnings
+    drift_findings, _ = drift_report(change, specs_root=specs_root, git_base=None, auto_git=True)
+    hard_drift = [df for df in drift_findings if df.startswith(("ESCALATE", "UNASKED:"))]
+    if hard_drift:
+        raise MergeError("drift check failed before merge; resolve first:\n  " + "\n  ".join(hard_drift))
+    soft_uncovered = [df for df in drift_findings if df.startswith("UNCOVERED_REQ:")]
+    soft_unfinished = [df for df in drift_findings if df.startswith("UNFINISHED_TASK")]
+    if soft_uncovered:
+        sample = ", ".join(s.split()[1] for s in soft_uncovered[:5] if len(s.split()) > 1)
+        warnings.append(f"[DRIFT] {len(soft_uncovered)} uncovered requirement(s) remain ({sample}); complete or split before archiving")
+    elif soft_unfinished:
+        warnings.append(f"[DRIFT] {len(soft_unfinished)} unfinished task(s) remain; finish before archiving")
+
+    plan: list[tuple[Path, str | None, Delta | None, bool, str | None, Path | None]] = []
     planned_by_path: dict[Path, str | None] = {}
+    cur_caps: set[str] = set()
     for cap, path in find_deltas(change, []):
+        cur_caps.add(cap)
         delta = parse_delta(path, cap, [], [])
         living = specs_root / cap / "spec.md"
-        planned_text = plan_capability(delta, living, retire)
-        plan.append((living, planned_text))
+        planned_text, base_ex, base_txt = _plan_capability_with_base(delta, living, retire, change=change)
+        plan.append((living, planned_text, delta, base_ex, base_txt, None))
         planned_by_path[living.resolve()] = planned_text
+
+    # Carbon P0-3B: Roll back living specs whose capability delta was deleted after a prior merge --write
+    for rpath, rdata in _list_change_receipts(change, specs_root=specs_root):
+        rcap = str(rdata.get("capability") or "")
+        rliv_s = str(rdata.get("living_path") or "")
+        if not rcap or rcap in cur_caps or not rliv_s:
+            continue
+        rliv = Path(rliv_s)
+        if not rliv.is_file():
+            continue
+        cur_txt = rliv.read_text(encoding="utf-8", errors="replace")
+        can_resync, r_base_ex, r_base_txt, _ = _reconstruct_base_from_receipt(rliv, cur_txt, rdata)
+        if not can_resync:
+            raise MergeError(
+                f'{rcap}: capability delta was removed after merge, but "{rliv}" has human edits to merged requirements; '
+                "reconcile manually before re-merging"
+            )
+        rolled = r_base_txt if (r_base_ex and r_base_txt is not None) else None
+        plan.append((rliv, rolled, None, r_base_ex, r_base_txt, rpath))
+        planned_by_path[rliv.resolve()] = rolled
 
     # Global [REQ-ID] uniqueness across all living specs (existing untouched + planned).
     global_ids: dict[str, str] = {}
@@ -1416,14 +2042,24 @@ def merge_change(change: Path, specs_root: Path, write: bool, retire: set[str]) 
                 global_ids[rid] = where
 
     report = [f"warning: {w}" for w in warnings]
-    for living, text in plan:
-        verb = "retire" if text is None else ("update" if living.exists() else "create")
+    for living, text, delta_obj, _bex, _btxt, _orp_rec in plan:
+        verb = "rollback-remove" if (delta_obj is None and text is None) else (
+            "rollback" if delta_obj is None else ("retire" if text is None else ("update" if living.exists() else "create"))
+        )
         report.append(f"{verb} {living}")
     if write:
         root_res = specs_root.resolve()
-        for living, text in plan:
+        for living, text, delta, base_ex, base_txt, orp_rec in plan:
             if text is None:
-                living.unlink()
+                if living.exists():
+                    living.unlink()
+                if orp_rec is not None:
+                    try:
+                        orp_rec.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                else:
+                    _delete_merge_receipt(change, living)
                 parent = living.parent.resolve()
                 while parent != root_res and parent.is_dir() and not any(parent.iterdir()):
                     parent.rmdir()
@@ -1431,6 +2067,26 @@ def merge_change(change: Path, specs_root: Path, write: bool, retire: set[str]) 
             else:
                 living.parent.mkdir(parents=True, exist_ok=True)
                 living.write_text(text, encoding="utf-8")
+                if delta is None:
+                    if orp_rec is not None:
+                        try:
+                            orp_rec.unlink(missing_ok=True)
+                        except OSError:
+                            pass
+                else:
+                    _write_merge_receipt(change, living, {
+                        "change_dir": str(change.resolve()),
+                        "living_path": str(living.resolve()),
+                        "capability": delta.capability,
+                        "base_exists": base_ex,
+                        "base_text": base_txt,
+                        "merged_text": text,
+                        "merged_sha256": _sha256_text(text),
+                        "added_names": [b.name for b in delta.added],
+                        "modified_names": [b.name for b in delta.modified],
+                        "removed_names": [b.name for b in delta.removed],
+                        "renamed_pairs": [[f, t] for f, t in delta.renamed],
+                    })
         report.append(f"wrote {len(plan)} capability spec(s); now run audit, then move the change to changes/archive/")
     else:
         report.append("dry run: nothing written (add --write)")
@@ -1551,9 +2207,19 @@ def _discover_active_changes(changes_root: Path, include_worktrees: bool = True)
     return found
 
 
-def check_overlap(changes_root: Path, include_worktrees: bool = True) -> list[str]:
-    """Detect capability, [REQ-ID], and target-file (exact + narrow glob) collisions across active changes and worktrees."""
-    changes = _discover_active_changes(changes_root, include_worktrees=include_worktrees)
+def check_overlap_roots(changes_roots: list[Path], include_worktrees: bool = True) -> list[str]:
+    """Detect capability, [REQ-ID], and target-file collisions across one or more change roots and worktrees."""
+    changes: list[tuple[str, Path]] = []
+    seen_dirs: set[Path] = set()
+    for cr in changes_roots:
+        if not cr.is_dir():
+            continue
+        for label, ch in _discover_active_changes(cr, include_worktrees=include_worktrees):
+            res = ch.resolve()
+            if res in seen_dirs:
+                continue
+            seen_dirs.add(res)
+            changes.append((label, ch))
     cap_owners: dict[str, list[str]] = {}
     req_owners: dict[str, list[str]] = {}
     file_owners: dict[str, list[str]] = {}
@@ -1599,10 +2265,40 @@ def check_overlap(changes_root: Path, include_worktrees: bool = True) -> list[st
     return collisions
 
 
+def check_overlap(changes_root: Path, include_worktrees: bool = True) -> list[str]:
+    """Detect capability, [REQ-ID], and target-file (exact + narrow glob) collisions across active changes and worktrees."""
+    return check_overlap_roots([changes_root], include_worktrees=include_worktrees)
+
+
+def _auto_detect_git_base(probe: Path) -> tuple[Path | None, str | None, str]:
+    """Return (git_root, base_ref, note) — HEAD if dirty/untracked, else HEAD~1 if available."""
+    top = _git_output(probe, ["rev-parse", "--show-toplevel"])
+    if not top or not top.strip():
+        return None, None, ""
+    g_root = Path(top.strip()).resolve()
+    st = _git_output(g_root, ["status", "--porcelain"])
+    if st and st.strip():
+        if _git_output(g_root, ["rev-parse", "--verify", "HEAD"]):
+            return g_root, "HEAD", "auto-detected working tree"
+        return g_root, None, ""
+    if _git_output(g_root, ["rev-parse", "--verify", "HEAD~1"]):
+        return g_root, "HEAD~1", "auto-detected last commit"
+    return g_root, None, ""
+
+
 def drift_report(change: Path, specs_root: Path | None = None, git_base: str | None = None,
-                 repo_root: Path | None = None) -> tuple[list[str], str]:
-    """Generate an EGM Drift Report checking unfinished items, uncovered REQs, UNASKED paths, and ESCALATE."""
+                 repo_root: Path | None = None, *, full: bool = False,
+                 auto_git: bool = False) -> tuple[list[str], str]:
+    """Generate an EGM Drift Report with explicit [NO-FILE-PLAN] scope status and 3-layer diff-focused folding."""
     findings: list[str] = []
+    auto_note = ""
+    eff_base = git_base
+    g_root = repo_root
+    if eff_base is None and auto_git:
+        det_root, det_base, auto_note = _auto_detect_git_base(repo_root or change)
+        if g_root is None and det_root is not None:
+            g_root = det_root
+        eff_base = det_base
 
     # 1. Open sign-off decisions
     for item in _unchecked_signoff_items(change / "proposal.md"):
@@ -1610,6 +2306,7 @@ def drift_report(change: Path, specs_root: Path | None = None, git_base: str | N
 
     # 2. Unchecked tasks & covered [REQ-ID]s
     checked_reqs: set[str] = set()
+    unfinished_entries: list[tuple[str, str, set[str]]] = []  # (finding_str, label, req_ids_on_line)
     for label, tf in _task_files(change):
         visible_lines = strip_fences(tf.read_text(encoding="utf-8").splitlines())
         file_unchecked = 0
@@ -1619,25 +2316,36 @@ def drift_report(change: Path, specs_root: Path | None = None, git_base: str | N
             file_all_reqs.update(REQ_ID_RE.findall(ln))
             if (m := UNCHECKED_BOX_RE.match(ln)):
                 file_unchecked += 1
-                findings.append(f"UNFINISHED_TASK ({label}): {m.group(1).strip()}")
+                body_s = m.group(1).strip()
+                f_str = f"UNFINISHED_TASK ({label}): {body_s}"
+                findings.append(f_str)
+                unfinished_entries.append((f_str, label, set(REQ_ID_RE.findall(body_s))))
             elif (m := CHECKED_BOX_RE.match(ln)):
                 file_checked += 1
                 checked_reqs.update(REQ_ID_RE.findall(m.group(1)))
-        # If every task/checkbox in a ticket or task file is completed, credit file-level header [REQ-ID]s too.
         if file_checked > 0 and file_unchecked == 0:
             checked_reqs.update(file_all_reqs)
 
-    # 3. Uncovered delta [REQ-ID]s (for RENAMED, require only the TO side ID)
+    # 3. Uncovered delta [REQ-ID]s (track capability per REQ-ID for diff-focused grouping)
     delta_reqs: set[str] = set()
-    for _, sp in find_deltas(change, []):
+    req_to_cap: dict[str, str] = {}
+    for cap, sp in find_deltas(change, []):
         for ln in strip_fences(sp.read_text(encoding="utf-8").splitlines()):
             if REQ_RE.match(ln):
-                delta_reqs.update(REQ_ID_RE.findall(ln))
+                for rid in REQ_ID_RE.findall(ln):
+                    delta_reqs.add(rid)
+                    req_to_cap.setdefault(rid, cap)
             elif (mr := RENAME_RE.match(ln)):
                 if mr.group(1).upper() == "TO":
-                    delta_reqs.update(REQ_ID_RE.findall(mr.group(2)))
+                    for rid in REQ_ID_RE.findall(mr.group(2)):
+                        delta_reqs.add(rid)
+                        req_to_cap.setdefault(rid, cap)
+    uncovered_entries: list[tuple[str, str, str]] = []  # (finding_str, rid, cap)
     for rid in sorted(delta_reqs - checked_reqs):
-        findings.append(f"UNCOVERED_REQ: {rid} has no completed [x] task/slice")
+        cap_of = req_to_cap.get(rid, "")
+        f_str = f"UNCOVERED_REQ: {rid} has no completed [x] task/slice"
+        findings.append(f_str)
+        uncovered_entries.append((f_str, rid, cap_of))
 
     # 4. Residual ESCALATE markers in change artifacts
     scan_files: list[tuple[str, Path]] = []
@@ -1654,16 +2362,18 @@ def drift_report(change: Path, specs_root: Path | None = None, git_base: str | N
             if ESCALATE_RE.search(ln):
                 findings.append(f"ESCALATE ({label}:{i}): {ln.strip()}")
 
-    # 5. UNASKED / MISSING_FILE_PLAN git diff paths vs declared [Create|Modify|Delete] paths
-    unasked_skipped = False
-    if git_base is not None:
-        g_root = repo_root
+    # 5. UNASKED / MISSING_FILE_PLAN git diff paths vs declared [Create|Modify|Delete] paths + focus extraction
+    declared = {p for _, _, p in _extract_file_ops(change)}
+    fp_mode = file_plan_status(change, repo_root=g_root)
+    changed_paths: set[str] = set()
+    focus_paths: list[str] = []
+    focus_caps: set[str] = set()
+    focus_req_ids: set[str] = set()
+    if eff_base is not None:
         if g_root is None:
             top = _git_output(change, ["rev-parse", "--show-toplevel"])
             g_root = Path(top.strip()) if top else change.parent
-        declared = {p for _, _, p in _extract_file_ops(change)}
-        changed_paths: set[str] = set()
-        diff_out = _git_output(g_root, ["diff", "--name-only", git_base])
+        diff_out = _git_output(g_root, ["diff", "--name-only", eff_base])
         if diff_out:
             changed_paths.update(ln.strip() for ln in diff_out.splitlines() if ln.strip())
         untracked = _git_output(g_root, ["ls-files", "--others", "--exclude-standard"])
@@ -1676,83 +2386,267 @@ def drift_report(change: Path, specs_root: Path | None = None, git_base: str | N
         non_spec_changed: list[str] = []
         for p in sorted(changed_paths):
             norm_p = _norm_repo_rel(p)
-            if rel_change and (norm_p == rel_change or norm_p.startswith(rel_change + "/")):
+            if rel_change and norm_p.startswith(rel_change + "/"):
+                sub_rel = norm_p[len(rel_change) + 1 :]
+                if sub_rel.startswith("specs/") and sub_rel.endswith("/spec.md"):
+                    focus_caps.add(sub_rel[len("specs/") : -len("/spec.md")])
+                focus_paths.append(sub_rel)
                 continue
-            if norm_p.startswith(("specs/", "openspec/")):
+            if rel_change and norm_p == rel_change:
+                continue
+            if norm_p.startswith(("specs/", "openspec/", "changes/", ".harness/")):
                 continue
             non_spec_changed.append(norm_p)
+            focus_paths.append(norm_p)
+        # Extract [REQ-ID]s touched in git diff of change artifacts
+        if rel_change:
+            ch_diff = _git_output(g_root, ["diff", "-U0", eff_base, "--", rel_change]) or ""
+            for dln in ch_diff.splitlines():
+                if dln.startswith(("+", "-")) and not dln.startswith(("+++", "---")):
+                    focus_req_ids.update(REQ_ID_RE.findall(dln))
+        # Match touched code paths to capabilities by stem/segment overlap
+        code_tokens = {
+            seg.lower() for fp in non_spec_changed
+            for seg in re.split(r"[/._-]+", fp) if len(seg) >= 3
+        }
+        for cap_name in req_to_cap.values():
+            cap_toks = {seg.lower() for seg in re.split(r"[/._-]+", cap_name) if len(seg) >= 3}
+            if cap_toks & code_tokens:
+                focus_caps.add(cap_name)
         if not declared:
             prod_changed = [p for p in non_spec_changed if is_production_source(p, allow_companion_configs=True)]
             struct_changed = [p for p in non_spec_changed if is_structural_boundary(p)]
-            grandfathered = is_grandfathered_change(change, g_root)
+            grandfathered = fp_mode == "disabled_legacy"
             if not grandfathered and (len(prod_changed) >= 2 or bool(struct_changed)):
                 sample = ", ".join(sorted(set(prod_changed) | set(struct_changed))[:5])
                 findings.append(
                     f"MISSING_FILE_PLAN: no [Create|Modify|Delete] File Plan declared, but "
                     f"{len(set(prod_changed) | set(struct_changed))} production/structural file(s) changed vs "
-                    f"{git_base} ({sample}); add a ## File Plan section"
+                    f"{eff_base} ({sample}); add a ## File Plan section"
                 )
-            else:
-                unasked_skipped = True
         else:
             for norm_p in non_spec_changed:
+                if not (is_production_source(norm_p, allow_companion_configs=True) or is_structural_boundary(norm_p)):
+                    continue
                 if not file_plan_matches(norm_p, declared):
-                    findings.append(f"UNASKED: {norm_p} changed vs {git_base} but not declared with [Create|Modify|Delete]")
+                    findings.append(f"UNASKED: {norm_p} changed vs {eff_base} but not declared with [Create|Modify|Delete]")
 
     lines = ["## Drift Report", ""]
     if specs_root is not None:
         lines.append(f"- Specs root: `{specs_root}`")
-    if git_base is not None:
-        lines.append(f"- Git base: `{git_base}`")
-    if unasked_skipped:
-        lines.append("- Note: no `[Create|Modify|Delete]` File Plan declared (optional `design.md` omitted); `UNASKED` path check skipped.")
+    if eff_base is not None:
+        note_s = f" ({auto_note})" if auto_note else ""
+        lines.append(f"- Git base: `{eff_base}`{note_s}")
+    if fp_mode == "degraded_single_file":
+        lines.append(
+            "- Scope check: DEGRADED (`[NO-FILE-PLAN]` — no `## File Plan` declared; "
+            "guard enforces 1-file boundary, `UNASKED` whitelist inactive)"
+        )
+    elif fp_mode == "disabled_legacy":
+        lines.append(
+            "- Scope check: DEGRADED (`[NO-FILE-PLAN]` historical/drain-only change — "
+            "`UNASKED` file-scope whitelist inactive; structural boundaries remain guarded)"
+        )
     if not findings:
         lines.append("No drift detected.")
     else:
-        for f_item in findings:
-            lines.append(f"- {f_item}")
+        layer1 = [f for f in findings if not f.startswith(("UNFINISHED_TASK", "UNCOVERED_REQ:"))]
+        total_backlog_candidates = len(unfinished_entries) + len(uncovered_entries)
+        use_layered = (not full) and total_backlog_candidates > 5 and (bool(focus_caps) or bool(focus_req_ids) or bool(focus_paths))
+        if not use_layered:
+            for f_item in findings:
+                lines.append(f"- {f_item}")
+        else:
+            for f_item in layer1:
+                lines.append(f"- {f_item}")
+            focus_items: list[str] = []
+            folded_tasks = 0
+            folded_reqs: list[str] = []
+            code_stems = {Path(fp).stem.lower() for fp in focus_paths if len(Path(fp).stem) >= 3}
+            for f_str, _lbl, line_rids in unfinished_entries:
+                low_f = f_str.lower()
+                is_rel = bool(line_rids & focus_req_ids) or any(req_to_cap.get(r) in focus_caps for r in line_rids) or any(st in low_f for st in code_stems)
+                if is_rel:
+                    focus_items.append(f_str)
+                else:
+                    folded_tasks += 1
+            for f_str, rid, cap_of in uncovered_entries:
+                if rid in focus_req_ids or cap_of in focus_caps:
+                    focus_items.append(f_str)
+                else:
+                    folded_reqs.append(rid)
+            if focus_items:
+                diff_lbl = ", ".join(f"`{p}`" for p in focus_paths[:4])
+                lines.append("")
+                lines.append(f"### Active Focus Gaps ({diff_lbl})")
+                for fi in focus_items:
+                    lines.append(f"- {fi}")
+            if folded_tasks > 0 or folded_reqs:
+                sample_ids = ", ".join(folded_reqs[:3])
+                extra_n = max(0, len(folded_reqs) - 3)
+                sample_s = f" ({sample_ids}{f', +{extra_n} more' if extra_n else ''})" if sample_ids else ""
+                lines.append("")
+                lines.append("### Unrelated Backlog (folded)")
+                lines.append(
+                    f"- BACKLOG_SUMMARY: {folded_tasks} unfinished task(s) and {len(folded_reqs)} uncovered [REQ-ID](s) "
+                    f"outside current diff{sample_s}; pass `--full` to expand."
+                )
     return findings, "\n".join(lines) + "\n"
 
 
+EMERGENCY_MAX_TTL_SECONDS = 24 * 3600 + 60
+
+
+def _has_root_proposal(cand: Path) -> bool:
+    ch = cand / "changes"
+    if not ch.is_dir():
+        return False
+    try:
+        return any(
+            d.is_dir() and d.name != "archive" and not d.name.startswith(".") and (d / "proposal.md").is_file()
+            for d in ch.iterdir()
+        )
+    except OSError:
+        return False
+
+
+def _is_change_package_dir(cand: Path) -> bool:
+    """True when `cand` is a `.../changes/<slug>/` change package (never mistaken for a repo root)."""
+    if cand.parent.name != "changes":
+        return False
+    if (
+        (cand / ".git").exists()
+        or (cand / "openspec").is_dir()
+        or (cand / ".harness").is_dir()
+        or (cand / "specs" / "index.md").is_file()
+        or (cand / "specs" / "changes").is_dir()
+    ):
+        return False
+    return (
+        cand.parent.parent.name in ("specs", "openspec")
+        or (cand / "proposal.md").is_file()
+        or (cand / ".openspec.yaml").is_file()
+    )
+
+
+def is_managed_repo(cand: Path) -> bool:
+    """Canonical managed-repo predicate shared by spec_check, guard_check, and claim_check."""
+    try:
+        if _is_change_package_dir(cand):
+            return False
+        if (
+            (cand / "openspec").is_dir()
+            or (cand / "specs" / "index.md").is_file()
+            or (cand / "specs" / "changes").is_dir()
+            or (cand / ".harness").is_dir()
+            or ((cand / "specs").is_dir() and _has_root_proposal(cand))
+        ):
+            return True
+        if (cand / "specs").is_dir():
+            return any((cand / "specs").rglob("spec.md"))
+    except OSError:
+        return False
+    return False
+
+
+def find_managed_root(start: Path) -> Path | None:
+    """Walk up from `start` (file or directory, even if non-existent) to the nearest managed root (stopping at .git)."""
+    cur = start
+    while not cur.exists() and cur != cur.parent:
+        cur = cur.parent
+    try:
+        cur = cur.resolve()
+    except (OSError, RuntimeError):
+        return None
+    if cur.is_file():
+        cur = cur.parent
+    for cand in (cur, *cur.parents):
+        if is_managed_repo(cand):
+            return cand
+        try:
+            if (cand / ".git").exists():
+                return None
+        except OSError:
+            return None
+    return None
+
+
+def _parse_iso_timestamp(raw: str) -> datetime | None:
+    s = raw.strip().strip("'\"")
+    if not s:
+        return None
+    if s.endswith(("Z", "z")):
+        s = s[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(s)
+    except ValueError:
+        return None
+    return (dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt).astimezone(timezone.utc)
+
+
+def _git_file_exists_in_head(repo_root: Path, rel_path: str) -> bool:
+    try:
+        top_out = _git_output(repo_root, ["rev-parse", "--show-toplevel"])
+        git_rel = rel_path
+        if top_out:
+            top = Path(top_out.strip()).resolve()
+            try:
+                prefix = repo_root.resolve().relative_to(top).as_posix()
+                if prefix and prefix != ".":
+                    git_rel = f"{prefix}/{rel_path}"
+            except (ValueError, OSError, RuntimeError):
+                pass
+        r = subprocess.run(
+            ["git", "cat-file", "-e", f"HEAD:{git_rel}"],
+            cwd=repo_root, capture_output=True, text=True, check=False, timeout=2,
+        )
+        return r.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
 def _has_active_emergency(repo_root: Path) -> bool:
+    """Aligned with guard_check/claim_check: must be committed in git HEAD (when in git), status: active, and unexpired <= 24h."""
     em_dir = repo_root / ".harness" / "emergency"
     if not em_dir.is_dir():
         return False
+    has_git = (repo_root / ".git").exists() or bool(_git_output(repo_root, ["rev-parse", "--is-inside-work-tree"]))
+    now = datetime.now(timezone.utc)
     for p in sorted(em_dir.glob("*.md")):
         if not p.is_file():
+            continue
+        try:
+            rel = p.resolve().relative_to(repo_root.resolve()).as_posix()
+        except (ValueError, OSError, RuntimeError):
+            rel = f".harness/emergency/{p.name}"
+        if has_git and not _git_file_exists_in_head(repo_root, rel):
             continue
         try:
             text = p.read_text(encoding="utf-8", errors="ignore")
         except OSError:
             continue
-        if re.search(r"^\s*status\s*:\s*active\s*$", text, re.I | re.M):
+        if not re.search(r"^\s*status\s*:\s*['\"]?active['\"]?\s*$", text, re.I | re.M):
+            continue
+        m_exp = re.search(r"^\s*expires_at\s*:\s*(.+?)\s*$", text, re.I | re.M)
+        exp_dt = _parse_iso_timestamp(m_exp.group(1)) if m_exp else None
+        if exp_dt is not None and 0 < (exp_dt - now).total_seconds() <= EMERGENCY_MAX_TTL_SECONDS:
             return True
     return False
 
 
 def repo_status(root: Path, include_worktrees: bool = True, today: date | None = None) -> dict[str, object]:
-    """Return concise machine-readable status for a repo (or unmanaged folder)."""
+    """Return concise machine-readable status for a repo (or unmanaged folder), scanning all three change layouts."""
     resolved = root.resolve()
-    top_out = _git_output(resolved, ["rev-parse", "--show-toplevel"])
-    repo_root = Path(top_out.strip()).resolve() if top_out else resolved
+    managed_root = find_managed_root(resolved)
+    if managed_root is not None:
+        repo_root = managed_root
+    else:
+        top_out = _git_output(resolved, ["rev-parse", "--show-toplevel"])
+        repo_root = Path(top_out.strip()).resolve() if top_out else resolved
 
-    managed_dir: str | None = None
-    changes_roots: list[Path] = []
-    if (repo_root / "openspec" / "specs").is_dir() or (repo_root / "openspec" / "changes").is_dir():
-        managed_dir = "openspec"
-        changes_roots.append(repo_root / "openspec" / "changes")
-    elif (
-        (repo_root / "specs" / "changes").is_dir()
-        or (repo_root / "specs" / "index.md").is_file()
-        or ((repo_root / "specs").is_dir() and any((repo_root / "specs").rglob("spec.md")))
-    ):
-        managed_dir = "specs"
-        changes_roots.append(repo_root / "specs" / "changes")
-        if (repo_root / "changes").is_dir():
-            changes_roots.append(repo_root / "changes")
-
+    managed = is_managed_repo(repo_root)
     emergency_active = _has_active_emergency(repo_root)
-    if managed_dir is None or not changes_roots:
+    if not managed:
         return {
             "managed": False,
             "managed_dir": None,
@@ -1762,17 +2656,28 @@ def repo_status(root: Path, include_worktrees: bool = True, today: date | None =
             "overlaps": [],
         }
 
+    if (repo_root / "openspec").is_dir():
+        managed_dir = "openspec"
+    elif (repo_root / "specs").is_dir():
+        managed_dir = "specs"
+    else:
+        managed_dir = ".harness"
+
+    changes_roots = [
+        cr for cr in (repo_root / "openspec" / "changes", repo_root / "specs" / "changes", repo_root / "changes")
+        if cr.is_dir()
+    ]
+
     active_changes: list[dict[str, object]] = []
-    overlaps: list[str] = []
     seen_ch: set[Path] = set()
     for changes_root in changes_roots:
-        if not changes_root.is_dir():
-            continue
         for label, ch in _discover_active_changes(changes_root, include_worktrees=include_worktrees):
             res_ch = ch.resolve()
             if res_ch in seen_ch:
                 continue
             seen_ch.add(res_ch)
+            if not any((ch / f).exists() for f in ("proposal.md", ".openspec.yaml", "tasks.md", "specs")):
+                continue
             meta = parse_change_meta(ch)
             phase = str(meta.get("phase") or "planning").lower()
             skip_specs = str(meta.get("skip_specs", "")).lower() in ("true", "1", "yes")
@@ -1780,6 +2685,7 @@ def repo_status(root: Path, include_worktrees: bool = True, today: date | None =
             tasks_done, tasks_total = _count_change_tasks(ch)
             errors, _ = validate_change(ch, require_signoff=False, today=today)
             cap_info = change_capacity_status(ch, today=today)
+            fp_mode = file_plan_status(ch, repo_root=repo_root, cap_status=cap_info)
             validate_ok = len(errors) == 0
             ready_to_archive = validate_ok and open_decisions == 0 and tasks_total > 0 and tasks_done == tasks_total
             if ":" in label:
@@ -1799,11 +2705,12 @@ def repo_status(root: Path, include_worktrees: bool = True, today: date | None =
                 "reqs": cap_info["reqs"],
                 "caps": cap_info["caps"],
                 "declared_files": cap_info["declared_files"],
+                "file_plan_mode": fp_mode,
                 "age_days": cap_info["age_days"],
                 "ready_to_archive": ready_to_archive,
                 "split_hint": cap_info["split_hint"],
             })
-        overlaps.extend(check_overlap(changes_root, include_worktrees=include_worktrees))
+    overlaps = check_overlap_roots(changes_roots, include_worktrees=include_worktrees)
 
     return {
         "managed": True,
@@ -1840,6 +2747,8 @@ def main(argv: list[str] | None = None) -> int:
     d_.add_argument("--specs", type=Path, default=None)
     d_.add_argument("--git-base", default=None)
     d_.add_argument("--repo-root", type=Path, default=None)
+    d_.add_argument("--full", action="store_true")
+    d_.add_argument("--no-git", action="store_true")
     s_ = sub.add_parser("status")
     s_.add_argument("--root", type=Path, default=Path.cwd())
     s_.add_argument("--no-worktrees", action="store_true")
@@ -1882,7 +2791,10 @@ def main(argv: list[str] | None = None) -> int:
         if not a.change.is_dir():
             print(f"error: {a.change} is not a directory", file=sys.stderr)
             return 2
-        findings, report = drift_report(a.change, specs_root=a.specs, git_base=a.git_base, repo_root=a.repo_root)
+        findings, report = drift_report(
+            a.change, specs_root=a.specs, git_base=a.git_base, repo_root=a.repo_root,
+            full=a.full, auto_git=(not a.no_git and a.git_base is None),
+        )
         print(report, end="")
         return 1 if findings else 0
     if a.cmd == "status":
@@ -1905,9 +2817,11 @@ def main(argv: list[str] | None = None) -> int:
                     age_s = f" age={ch['age_days']}d" if ch["age_days"] is not None else ""
                     ready_s = " [READY]" if ch["ready_to_archive"] else ""
                     hint_s = f" ({ch['split_hint']})" if ch["split_hint"] else ""
+                    fpm = ch.get("file_plan_mode")
+                    fp_tag = " [NO-FILE-PLAN:1-file-cap]" if fpm == "degraded_single_file" else (" [NO-FILE-PLAN:UNBOUNDED]" if fpm == "disabled_legacy" else "")
                     print(
                         f"  - {wt}{ch['slug']} [{ch['phase']}] reqs={ch['reqs']} caps={ch['caps']} "
-                        f"files={ch['declared_files']} tasks={ch['tasks_done']}/{ch['tasks_total']} "
+                        f"files={ch['declared_files']}{fp_tag} tasks={ch['tasks_done']}/{ch['tasks_total']} "
                         f"open_dec={ch['open_decisions']} valid={ch['validate_ok']}{age_s}{ready_s}{hint_s}"
                     )
         return 0

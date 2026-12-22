@@ -293,7 +293,8 @@ def check_link(rec: Record, timeout: float, fetcher=fetch) -> tuple[str, str]:
     try:
         status, final, text = fetcher(rec.url, timeout)
     except HTTPError as e:
-        e.close()
+        if getattr(e, "fp", None) is not None:
+            e.close()
         if e.code in (404, 410):
             return "NOT FOUND", f"HTTP {e.code}"
         if e.code in (401, 403, 429, 451):

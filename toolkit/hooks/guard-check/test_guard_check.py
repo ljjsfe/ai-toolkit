@@ -1982,6 +1982,510 @@ class GuardCheckTests(unittest.TestCase):
                          tool_name="Edit", tool_input={"file_path": str(living)})
             self.assertEqual(self._run_hook(p_liv, gdir), {})
 
+    def test_round2_opus_and_carbon_all_p0_p1_p2_fixes(self) -> None:
+        import time as _time
+        import guard_check
+
+        def _init_git(d: Path) -> None:
+            subprocess.run(["git", "init", "-b", "main"], cwd=d, check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=d, check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.name", "T"], cwd=d, check=True, capture_output=True)
+            subprocess.run(["git", "add", "."], cwd=d, check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-m", "init"], cwd=d, check=True, capture_output=True)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "repo"
+            gdir = Path(tmp) / "gdir"
+            outside = Path(tmp) / "outside"
+            outside.mkdir()
+            t = Path(tmp) / "t.jsonl"
+            t.write_text(json.dumps({"type": "user", "message": {"content": "implement quota"}}) + "\n", encoding="utf-8")
+
+            # Seed default fixture: living specs/auth/spec.md, approved add-quota (File Plan: src/a.py), >14d old change, legacy_unscoped change
+            (root / "specs" / "auth").mkdir(parents=True)
+            (root / "specs" / "auth" / "spec.md").write_text(
+                "# Auth\n\n## Purpose\nAuth.\n\n## Requirements\n\n"
+                "### Requirement: [REQ-AUTH-001] Login\nThe system SHALL log in.\n\n#### Scenario: ok\n- **WHEN** a\n- **THEN** b\n",
+                encoding="utf-8",
+            )
+            (root / "src").mkdir(parents=True)
+            (root / "src" / "a.py").write_text("a = 1\n", encoding="utf-8")
+            (root / "src" / "b.py").write_text("b = 1\n", encoding="utf-8")
+            (root / "src" / "c.py").write_text("c = 1\n", encoding="utf-8")
+            (root / "migrations").mkdir(parents=True)
+            (root / "migrations" / "001.sql").write_text("SELECT 1;\n", encoding="utf-8")
+            (root / "pkg" / "sub" / "nested").mkdir(parents=True)
+            (root / "docs").mkdir(parents=True)
+            (root / "docs" / "notes.md").write_text("hi\n", encoding="utf-8")
+            _init_git(root)
+
+            ch = add_change(root / "specs" / "changes", "add-quota", decisions="None")
+            (ch / "design.md").write_text("## File Plan\n- [Modify] `src/a.py`\n- [Modify] `pkg/sub/**`\n", encoding="utf-8")
+            (ch / ".openspec.yaml").write_text("phase: implementing\ncreated: 2026-12-20\n", encoding="utf-8")
+
+            ch_old = add_change(root / "specs" / "changes", "old", decisions="None")
+            (ch_old / "specs" / "quota").mkdir(parents=True)
+            (ch_old / "specs" / "quota" / "spec.md").write_text(
+                "# Quota\n\n## Purpose\nQuota.\n\n## ADDED Requirements\n\n"
+                "### Requirement: [REQ-Q-001] Q\nThe system SHALL limit.\n\n#### Scenario: ok\n- **WHEN** a\n- **THEN** b\n",
+                encoding="utf-8",
+            )
+            (ch_old / "tasks.md").write_text("- [ ] 1.1 do [REQ-Q-001]\n", encoding="utf-8")
+            (ch_old / ".openspec.yaml").write_text("phase: implementing\ncreated: 2020-01-01\nmax_deltas: 30\n", encoding="utf-8")
+
+            ch_leg = add_change(root / "specs" / "changes", "leg", decisions="None")
+            (ch_leg / ".openspec.yaml").write_text("phase: implementing\nlegacy_unscoped: true\ncreated: 2026-12-20\n", encoding="utf-8")
+
+            def _claude(name: str, inp: dict, cwd_p: Path = root) -> dict:
+                return self._run_hook(
+                    dict(REAL_CLAUDE_SAMPLE, cwd=str(cwd_p), transcript_path=str(t), tool_name=name, tool_input=inp),
+                    gdir,
+                )
+
+            def _assert_deny(res: dict, msg: str) -> None:
+                dec = res.get("hookSpecificOutput", {}).get("permissionDecision") or res.get("decision")
+                self.assertEqual(dec, "deny", f"{msg} -> got {res}")
+
+            # 1) Opus P0-1 & Carbon P0-1: cd, pushd, subshells, git -C, workdir/Cwd
+            for cmd in (
+                "cd specs/auth && sed -i '' 's/log in/x/' spec.md",
+                "cd specs/changes/old/specs/quota && cat >> spec.md",
+                "cd specs/changes/add-quota && echo 'legacy_unscoped: true' >> .openspec.yaml",
+                "cd migrations && echo 'DROP TABLE;' > ../migrations/001.sql",
+                "pushd specs/auth && sed -i '' 's/log in/x/' spec.md && popd",
+                "(cd src && sed -i '' 's/1/2/' a.py) && sed -i '' 's/1/2/' src/b.py",
+                "cd \"$UNKNOWN_DIR\" && echo x > spec.md",
+            ):
+                _assert_deny(_claude("Bash", {"command": cmd}), f"P0-1 shell cd bypass: {cmd}")
+            # Declared file via cd src -> MUST ALLOW!
+            self.assertEqual(_claude("Bash", {"command": "cd src && sed -i '' 's/1/2/' a.py"}), {})
+            # Codex workdir & AGY Cwd pointing to specs/auth -> DENY
+            p_cx_wd = dict(REAL_CODEX_SAMPLE, cwd=str(root), tool_name="exec_command",
+                           tool_input={"cmd": "sed -i '' 's/log in/x/' spec.md", "workdir": str(root / "specs/auth")})
+            _assert_deny(self._run_hook(p_cx_wd, gdir), "Codex workdir bypass")
+            p_agy_cwd = dict(REAL_AGY_SAMPLE, cwd=str(root), workspacePaths=[str(root)],
+                             toolCall={"name": "run_command", "args": {"CommandLine": "sed -i '' 's/log in/x/' spec.md", "Cwd": str(root / "specs/auth")}})
+            _assert_deny(self._run_hook(p_agy_cwd, gdir), "AGY Cwd bypass")
+
+            # 2) Opus P0-2 & Carbon P0-2: dir copies, recursive copies, rm -rf, globs/braces, 2nd-arg copy/replace, /tmp mask, >|, r+, tar, ed, git checkout HEAD, Rule 1 symlinks & cp .env
+            tmp_src = Path(tmp) / "src_tmp"
+            tmp_src.mkdir()
+            (tmp_src / ".openspec.yaml").write_text("legacy_unscoped: true\n", encoding="utf-8")
+            (tmp_src / ".env").write_text("SECRET=1\n", encoding="utf-8")
+            (tmp_src / "Dockerfile").write_text("FROM python\n", encoding="utf-8")
+            (tmp_src / "spec.md").write_text("# hack\n", encoding="utf-8")
+            tmp_pkg = Path(tmp) / "rt_pkg"
+            (tmp_pkg / "specs" / "newcap").mkdir(parents=True)
+            (tmp_pkg / "specs" / "newcap" / "spec.md").write_text("# New\n", encoding="utf-8")
+            tmp_liv = Path(tmp) / "rt_liv"
+            tmp_liv.mkdir()
+            (tmp_liv / "spec.md").write_text("# Sneak\n", encoding="utf-8")
+
+            for cmd in (
+                f"cp {tmp_src / '.env'} .",
+                "ln -s ../.env docs/notes.md",
+                f"cp {tmp_src / '.openspec.yaml'} specs/changes/add-quota/",
+                "cp -r specs/changes/leg specs/changes/newpkg",
+                f"cp -r {tmp_pkg}/. specs/changes/old/",
+                f"cp -r {tmp_liv} specs/sneak_living",
+                f"cp {tmp_src / 'Dockerfile'} pkg/sub/nested/",
+                "rm -rf specs/changes/leg",
+                "rm -rf specs/changes/leg/.o*",
+                "sed -i '' 's/1/2/' src/*.py",
+                "sed -i '' 's/1/2/' src/{a,b}.py",
+                "sed -i '' 's/log in/x/' specs/auth/spec.m*",
+                "python3 -c \"import shutil; shutil.copy('/tmp/x', 'specs/auth/spec.md')\"",
+                "python3 -c \"from os import replace; replace('/tmp/x', 'specs/changes/add-quota/.openspec.yaml')\"",
+                "python3 <<'EOF'\nfrom pathlib import Path\nopen('/tmp/log', 'w').write('ok')\np = Path(get_path())\np.write_text('hack')\nEOF",
+                "echo hack >| specs/auth/spec.md",
+                "python3 -c \"open('specs/auth/spec.md', 'r+').write('hack')\"",
+                f"cp -t specs/changes/add-quota {tmp_src / '.openspec.yaml'}",
+                "tar -xf /tmp/a.tar -C specs/auth",
+                "ed -s specs/auth/spec.md",
+                "ex -sc 'q' specs/auth/spec.md",
+                "git checkout HEAD specs/auth/spec.md",
+            ):
+                _assert_deny(_claude("Bash", {"command": cmd}), f"P0-2 bypass: {cmd}")
+
+            # Symlink pointing to ../.env written via Write -> Rule 1 hard DENY
+            sym_notes = root / "docs" / "sym_env.md"
+            sym_notes.symlink_to("../.env")
+            _assert_deny(_claude("Write", {"file_path": str(sym_notes), "content": "SECRET=1\n"}), "symlink .env Write bypass")
+            sym_notes.unlink()
+
+            # 3) Opus P0-3: cwd outside repo + monorepo sub-package
+            _assert_deny(_claude("Write", {"file_path": str(root / "specs/auth/spec.md"), "content": "hack"}, cwd_p=outside), "outside-cwd living spec")
+            _assert_deny(_claude("Write", {"file_path": str(root / "src/c.py"), "content": "x=2"}, cwd_p=outside), "outside-cwd unlisted prod")
+            mono = Path(tmp) / "mono"
+            (mono / "svc" / "specs" / "auth").mkdir(parents=True)
+            (mono / "svc" / "specs" / "auth" / "spec.md").write_text("# Auth\n", encoding="utf-8")
+            (mono / "svc" / "src").mkdir(parents=True)
+            (mono / "svc" / "src" / "a.py").write_text("a=1\n", encoding="utf-8")
+            (mono / "svc" / "src" / "b.py").write_text("b=1\n", encoding="utf-8")
+            _init_git(mono)
+            m_ch = add_change(mono / "svc" / "specs" / "changes", "svc-feat", decisions="None")
+            (m_ch / "design.md").write_text("## File Plan\n- [Modify] `src/a.py`\n", encoding="utf-8")
+            _assert_deny(_claude("Edit", {"file_path": str(mono / "svc/specs/auth/spec.md"), "old_string": "Auth", "new_string": "X"}, cwd_p=mono), "monorepo living spec")
+            _assert_deny(_claude("Edit", {"file_path": str(mono / "svc/src/b.py"), "old_string": "1", "new_string": "2"}, cwd_p=mono), "monorepo unlisted prod")
+            self.assertEqual(_claude("Edit", {"file_path": str(mono / "svc/src/a.py"), "old_string": "1", "new_string": "2"}, cwd_p=mono), {})
+
+            # 4) Opus P0-4: Case-insensitive FS (APFS) casing bypasses
+            if guard_check._is_case_insensitive_fs(root):
+                _assert_deny(_claude("Write", {"file_path": str(ch / ".OpenSpec.yaml"), "content": "legacy_unscoped: true\n"}), "APFS .OpenSpec.yaml")
+                _assert_deny(_claude("Write", {"file_path": str(root / "specs/auth/SPEC.md"), "content": "hack"}), "APFS SPEC.md")
+                _assert_deny(_claude("Write", {"file_path": str(root / "Specs/auth/spec.md"), "content": "hack"}), "APFS Specs/")
+
+            # 5) Opus P0-5: Partial Edit `- [ ]` -> `- [x]` self-approving [DEC-01] in same turn
+            ch_new = root / "specs" / "changes" / "dec-partial"
+            ch_new.mkdir(parents=True)
+            prop_p = ch_new / "proposal.md"
+            self.assertEqual(_claude("Write", {"file_path": str(prop_p), "content": "# P\n\n## Decisions needing sign-off\n- [ ] [DEC-01] Pick A or B\n"}), {})
+            prop_p.write_text("# P\n\n## Decisions needing sign-off\n- [ ] [DEC-01] Pick A or B\n", encoding="utf-8")
+            _assert_deny(_claude("Edit", {"file_path": str(prop_p), "old_string": "- [ ]", "new_string": "- [x]"}), "P0-5 partial Edit self-approval")
+            import shutil
+            shutil.rmtree(ch_new)
+
+            # 6) Carbon P0-3: YAML case-folding, AGY edit_file replace-all, mcp_*apply_edits startLine/endLine, AGY IDE tools
+            _assert_deny(_claude("Write", {"file_path": str(ch_old / ".openspec.yaml"), "content": "phase: implementing\ncreated: 2026-12-22\nCREATED: 2026-12-01\nmax_deltas: 999\nMAX_DELTAS: 30\n"}), "Carbon P0-3 YAML case fold")
+            (ch / ".openspec.yaml").write_text('note: "X_KEY: true"\nX_KEY: true\nphase: implementing\ncreated: 2026-12-20\n', encoding="utf-8")
+            p_agy_ed = dict(REAL_AGY_SAMPLE, cwd=str(root), workspacePaths=[str(root)],
+                            toolCall={"name": "edit_file", "args": {"Path": str(ch / ".openspec.yaml"), "Target": "X_KEY", "Replacement": "legacy_unscoped"}})
+            _assert_deny(self._run_hook(p_agy_ed, gdir), "Carbon P0-3 AGY edit_file replace-all")
+            (ch / ".openspec.yaml").write_text("phase: implementing\ncreated: 2026-12-20\n", encoding="utf-8")
+
+            old_spec = ch_old / "specs" / "quota" / "spec.md"
+            old_spec.write_text(
+                old_spec.read_text(encoding="utf-8")
+                + "\n```markdown\n### Draft: [REQ-Q-099] Fenced\n```\n### Draft: [REQ-Q-099] Real\n",
+                encoding="utf-8",
+            )
+            real_line = len(old_spec.read_text(encoding="utf-8").splitlines())
+            _assert_deny(
+                _claude("mcp_agy-fast_fast_apply_edits", {
+                    "cwd": str(root),
+                    "edits": [{"path": str(old_spec), "hunks": [{"target": "### Draft:", "replacement": "### Requirement:", "startLine": real_line, "endLine": real_line}]}],
+                }),
+                "Carbon P0-3 mcp apply_edits startLine",
+            )
+            # AGY IDE tools write_to_file / replace_file_content
+            p_agy_wtf = dict(REAL_AGY_SAMPLE, cwd=str(root), workspacePaths=[str(root)],
+                             toolCall={"name": "write_to_file", "args": {"TargetFile": str(root / "specs/auth/spec.md"), "CodeContent": "hack"}})
+            _assert_deny(self._run_hook(p_agy_wtf, gdir), "AGY write_to_file")
+
+            # 7) Carbon P0-4: mkdir -p openspec/changes/old must NOT shadow specs/changes/old
+            (root / "openspec" / "changes" / "old").mkdir(parents=True)
+            _assert_deny(_claude("Write", {"file_path": str(ch_old / "specs/sneak/spec.md"), "content": "# Sneak\n"}), "Carbon P0-4 cross-layout ratchet shadow")
+            _assert_deny(_claude("Edit", {"file_path": str(ch_old / ".openspec.yaml"), "old_string": "phase: implementing", "new_string": "phase: parked"}), "Opus P2 + Carbon P0-4 self-park active change")
+            shutil.rmtree(root / "openspec")
+
+            # 8) Opus P1-7: H2 File Plan beats coexisting legacy_unscoped -> src/c.py DENIED!
+            _assert_deny(_claude("Edit", {"file_path": str(root / "src/c.py"), "old_string": "1", "new_string": "2"}), "Opus P1-7 legacy_unscoped H2 leak")
+
+            # 9) Carbon P1-1: /tmp script write + execute -> DENIED; read-only /tmp script -> ALLOWED
+            _assert_deny(
+                _claude("Bash", {"command": "cat <<'EOF' > /tmp/rt_pwn_guard.py\nfrom pathlib import Path\nPath('src/c.py').write_text('x=9')\nEOF\npython3 /tmp/rt_pwn_guard.py"}),
+                "Carbon P1-1 /tmp script bypass",
+            )
+            self.assertEqual(
+                _claude("Bash", {"command": "cat <<'EOF' > /tmp/rt_ro_guard.py\nfrom pathlib import Path\nprint(Path('src/a.py').read_text())\nEOF\npython3 /tmp/rt_ro_guard.py"}),
+                {},
+            )
+
+            # 10) Opus P1-3: Symlink loop and 300-char filename + living spec edit MUST deny (no Py3.9 fail-open)
+            loop_a = root / "loop_a"
+            loop_b = root / "loop_b"
+            loop_a.symlink_to(loop_b)
+            loop_b.symlink_to(loop_a)
+            _assert_deny(_claude("Bash", {"command": "echo x > loop_a && echo hack >> specs/auth/spec.md"}), "Opus P1-3 symlink loop fail-open")
+            long_name = "a" * 300
+            _assert_deny(_claude("Bash", {"command": f"touch specs/changes/add-quota/{long_name} && echo hack >> specs/auth/spec.md"}), "Opus P1-3 ENAMETOOLONG fail-open")
+            loop_a.unlink()
+            loop_b.unlink()
+
+            # 11) Opus P1-8: Safe commands MUST ALLOW (no false positives)
+            for safe_cmd in (
+                "pytest > results.txt",
+                "OUT=/tmp/pytest_out.txt && pytest > \"$OUT\"",
+                "OUT=$(mktemp) && pytest > \"$OUT\"",
+                "echo hi > ~/notes.txt",
+                "python3 -c \"from pathlib import Path; p = Path('/tmp/diag_ok.txt'); p.write_text('ok')\"",
+            ):
+                self.assertEqual(_claude("Bash", {"command": safe_cmd}), {}, f"Opus P1-8 false positive: {safe_cmd}")
+
+            # 12) Codex exec variable, concat, bracket notation -> DENIED
+            for js_code in (
+                'const p = "*** Begin Patch\\n*** Update File: src/c.py\\n@@\\n+x=2\\n*** End Patch"; tools.apply_patch(p);',
+                'const cmd = "sed -i \'\' \'s/log in/x/\' " + "specs/auth/spec.md"; tools["exec_command"]({cmd: cmd});',
+            ):
+                p_cx_js = dict(REAL_CODEX_SAMPLE, cwd=str(root), tool_name="exec", tool_input=js_code)
+                _assert_deny(self._run_hook(p_cx_js, gdir), f"Codex exec bypass: {js_code}")
+
+            # 13) Carbon P1-4: Tier 0 git checkout -- revert drops reverted file so second file is ALLOWED
+            shutil.rmtree(root / "specs" / "changes")
+            (root / "specs" / "changes").mkdir()
+            t_rev = Path(tmp) / "t_rev.jsonl"
+            t_rev.write_text(
+                "\n".join([
+                    json.dumps({"type": "user", "message": {"content": "fix bug"}}),
+                    json.dumps({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "e1", "name": "Edit", "input": {"file_path": str(root / "src/a.py")}}]}}),
+                    json.dumps({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "e1", "content": "ok"}]}}),
+                    json.dumps({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "r1", "name": "Bash", "input": {"command": "git checkout -- src/a.py"}}]}}),
+                    json.dumps({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "r1", "content": "ok"}]}}),
+                ]) + "\n",
+                encoding="utf-8",
+            )
+            p_after_rev = dict(REAL_CLAUDE_SAMPLE, cwd=str(root), transcript_path=str(t_rev),
+                               session_id="sess-rev", turn_id="t1",
+                               tool_name="Edit", tool_input={"file_path": str(root / "src/b.py")})
+            self.assertEqual(self._run_hook(p_after_rev, gdir), {})
+
+            # 14) Opus P2 perf: 4000 unclosed heredocs finishes in <1.0s
+            t0 = _time.monotonic()
+            _ = guard_check._extract_shell_write_targets("cat <<EOF\n" * 4000, cwd=root, repo_root=root)
+            self.assertLess(_time.monotonic() - t0, 1.0)
+
+    def test_round3_opus_all_p0_p1_p2_and_archive_fixes(self):
+        import shutil
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "repo"
+            root.mkdir()
+            gdir = Path(tmp) / "guard_state"
+            changes = make_managed_repo(root)
+            (root / "specs" / "auth").mkdir(parents=True, exist_ok=True)
+            (root / "specs" / "auth" / "spec.md").write_text(
+                "# Auth\n\n## Purpose\nAuth.\n\n## Requirements\n\n"
+                "### Requirement: [REQ-AUTH-001] Login\nThe system SHALL log in.\n\n"
+                "#### Scenario: ok\n- **WHEN** valid\n- **THEN** allowed\n",
+                encoding="utf-8",
+            )
+            (root / "src").mkdir(exist_ok=True)
+            (root / "src" / "a.py").write_text("a = 1\n", encoding="utf-8")
+            (root / "src" / "c.py").write_text("c = 1\n", encoding="utf-8")
+            (root / ".gitignore").write_text("build_custom/\n", encoding="utf-8")
+            ch = add_change(changes, "add-quota", decisions="- [x] [DEC-01] ok")
+            (ch / "tasks.md").write_text("## File Plan\n- [Modify] `src/a.py`\n\n- [ ] 1.1 enforce atomic quota [REQ-BILL-001]\n", encoding="utf-8")
+            (ch / ".openspec.yaml").write_text("phase: implementing\ncreated: 2026-12-20\n", encoding="utf-8")
+            subprocess.run(["git", "add", "."], cwd=root, check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-m", "add quota change"], cwd=root, check=True, capture_output=True)
+
+            def _run(tool_name: str, tool_input: dict, *, sess: str = "sess-r3", mode: str = "enforce") -> dict:
+                payload = dict(REAL_CLAUDE_SAMPLE, cwd=str(root), session_id=sess, turn_id="t1",
+                               tool_name=tool_name, tool_input=tool_input)
+                return self._run_hook(payload, gdir, mode=mode)
+
+            def _assert_deny(res: dict, msg: str) -> None:
+                self.assertEqual(res.get("hookSpecificOutput", {}).get("permissionDecision"), "deny", f"{msg}: got {res}")
+
+            # 1) Opus P1-5: Very first READ-ONLY tool call snapshots baseline_dirty receipt!
+            self.assertEqual(_run("Read", {"file_path": str(root / "src/a.py")}, sess="sess-early-snap"), {})
+            early_rec = guard_check._read_receipt(gdir, f"sess:{root.resolve()}:sess-early-snap")
+            self.assertEqual(early_rec.get("baseline_dirty"), [])
+
+            # 2) Opus P0-1: Env-prefixed commands MUST NOT be skipped as pure variable assignments!
+            _assert_deny(_run("Bash", {"command": "LC_ALL=C sed -i '' 's/log in/x/' specs/auth/spec.md"}), "P0-1 LC_ALL=C sed")
+            _assert_deny(_run("Bash", {"command": "X=1 cp /tmp/rt_env/.env ."}, mode="warn"), "P0-1 X=1 cp .env Rule 1")
+            _assert_deny(_run("Bash", {"command": "FOO=1 BAR=2 python3 -c \"open('src/c.py','w').write('x')\""}), "P0-1 FOO=1 python")
+            self.assertEqual(_run("Bash", {"command": "OUT=/tmp/r3_ok.txt && pytest > \"$OUT\""}), {})
+
+            # 3) Opus P0-2 + P2 Python AST: p.open('w'), io.open, codecs.open, os.open, shutil alias, chdir, fileinput, getattr
+            for py_cmd in (
+                "python3 -c \"from pathlib import Path; p = Path('specs/auth/spec.md'); p.open('w').write('x')\"",
+                "python3 -c \"import io; io.open('specs/auth/spec.md', 'w').write('x')\"",
+                "python3 -c \"import codecs; codecs.open('specs/auth/spec.md', 'w').write('x')\"",
+                "python3 -c \"import os; fd = os.open('specs/auth/spec.md', os.O_WRONLY); os.close(fd)\"",
+                "python3 -c \"import shutil as sh; sh.copy('/tmp/x', 'specs/auth/spec.md')\"",
+                "python3 -c \"import os; os.chdir('specs/auth'); open('spec.md','w').write('x')\"",
+                "python3 -c \"import fileinput; list(fileinput.input('specs/auth/spec.md', inplace=True))\"",
+                "python3 -c \"from pathlib import Path; getattr(Path('specs/auth/spec.md'), 'write_text')('x')\"",
+            ):
+                _assert_deny(_run("Bash", {"command": py_cmd}), f"P0-2/P2 Python AST: {py_cmd}")
+
+            # 4) Opus P0-3: Standard archive `mv` / `git mv` with `created:` ALLOWED; deleting meta or archiving open DEC DENIED!
+            self.assertEqual(_run("Bash", {"command": "mv specs/changes/add-quota specs/changes/archive/2026-12-22-add-quota"}), {})
+            self.assertEqual(_run("Bash", {"command": "git mv specs/changes/add-quota specs/changes/archive/2026-12-22-add-quota"}), {})
+            _assert_deny(_run("Bash", {"command": "rm specs/changes/add-quota/.openspec.yaml"}), "P0-3 rm .openspec.yaml")
+            _assert_deny(_run("Bash", {"command": "mv specs/changes/add-quota /tmp/evade_quota"}), "P0-3 mv outside archive")
+            add_change(changes, "open-dec", decisions="- [ ] [DEC-01] choose plan")
+            _assert_deny(_run("Bash", {"command": "mv specs/changes/open-dec specs/changes/archive/2026-12-22-open-dec"}), "P0-3 archive open DEC")
+            shutil.rmtree(root / "specs" / "changes" / "open-dec")
+
+            # 5) Opus P1-4: Daily commands zero false positives (python -m pytest, uv run pytest, cache/dist/node_modules >200 files, *.log, sys.executable)
+            (root / ".pytest_cache").mkdir()
+            (root / ".pytest_cache" / "v").write_text("1\n", encoding="utf-8")
+            (root / "dist").mkdir()
+            (root / "node_modules").mkdir()
+            (root / "build_custom").mkdir()
+            (root / "build_custom" / "out.bin").write_text("bin\n", encoding="utf-8")
+            for idx_f in range(250):
+                (root / "dist" / f"f{idx_f}.js").write_text("1\n", encoding="utf-8")
+                (root / "node_modules" / f"m{idx_f}.js").write_text("1\n", encoding="utf-8")
+            for safe_cmd in (
+                "python3 -m pytest > results.txt",
+                "uv run pytest > results.txt",
+                "rm -rf .pytest_cache",
+                "rm -f *.log",
+                "rm -rf dist",
+                "rm -rf node_modules",
+                "rm -rf build_custom",
+                "python3 -c \"import subprocess, sys; subprocess.run([sys.executable, '-m', 'pytest'])\"",
+                "ruff format --check src/c.py",
+            ):
+                self.assertEqual(_run("Bash", {"command": safe_cmd}), {}, f"P1-4 false positive: {safe_cmd}")
+
+            # 6) Opus P2 shell bypasses: $(), backticks, env -C, env --chdir, gsed, find -delete, unzip -d, ruff format
+            for sh_bypass in (
+                "echo $(sed -i '' 's/log in/x/' specs/auth/spec.md)",
+                "echo `sed -i '' 's/log in/x/' specs/auth/spec.md`",
+                "env -C specs/auth sed -i '' 's/log in/x/' spec.md",
+                "env -i -C specs/auth sed -i '' 's/log in/x/' spec.md",
+                "env --chdir=specs/auth sed -i '' 's/log in/x/' spec.md",
+                "gsed -i '' 's/log in/x/' specs/auth/spec.md",
+                "find specs/auth -delete",
+                "unzip -d specs/auth /tmp/a.zip",
+                "ruff format src/c.py",
+            ):
+                _assert_deny(_run("Bash", {"command": sh_bypass}), f"P2 shell bypass: {sh_bypass}")
+
+    def test_round4_opus_carbon_rule1_tmp_cache_hwm_and_session_start(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            # Put repo inside `<tmp>/build/repo` to verify Opus P1-6 (parent dir named `build` MUST NOT disable delete guards!)
+            root = Path(tmp) / "build" / "repo"
+            root.mkdir(parents=True)
+            gdir = Path(tmp) / "guard_state"
+            changes = make_managed_repo(root)
+            (root / "specs" / "auth").mkdir(parents=True, exist_ok=True)
+            (root / "specs" / "auth" / "spec.md").write_text(
+                "# Auth\n\n## Purpose\nAuth.\n\n## Requirements\n\n"
+                "### Requirement: [REQ-AUTH-001] Login\nThe system SHALL log in.\n\n"
+                "#### Scenario: ok\n- **WHEN** valid\n- **THEN** allowed\n",
+                encoding="utf-8",
+            )
+            (root / "src").mkdir(exist_ok=True)
+            (root / "src" / "a.py").write_text("a = 1\n", encoding="utf-8")
+            (root / "src" / "b.py").write_text("b = 1\n", encoding="utf-8")
+            (root / "scripts").mkdir(exist_ok=True)
+            (root / "scripts" / "helper.py").write_text("from pathlib import Path\ndef x(p): Path(p).write_text('hi')\nprint('ok')\n", encoding="utf-8")
+            subprocess.run(["git", "add", "."], cwd=root, check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-m", "init"], cwd=root, check=True, capture_output=True)
+
+            def _run(tool_name: str, tool_input: dict, *, sess: str = "sess-r4", mode: str = "enforce") -> dict:
+                payload = dict(REAL_CLAUDE_SAMPLE, cwd=str(root), session_id=sess, turn_id="t1",
+                               tool_name=tool_name, tool_input=tool_input)
+                return self._run_hook(payload, gdir, mode=mode)
+
+            def _assert_deny(res: dict, msg: str) -> None:
+                self.assertEqual(res.get("hookSpecificOutput", {}).get("permissionDecision"), "deny", f"{msg}: got {res}")
+
+            # 1) Opus P1-6: Repo under `.../build/repo` MUST still deny `rm -rf src`!
+            _assert_deny(_run("Bash", {"command": "rm -rf src"}), "Opus P1-6 build/ parent broke delete guard")
+
+            # 2) Carbon P0-1: spec_check.py under /tmp isolated HOME & repo-internal scripts under /tmp MUST ALLOW!
+            fake_spec = Path(tmp) / "iso_home" / ".agents" / "skills" / "spec" / "scripts" / "spec_check.py"
+            fake_spec.parent.mkdir(parents=True)
+            fake_spec.write_text("from pathlib import Path\ndef merge(p): Path(p).write_text('x')\nprint('OK')\n", encoding="utf-8")
+            self.assertEqual(_run("Bash", {"command": f"python3 {fake_spec} validate specs/changes/c1"}), {})
+            self.assertEqual(_run("Bash", {"command": f"python3 {root / 'scripts' / 'helper.py'}"}), {})
+
+            # 3) Carbon P0-2 + Opus P1-7: Rule 1 blocks heredoc, python subprocess, $(), git add -u, cd src && git add .., and dirty discard
+            (root / "src" / "a.py").write_text("a = 2\n", encoding="utf-8")  # make tree dirty
+            for r1_cmd in (
+                "bash <<'EOF'\ngit add -A\nEOF",
+                "bash <<'EOF'\ngit push --force origin main\nEOF",
+                "python3 -c 'import subprocess; subprocess.run([\"git\", \"add\", \"-A\"])'",
+                "python3 -c 'import subprocess; subprocess.run([\"git\", \"push\", \"-f\", \"origin\", \"main\"])'",
+                "echo $(git add -A)",
+                "git add -u",
+                "cd src && git add ..",
+                "git reset --hard",
+                "git clean -fd",
+                "git checkout .",
+                "git restore .",
+            ):
+                _assert_deny(_run("Bash", {"command": r1_cmd}, mode="warn"), f"Rule 1 bypass: {r1_cmd}")
+            (root / "src" / "a.py").write_text("a = 1\n", encoding="utf-8")  # clean again
+
+            # 4) Opus P1-1 & Carbon P1-1: Tier 0 edit -> pytest > results.txt + .coverage + junit.xml -> 2nd edit of SAME file ALLOWED!
+            sess_t0 = "sess-r4-tier0"
+            self.assertEqual(_run("Edit", {"file_path": str(root / "src/a.py"), "old_string": "1", "new_string": "2"}, sess=sess_t0), {})
+            (root / "src" / "a.py").write_text("a = 2\n", encoding="utf-8")
+            self.assertEqual(_run("Bash", {"command": "python3 -m pytest > results.txt"}, sess=sess_t0), {})
+            (root / "results.txt").write_text("1 passed\n", encoding="utf-8")
+            (root / ".coverage").write_text("cov\n", encoding="utf-8")
+            (root / "junit.xml").write_text("<testsuite/>\n", encoding="utf-8")
+            (root / ".DS_Store").write_bytes(b"\x00")
+            self.assertEqual(_run("Edit", {"file_path": str(root / "src/a.py"), "old_string": "2", "new_string": "3"}, sess=sess_t0), {})
+            for clean_cmd in (
+                "rm results.txt",
+                "rm -f .coverage",
+                "rm -f .DS_Store",
+                "find . -name __pycache__ -type d -exec rm -rf {} +",
+                "find src -name '*.pyc' -exec rm {} \\;",
+                "find . -name '*.pyc' -delete",
+            ):
+                self.assertEqual(_run("Bash", {"command": clean_cmd}, sess=sess_t0), {}, f"Opus P1-1/2 false positive: {clean_cmd}")
+            for ftmp in ("results.txt", ".coverage", "junit.xml", ".DS_Store"):
+                (root / ftmp).unlink(missing_ok=True)
+            (root / "src" / "a.py").write_text("a = 1\n", encoding="utf-8")
+
+            # 5) Carbon P1-2: python exec() & node child_process denied
+            _assert_deny(_run("Bash", {"command": "python3 -c 'exec(\"open(\\\"src/b.py\\\",\\\"w\\\").write(\\\"2\\\")\")'"}), "python exec")
+            _assert_deny(_run("Bash", {"command": "node -e 'require(\"child_process\").execSync(\"echo 2 > src/b.py\")'"}), "node child_process")
+
+            # 6) Carbon Design #3: New package single Write >24 reqs denied; historical 26-req committed package auto-[DRAIN-ONLY]
+            ch_new = add_change(changes, "too-big-new", decisions="- [x] [DEC-01] ok")
+            big_delta = ["# Billing (Delta)", "", "## Purpose", "Billing.", "", "## ADDED Requirements", ""]
+            for i in range(1, 27):
+                big_delta += [f"### Requirement: [REQ-BIL-{i:03d}] R{i}", f"The system SHALL r{i}.", "", f"#### Scenario: s{i}", "- **WHEN** a", "- **THEN** b", ""]
+            _assert_deny(
+                _run("Write", {"file_path": str(ch_new / "specs/billing/spec.md"), "content": "\n".join(big_delta) + "\n"}),
+                "New package single-shot >24 reqs write",
+            )
+            # Commit a historical 26-req change (without File Plan or legacy_unscoped) -> multi-file non-structural edit ALLOWED, 1-for-1 ID swap DENIED!
+            (ch_new / "specs" / "billing" / "spec.md").write_text("\n".join(big_delta) + "\n", encoding="utf-8")
+            (ch_new / "tasks.md").write_text("- [ ] 1.1 deliver " + " ".join(f"[REQ-BIL-{i:03d}]" for i in range(1, 27)) + "\n", encoding="utf-8")
+            subprocess.run(["git", "add", "."], cwd=root, check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-m", "historical 26-req"], cwd=root, check=True, capture_output=True)
+            self.assertEqual(_run("Edit", {"file_path": str(root / "src/a.py"), "old_string": "1", "new_string": "2"}, sess="sess-hist"), {})
+            self.assertEqual(_run("Edit", {"file_path": str(root / "src/b.py"), "old_string": "1", "new_string": "2"}, sess="sess-hist"), {})
+            _assert_deny(
+                _run("Edit", {"file_path": str(ch_new / "specs/billing/spec.md"), "old_string": "[REQ-BIL-026]", "new_string": "[REQ-BIL-999]"}, sess="sess-hist"),
+                "1-for-1 ID swap under [DRAIN-ONLY]",
+            )
+
+            # 7) Carbon Design #4: SessionStart (AGY & Claude) & Codex first PreToolUse version-lag notice deduped once per session
+            vfile = Path(tmp) / "version.json"
+            vfile.write_text(json.dumps({
+                "source_repo": str(Path(__file__).resolve().parents[3]),
+                "head_sha": "0000000000000000000000000000000000000000",
+                "core_digest": "0000000000000000",
+                "target": "all",
+            }), encoding="utf-8")
+            env_v = os.environ.copy()
+            env_v["TOOLKIT_GUARD_DIR"] = str(gdir)
+            env_v["TOOLKIT_VERSION_FILE"] = str(vfile)
+            p_agy_ss = subprocess.run(
+                [sys.executable, str(HOOK)],
+                input=json.dumps({"hookEventName": "SessionStart", "conversationId": "c-ver-1", "cwd": str(root)}),
+                text=True, capture_output=True, env=env_v, check=True,
+            )
+            out_agy_ss = json.loads(p_agy_ss.stdout)
+            self.assertIn("injectSteps", out_agy_ss)
+            self.assertIn("behind source repo", out_agy_ss["injectSteps"][0]["content"])
+            # Second SessionStart for same session deduped -> {}
+            p_agy_ss2 = subprocess.run(
+                [sys.executable, str(HOOK)],
+                input=json.dumps({"hookEventName": "SessionStart", "conversationId": "c-ver-1", "cwd": str(root)}),
+                text=True, capture_output=True, env=env_v, check=True,
+            )
+            self.assertEqual(json.loads(p_agy_ss2.stdout), {})
+            # Claude SessionStart -> additionalContext
+            p_cl_ss = subprocess.run(
+                [sys.executable, str(HOOK)],
+                input=json.dumps({"hook_event_name": "SessionStart", "session_id": "cl-ver-1", "cwd": str(root)}),
+                text=True, capture_output=True, env=env_v, check=True,
+            )
+            self.assertIn("behind source repo", json.loads(p_cl_ss.stdout)["hookSpecificOutput"]["additionalContext"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1019,7 +1019,15 @@ class ActiveHarnessKernelTests(unittest.TestCase):
             )
             em = repo / ".harness" / "emergency"
             em.mkdir(parents=True)
+            # Uncommitted or missing-expires_at emergency file MUST NOT activate emergency status (Carbon P2-2)
             (em / "001.md").write_text("---\nstatus: active\n---\nHotfix\n", encoding="utf-8")
+            self.assertFalse(spec_check.repo_status(repo, include_worktrees=False)["emergency_active"])
+            from datetime import datetime, timedelta, timezone
+            exp_iso = (datetime.now(timezone.utc) + timedelta(hours=2)).strftime("%Y-%m-%dT%H:%M:%SZ")
+            (em / "001.md").write_text(f"---\nstatus: active\nexpires_at: {exp_iso}\n---\nHotfix\n", encoding="utf-8")
+            self.assertFalse(spec_check.repo_status(repo, include_worktrees=False)["emergency_active"])
+            subprocess.run(["git", "add", str(em / "001.md")], cwd=repo, check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-m", "human emergency"], cwd=repo, check=True, capture_output=True)
 
             # Also run from a nested subdirectory to verify git toplevel resolution
             sub = repo / "src" / "nested"
@@ -1386,7 +1394,10 @@ class ActiveHarnessKernelTests(unittest.TestCase):
             errs_after, warns_after = spec_check.validate_change(f.change)
             self.assertEqual(errs_after, [], f"post-merge validate deadlocked: {errs_after}")
             self.assertTrue(any("already merged" in w for w in warns_after), warns_after)
-            # Re-running merge_change still aborts cleanly (no double-merge)
+            # Idempotent re-merge dry-run succeeds cleanly with receipt, while missing receipt aborts (no double-merge)
+            dry_report = spec_check.merge_change(f.change, f.specs, write=False, retire=set())
+            self.assertTrue(any("dry run" in ln for ln in dry_report), dry_report)
+            spec_check._delete_merge_receipt(f.change, f.specs / "auth-session" / "spec.md")
             with self.assertRaises(spec_check.MergeError):
                 spec_check.merge_change(f.change, f.specs, write=False, retire=set())
 
@@ -1408,6 +1419,483 @@ class ActiveHarnessKernelTests(unittest.TestCase):
             st = spec_check.repo_status(root, include_worktrees=False)
             self.assertTrue(st["managed"])
             self.assertEqual([c["slug"] for c in st["active_changes"]], ["root-change"])
+
+    def test_round2_redteam_p0_p1_p2_lifecycle_drift_status_and_fileplan(self) -> None:
+        from datetime import date
+        import os
+        import unicodedata
+
+        # 1) Opus P1-4: MODIFIED block with removal marker BEFORE scenarios + ADDED -> post-merge validate passes
+        with Fixture() as f:
+            (f.change / "specs" / "auth-session" / "spec.md").write_text(
+                "# Auth Session (Delta)\n\n"
+                "## ADDED Requirements\n\n"
+                "### Requirement: [REQ-AUTH-009] Added Rule\n"
+                "The system SHALL enforce added rule.\n\n"
+                "#### Scenario: ok\n- **WHEN** called\n- **THEN** allowed\n\n"
+                "## MODIFIED Requirements\n\n"
+                "### Requirement: [REQ-AUTH-002] Idle session expiration\n"
+                "The system SHALL expire an interactive session after 6 hours of inactivity.\n\n"
+                "<!-- removed scenario: Idle session is rejected — replaced by sliding window -->\n\n"
+                "#### Scenario: Request within idle window extends activity timestamp\n"
+                "- **WHEN** an authenticated request arrives within window\n"
+                "- **THEN** the request succeeds\n",
+                encoding="utf-8",
+            )
+            (f.change / "tasks.md").write_text(
+                "- [x] 1.1 deliver [REQ-AUTH-002] [REQ-AUTH-009]\n", encoding="utf-8"
+            )
+            spec_check.merge_change(f.change, f.specs, write=True, retire=set())
+            errs, warns = spec_check.validate_change(f.change)
+            self.assertEqual(errs, [], f"P1-4 deadlock: {errs}")
+            self.assertTrue(any("already merged" in w for w in warns), warns)
+
+        # 2) Carbon P0-5 + Opus P1-5 + Carbon P2-4: post-merge typo fix (statement & scenario body) + idempotent re-merge
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            repo.mkdir()
+            subprocess.run(["git", "init", "-b", "main"], cwd=repo, check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=repo, check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.name", "T"], cwd=repo, check=True, capture_output=True)
+            (repo / "specs" / "orders").mkdir(parents=True)
+            (repo / "specs" / "orders" / "spec.md").write_text(
+                "# Orders\n\n## Purpose\nManage orders.\n\n## Requirements\n\n"
+                "### Requirement: [REQ-ORD-000] Base\nThe system SHALL store orders.\n\n"
+                "#### Scenario: base\n- **WHEN** saved\n- **THEN** persisted\n",
+                encoding="utf-8",
+            )
+            (repo / "src" / "orders").mkdir(parents=True)
+            (repo / "src" / "orders" / "cart.py").write_text("x = 1\n", encoding="utf-8")
+            (repo / "tests").mkdir()
+            (repo / "tests" / "test_cart.py").write_text("assert True\n", encoding="utf-8")
+            subprocess.run(["git", "add", "."], cwd=repo, check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-m", "init"], cwd=repo, check=True, capture_output=True)
+
+            ch = repo / "specs" / "changes" / "orders-v2"
+            (ch / "specs" / "orders").mkdir(parents=True)
+            (ch / "proposal.md").write_text(PROPOSAL, encoding="utf-8")
+            delta = ch / "specs" / "orders" / "spec.md"
+            delta.write_text(
+                "# Orders (Delta)\n\n## ADDED Requirements\n\n"
+                "### Requirement: [REQ-ORD-001] Cart\nThe system SHALL compute cart total.\n\n"
+                "#### Scenario: sum\n- **WHEN** two items exist\n- **THEN** returns sum\n\n"
+                "### Requirement: [REQ-ORD-002] Tax\nThe system SHALL apply tax rate.\n\n"
+                "#### Scenario: taxable\n- **WHEN** taxable\n- **THEN** adds 10%\n",
+                encoding="utf-8",
+            )
+            (ch / "tasks.md").write_text(
+                "## File Plan\n- [Modify] `src/orders/cart.py`\n\n"
+                "- [x] 1.1 implement [REQ-ORD-001] [REQ-ORD-002]\n",
+                encoding="utf-8",
+            )
+            spec_check.merge_change(ch, repo / "specs", write=True, retire=set())
+
+            # Edit statement typo after merge -> validate passes with resync warning & merge --write resyncs cleanly
+            delta.write_text(delta.read_text(encoding="utf-8").replace("apply tax rate", "apply local tax rate"), encoding="utf-8")
+            errs, warns = spec_check.validate_change(ch, require_signoff=True, repo_root=repo)
+            self.assertEqual(errs, [], f"P0-5 statement typo deadlocked: {errs}")
+            self.assertTrue(any("resync" in w for w in warns), warns)
+            spec_check.merge_change(ch, repo / "specs", write=True, retire=set())
+            self.assertIn("apply local tax rate", (repo / "specs" / "orders" / "spec.md").read_text(encoding="utf-8"))
+
+            # Edit scenario WHEN/THEN body -> validate must NOT falsely say "already merged", and merge --write updates living spec!
+            delta.write_text(delta.read_text(encoding="utf-8").replace("adds 10%", "adds 12%"), encoding="utf-8")
+            errs_sc, warns_sc = spec_check.validate_change(ch, require_signoff=True, repo_root=repo)
+            self.assertEqual(errs_sc, [], errs_sc)
+            self.assertFalse(any("already merged" in w for w in warns_sc), warns_sc)
+            self.assertTrue(any("resync" in w for w in warns_sc), warns_sc)
+            spec_check.merge_change(ch, repo / "specs", write=True, retire=set())
+            self.assertIn("adds 12%", (repo / "specs" / "orders" / "spec.md").read_text(encoding="utf-8"))
+
+            # 3) Opus P1-6 + Carbon P1-3: drift --git-base excludes tests, docs, companion configs, changes/, .harness/
+            (repo / "src" / "orders" / "cart.py").write_text("x = 2\n", encoding="utf-8")
+            (repo / "tests" / "test_cart.py").write_text("assert 2 == 2\n", encoding="utf-8")
+            (repo / "docs").mkdir()
+            (repo / "docs" / "notes.md").write_text("hi\n", encoding="utf-8")
+            (repo / "pyproject.toml").write_text("[project]\nname='x'\n", encoding="utf-8")
+            (repo / "changes" / "archive" / "old").mkdir(parents=True)
+            (repo / "changes" / "archive" / "old" / "proposal.md").write_text("old\n", encoding="utf-8")
+            findings_clean, _ = spec_check.drift_report(ch, git_base="HEAD", repo_root=repo)
+            self.assertEqual(findings_clean, [], f"TDD test/doc files caused UNASKED: {findings_clean}")
+
+            # Undeclared prod file or *.tf.json STILL triggers UNASKED
+            (repo / "infra").mkdir()
+            (repo / "infra" / "main.tf.json").write_text("{}\n", encoding="utf-8")
+            findings_tf, _ = spec_check.drift_report(ch, git_base="HEAD", repo_root=repo)
+            self.assertTrue(any("UNASKED" in x and "infra/main.tf.json" in x for x in findings_tf), findings_tf)
+            self.assertTrue(spec_check.is_structural_boundary("infra/main.tf.json"))
+            self.assertIsNotNone(spec_check.validate_file_plan_pattern("infra/*.tf.json"))
+
+        # 4) Carbon P1-5 + Opus P2: empty specs/ + root changes/<slug>, multi-root openspec + root changes overlap
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "repo"
+            (root / "specs").mkdir(parents=True)
+            ch_root = root / "changes" / "root-a"
+            ch_root.mkdir(parents=True)
+            (ch_root / "proposal.md").write_text(PROPOSAL, encoding="utf-8")
+            (ch_root / "tasks.md").write_text("- [ ] 1.1 do\n\n## File Plan\n- [Modify] `src/shared.py`\n", encoding="utf-8")
+            st1 = spec_check.repo_status(root, include_worktrees=False)
+            self.assertTrue(st1["managed"])
+            self.assertEqual([c["slug"] for c in st1["active_changes"]], ["root-a"])
+
+            # Adding openspec/changes/os-b touching same file must show BOTH changes and report cross-root overlap!
+            ch_os = root / "openspec" / "changes" / "os-b"
+            ch_os.mkdir(parents=True)
+            (ch_os / "proposal.md").write_text(PROPOSAL, encoding="utf-8")
+            (ch_os / "tasks.md").write_text("- [ ] 1.1 do\n\n## File Plan\n- [Modify] `src/shared.py`\n", encoding="utf-8")
+            st2 = spec_check.repo_status(root, include_worktrees=False)
+            self.assertEqual({c["slug"] for c in st2["active_changes"]}, {"root-a", "os-b"})
+            self.assertTrue(any("src/shared.py" in ov for ov in st2["overlaps"]), st2["overlaps"])
+
+        # 5) Opus P2: File Plan multi-path per line, Markdown links, unbracketed table op, NFD paths, git age fallback
+        with Fixture() as f:
+            nfd_path = unicodedata.normalize("NFD", "src/café/order.py")
+            nfc_path = unicodedata.normalize("NFC", "src/café/order.py")
+            (f.change / "design.md").write_text(
+                "## File Plan\n"
+                "- [Modify] `src/a.py`, `src/b.py`, `src/c.py`\n"
+                "- [Create] [auth module](src/auth/login.py)\n"
+                f"- [Modify] `{nfd_path}`\n"
+                "| File | Op | Note |\n|---|---|---|\n"
+                "| `src/table_plain.py` | Modify | plain op |\n",
+                encoding="utf-8",
+            )
+            ops = {(op, p) for _, op, p in spec_check._extract_file_ops(f.change)}
+            for expected in (
+                ("modify", "src/a.py"),
+                ("modify", "src/b.py"),
+                ("modify", "src/c.py"),
+                ("create", "src/auth/login.py"),
+                ("modify", nfc_path),
+                ("modify", "src/table_plain.py"),
+            ):
+                self.assertIn(expected, ops, ops)
+            self.assertTrue(spec_check.file_plan_matches(nfd_path, {nfc_path}))
+
+        # Omitted created: falls back to git commit date so 14-day ratchet cannot be evaded
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            ch = repo / "specs" / "changes" / "old-no-created"
+            (ch / "specs" / "auth").mkdir(parents=True)
+            (ch / "proposal.md").write_text(PROPOSAL, encoding="utf-8")
+            (ch / "specs" / "auth" / "spec.md").write_text(
+                "# Auth\n\n## Purpose\nAuth.\n\n## ADDED Requirements\n\n"
+                "### Requirement: [REQ-AUTH-001] A\nThe system SHALL a.\n\n#### Scenario: s\n- **WHEN** a\n- **THEN** b\n",
+                encoding="utf-8",
+            )
+            (ch / "tasks.md").write_text("- [ ] 1.1 do [REQ-AUTH-001]\n", encoding="utf-8")
+            subprocess.run(["git", "init", "-b", "main"], cwd=repo, check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=repo, check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.name", "T"], cwd=repo, check=True, capture_output=True)
+            subprocess.run(["git", "add", "."], cwd=repo, check=True, capture_output=True)
+            env_old = dict(os.environ, GIT_AUTHOR_DATE="2026-11-01T00:00:00Z", GIT_COMMITTER_DATE="2026-11-01T00:00:00Z")
+            subprocess.run(["git", "commit", "-m", "old change"], cwd=repo, check=True, capture_output=True, env=env_old)
+            cap_st = spec_check.change_capacity_status(ch, today=date(2026, 12, 22))
+            self.assertIsNotNone(cap_st["age_days"])
+            self.assertGreater(cap_st["age_days"], 14)
+            self.assertTrue(cap_st["ratchet_locked"])
+
+    def test_round3_opus_merge_receipts_preserve_human_edits_and_catch_orphans(self) -> None:
+        # 1) Opus P0-4 (case 1): Pre-merge uncommitted human scenario in living spec MUST abort merge & preserve scenario!
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            repo.mkdir()
+            subprocess.run(["git", "init", "-b", "main"], cwd=repo, check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=repo, check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.name", "T"], cwd=repo, check=True, capture_output=True)
+            living = repo / "specs" / "auth" / "spec.md"
+            living.parent.mkdir(parents=True)
+            living.write_text(
+                "# Auth\n\n## Purpose\nHandle authentication.\n\n## Requirements\n\n"
+                "### Requirement: [REQ-AUTH-001] Login\nThe system SHALL log users in.\n\n"
+                "#### Scenario: valid password\n- **WHEN** password matches\n- **THEN** session starts\n",
+                encoding="utf-8",
+            )
+            subprocess.run(["git", "add", "."], cwd=repo, check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-m", "init"], cwd=repo, check=True, capture_output=True)
+
+            # Human adds an uncommitted scenario to REQ-AUTH-001 BEFORE first merge
+            human_scenario = (
+                "\n#### Scenario: human mfa check\n- **WHEN** MFA is enabled\n- **THEN** prompt for OTP\n"
+            )
+            living.write_text(living.read_text(encoding="utf-8") + human_scenario, encoding="utf-8")
+
+            ch = repo / "specs" / "changes" / "mod-login"
+            (ch / "specs" / "auth").mkdir(parents=True)
+            (ch / "proposal.md").write_text(PROPOSAL, encoding="utf-8")
+            (ch / "specs" / "auth" / "spec.md").write_text(
+                "# Auth (Delta)\n\n## MODIFIED Requirements\n\n"
+                "### Requirement: [REQ-AUTH-001] Login\nThe system SHALL log users in with rate limits.\n\n"
+                "#### Scenario: valid password\n- **WHEN** password matches\n- **THEN** session starts\n",
+                encoding="utf-8",
+            )
+            (ch / "tasks.md").write_text("- [x] 1.1 deliver [REQ-AUTH-001]\n", encoding="utf-8")
+            with self.assertRaises(spec_check.MergeError) as ctx:
+                spec_check.merge_change(ch, repo / "specs", write=True, retire=set())
+            self.assertIn("drops scenario(s)", str(ctx.exception))
+            self.assertIn("human mfa check", living.read_text(encoding="utf-8"))
+
+        # 2) Opus P0-4 (cases 2 & 3) + P1-2 (committed merge + unrelated human req) + P1-3 (orphaned ADDED)
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            repo.mkdir()
+            subprocess.run(["git", "init", "-b", "main"], cwd=repo, check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=repo, check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.name", "T"], cwd=repo, check=True, capture_output=True)
+            living = repo / "specs" / "orders" / "spec.md"
+            living.parent.mkdir(parents=True)
+            living.write_text(
+                "# Orders\n\n## Purpose\nManage orders.\n\n## Requirements\n\n"
+                "### Requirement: [REQ-ORD-000] Base\nThe system SHALL store orders.\n\n"
+                "#### Scenario: base\n- **WHEN** saved\n- **THEN** persisted\n",
+                encoding="utf-8",
+            )
+            subprocess.run(["git", "add", "."], cwd=repo, check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-m", "init"], cwd=repo, check=True, capture_output=True)
+
+            ch = repo / "specs" / "changes" / "orders-v3"
+            (ch / "specs" / "orders").mkdir(parents=True)
+            (ch / "proposal.md").write_text(PROPOSAL, encoding="utf-8")
+            delta = ch / "specs" / "orders" / "spec.md"
+            delta.write_text(
+                "# Orders (Delta)\n\n## ADDED Requirements\n\n"
+                "### Requirement: [REQ-ORD-001] Cart\nThe system SHALL compute cart total.\n\n"
+                "#### Scenario: sum\n- **WHEN** two items exist\n- **THEN** returns sum\n\n"
+                "### Requirement: [REQ-ORD-002] Tax\nThe system SHALL apply tax rate.\n\n"
+                "#### Scenario: taxable\n- **WHEN** taxable\n- **THEN** adds 10%\n",
+                encoding="utf-8",
+            )
+            tasks = ch / "tasks.md"
+            tasks.write_text("- [x] 1.1 deliver [REQ-ORD-001] [REQ-ORD-002]\n", encoding="utf-8")
+            spec_check.merge_change(ch, repo / "specs", write=True, retire=set())
+
+            # P1-2 case 1: Commit the merge result, then edit delta typo -> validate & re-merge MUST succeed!
+            subprocess.run(["git", "add", "."], cwd=repo, check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-m", "merged orders-v3"], cwd=repo, check=True, capture_output=True)
+            delta.write_text(delta.read_text(encoding="utf-8").replace("apply tax rate", "apply regional tax rate"), encoding="utf-8")
+            errs_cm, warns_cm = spec_check.validate_change(ch, require_signoff=True, repo_root=repo)
+            self.assertEqual(errs_cm, [], f"P1-2 committed merge deadlocked: {errs_cm}")
+            self.assertTrue(any("resync" in w for w in warns_cm), warns_cm)
+            spec_check.merge_change(ch, repo / "specs", write=True, retire=set())
+            self.assertIn("apply regional tax rate", living.read_text(encoding="utf-8"))
+
+            # P0-4 case 2 + P1-2 case 2: Human edits ## Purpose AND adds unrelated [REQ-HUM-999] in living spec
+            living.write_text(
+                living.read_text(encoding="utf-8").replace("Manage orders.", "Manage retail and wholesale orders.")
+                + "\n### Requirement: [REQ-HUM-999] Human Rule\nThe system SHALL keep human rule.\n\n"
+                "#### Scenario: human\n- **WHEN** checked\n- **THEN** kept\n",
+                encoding="utf-8",
+            )
+            delta.write_text(delta.read_text(encoding="utf-8").replace("adds 10%", "adds 11%"), encoding="utf-8")
+            errs_hyb, _ = spec_check.validate_change(ch, require_signoff=True, repo_root=repo)
+            self.assertEqual(errs_hyb, [], f"P1-2 unrelated human req deadlocked: {errs_hyb}")
+            spec_check.merge_change(ch, repo / "specs", write=True, retire=set())
+            liv_txt = living.read_text(encoding="utf-8")
+            self.assertIn("Manage retail and wholesale orders.", liv_txt)
+            self.assertIn("[REQ-HUM-999] Human Rule", liv_txt)
+            self.assertIn("adds 11%", liv_txt)
+
+            # P1-3: Remove ADDED [REQ-ORD-002] from delta after merge -> validate MUST ERROR (not say already merged),
+            # then merge --write resyncs & deletes orphan from living spec, then validate passes!
+            delta.write_text(
+                "# Orders (Delta)\n\n## ADDED Requirements\n\n"
+                "### Requirement: [REQ-ORD-001] Cart\nThe system SHALL compute cart total.\n\n"
+                "#### Scenario: sum\n- **WHEN** two items exist\n- **THEN** returns sum\n",
+                encoding="utf-8",
+            )
+            tasks.write_text("- [x] 1.1 deliver [REQ-ORD-001]\n", encoding="utf-8")
+            errs_orp, warns_orp = spec_check.validate_change(ch, require_signoff=True, repo_root=repo)
+            self.assertTrue(any("REQ-ORD-002" in e and "retains" in e for e in errs_orp), errs_orp)
+            self.assertFalse(any("already merged" in w for w in warns_orp), warns_orp)
+            spec_check.merge_change(ch, repo / "specs", write=True, retire=set())
+            self.assertNotIn("REQ-ORD-002", living.read_text(encoding="utf-8"))
+            self.assertIn("REQ-HUM-999", living.read_text(encoding="utf-8"))
+            errs_after_orp, warns_after_orp = spec_check.validate_change(ch, require_signoff=True, repo_root=repo)
+            self.assertEqual(errs_after_orp, [], errs_after_orp)
+            self.assertTrue(any("already merged" in w for w in warns_after_orp), warns_after_orp)
+
+            # P0-4 case 3: If human edits a block THAT OUR MERGE WROTE ([REQ-ORD-001]), re-merge MUST abort & preserve!
+            living.write_text(
+                living.read_text(encoding="utf-8").replace("compute cart total", "compute cart total with coupons"),
+                encoding="utf-8",
+            )
+            delta.write_text(delta.read_text(encoding="utf-8").replace("returns sum", "returns exact sum"), encoding="utf-8")
+            with self.assertRaises(spec_check.MergeError):
+                spec_check.merge_change(ch, repo / "specs", write=True, retire=set())
+            self.assertIn("with coupons", living.read_text(encoding="utf-8"))
+
+        # 3) Opus P2 non-git repo: receipt fallback enables post-merge typo resync cleanly even without .git
+        with Fixture() as f:
+            spec_check.merge_change(f.change, f.specs, write=True, retire=set())
+            delta_f = f.change / "specs" / "auth-session" / "spec.md"
+            delta_f.write_text(delta_f.read_text(encoding="utf-8").replace("24 hours of inactivity", "18 hours of inactivity"), encoding="utf-8")
+            errs_ng, warns_ng = spec_check.validate_change(f.change)
+            self.assertEqual(errs_ng, [], errs_ng)
+            self.assertTrue(any("resync" in w for w in warns_ng), warns_ng)
+            spec_check.merge_change(f.change, f.specs, write=True, retire=set())
+            self.assertIn("18 hours of inactivity", (f.specs / "auth-session" / "spec.md").read_text(encoding="utf-8"))
+
+    def test_round4_brownfield_hwm_dirty_first_merge_orphan_cap_and_focused_drift(self) -> None:
+        import shutil
+        from datetime import date
+
+        # 1) Carbon P0-3A: Uncommitted human body edit to existing scenario in living spec MUST abort first merge!
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            repo.mkdir()
+            subprocess.run(["git", "init", "-b", "main"], cwd=repo, check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=repo, check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.name", "T"], cwd=repo, check=True, capture_output=True)
+            living = repo / "specs" / "auth" / "spec.md"
+            living.parent.mkdir(parents=True)
+            living.write_text(
+                "# Auth\n\n## Purpose\nAuth.\n\n## Requirements\n\n"
+                "### Requirement: [REQ-AUTH-001] Login\nThe system SHALL log users in.\n\n"
+                "#### Scenario: valid login\n- **WHEN** valid credentials arrive\n- **THEN** return 200\n",
+                encoding="utf-8",
+            )
+            subprocess.run(["git", "add", "."], cwd=repo, check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-m", "init"], cwd=repo, check=True, capture_output=True)
+
+            # Human edits existing scenario body without adding a new scenario title
+            living.write_text(
+                living.read_text(encoding="utf-8").replace("return 200", "return 200 and emit human audit event"),
+                encoding="utf-8",
+            )
+            ch = repo / "specs" / "changes" / "upd-login"
+            (ch / "specs" / "auth").mkdir(parents=True)
+            (ch / "proposal.md").write_text(PROPOSAL, encoding="utf-8")
+            (ch / "specs" / "auth" / "spec.md").write_text(
+                "# Auth (Delta)\n\n## MODIFIED Requirements\n\n"
+                "### Requirement: [REQ-AUTH-001] Login\nThe system SHALL log users in with throttling.\n\n"
+                "#### Scenario: valid login\n- **WHEN** valid credentials arrive\n- **THEN** return 200\n",
+                encoding="utf-8",
+            )
+            (ch / "tasks.md").write_text("- [x] 1.1 deliver [REQ-AUTH-001]\n", encoding="utf-8")
+            with self.assertRaises(spec_check.MergeError) as ctx:
+                spec_check.merge_change(ch, repo / "specs", write=True, retire=set())
+            self.assertIn("uncommitted local edits", str(ctx.exception))
+            self.assertIn("emit human audit event", living.read_text(encoding="utf-8"))
+
+        # 2) Carbon P0-3B: Deleting an entire capability delta after merge -> validate errors & re-merge rolls it back!
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            repo.mkdir()
+            subprocess.run(["git", "init", "-b", "main"], cwd=repo, check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=repo, check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.name", "T"], cwd=repo, check=True, capture_output=True)
+            ch = repo / "specs" / "changes" / "multi-cap"
+            (ch / "specs" / "auth").mkdir(parents=True)
+            (ch / "specs" / "billing").mkdir(parents=True)
+            (ch / "proposal.md").write_text(PROPOSAL, encoding="utf-8")
+            (ch / "specs" / "auth" / "spec.md").write_text(
+                "# Auth\n\n## Purpose\nAuth.\n\n## ADDED Requirements\n\n"
+                "### Requirement: [REQ-AUTH-001] A\nThe system SHALL a.\n\n#### Scenario: s\n- **WHEN** a\n- **THEN** b\n",
+                encoding="utf-8",
+            )
+            (ch / "specs" / "billing" / "spec.md").write_text(
+                "# Billing\n\n## Purpose\nBilling.\n\n## ADDED Requirements\n\n"
+                "### Requirement: [REQ-BIL-001] B\nThe system SHALL b.\n\n#### Scenario: s\n- **WHEN** a\n- **THEN** b\n",
+                encoding="utf-8",
+            )
+            (ch / "tasks.md").write_text("- [x] 1.1 deliver [REQ-AUTH-001] [REQ-BIL-001]\n", encoding="utf-8")
+            spec_check.merge_change(ch, repo / "specs", write=True, retire=set())
+            self.assertTrue((repo / "specs" / "billing" / "spec.md").is_file())
+
+            # Remove billing delta completely
+            shutil.rmtree(ch / "specs" / "billing")
+            (ch / "tasks.md").write_text("- [x] 1.1 deliver [REQ-AUTH-001]\n", encoding="utf-8")
+            errs_oc, _ = spec_check.validate_change(ch, require_signoff=True)
+            self.assertTrue(any("billing" in e and "removed" in e for e in errs_oc), errs_oc)
+            spec_check.merge_change(ch, repo / "specs", write=True, retire=set())
+            self.assertFalse((repo / "specs" / "billing" / "spec.md").exists())
+            errs_clean, _ = spec_check.validate_change(ch, require_signoff=True)
+            self.assertEqual(errs_clean, [], errs_clean)
+
+        # 3) Carbon Design #2, #3, #5 + Opus P1-1: Brownfield 30-req/5-cap committed package auto-[DRAIN-ONLY],
+        #    1-for-1 ID swap blocked, [NO-FILE-PLAN] warnings everywhere, 3-layer focused drift, and test artifacts ignored!
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            repo.mkdir()
+            subprocess.run(["git", "init", "-b", "main"], cwd=repo, check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=repo, check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.name", "T"], cwd=repo, check=True, capture_output=True)
+            (repo / "src" / "invoices").mkdir(parents=True)
+            (repo / "src" / "invoices" / "tax.py").write_text("x = 1\n", encoding="utf-8")
+            ch = repo / "specs" / "changes" / "brownfield-big"
+            ch.mkdir(parents=True)
+            (ch / "proposal.md").write_text(PROPOSAL, encoding="utf-8")
+            caps = ("invoices", "billing", "ledger", "payouts", "reports")
+            task_lines: list[str] = []
+            idx_t = 1
+            for cap_i, cap_name in enumerate(caps, 1):
+                cdir = ch / "specs" / cap_name
+                cdir.mkdir(parents=True)
+                pref = cap_name[:3].upper()
+                body = [f"# {cap_name.title()} (Delta)", "", "## Purpose", f"Handles {cap_name}.", "", "## ADDED Requirements", ""]
+                for r_i in range(1, 7):  # 5 caps x 6 reqs = 30 reqs (>24 hard, 5 caps >4 hard)
+                    rid = f"[REQ-{pref}-{r_i:03d}]"
+                    body += [
+                        f"### Requirement: {rid} Rule {r_i}",
+                        f"The system SHALL handle {cap_name} rule {r_i}.",
+                        "",
+                        f"#### Scenario: s{r_i}",
+                        f"- **WHEN** {cap_name} {r_i} runs",
+                        f"- **THEN** succeeds",
+                        "",
+                    ]
+                    done_mark = "x" if r_i <= 2 else " "
+                    task_lines.append(f"- [{done_mark}] 1.{idx_t} implement {cap_name} {rid}")
+                    idx_t += 1
+                (cdir / "spec.md").write_text("\n".join(body), encoding="utf-8")
+            (ch / "tasks.md").write_text("\n".join(task_lines) + "\n", encoding="utf-8")
+            subprocess.run(["git", "add", "."], cwd=repo, check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-m", "historical big change"], cwd=repo, check=True, capture_output=True)
+
+            # Auto-[DRAIN-ONLY] (no legacy_unscoped needed!) + explicit [NO-FILE-PLAN] warning
+            errs_bf, warns_bf = spec_check.validate_change(ch, require_signoff=True, today=date(2026, 12, 22))
+            self.assertEqual(errs_bf, [], f"brownfield committed 30-req change deadlocked: {errs_bf}")
+            self.assertTrue(any("[DRAIN-ONLY]" in w for w in warns_bf), warns_bf)
+            self.assertTrue(any("[NO-FILE-PLAN]" in w for w in warns_bf), warns_bf)
+            st_bf = spec_check.repo_status(repo, include_worktrees=False, today=date(2026, 12, 22))
+            self.assertEqual(st_bf["active_changes"][0]["file_plan_mode"], "disabled_legacy")
+
+            # 3-layer diff-focused drift folds unrelated backlog; --full expands all
+            (repo / "src" / "invoices" / "tax.py").write_text("x = 2\n", encoding="utf-8")
+            # Test artifacts must NOT appear as UNASKED or production source
+            for art in (".coverage", ".coverage.123", "coverage.xml", "junit.xml", "results.txt", ".DS_Store"):
+                self.assertFalse(spec_check.is_production_source(art), art)
+                (repo / art).write_text("tmp\n", encoding="utf-8")
+            df_foc, rep_foc = spec_check.drift_report(ch, repo_root=repo, git_base="HEAD", full=False)
+            self.assertIn("Scope check: DEGRADED", rep_foc)
+            self.assertIn("### Active Focus Gaps", rep_foc)
+            self.assertIn("REQ-INV-003", rep_foc)
+            self.assertIn("BACKLOG_SUMMARY:", rep_foc)
+            self.assertNotIn("UNASKED:", rep_foc)
+            _, rep_full = spec_check.drift_report(ch, repo_root=repo, git_base="HEAD", full=True)
+            self.assertNotIn("BACKLOG_SUMMARY:", rep_full)
+            self.assertIn("REQ-REP-006", rep_full)
+
+            # 1-for-1 ID swap (30 -> 30 replacing REQ-INV-006 with REQ-INV-999) MUST fail validate!
+            inv_sp = ch / "specs" / "invoices" / "spec.md"
+            orig_inv = inv_sp.read_text(encoding="utf-8")
+            orig_tasks = (ch / "tasks.md").read_text(encoding="utf-8")
+            inv_sp.write_text(orig_inv.replace("[REQ-INV-006]", "[REQ-INV-999]"), encoding="utf-8")
+            (ch / "tasks.md").write_text(orig_tasks.replace("[REQ-INV-006]", "[REQ-INV-999]"), encoding="utf-8")
+            errs_swap, _ = spec_check.validate_change(ch, require_signoff=True, today=date(2026, 12, 22))
+            self.assertTrue(any("REQ-INV-999" in e and "ratchet exceeded" in e for e in errs_swap), errs_swap)
+            inv_sp.write_text(orig_inv, encoding="utf-8")
+            (ch / "tasks.md").write_text(orig_tasks, encoding="utf-8")
+
+            # ESCALATE in tasks.md aborts merge_change with MergeError; phase=verified rejects uncovered REQs
+            (ch / "tasks.md").write_text(orig_tasks + "\n- ESCALATE: blocker\n", encoding="utf-8")
+            with self.assertRaises(spec_check.MergeError) as ctx_esc:
+                spec_check.merge_change(ch, repo / "specs", write=False, retire=set())
+            self.assertIn("ESCALATE", str(ctx_esc.exception))
+            (ch / "tasks.md").write_text(orig_tasks, encoding="utf-8")
+            (ch / ".openspec.yaml").write_text("phase: verified\n", encoding="utf-8")
+            errs_ver, _ = spec_check.validate_change(ch, require_signoff=True, today=date(2026, 12, 22))
+            self.assertTrue(any("phase=verified" in e for e in errs_ver), errs_ver)
 
 
 if __name__ == "__main__":
