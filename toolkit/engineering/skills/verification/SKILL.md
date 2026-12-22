@@ -74,8 +74,10 @@ Say "ready" only when every item is covered or not applicable and no finding is 
 name each open item. When verifying a `spec` change package (or auditing a living spec against
 code), also run `spec_check.py drift` and inspect the four semantic drift classes — **Missing
 Features**, **Incomplete Models**, **Logic Shortcuts**, and **Architectural Divergence** — citing
-both `Spec: path:line` and `Code: file:line` on every finding. When the change touches UI or
-public API/CLI flows, also pass `product-qa` (`qa_audit.py` exit 0, with `--spec changes/<slug>`).
+both `Spec: path:line` and `Code: file:line` on every finding. When the change touches L2b/L3
+stateful or high-risk UI or public API/CLI flows (or a repo with an E2E runner), also pass
+`product-qa` (`qa_audit.py` exit 0, with `--spec changes/<slug>`); for L2a display-only UI edits
+without an E2E runner, complete the real-browser check in the table above.
 `spec` may merge the delta into
 living specs and archive the change only after this check and the Drift Report are green (with any
 `not applicable` descoped items removed from the delta first).

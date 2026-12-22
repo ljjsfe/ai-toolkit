@@ -1897,6 +1897,92 @@ class ActiveHarnessKernelTests(unittest.TestCase):
             errs_ver, _ = spec_check.validate_change(ch, require_signoff=True, today=date(2026, 12, 22))
             self.assertTrue(any("phase=verified" in e for e in errs_ver), errs_ver)
 
+    def test_round5_monorepo_parallel_merge_drift_and_learnings_hint(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            top = Path(tmp) / "mono"
+            pkg = top / "packages" / "api"
+            (pkg / "specs" / "orders").mkdir(parents=True)
+            (pkg / "specs" / "orders" / "spec.md").write_text(
+                "# Orders\n\n## Purpose\nManage orders.\n\n## Requirements\n\n"
+                "### Requirement: [REQ-ORD-001] Create\nThe system SHALL create orders.\n\n"
+                "#### Scenario: ok\n- **WHEN** valid\n- **THEN** 201\n",
+                encoding="utf-8",
+            )
+            (pkg / "src" / "orders").mkdir(parents=True)
+            (pkg / "src" / "orders" / "api.py").write_text("x = 1\n", encoding="utf-8")
+            (pkg / "src" / "billing").mkdir(parents=True)
+            (pkg / "src" / "billing" / "inv.py").write_text("y = 1\n", encoding="utf-8")
+            (pkg / "src" / "hotfix.py").write_text("h = 1\n", encoding="utf-8")
+            subprocess.run(["git", "init", "-b", "main"], cwd=top, check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=top, check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.name", "T"], cwd=top, check=True, capture_output=True)
+            subprocess.run(["git", "add", "."], cwd=top, check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-m", "init mono"], cwd=top, check=True, capture_output=True)
+
+            # Two parallel approved changes inside monorepo sub-package `packages/api/`
+            ch_a = pkg / "specs" / "changes" / "add-orders"
+            (ch_a / "specs" / "orders").mkdir(parents=True)
+            (ch_a / "proposal.md").write_text(
+                "# Orders v2\n\n## Why\nAdd order cancellation endpoint so customers can cancel pending orders cleanly.\n\n"
+                "## What Changes\n- Cancel orders.\n\n## Impact\n- orders\n\n"
+                "## Decisions needing sign-off\n- [x] [DEC-01] Approved\n",
+                encoding="utf-8",
+            )
+            (ch_a / "specs" / "orders" / "spec.md").write_text(
+                "# Orders (Delta)\n\n## ADDED Requirements\n\n"
+                "### Requirement: [REQ-ORD-002] Cancel\nThe system SHALL cancel orders.\n\n"
+                "#### Scenario: cancel\n- **WHEN** cancelled\n- **THEN** 200\n",
+                encoding="utf-8",
+            )
+            (ch_a / "tasks.md").write_text(
+                "## File Plan\n- [Modify] `src/orders/api.py`\n\n- [x] 1.1 cancel [REQ-ORD-002]\n",
+                encoding="utf-8",
+            )
+            (ch_a / "learnings.md").write_text("- cue: monorepo\n  lesson: normalize prefix\n  evidence: test\n", encoding="utf-8")
+
+            ch_b = pkg / "specs" / "changes" / "add-billing"
+            (ch_b / "specs" / "billing").mkdir(parents=True)
+            (ch_b / "proposal.md").write_text(
+                "# Billing\n\n## Why\nAdd billing export support for finance.\n\n"
+                "## What Changes\n- Billing.\n\n## Impact\n- billing\n\n"
+                "## Decisions needing sign-off\n- [x] [DEC-01] Approved\n",
+                encoding="utf-8",
+            )
+            (ch_b / "tasks.md").write_text(
+                "## File Plan\n- [Modify] `src/billing/inv.py`\n\n- [ ] 1.1 billing\n",
+                encoding="utf-8",
+            )
+            subprocess.run(["git", "add", "."], cwd=top, check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-m", "add changes"], cwd=top, check=True, capture_output=True)
+
+            # Commit 1: declared file + sibling change file + unrelated hotfix
+            (pkg / "src" / "orders" / "api.py").write_text("x = 2\n", encoding="utf-8")
+            (pkg / "src" / "billing" / "inv.py").write_text("y = 2\n", encoding="utf-8")
+            (pkg / "src" / "hotfix.py").write_text("h = 2\n", encoding="utf-8")
+            subprocess.run(["git", "add", "."], cwd=top, check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-m", "impl + hotfix"], cwd=top, check=True, capture_output=True)
+            # Commit 2: follow-up commit so HEAD~1 alone would miss `src/hotfix.py` (Carbon P1-3)
+            (pkg / "src" / "orders" / "api.py").write_text("x = 3\n", encoding="utf-8")
+            subprocess.run(["git", "add", "."], cwd=top, check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-m", "followup api"], cwd=top, check=True, capture_output=True)
+
+            # Drift strips `packages/api/` prefix and detects `src/hotfix.py` from change-start baseline!
+            findings, rep = spec_check.drift_report(ch_a, specs_root=pkg / "specs", repo_root=pkg, auto_git=True)
+            unasked = [f for f in findings if f.startswith("UNASKED:")]
+            self.assertFalse(any("src/orders/api.py" in f for f in unasked), rep)
+            self.assertTrue(any("src/hotfix.py" in f for f in unasked), rep)
+
+            # Default merge succeeds (excludes sibling `add-billing`, warns on `src/hotfix.py` & `learnings.md`)
+            lines_m = spec_check.merge_change(ch_a, pkg / "specs", write=False, retire=set())
+            self.assertFalse(any("src/billing/inv.py" in ln for ln in lines_m), lines_m)
+            self.assertTrue(any("[DRIFT]" in ln and "src/hotfix.py" in ln for ln in lines_m), lines_m)
+            self.assertTrue(any("[LEARNINGS]" in ln for ln in lines_m), lines_m)
+
+            # `--strict-drift` turns `src/hotfix.py` into a hard MergeError
+            with self.assertRaises(spec_check.MergeError) as ctx_s:
+                spec_check.merge_change(ch_a, pkg / "specs", write=False, retire=set(), strict_drift=True)
+            self.assertIn("src/hotfix.py", str(ctx_s.exception))
+
 
 if __name__ == "__main__":
     unittest.main()

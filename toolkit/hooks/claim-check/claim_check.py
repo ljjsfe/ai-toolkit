@@ -267,8 +267,8 @@ _HEREDOC_OPENER_RE = re.compile(r"(?<!<)<<(-?)\s*(?!<)(['\"]?)([A-Za-z0-9_-]+)\2
 SHELL_PROGS = frozenset({"bash", "sh", "zsh", "dash", "ksh"})
 INTERPRETER_PROGS_RE = re.compile(r"^(?:python(?:\d+(?:\.\d+)*)?|node|perl|ruby|php|osascript)$")
 CAPTURE_ONLY_PROGS = frozenset({
-    "pytest", "py.test", "unittest", "jest", "vitest", "mocha", "cargo", "go",
-    "npm", "pnpm", "yarn", "bun", "make", "mvn", "gradle", "rspec", "phpunit",
+    "pytest", "py.test", "unittest", "jest", "vitest", "mocha", "playwright", "cypress", "maestro", "tsx",
+    "cargo", "go", "npm", "pnpm", "yarn", "bun", "make", "mvn", "gradle", "rspec", "phpunit",
     "mypy", "pyright", "tsc", "eslint", "ruff", "flake8", "pylint", "coverage",
     "git", "diff", "ls", "find", "rg", "grep", "ps", "env", "time", "wc", "du", "df",
 })
@@ -312,8 +312,14 @@ READ_ONLY_RE = re.compile(
     r"git\s+(status|diff|log|show|branch|remote|rev-parse|ls-files|blame|add|stage|commit|switch|checkout\s+-[bB]))\b"
 )
 MASKED_TEST_FAILURE_RE = re.compile(
-    r"(?m)(?:^FAILED\s*\(|^FAIL:\s|\b\d+\s+failed\b|Traceback \(most recent call last\)|"
-    r"AssertionError:|ERRORS\s*\(|npm ERR!|Command failed|exit status [1-9]|EXIT_CODE=[1-9])"
+    r"(?m)(?:^FAILED(?:\s|\(|:|$)|^FAIL(?:\s|:|$)|\b[1-9]\d*\s+failed\b|\b[1-9]\d*\s+errors?\b|"
+    r"Traceback \(most recent call last\)|AssertionError:|ERRORS\s*\(|npm ERR!|"
+    r"Command failed|exit status [1-9]|EXIT_CODE=[1-9])"
+)
+MASKED_TEST_PASS_RE = re.compile(
+    r"(?m)(?:^OK(?:\s|\(|$)|^ok\s+\S|\b\d+\s+[Pp]ass(?:ed|ing)\b|\b0\s+[Ff]ailed\b|\b0\s+[Ff]ailures?\b|"
+    r"\b0\s+[Ee]rrors?\b|^PASS(?:\s|$)|\bPASSED\b|test result:\s*ok\b|All checks passed|"
+    r"Success:\s*no issues|Tests:\s+\d+\s+passed)"
 )
 SEGMENT_SPLIT = re.compile(r"&&|\|\||;|\n|\|")
 REDIRECT_RE = re.compile(r"""(?<![>=-])(?:&>>?|(?:[012])?(?:>>?|>\|\s*))\s*(?!&)(?:"([^"]+)"|'([^']+)'|([^\s|&;<>'"\)]+))""")
@@ -915,11 +921,14 @@ def _scratch_script_of_segment(
 
 _BENIGN_RM_BASENAME_RE = re.compile(
     r"^(?:\.coverage(?:\..+)?|coverage\.xml|cobertura\.xml|junit[^/]*\.xml|test-results[^/]*\.xml|report\.xml|"
-    r"\.ds_store|thumbs\.db|results\.txt|test[-_]?results[^/]*\.txt|pytest[-_]?out[^/]*\.txt|output[^/]*\.txt)$",
+    r"\.ds_store|thumbs\.db|out\.txt|results\.txt|test[-_]?results[^/]*\.txt|pytest[-_]?out[^/]*\.txt|"
+    r"playwright[-_]?[^/]*\.txt|output[^/]*\.txt)$",
     re.I,
 )
 _BENIGN_RM_DIRS = frozenset({
     "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache", ".tox", ".nox", ".cache", "htmlcov", ".nyc_output",
+    ".venv", "venv", "node_modules", "dist", "build", "out", "target", "coverage",
+    ".next", ".nuxt", ".svelte-kit", ".parcel-cache", ".turbo", ".eggs",
 })
 
 
@@ -933,9 +942,12 @@ def _is_benign_rm_target(raw_p: str) -> bool:
     if low.endswith(CAPTURE_SUFFIXES) or low.endswith((".pyc", ".pyo", ".tmp", ".bak", ".orig")):
         return True
     parts = [p for p in exp.split("/") if p]
-    if any(p in _BENIGN_RM_DIRS or p.endswith(".egg-info") for p in parts):
-        return True
     base = parts[-1] if parts else exp
+    if exp.startswith("/"):
+        if base in _BENIGN_RM_DIRS or base.endswith(".egg-info"):
+            return True
+    elif any(p in _BENIGN_RM_DIRS or p.endswith(".egg-info") for p in parts):
+        return True
     return bool(_BENIGN_RM_BASENAME_RE.match(base))
 
 
@@ -1034,18 +1046,32 @@ def _is_non_verification_segment(seg: str) -> bool:
     return False
 
 
-def _cmd_masks_exit_code(cmd: str) -> bool:
-    """True when shell pipelines/fallbacks (`| tail`, `|| true`, `; echo ok`) can hide a failing test exit code."""
+def _cmd_exit_mask_kind(cmd: str) -> str:
+    """Classify whether a verification segment's exit code can be masked: 'none', 'pipe', or 'seq'."""
     marked, _ = _parse_heredocs(cmd)
     segs = split_segments_with_scopes(marked)
-    for idx, (seg, _, _, sep) in enumerate(segs):
-        if sep in ("|", "||"):
-            return True
-        if sep == ";" and idx + 1 < len(segs):
-            nxt = segs[idx + 1][0].strip()
-            if re.match(r"^(?:true|:|echo\b|printf\b)", nxt):
-                return True
-    return False
+    last_w = -1
+    for idx, (seg, _, _, _) in enumerate(segs):
+        seg_clean = re.sub(r"<<HEREDOC_\d+", " ", seg)
+        if seg_clean.strip() and _segment_writes(seg_clean):
+            last_w = idx
+    kind = "none"
+    for idx in range(last_w + 1, len(segs)):
+        seg, _, _, sep = segs[idx]
+        if not seg.strip() or _is_non_verification_segment(seg):
+            continue
+        if sep == "||":
+            return "seq"
+        if sep in (";", "\n") and idx + 1 < len(segs):
+            return "seq"
+        if sep == "|":
+            kind = "pipe"
+    return kind
+
+
+def _cmd_masks_exit_code(cmd: str) -> bool:
+    """True when shell pipelines/fallbacks/chains (`| tail`, `|| true`, `; tail`, `; git status`) can hide a failing test exit code."""
+    return _cmd_exit_mask_kind(cmd) != "none"
 
 
 def _segment_writes(
@@ -1868,10 +1894,15 @@ def should_block(entries: list[dict], final_text: str | None = None) -> bool:
             if writes and (not failed or (bool(call_id and call_id in drift_ok_ids) and not hook_denied)):
                 last_edit = step
             if runs and not failed:
-                # Opus P0-2: Catch failed tests masked behind `| tail`, `|| true`, or `; echo ok`
-                out_s = call_outputs.get(call_id, "") if call_id else ""
-                if _cmd_masks_exit_code(cmd) and out_s and MASKED_TEST_FAILURE_RE.search(out_s):
+                # Opus P0-2 & P1-1: Catch failed or unprovable tests masked behind `|`, `||`, `;`, or `\n`
+                mask_kind = _cmd_exit_mask_kind(cmd)
+                has_out = bool(call_id and call_id in call_outputs)
+                out_s = call_outputs.get(call_id, "") if has_out else ""
+                if mask_kind != "none" and out_s and MASKED_TEST_FAILURE_RE.search(out_s):
                     return
+                if mask_kind == "seq" and has_out:
+                    if not out_s.strip() or not MASKED_TEST_PASS_RE.search(out_s):
+                        return
                 last_run = step + 0.5 if writes else step
 
     for row_idx, e in enumerate(turn):
@@ -2662,6 +2693,8 @@ def _match_spec_tool_segment(seg: str) -> str | None:
         return "audit"
     if subcmd == "merge" and "--write" in rest:
         return "merge_write"
+    if subcmd in ("status", "overlap"):
+        return subcmd
     return None
 
 
@@ -2970,10 +3003,13 @@ def _parse_yaml_simple_exact(text: str) -> dict[str, object]:
 
 _RECONCILE_CACHE_SEGS = frozenset({
     "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache", ".tox", ".nox", ".cache", "htmlcov", ".nyc_output",
+    ".venv", "venv", "node_modules", "dist", "build", "out", "target", "coverage",
+    ".next", ".nuxt", ".svelte-kit", ".parcel-cache", ".turbo", ".eggs",
 })
 _RECONCILE_NOISE_BASENAME_RE = re.compile(
     r"^(?:\.coverage(?:\..+)?|coverage\.xml|cobertura\.xml|junit[^/]*\.xml|test-results[^/]*\.xml|report\.xml|"
-    r"\.ds_store|thumbs\.db|results\.txt|test[-_]?results[^/]*\.txt|pytest[-_]?out[^/]*\.txt|output[^/]*\.txt)$",
+    r"\.ds_store|thumbs\.db|out\.txt|results\.txt|test[-_]?results[^/]*\.txt|pytest[-_]?out[^/]*\.txt|"
+    r"playwright[-_]?[^/]*\.txt|output[^/]*\.txt)$",
     re.I,
 )
 
@@ -3072,6 +3108,7 @@ def _git_reconcile_block_reason(
     last_index_check: float,
     edited_prod_files: set[str],
     edited_signal_files: set[str],
+    archive_mv_dests: list[Path] | None = None,
 ) -> tuple[str | None, bool]:
     """Stop-time ground-truth git reconciliation against guard_check's session baseline_dirty.
 
@@ -3164,11 +3201,11 @@ def _git_reconcile_block_reason(
             except Exception:
                 pass
 
-    # 2. Direct living-spec edits caught on disk or in session commits (skip living specs already reconciled!)
+    # 2. Direct living-spec edits caught on disk or in session commits (skip living specs already reconciled, incl. retired `__DELETED__`!)
     dirty_living = [
         r for r in sorted(newly_dirty)
         if LIVING_SPEC_PATH_RE.match(r)
-        and (not reconciled_living.get(r) or _file_sha256(repo_root / r) != reconciled_living.get(r))
+        and (not reconciled_living.get(r) or (_file_sha256(repo_root / r) or "__DELETED__") != reconciled_living.get(r))
     ]
     if dirty_living and last_merge_write < 0:
         if active_changes:
@@ -3181,11 +3218,52 @@ def _git_reconcile_block_reason(
         if last_audit < 0 or (_has_spec_index(repo_root) and last_index_check < 0):
             return LIVING_SPEC_AUDIT_REASON, False
 
-    # 3. Approved in-progress File Plan reconciliation on disk & session commits
+    # 3. Approved in-progress & recently-archived File Plan reconciliation on disk & session commits (Carbon P0-1)
     approved_fp_union: set[str] = set()
+    archived_approved_fp: set[str] = set()
     in_progress_fp_slugs: list[str] = []
     has_unbounded_legacy = False
     degraded_undeclared_slugs: list[str] = []
+
+    seen_arch: set[Path] = set()
+    recently_archived: list[Path] = []
+    for ad in (archive_mv_dests or []):
+        try:
+            rad = ad.resolve()
+        except (OSError, RuntimeError):
+            rad = ad
+        if ad.is_dir() and rad not in seen_arch:
+            seen_arch.add(rad)
+            recently_archived.append(ad)
+    for rel in sorted(newly_dirty):
+        m_ar = re.match(r"^((?:openspec/|specs/)?changes/archive/[^/]+)/", rel, re.I)
+        if m_ar:
+            ad = repo_root / m_ar.group(1)
+            if ad.is_dir():
+                try:
+                    rad = ad.resolve()
+                except (OSError, RuntimeError):
+                    rad = ad
+                if rad not in seen_arch:
+                    seen_arch.add(rad)
+                    recently_archived.append(ad)
+    for arch_ch in recently_archived:
+        prop = arch_ch / "proposal.md"
+        if prop.is_file() and _proposal_has_open_decisions(prop):
+            continue
+        declared = _change_declared_files(arch_ch)
+        if declared:
+            archived_approved_fp.update(declared)
+            approved_fp_union.update(declared)
+        else:
+            fp_mode = (
+                mod.file_plan_status(arch_ch, repo_root=repo_root)
+                if (mod is not None and hasattr(mod, "file_plan_status"))
+                else "degraded_single_file"
+            )
+            if fp_mode == "disabled_legacy":
+                has_unbounded_legacy = True
+
     for ch in active_changes:
         prop = ch / "proposal.md"
         if prop.is_file() and _proposal_has_open_decisions(prop):
@@ -3246,6 +3324,8 @@ def _git_reconcile_block_reason(
         for rel in sorted(newly_dirty):
             if _is_already_reconciled_prod(rel):
                 continue
+            if archived_approved_fp and _file_plan_matches(rel, archived_approved_fp):
+                continue
             is_struct = bool(mod.is_structural_boundary(rel)) if (mod and hasattr(mod, "is_structural_boundary")) else False
             if is_struct:
                 unreconciled_struct.append(rel)
@@ -3297,7 +3377,7 @@ def _living_specs_already_reconciled(repo_root: Path | None, session_id: str) ->
     if cur_dirty is None:
         return False
     for rel in cur_dirty - baseline:
-        if LIVING_SPEC_PATH_RE.match(rel) and _file_sha256(repo_root / rel) != rec_liv.get(rel):
+        if LIVING_SPEC_PATH_RE.match(rel) and (_file_sha256(repo_root / rel) or "__DELETED__") != rec_liv.get(rel):
             return False
     return True
 
@@ -3325,13 +3405,12 @@ def _persist_reconciled_git_state(
     changed = False
     for rel in newly_dirty:
         h = _file_sha256(repo_root / rel)
-        if not h:
-            continue
         if audited_living and LIVING_SPEC_PATH_RE.match(rel):
-            if rec_liv.get(rel) != h:
-                rec_liv[rel] = h
+            liv_h = h or "__DELETED__"
+            if rec_liv.get(rel) != liv_h:
+                rec_liv[rel] = liv_h
                 changed = True
-        elif include_prod and (_is_prod_source_path(rel) or _is_high_signal_sync_path(rel)):
+        elif h and include_prod and (_is_prod_source_path(rel) or _is_high_signal_sync_path(rel)):
             if rec_prod.get(rel) != h:
                 rec_prod[rel] = h
                 changed = True
@@ -3838,6 +3917,7 @@ def active_harness_block_reason(entries: list[dict], final_text: str | None = No
             repo_root, session_id, agent_emergencies,
             last_merge_write=last_merge_write, last_audit=last_audit, last_index_check=last_index_check,
             edited_prod_files=edited_prod_files, edited_signal_files=edited_signal_files,
+            archive_mv_dests=archive_mv_dests,
         )
         if git_block:
             return git_block
@@ -3884,8 +3964,8 @@ def active_harness_block_reason(entries: list[dict], final_text: str | None = No
     if repo_root is not None and not synced_this_turn and (last_sync_edit >= 0 or bool(edited_prod_files) or bool(edited_signal_files)):
         cum_prod = prev_unsynced_prod | set(edited_prod_files)
         cum_turns = prev_unsynced_turns + (1 if (edited_prod_files or edited_signal_files) else 0)
-        hard_sync = bool(edited_signal_files and (edited_prod_files or cum_prod)) or (cum_turns >= 3 and bool(cum_prod))
-        multi_file_sync = len(cum_prod) >= 2
+        hard_sync = bool(edited_signal_files and (edited_prod_files or cum_prod))
+        multi_file_sync = len(cum_prod) >= 2 or (cum_turns >= 3 and bool(cum_prod))
         if _has_active_spec_bearing_change(repo_root, agent_emergencies):
             if hard_sync:
                 return SPEC_SYNC_REASON

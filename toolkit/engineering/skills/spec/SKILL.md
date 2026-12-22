@@ -150,14 +150,18 @@ or a cleaner mechanism, **pause before letting code drift from the artifacts**:
   (a `## Purpose` that opens with TBD or TODO is an error), `--require-signoff` (blocks unchecked
   `[DEC-NN]`), and `--repo-root` (verifies `[Create|Modify|Delete]` paths exist/do not exist as
   declared). Fix every error before sign-off.
+- `spec_check.py status [--root <repo-root>] [--json]` — prints a compact progress HUD across all
+  active changes (phase, `[DEC-NN]` sign-off, task progress, File Plan mode, `[DRAIN-ONLY]`
+  capacity status, and cross-worktree active changes).
 - `spec_check.py overlap <changes-root>` — checks all active changes (including other `git worktree`
   branches) for colliding capabilities, `[REQ-ID]`s, or declared target files before parallel dispatch.
 - `spec_check.py drift changes/<slug> [--specs <specs-root>] [--git-base <ref>] [--full] [--no-git]` —
   produces an EGM `Drift Report` flagging open decisions, unfinished tasks, uncovered `[REQ-ID]`s,
   residual `ESCALATE` markers, and undeclared `UNASKED` paths. Auto-detects git base when omitted
   and folds unrelated backlog items on large changes unless `--full` is passed.
-- `spec_check.py merge changes/<slug> --specs <specs-root>` — runs inline drift checks (blocking
-  `ESCALATE` and `UNASKED`) and plans the archive dry run (below).
+- `spec_check.py merge changes/<slug> --specs <specs-root> [--strict-drift]` — runs inline drift
+  checks (blocking `ESCALATE`, warning on `UNASKED` or blocking under `--strict-drift`) and plans
+  the archive dry run (below).
 - `spec_check.py audit <specs-root>` — the living-spec audit (below).
 - `check_indexes.py [--root <repo-root>] [--sync]` — verifies all 9 harness collection indexes plus
   `specs/index.md`; `check_indexes.py --sync` deterministically regenerates sorted `index.md` files
@@ -179,13 +183,14 @@ capability the deltas would empty is retired only with `--retire <capability>` a
 confirms.
 
 After `--write`, run `spec_check.py audit <specs-root>` and `check_indexes.py --sync` (when
-collection indexes exist), then move `changes/<slug>/` to `changes/archive/YYYY-MM-DD-<slug>/`
-and commit the archived change so subsequent single-file hotfixes start from a clean working tree.
-If a typo or scenario fix is needed after `--write` and before archiving, edit the delta under
-`changes/<slug>/specs/` and rerun `spec_check.py merge changes/<slug> --specs <specs-root> --write`
-(idempotent receipt-verified resync that preserves unrelated human edits) before running `audit`.
-If `changes/<slug>/learnings.md` collected candidate lessons, promote only items carrying all three
-fields (`cue + lesson + evidence`) after human approval (`agent-instructions` §5).
+collection indexes exist). Before archiving, if `changes/<slug>/learnings.md` collected candidate
+lessons, promote only items carrying all three fields (`cue + lesson + evidence`) after human
+approval (`agent-instructions` §5). Then move `changes/<slug>/` to
+`changes/archive/YYYY-MM-DD-<slug>/` and commit the archived change so subsequent single-file
+hotfixes start from a clean working tree. If a typo or scenario fix is needed after `--write` and
+before archiving, edit the delta under `changes/<slug>/specs/` and rerun
+`spec_check.py merge changes/<slug> --specs <specs-root> --write` (idempotent receipt-verified
+resync that preserves unrelated human edits) before running `audit`.
 
 When doing the merge by hand, first read `references/archive.md` for the steps it performs
 (strict operation order RENAMED → REMOVED → MODIFIED → ADDED, abort conditions, the post-merge

@@ -55,6 +55,7 @@ case "$TARGET" in
 esac
 
 exec python3 - "$ROOT" "$TARGET" "$APPLY" "$REPLACE" "$EXTERNAL" "$GUARD_MODE" <<'PY'
+from __future__ import annotations
 import hashlib, json, os, re, shlex, shutil, subprocess, sys, tempfile, time
 from datetime import date, datetime, timezone
 from pathlib import Path

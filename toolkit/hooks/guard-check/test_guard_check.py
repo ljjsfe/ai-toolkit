@@ -2486,6 +2486,84 @@ class GuardCheckTests(unittest.TestCase):
             )
             self.assertIn("behind source repo", json.loads(p_cl_ss.stdout)["hookSpecificOutput"]["additionalContext"])
 
+    def test_round5_nextjs_routes_playwright_and_out_txt_cleanup(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "repo"
+            root.mkdir()
+            changes = make_managed_repo(root, layout="specs")
+            (root / "src" / "a.py").write_text("a = 1\n", encoding="utf-8")
+            route_ok = root / "app" / "(auth)" / "[id]" / "page.tsx"
+            route_bad = root / "app" / "(auth)" / "[slug]" / "page.tsx"
+            route_ok.parent.mkdir(parents=True)
+            route_bad.parent.mkdir(parents=True)
+            route_ok.write_text("export default function Page() { return null; }\n", encoding="utf-8")
+            route_bad.write_text("export default function Slug() { return null; }\n", encoding="utf-8")
+            subprocess.run(["git", "add", "."], cwd=root, check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-m", "seed routes"], cwd=root, check=True, capture_output=True)
+            gdir = Path(tmp) / "gdir"
+            t = Path(tmp) / "t.jsonl"
+
+            # 1) Tier 0: edit a.py -> `npm test > out.txt` -> `rm out.txt` -> re-edit a.py MUST stay ALLOWED (Opus P1-2)
+            t.write_text(json.dumps({"type": "user", "uuid": "u-out", "message": {"content": "fix a"}}) + "\n", encoding="utf-8")
+            self.assertEqual(self._run_hook(dict(REAL_CLAUDE_SAMPLE, cwd=str(root), session_id="s-out-t0", transcript_path=str(t),
+                                                 tool_name="Edit", tool_input={"file_path": str(root / "src/a.py")}), gdir), {})
+            self.assertEqual(self._run_hook(dict(REAL_CLAUDE_SAMPLE, cwd=str(root), session_id="s-out-t0", transcript_path=str(t),
+                                                 tool_name="Bash", tool_input={"command": "npm test > out.txt"}), gdir), {})
+            self.assertEqual(self._run_hook(dict(REAL_CLAUDE_SAMPLE, cwd=str(root), session_id="s-out-t0", transcript_path=str(t),
+                                                 tool_name="Bash", tool_input={"command": "rm out.txt"}), gdir), {})
+            # Simulate transcript having those tool calls and re-editing a.py in the same turn
+            t.write_text(
+                json.dumps({"type": "user", "uuid": "u-out", "message": {"content": "fix a"}}) + "\n"
+                + json.dumps({"type": "assistant", "message": {"content": [
+                    {"type": "tool_use", "id": "e1", "name": "Edit", "input": {"file_path": str(root / "src/a.py")}},
+                    {"type": "tool_use", "id": "b1", "name": "Bash", "input": {"command": "npm test > out.txt"}},
+                    {"type": "tool_use", "id": "b2", "name": "Bash", "input": {"command": "rm out.txt"}},
+                ]}}) + "\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(self._run_hook(dict(REAL_CLAUDE_SAMPLE, cwd=str(root), session_id="s-out-t0", transcript_path=str(t),
+                                                 tool_name="Edit", tool_input={"file_path": str(root / "src/a.py")}), gdir), {})
+            # Playwright capture + rm -rf .next node_modules -> ALLOWED (Carbon P0-2)
+            self.assertEqual(self._run_hook(dict(REAL_CLAUDE_SAMPLE, cwd=str(root), session_id="s-out-t0", transcript_path=str(t),
+                                                 tool_name="Bash", tool_input={"command": "npx playwright test > playwright-out.txt"}), gdir), {})
+            self.assertEqual(self._run_hook(dict(REAL_CLAUDE_SAMPLE, cwd=str(root), session_id="s-out-t0", transcript_path=str(t),
+                                                 tool_name="Bash", tool_input={"command": "rm -rf .next node_modules"}), gdir), {})
+
+            # 2) Tier 1 File Plan: Next.js literal `[id]` route in shell tools + `rm out.txt` after capture -> ALLOWED; undeclared `[slug]` -> DENIED
+            ch = add_change(changes, "route-fix", decisions="- [x] [DEC-01] ok")
+            (ch / "tasks.md").write_text(
+                "## File Plan\n- [Modify] `app/(auth)/[id]/page.tsx`\n- [Modify] `src/a.py`\n\n- [ ] 1.1 fix route [REQ-BILL-001]\n",
+                encoding="utf-8",
+            )
+            self.assertTrue(ch.is_dir())
+            subprocess.run(["git", "add", "."], cwd=root, check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-m", "add route change"], cwd=root, check=True, capture_output=True)
+            t2 = Path(tmp) / "t2.jsonl"
+            t2.write_text(json.dumps({"type": "user", "uuid": "u-rt", "message": {"content": "lint route"}}) + "\n", encoding="utf-8")
+            for ok_cmd in (
+                "npx eslint --fix 'app/(auth)/[id]/page.tsx'",
+                "git checkout -- 'app/(auth)/[id]/page.tsx'",
+                "npm test > out.txt",
+                "rm out.txt",
+                "npx playwright test > playwright.txt",
+            ):
+                self.assertEqual(
+                    self._run_hook(dict(REAL_CLAUDE_SAMPLE, cwd=str(root), session_id="s-rt", transcript_path=str(t2),
+                                        tool_name="Bash", tool_input={"command": ok_cmd}), gdir),
+                    {},
+                    ok_cmd,
+                )
+            for bad_cmd in (
+                "npx eslint --fix 'app/(auth)/[slug]/page.tsx'",
+                "git checkout -- 'app/(auth)/[slug]/page.tsx'",
+            ):
+                self.assertEqual(
+                    self._run_hook(dict(REAL_CLAUDE_SAMPLE, cwd=str(root), session_id="s-rt", transcript_path=str(t2),
+                                        tool_name="Bash", tool_input={"command": bad_cmd}), gdir).get("hookSpecificOutput", {}).get("permissionDecision"),
+                    "deny",
+                    bad_cmd,
+                )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -2124,6 +2124,172 @@ class ClaimCheckTests(unittest.TestCase):
             out_r1 = _run_stop(t_redir1, root, "sess-r1", gdir)
             self.assertTrue(out_r1 and json.loads(out_r1)["decision"] == "block", f"Carbon P1-3 1> redirect escaped: {out_r1}")
 
+    def test_round5_archive_reconcile_retire_masked_tail_and_single_file_exempt(self) -> None:
+        import os
+        import shutil
+        guard_hook = Path(__file__).resolve().parents[1] / "guard-check" / "guard_check.py"
+        spec_cli = Path(__file__).resolve().parents[2] / "engineering" / "skills" / "spec" / "scripts" / "spec_check.py"
+        idx_cli = Path(__file__).resolve().parents[2] / "engineering" / "skills" / "spec" / "scripts" / "check_indexes.py"
+
+        def _run_guard(payload: dict, gdir: Path) -> dict:
+            env = os.environ.copy()
+            env["TOOLKIT_GUARD_DIR"] = str(gdir)
+            p = subprocess.run([sys.executable, str(guard_hook)], input=json.dumps(payload), text=True, capture_output=True, env=env, check=True)
+            return json.loads(p.stdout) if p.stdout.strip() else {}
+
+        def _run_stop(entries: list[dict], cwd: Path, sess: str, gdir: Path) -> str:
+            with tempfile.NamedTemporaryFile("w", suffix=".jsonl", delete=False, encoding="utf-8") as tf:
+                for e in entries:
+                    tf.write(json.dumps(e) + "\n")
+                tpath = tf.name
+            try:
+                env = os.environ.copy()
+                env["TOOLKIT_GUARD_DIR"] = str(gdir)
+                payload = {"transcript_path": tpath, "stop_hook_active": False, "cwd": str(cwd), "session_id": sess}
+                p = subprocess.run([sys.executable, str(HOOK)], input=json.dumps(payload), text=True, capture_output=True, env=env, check=True)
+                return p.stdout.strip()
+            finally:
+                Path(tpath).unlink(missing_ok=True)
+
+        # 1) Opus P1-1: `; tail`, `; cat`, `; grep`, `\n tail`, `; echo $?`, `; git status` masking failed tests -> ALL BLOCKED!
+        for bad_cmd, bad_out in (
+            ("pytest > t.log 2>&1; tail -5 t.log", "FAILED tests/test_a.py::test_1\n1 failed in 0.02s\n"),
+            ("pytest > t.log 2>&1; cat t.log", "FAILED tests/test_a.py::test_1\n"),
+            ("pytest > t.log 2>&1; grep FAILED t.log", "FAILED tests/test_a.py::test_1\n"),
+            ("pytest > t.log 2>&1\ntail -5 t.log", "1 failed in 0.03s\n"),
+            ("pytest > t.log 2>&1; echo $?", "1\n"),
+            ("pytest > t.log 2>&1; git status", "On branch main\nnothing to commit\n"),
+            # Opus P2: status / overlap MUST NOT launder missing business tests
+            (f"python3 {spec_cli} status", "Active changes: 0\n"),
+            (f"python3 {spec_cli} overlap specs/changes", "OK: no overlaps\n"),
+        ):
+            seq_b = [
+                user("fix bug"),
+                {"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "e1", "name": "Edit", "input": {"file_path": "src/a.py"}}]}},
+                {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "e1", "content": "ok"}]}},
+                {"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "r1", "name": "Bash", "input": {"command": bad_cmd}}]}},
+                {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "r1", "content": bad_out}]}},
+                asst(text("Fixed and all tests pass.")),
+            ]
+            self.assertTrue(should_block(seq_b), f"Opus P1-1/P2 bypass escaped: {bad_cmd}")
+
+        # Passing `pytest > t.log 2>&1; tail -5 t.log`, `npx playwright test > playwright-out.txt`, `rm -rf .next node_modules` -> ALLOWED!
+        for ok_cmd, ok_out in (
+            ("pytest > t.log 2>&1; tail -5 t.log", "3 passed in 0.04s\n"),
+            ("npx playwright test > playwright-out.txt", "2 passed (1.1s)\n"),
+            ("pytest -q && rm -rf .next node_modules", "2 passed in 0.02s\n"),
+        ):
+            seq_ok = [
+                user("fix bug"),
+                {"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "e1", "name": "Edit", "input": {"file_path": "src/a.py"}}]}},
+                {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "e1", "content": "ok"}]}},
+                {"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "r1", "name": "Bash", "input": {"command": ok_cmd}}]}},
+                {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "r1", "content": ok_out}]}},
+                asst(text("Fixed and tests pass.")),
+            ]
+            self.assertFalse(should_block(seq_ok), f"False block on valid run: {ok_cmd}")
+
+        # 2) Carbon P0-1, P1-1 & Opus P1-4 in a real git repo
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "repo"
+            gdir = Path(td) / "gdir"
+            (root / "specs" / "legacy").mkdir(parents=True)
+            (root / "specs" / "legacy" / "spec.md").write_text(
+                "# Legacy\n\n## Purpose\nLegacy feature.\n\n## Requirements\n\n"
+                "### Requirement: [REQ-LEG-001] Old\nThe system SHALL support old flow.\n\n#### Scenario: old\n- **WHEN** old\n- **THEN** ok\n",
+                encoding="utf-8",
+            )
+            (root / "src").mkdir()
+            (root / "src" / "a.py").write_text("a = 1\n", encoding="utf-8")
+            (root / "src" / "b.py").write_text("b = 1\n", encoding="utf-8")
+            subprocess.run([sys.executable, str(idx_cli), "--root", str(root), "--sync"], check=True, capture_output=True)
+            subprocess.run(["git", "init", "-b", "main"], cwd=root, check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=root, check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.name", "T"], cwd=root, check=True, capture_output=True)
+            subprocess.run(["git", "add", "."], cwd=root, check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-m", "init"], cwd=root, check=True, capture_output=True)
+
+            # Set up approved change retiring `legacy` and modifying `src/a.py` + `src/b.py`
+            ch = root / "specs" / "changes" / "retire-legacy"
+            (ch / "specs" / "legacy").mkdir(parents=True)
+            (ch / "proposal.md").write_text(
+                "# Retire Legacy\n\n## Why\nRemove deprecated legacy endpoint safely after sunset.\n\n"
+                "## What Changes\n- Retire legacy.\n\n## Impact\n- legacy\n\n## Decisions needing sign-off\n- [x] [DEC-01] Approved\n",
+                encoding="utf-8",
+            )
+            (ch / "specs" / "legacy" / "spec.md").write_text(
+                "# Legacy (Delta)\n\n## REMOVED Requirements\n\n"
+                "### Requirement: [REQ-LEG-001] Old\n**Reason**: Sunset.\n",
+                encoding="utf-8",
+            )
+            (ch / "tasks.md").write_text(
+                "## File Plan\n- [Modify] `src/a.py`\n- [Modify] `src/b.py`\n\n- [x] 1.1 retire [REQ-LEG-001]\n",
+                encoding="utf-8",
+            )
+            subprocess.run(["git", "add", "."], cwd=root, check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-m", "add retire change"], cwd=root, check=True, capture_output=True)
+
+            # (a) Opus P1-4: 3 consecutive single-file turns on `src/a.py` under active change
+            sess_sf = "sess-sf3"
+            self.assertEqual(_run_guard({"tool_name": "Read", "tool_input": {"file_path": str(root / "src/a.py")}, "cwd": str(root), "session_id": sess_sf}, gdir), {})
+            for idx in range(2):
+                t_sf = [
+                    user(f"tweak {idx}"),
+                    asst(tool("Edit", {"file_path": str(root / "src/a.py")})),
+                    tool_result(),
+                    asst(tool("Bash", {"command": "pytest -q"})),
+                    tool_result(),
+                    asst(text("Fixed and tests pass.")),
+                ]
+                self.assertEqual(_run_stop(t_sf, root, sess_sf, gdir), "", f"turn {idx + 1} falsely blocked")
+            # 3rd turn without `未改对外行为` -> BLOCKED; with `未改对外行为` -> ALLOWED!
+            t_sf3_no = [
+                user("tweak 3"),
+                asst(tool("Edit", {"file_path": str(root / "src/a.py")})),
+                tool_result(),
+                asst(tool("Bash", {"command": "pytest -q"})),
+                tool_result(),
+                asst(text("Fixed and tests pass.")),
+            ]
+            out_sf3_no = _run_stop(t_sf3_no, root, sess_sf, gdir)
+            self.assertTrue(out_sf3_no and json.loads(out_sf3_no)["decision"] == "block")
+            t_sf3_ok = t_sf3_no[:-1] + [asst(text("已修复，未改对外行为，测试通过。"))]
+            self.assertEqual(_run_stop(t_sf3_ok, root, sess_sf, gdir), "", "Opus P1-4 explicit exemption ignored on 3rd turn")
+
+            # (b) Carbon P0-1 + P1-1: Single-turn edit a.py + b.py, merge --write --retire legacy, audit, sync, mv archive -> ALLOWED!
+            sess_arch = "sess-arch-retire"
+            self.assertEqual(_run_guard({"tool_name": "Read", "tool_input": {"file_path": str(root / "src/a.py")}, "cwd": str(root), "session_id": sess_arch}, gdir), {})
+            (root / "src" / "a.py").write_text("a = 2\n", encoding="utf-8")
+            (root / "src" / "b.py").write_text("b = 2\n", encoding="utf-8")
+            subprocess.run([sys.executable, str(spec_cli), "merge", str(ch), "--specs", str(root / "specs"), "--write", "--retire", "legacy"], check=True, capture_output=True)
+            subprocess.run([sys.executable, str(idx_cli), "--root", str(root), "--sync"], check=True, capture_output=True)
+            arch_dest = root / "specs" / "changes" / "archive" / "2026-12-22-retire-legacy"
+            arch_dest.parent.mkdir(parents=True, exist_ok=True)
+            shutil.move(str(ch), str(arch_dest))
+            t_one_turn = [
+                user("implement and archive"),
+                asst(tool("Edit", {"file_path": str(root / "src/a.py")}), tool("Edit", {"file_path": str(root / "src/b.py")})),
+                tool_result(),
+                {"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "m1", "name": "Bash", "input": {
+                    "command": f"pytest -q && python3 {spec_cli} merge specs/changes/retire-legacy --specs specs --write --retire legacy && python3 {spec_cli} audit specs && python3 {idx_cli} --root . --sync && mv specs/changes/retire-legacy specs/changes/archive/2026-12-22-retire-legacy"
+                }}]}},
+                {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "m1", "content": "2 passed\nretired 1\nOK: 0 living spec(s)\nOK: 1 index file(s) synced\n"}]}},
+                asst(text("Implemented, retired legacy spec, and archived.")),
+            ]
+            self.assertEqual(_run_stop(t_one_turn, root, sess_arch, gdir), "", "Carbon P0-1 single-turn archive falsely blocked!")
+
+            # Subsequent hotfix turn in the SAME session after `--retire` MUST NOT be falsely blocked on deleted living spec (Carbon P1-1)!
+            (root / "src" / "a.py").write_text("a = 3\n", encoding="utf-8")
+            t_post_retire = [
+                user("tiny hotfix"),
+                asst(tool("Edit", {"file_path": str(root / "src/a.py")})),
+                tool_result(),
+                asst(tool("Bash", {"command": "pytest -q"})),
+                tool_result(),
+                asst(text("Hotfix done and tests pass.")),
+            ]
+            self.assertEqual(_run_stop(t_post_retire, root, sess_arch, gdir), "", "Carbon P1-1 post-retire hotfix falsely blocked!")
+
 
 if __name__ == "__main__":
     unittest.main()

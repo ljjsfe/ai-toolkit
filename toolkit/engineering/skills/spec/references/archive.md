@@ -22,5 +22,7 @@ archiving without the script or when a merge precondition fails and you need to 
 3. Audit each touched living spec (`spec_check.py audit`): single `## Purpose` and `## Requirements`, zero leftover delta
    headers (`ADDED`/`MODIFIED`/`REMOVED`/`RENAMED`), zero changelog or date annotations, unique
    requirement IDs/headers, and ≥1 `#### Scenario:` (`WHEN`/`THEN`) under every requirement.
-4. Move `changes/<slug>/` to `changes/archive/YYYY-MM-DD-<slug>/` (do not double-prefix if `<slug>`
+4. If `changes/<slug>/learnings.md` exists and is non-empty, review candidate lessons and promote
+   only items carrying `cue + lesson + evidence` after human approval (`agent-instructions` §5).
+5. Move `changes/<slug>/` to `changes/archive/YYYY-MM-DD-<slug>/` (do not double-prefix if `<slug>`
    already starts with `YYYY-MM-DD-`).

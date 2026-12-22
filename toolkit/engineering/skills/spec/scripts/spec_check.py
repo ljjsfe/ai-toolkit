@@ -96,13 +96,15 @@ BACKUP_SUFFIXES = (".bak", ".orig", ".tmp")
 EPHEMERAL_ARTIFACT_DIRS = frozenset({
     "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache",
     ".tox", ".nox", ".cache", "htmlcov", ".nyc_output",
+    ".venv", "venv", "node_modules", "dist", "build", "out", "target",
+    "coverage", ".next", ".nuxt", ".svelte-kit", ".parcel-cache", ".turbo", ".eggs",
 })
 EPHEMERAL_ARTIFACT_BASENAME_RE = re.compile(
     r"^(?:\.coverage(?:\..+)?|coverage\.xml|cobertura\.xml|junit[^/]*\.xml|test-results[^/]*\.xml|report\.xml|\.ds_store|thumbs\.db)$",
     re.I,
 )
 CAPTURE_TXT_BASENAME_RE = re.compile(
-    r"^(?:results|test[-_]?results|pytest[-_]?out|test[-_]?out|output|stdout|stderr|benchmark|profile)[^/]*\.txt$",
+    r"^(?:results|test[-_]?results|pytest[-_]?out|test[-_]?out|out|output|stdout|stderr|benchmark|profile)[^/]*\.txt$",
     re.I,
 )
 TEST_FILE_RE = re.compile(
@@ -1967,16 +1969,48 @@ def plan_capability(delta: Delta, living_path: Path, retire: set[str], change: P
     return text
 
 
-def merge_change(change: Path, specs_root: Path, write: bool, retire: set[str]) -> list[str]:
+def _approved_sibling_declared_files(change: Path, managed_root: Path | None) -> set[str]:
+    """Return union of declared File Plan paths across all approved active sibling changes in `managed_root`."""
+    if managed_root is None:
+        return set()
+    ch_res = change.resolve()
+    out: set[str] = set()
+    for cr in (managed_root / "openspec" / "changes", managed_root / "specs" / "changes", managed_root / "changes"):
+        if not cr.is_dir():
+            continue
+        for d in sorted(cr.iterdir()):
+            if not d.is_dir() or d.name == "archive" or d.name.startswith("."):
+                continue
+            if d.resolve() == ch_res:
+                continue
+            prop = d / "proposal.md"
+            if prop.is_file() and _unchecked_signoff_items(prop):
+                continue
+            out.update(p for _, _, p in _extract_file_ops(d))
+    return out
+
+
+def merge_change(change: Path, specs_root: Path, write: bool, retire: set[str], *, strict_drift: bool = False) -> list[str]:
     errors, warnings = validate_change(change, require_signoff=True, allow_resync=True)
     if errors:
         raise MergeError("validation failed; fix these first:\n  " + "\n  ".join(errors))
 
-    # Inline drift check (Carbon Design #5): hard-block ESCALATE / UNASKED; surface remaining gaps as concise warnings
-    drift_findings, _ = drift_report(change, specs_root=specs_root, git_base=None, auto_git=True)
-    hard_drift = [df for df in drift_findings if df.startswith(("ESCALATE", "UNASKED:"))]
+    # Inline drift check (monorepo-aware & parallel-change-aware; Opus P0-1 fix):
+    # ESCALATE always aborts; UNASKED warns by default (or aborts with --strict-drift) so unrelated hotfixes don't deadlock valid merges.
+    managed_root = find_managed_root(change)
+    sibling_declared = _approved_sibling_declared_files(change, managed_root)
+    drift_findings, _ = drift_report(
+        change, specs_root=specs_root, git_base=None, repo_root=managed_root,
+        auto_git=True, extra_declared=sibling_declared,
+    )
+    hard_prefixes = ("ESCALATE", "UNASKED:") if strict_drift else ("ESCALATE",)
+    hard_drift = [df for df in drift_findings if df.startswith(hard_prefixes)]
     if hard_drift:
         raise MergeError("drift check failed before merge; resolve first:\n  " + "\n  ".join(hard_drift))
+    if not strict_drift:
+        for df in drift_findings:
+            if df.startswith("UNASKED:"):
+                warnings.append(f"[DRIFT] {df}")
     soft_uncovered = [df for df in drift_findings if df.startswith("UNCOVERED_REQ:")]
     soft_unfinished = [df for df in drift_findings if df.startswith("UNFINISHED_TASK")]
     if soft_uncovered:
@@ -1984,6 +2018,14 @@ def merge_change(change: Path, specs_root: Path, write: bool, retire: set[str]) 
         warnings.append(f"[DRIFT] {len(soft_uncovered)} uncovered requirement(s) remain ({sample}); complete or split before archiving")
     elif soft_unfinished:
         warnings.append(f"[DRIFT] {len(soft_unfinished)} unfinished task(s) remain; finish before archiving")
+
+    # Non-blocking retrospective reminder when changes/<slug>/learnings.md has candidate lessons
+    learnings_f = change / "learnings.md"
+    if learnings_f.is_file() and learnings_f.read_text(encoding="utf-8", errors="replace").strip():
+        warnings.append(
+            f"[LEARNINGS] changes/{change.name}/learnings.md has candidate lessons; "
+            "review items with `cue + lesson + evidence` for human-approved promotion before archiving"
+        )
 
     plan: list[tuple[Path, str | None, Delta | None, bool, str | None, Path | None]] = []
     planned_by_path: dict[Path, str | None] = {}
@@ -2270,12 +2312,24 @@ def check_overlap(changes_root: Path, include_worktrees: bool = True) -> list[st
     return check_overlap_roots([changes_root], include_worktrees=include_worktrees)
 
 
-def _auto_detect_git_base(probe: Path) -> tuple[Path | None, str | None, str]:
-    """Return (git_root, base_ref, note) — HEAD if dirty/untracked, else HEAD~1 if available."""
+def _auto_detect_git_base(probe: Path, change: Path | None = None) -> tuple[Path | None, str | None, str]:
+    """Return (git_top, base_ref, note) — prefers change first-commit parent (branch-wide), else HEAD (dirty) / HEAD~1."""
     top = _git_output(probe, ["rev-parse", "--show-toplevel"])
     if not top or not top.strip():
         return None, None, ""
     g_root = Path(top.strip()).resolve()
+    if change is not None:
+        try:
+            rel_prop = (change / "proposal.md").resolve().relative_to(g_root).as_posix()
+        except (ValueError, OSError, RuntimeError):
+            rel_prop = ""
+        if rel_prop:
+            first_sha = _git_output(g_root, ["log", "--diff-filter=A", "--follow", "--format=%H", "-1", "--", rel_prop])
+            if first_sha and first_sha.strip():
+                sha = first_sha.strip().splitlines()[-1]
+                parent = _git_output(g_root, ["rev-parse", "--verify", f"{sha}~1"])
+                if parent and parent.strip():
+                    return g_root, f"{sha}~1", "auto-detected change baseline"
     st = _git_output(g_root, ["status", "--porcelain"])
     if st and st.strip():
         if _git_output(g_root, ["rev-parse", "--verify", "HEAD"]):
@@ -2288,17 +2342,18 @@ def _auto_detect_git_base(probe: Path) -> tuple[Path | None, str | None, str]:
 
 def drift_report(change: Path, specs_root: Path | None = None, git_base: str | None = None,
                  repo_root: Path | None = None, *, full: bool = False,
-                 auto_git: bool = False) -> tuple[list[str], str]:
+                 auto_git: bool = False, extra_declared: set[str] | None = None) -> tuple[list[str], str]:
     """Generate an EGM Drift Report with explicit [NO-FILE-PLAN] scope status and 3-layer diff-focused folding."""
     findings: list[str] = []
     auto_note = ""
     eff_base = git_base
-    g_root = repo_root
+    managed_root = repo_root.resolve() if repo_root is not None else find_managed_root(change)
+    git_top: Path | None = None
     if eff_base is None and auto_git:
-        det_root, det_base, auto_note = _auto_detect_git_base(repo_root or change)
-        if g_root is None and det_root is not None:
-            g_root = det_root
+        det_top, det_base, auto_note = _auto_detect_git_base(managed_root or change, change=change)
+        git_top = det_top
         eff_base = det_base
+    g_root = managed_root or git_top
 
     # 1. Open sign-off decisions
     for item in _unchecked_signoff_items(change / "proposal.md"):
@@ -2370,22 +2425,34 @@ def drift_report(change: Path, specs_root: Path | None = None, git_base: str | N
     focus_caps: set[str] = set()
     focus_req_ids: set[str] = set()
     if eff_base is not None:
-        if g_root is None:
-            top = _git_output(change, ["rev-parse", "--show-toplevel"])
-            g_root = Path(top.strip()) if top else change.parent
-        diff_out = _git_output(g_root, ["diff", "--name-only", eff_base])
+        if git_top is None:
+            top = _git_output(managed_root or change, ["rev-parse", "--show-toplevel"])
+            git_top = Path(top.strip()).resolve() if (top and top.strip()) else (managed_root or change.parent)
+        scope_root = managed_root if managed_root is not None else git_top
+        pkg_prefix = ""
+        try:
+            rel_pkg = scope_root.resolve().relative_to(git_top.resolve()).as_posix()
+            if rel_pkg and rel_pkg != ".":
+                pkg_prefix = rel_pkg + "/"
+        except (ValueError, OSError, RuntimeError):
+            pkg_prefix = ""
+        diff_out = _git_output(git_top, ["diff", "--name-only", eff_base])
         if diff_out:
             changed_paths.update(ln.strip() for ln in diff_out.splitlines() if ln.strip())
-        untracked = _git_output(g_root, ["ls-files", "--others", "--exclude-standard"])
+        untracked = _git_output(git_top, ["ls-files", "--others", "--exclude-standard"])
         if untracked:
             changed_paths.update(ln.strip() for ln in untracked.splitlines() if ln.strip())
         try:
-            rel_change = change.resolve().relative_to(g_root.resolve()).as_posix()
+            rel_change = change.resolve().relative_to(scope_root.resolve()).as_posix()
         except ValueError:
             rel_change = ""
         non_spec_changed: list[str] = []
         for p in sorted(changed_paths):
             norm_p = _norm_repo_rel(p)
+            if pkg_prefix:
+                if not norm_p.startswith(pkg_prefix):
+                    continue
+                norm_p = norm_p[len(pkg_prefix):]
             if rel_change and norm_p.startswith(rel_change + "/"):
                 sub_rel = norm_p[len(rel_change) + 1 :]
                 if sub_rel.startswith("specs/") and sub_rel.endswith("/spec.md"):
@@ -2400,7 +2467,8 @@ def drift_report(change: Path, specs_root: Path | None = None, git_base: str | N
             focus_paths.append(norm_p)
         # Extract [REQ-ID]s touched in git diff of change artifacts
         if rel_change:
-            ch_diff = _git_output(g_root, ["diff", "-U0", eff_base, "--", rel_change]) or ""
+            git_rel_change = f"{pkg_prefix}{rel_change}" if pkg_prefix else rel_change
+            ch_diff = _git_output(git_top, ["diff", "-U0", eff_base, "--", git_rel_change]) or ""
             for dln in ch_diff.splitlines():
                 if dln.startswith(("+", "-")) and not dln.startswith(("+++", "---")):
                     focus_req_ids.update(REQ_ID_RE.findall(dln))
@@ -2413,6 +2481,7 @@ def drift_report(change: Path, specs_root: Path | None = None, git_base: str | N
             cap_toks = {seg.lower() for seg in re.split(r"[/._-]+", cap_name) if len(seg) >= 3}
             if cap_toks & code_tokens:
                 focus_caps.add(cap_name)
+        effective_declared = declared | (extra_declared or set())
         if not declared:
             prod_changed = [p for p in non_spec_changed if is_production_source(p, allow_companion_configs=True)]
             struct_changed = [p for p in non_spec_changed if is_structural_boundary(p)]
@@ -2428,7 +2497,7 @@ def drift_report(change: Path, specs_root: Path | None = None, git_base: str | N
             for norm_p in non_spec_changed:
                 if not (is_production_source(norm_p, allow_companion_configs=True) or is_structural_boundary(norm_p)):
                     continue
-                if not file_plan_matches(norm_p, declared):
+                if not file_plan_matches(norm_p, effective_declared):
                     findings.append(f"UNASKED: {norm_p} changed vs {eff_base} but not declared with [Create|Modify|Delete]")
 
     lines = ["## Drift Report", ""]
@@ -2737,6 +2806,7 @@ def main(argv: list[str] | None = None) -> int:
     m.add_argument("--specs", type=Path, required=True)
     m.add_argument("--write", action="store_true")
     m.add_argument("--retire", action="append", default=[])
+    m.add_argument("--strict-drift", action="store_true")
     a_ = sub.add_parser("audit")
     a_.add_argument("paths", type=Path, nargs="+")
     o_ = sub.add_parser("overlap")
@@ -2772,7 +2842,7 @@ def main(argv: list[str] | None = None) -> int:
         return 1 if errors else 0
     if a.cmd == "merge":
         try:
-            for line in merge_change(a.change, a.specs, a.write, set(a.retire)):
+            for line in merge_change(a.change, a.specs, a.write, set(a.retire), strict_drift=a.strict_drift):
                 print(line)
         except MergeError as e:
             print(f"error: {e}\nnothing was written")

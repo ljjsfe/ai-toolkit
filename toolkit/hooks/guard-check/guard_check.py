@@ -98,8 +98,8 @@ DOC_SUFFIXES = (".md", ".mdx", ".rst", ".adoc", ".diff", ".patch", ".log", ".out
 BACKUP_SUFFIXES = (".bak", ".orig", ".tmp")
 CAPTURE_SUFFIXES = (".log", ".out", ".err")
 CAPTURE_ONLY_PROGS = frozenset({
-    "pytest", "py.test", "unittest", "jest", "vitest", "mocha", "cargo", "go",
-    "npm", "pnpm", "yarn", "bun", "make", "mvn", "gradle", "rspec", "phpunit",
+    "pytest", "py.test", "unittest", "jest", "vitest", "mocha", "playwright", "cypress", "maestro",
+    "cargo", "go", "npm", "pnpm", "yarn", "bun", "tsx", "make", "mvn", "gradle", "rspec", "phpunit",
     "mypy", "pyright", "tsc", "eslint", "ruff", "flake8", "pylint", "coverage",
     "git", "diff", "ls", "find", "rg", "grep", "ps", "env", "time", "wc", "du", "df",
 })
@@ -115,7 +115,7 @@ EPHEMERAL_ARTIFACT_BASENAME_RE = re.compile(
     re.I,
 )
 CAPTURE_TXT_BASENAME_RE = re.compile(
-    r"^(?:results|test[-_]?results|pytest[-_]?out|test[-_]?out|output|stdout|stderr|benchmark|profile)[^/]*\.txt$",
+    r"^(?:results|test[-_]?results|pytest[-_]?out|test[-_]?out|out|output|stdout|stderr|benchmark|profile)[^/]*\.txt$",
     re.I,
 )
 CONFIG_TXT_BASENAMES = frozenset({
@@ -1230,6 +1230,18 @@ def _expand_shell_vars(raw: str, shell_vars: dict[str, str], loop_vars: dict[str
     return [expanded]
 
 
+def _is_literal_bracket_route(raw_p: str, base_cwd: Path | None) -> bool:
+    """True for Next.js/SvelteKit dynamic routes like `app/(auth)/[id]/page.tsx` or `[...slug]` (NOT shell globs!)."""
+    if "*" in raw_p or "?" in raw_p or "[" not in raw_p:
+        return False
+    p = Path(_expand_tilde(raw_p))
+    if not p.is_absolute() and base_cwd is not None:
+        p = base_cwd / p
+    if _safe_exists(p) or _safe_exists(p.parent):
+        return True
+    return bool(re.search(r"(?:^|/)\[\.{0,3}[A-Za-z0-9_=-]+\](?:/|$)", raw_p.replace("\\", "/")))
+
+
 def _extract_shell_write_targets(
     cmd: str,
     cwd: Path | None = None,
@@ -1282,7 +1294,7 @@ def _extract_shell_write_targets(
                 out.append((mode, "<inline-script-write>"))
                 continue
             for b_item in brace_items:
-                if _has_glob_meta(b_item):
+                if _has_glob_meta(b_item) and not _is_literal_bracket_route(b_item, base_cwd):
                     if SCRATCH_TARGET_RE.match(b_item):
                         continue
                     matches = _expand_shell_glob(b_item, base_cwd)
@@ -4249,7 +4261,7 @@ def _extract_git_head_revert_paths(
                 before_dd = [t for t in sub[1][:dd] if not t.startswith("-")]
                 if not before_dd or before_dd == ["HEAD"]:
                     for raw_p in sub[1][dd + 1 :]:
-                        if raw_p and "$" not in raw_p and not _has_glob_meta(raw_p):
+                        if raw_p and "$" not in raw_p and (not _has_glob_meta(raw_p) or _is_literal_bracket_route(raw_p, sub[2] or cur_cwd)):
                             r = _resolve_rel(raw_p, sub[2] or cur_cwd or Path.cwd(), repo_root, case_insensitive=ci) if repo_root else _norm_repo_rel(raw_p)
                             if r and r != "<inline-script-write>":
                                 reverted.add(r)
@@ -4284,7 +4296,7 @@ def _extract_git_head_revert_paths(
                     idx_rs += 1
                 if not staged_only and not has_non_head_src and pos_rs:
                     for raw_p in pos_rs:
-                        if raw_p and "$" not in raw_p and not _has_glob_meta(raw_p):
+                        if raw_p and "$" not in raw_p and (not _has_glob_meta(raw_p) or _is_literal_bracket_route(raw_p, sub[2] or cur_cwd)):
                             r = _resolve_rel(raw_p, sub[2] or cur_cwd or Path.cwd(), repo_root, case_insensitive=ci) if repo_root else _norm_repo_rel(raw_p)
                             if r and r != "<inline-script-write>":
                                 reverted.add(r)
@@ -4708,11 +4720,16 @@ def _evaluate_for_root(
                     is_claude=is_claude,
                 )
 
+    srec_cap = _read_receipt(gdir, sess_key) if sess_key else {}
+    captured_outs = set(srec_cap.get("captured_output_files", []))
     prod_targets_tier0: list[str] = []
     prod_targets_strict: list[str] = []
-    for _, raw_target in targets:
+    for t_mode, raw_target in targets:
         rel = _resolve_rel(raw_target, cwd, repo_root, case_insensitive=ci)
         if not rel:
+            continue
+        # Opus P1-2: Deleting a session-captured output file (e.g., `rm out.txt` / `rm custom.txt`) is allowed in both Tier 0 and Tier 1
+        if t_mode == "delete" and rel in captured_outs:
             continue
         if _is_production_source(rel, allow_companion_configs=True):
             prod_targets_tier0.append(rel)
@@ -4785,32 +4802,32 @@ def _evaluate_for_root(
                     continue
                 for _, raw_p in _extract_edit_targets(t_name, t_args, cwd=cwd, repo_root=repo_root):
                     r = _resolve_rel(raw_p, cwd, repo_root, case_insensitive=ci)
-                    if r and _is_production_source(r, allow_companion_configs=True):
+                    if r and r not in captured_outs and _is_production_source(r, allow_companion_configs=True):
                         turn_edits.add(r)
 
         # Primary Tier 0 source of truth: git dirty files minus session baseline snapshot & captured outputs
         touched: set[str] = set(turn_edits)
         srec_t0 = _read_receipt(gdir, sess_key) if sess_key else {}
-        captured_outs = set(srec_t0.get("captured_output_files", []))
+        t0_captured_outs = set(srec_t0.get("captured_output_files", [])) | captured_outs
         if dirty is not None:
             if sess_key and "baseline_dirty" not in srec_t0:
                 srec_t0["baseline_dirty"] = sorted(dirty - turn_edits)
                 _write_receipt(gdir, sess_key, srec_t0)
             baseline = set(srec_t0.get("baseline_dirty", []))
             for rel in dirty - baseline:
-                if rel in captured_outs:
+                if rel in t0_captured_outs:
                     continue
                 if _is_production_source(rel, allow_companion_configs=True):
                     touched.add(rel)
 
         # Allow deleting a captured output file created in this session (e.g., `rm custom_out.txt`)
-        if targets and all(m == "delete" for m, _ in targets) and prod_targets_tier0 and all(p in captured_outs for p in prod_targets_tier0):
+        if targets and all(m == "delete" for m, _ in targets) and prod_targets_tier0 and all(p in t0_captured_outs for p in prod_targets_tier0):
             return _allow(is_agy)
 
         # Always merge receipts filtered by current dirty state (covers Codex headless / no-transcript sessions)
         for rk in (k for k in (turn_key, sess_key) if k):
             for r in _read_receipt(gdir, rk).get("touched_source_files", []):
-                if r in captured_outs:
+                if r in t0_captured_outs:
                     continue
                 if dirty is None or r in dirty:
                     if _is_production_source(r, allow_companion_configs=True):
