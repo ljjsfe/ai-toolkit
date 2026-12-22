@@ -76,23 +76,33 @@ class InstallAndUpdateTests(unittest.TestCase):
             # Codex trust note emitted when config.toml lacks trust entries
             self.assertIn("Review hooks -> Trust", res.stdout)
 
-            # --guard-mode enforce updates guard_check command in-place (no duplicate entries)
-            res_enf = _run(["./install.sh", "all", "--apply", "--no-external", "--guard-mode", "enforce"], home)
-            self.assertEqual(res_enf.returncode, 0, res_enf.stdout + "\n" + res_enf.stderr)
-            claude_enf = json.loads((home / ".claude" / "settings.json").read_text(encoding="utf-8"))
-            pre_cmds = [h.get("command", "") for e in claude_enf["hooks"]["PreToolUse"] for h in e.get("hooks", [])]
-            self.assertEqual(len([c for c in pre_cmds if "guard_check.py" in c]), 1)
-            self.assertTrue(any("TOOLKIT_GUARD_MODE=enforce" in c for c in pre_cmds))
+            # Fresh install defaults to enforce (no TOOLKIT_GUARD_MODE=warn prefix)
+            default_pre_cmds = [h.get("command", "") for e in claude_settings["hooks"]["PreToolUse"] for h in e.get("hooks", [])]
+            self.assertFalse(any("TOOLKIT_GUARD_MODE=warn" in c for c in default_pre_cmds))
 
-            # Opus P1-2 / Carbon P1-3: Plain reinstall without --guard-mode MUST preserve enforce across all 3 hosts!
+            # --guard-mode warn updates guard_check command in-place (no duplicate entries)
+            res_warn = _run(["./install.sh", "all", "--apply", "--no-external", "--guard-mode", "warn"], home)
+            self.assertEqual(res_warn.returncode, 0, res_warn.stdout + "\n" + res_warn.stderr)
+            claude_warn = json.loads((home / ".claude" / "settings.json").read_text(encoding="utf-8"))
+            pre_cmds = [h.get("command", "") for e in claude_warn["hooks"]["PreToolUse"] for h in e.get("hooks", [])]
+            self.assertEqual(len([c for c in pre_cmds if "guard_check.py" in c]), 1)
+            self.assertTrue(any("TOOLKIT_GUARD_MODE=warn" in c for c in pre_cmds))
+
+            # Plain reinstall without --guard-mode MUST preserve warn across all 3 hosts!
             res_re = _run(["./install.sh", "all", "--apply", "--no-external"], home)
             self.assertEqual(res_re.returncode, 0, res_re.stdout + "\n" + res_re.stderr)
             claude_re = json.loads((home / ".claude" / "settings.json").read_text(encoding="utf-8"))
-            self.assertTrue(any("TOOLKIT_GUARD_MODE=enforce" in h.get("command", "") for e in claude_re["hooks"]["PreToolUse"] for h in e.get("hooks", [])))
+            self.assertTrue(any("TOOLKIT_GUARD_MODE=warn" in h.get("command", "") for e in claude_re["hooks"]["PreToolUse"] for h in e.get("hooks", [])))
             codex_re = json.loads((home / ".codex" / "hooks.json").read_text(encoding="utf-8"))
-            self.assertTrue(any("TOOLKIT_GUARD_MODE=enforce" in h.get("command", "") for e in codex_re["hooks"]["PreToolUse"] for h in e.get("hooks", [])))
+            self.assertTrue(any("TOOLKIT_GUARD_MODE=warn" in h.get("command", "") for e in codex_re["hooks"]["PreToolUse"] for h in e.get("hooks", [])))
             agy_re = json.loads((home / ".gemini" / "config" / "hooks.json").read_text(encoding="utf-8"))
-            self.assertTrue(any("TOOLKIT_GUARD_MODE=enforce" in h.get("command", "") for e in agy_re["toolkit-guard-check"]["PreToolUse"] for h in e.get("hooks", [])))
+            self.assertTrue(any("TOOLKIT_GUARD_MODE=warn" in h.get("command", "") for e in agy_re["toolkit-guard-check"]["PreToolUse"] for h in e.get("hooks", [])))
+
+            # Switching back to --guard-mode enforce removes TOOLKIT_GUARD_MODE=warn across all 3 hosts
+            res_enf = _run(["./install.sh", "all", "--apply", "--no-external", "--guard-mode", "enforce"], home)
+            self.assertEqual(res_enf.returncode, 0, res_enf.stdout + "\n" + res_enf.stderr)
+            claude_enf = json.loads((home / ".claude" / "settings.json").read_text(encoding="utf-8"))
+            self.assertFalse(any("TOOLKIT_GUARD_MODE=warn" in h.get("command", "") for e in claude_enf["hooks"]["PreToolUse"] for h in e.get("hooks", [])))
 
             # Opus P1-1 / Carbon P1-3: Pre-existing untracked / locked skill dir is backed up before overwrite!
             with tempfile.TemporaryDirectory() as tmp2:

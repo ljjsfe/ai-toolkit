@@ -6,8 +6,8 @@ Split-mode architecture:
     force-push to `main`/`master` (including `HEAD` on main/master and `+refspec`),
     and direct writes/deletes to `.env*` (except safe templates) or private keys.
   - Rules 2 & 3 (Active Harness Tier 0 / Tier 1 in spec-managed repos):
-    Controlled by `TOOLKIT_GUARD_MODE` (default: `warn`, logs to stderr and optional
-    `TOOLKIT_GUARD_LOG`; set `TOOLKIT_GUARD_MODE=enforce` for hard blocking).
+    Controlled by `TOOLKIT_GUARD_MODE` (default: `enforce`; set `TOOLKIT_GUARD_MODE=warn`
+    for observation-only warnings logged to stderr and `TOOLKIT_GUARD_LOG`).
       * Tier 0 counting uses `git status --porcelain` minus session baseline dirty files
         (plus current-turn uncommitted edits), avoiding full-transcript replay and
         handling Codex Code Mode (`exec`), partial commits, and `/tmp` scripts cleanly.
@@ -749,9 +749,9 @@ def _allow(is_agy: bool) -> dict:
 
 
 def _deny(is_agy: bool, reason: str, *, hard: bool = False, is_claude: bool = False) -> dict:
-    """Enforce when `hard=True` (Rule 1 global guardrails) or `TOOLKIT_GUARD_MODE=enforce`; otherwise warn visibly."""
-    raw_mode = os.environ.get("TOOLKIT_GUARD_MODE", "warn").strip().lower()
-    effective_mode = "enforce" if (hard or raw_mode == "enforce") else "warn"
+    """Enforce by default (and always when `hard=True`); warn visibly when `TOOLKIT_GUARD_MODE=warn`."""
+    raw_mode = os.environ.get("TOOLKIT_GUARD_MODE", "enforce").strip().lower()
+    effective_mode = "warn" if (not hard and raw_mode == "warn") else "enforce"
     log_path = os.environ.get("TOOLKIT_GUARD_LOG", "").strip()
     if not log_path and effective_mode == "warn":
         log_path = str(Path.home() / ".cache" / "ai-toolkit" / "guard-warn.log")

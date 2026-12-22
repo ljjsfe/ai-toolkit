@@ -542,14 +542,14 @@ def install_store():
 def _effective_guard_mode(existing_cmds: list[str]) -> str:
     if guard_mode in ("warn", "enforce"):
         return guard_mode
-    if any("TOOLKIT_GUARD_MODE=enforce" in c for c in existing_cmds):
-        return "enforce"
-    return "warn"
+    if any("TOOLKIT_GUARD_MODE=warn" in c for c in existing_cmds):
+        return "warn"
+    return "enforce"
 
 
 def _guard_cmd(dst: Path, mode: str) -> str:
     base = f"python3 {shlex.quote(str(dst))}"
-    return f"TOOLKIT_GUARD_MODE=enforce {base}" if mode == "enforce" else base
+    return f"TOOLKIT_GUARD_MODE=warn {base}" if mode == "warn" else base
 
 
 def _upsert_guard_entry(entries: list, guard_dst: Path, gcmd: str, matcher: str) -> bool:

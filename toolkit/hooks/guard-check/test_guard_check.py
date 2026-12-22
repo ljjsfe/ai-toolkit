@@ -816,12 +816,21 @@ class GuardCheckTests(unittest.TestCase):
             )
             self.assertEqual(self._run_hook(p_after_compact, gdir), {})
 
-            # Split-mode check: default/warn mode STILL hard-enforces Rule 1 (`git add -A`), while Tier 0/1 warns and logs
+            # Default (unset TOOLKIT_GUARD_MODE) enforces BOTH Rule 1 (`git add -A`) and Tier 0 (`migrations/001.sql`)
             import shutil as _shutil
             _shutil.rmtree(uncommitted_ch)
             env = os.environ.copy()
             env["TOOLKIT_GUARD_DIR"] = str(gdir)
             env.pop("TOOLKIT_GUARD_MODE", None)
+            res_def_t0 = subprocess.run(
+                [sys.executable, str(HOOK)],
+                input=json.dumps(dict(REAL_CODEX_SAMPLE, cwd=str(legacy), tool_name="Write", tool_input={"file_path": str(legacy / "migrations/001.sql")})),
+                capture_output=True, text=True, env=env, check=True,
+            )
+            self.assertEqual(json.loads(res_def_t0.stdout).get("hookSpecificOutput", {}).get("permissionDecision"), "deny")
+
+            # Opt-out warn mode STILL hard-enforces Rule 1 (`git add -A`), while Tier 0/1 warns and logs
+            env["TOOLKIT_GUARD_MODE"] = "warn"
             log_file = Path(tmp) / "guard.jsonl"
             env["TOOLKIT_GUARD_LOG"] = str(log_file)
             res_r1 = subprocess.run(
