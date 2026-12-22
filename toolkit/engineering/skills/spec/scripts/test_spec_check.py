@@ -1048,6 +1048,289 @@ class ActiveHarnessKernelTests(unittest.TestCase):
             # Non-existent root returns exit 2
             self.assertEqual(spec_check.main(["status", "--root", str(Path(tmp) / "nope"), "--json"]), 2)
 
+    def test_dec01_controlled_file_plan_wildcards_and_overlap(self) -> None:
+        # 1) Valid exact paths & depth >= 2 narrow globs pass validation
+        with Fixture() as f:
+            (f.change / "design.md").write_text(
+                "# Design\n\nUse **[Modify]** in File Plan entries below.\n\n## File Plan\n"
+                "- [Modify] `src/orders/*.py`\n"
+                "- [Create] `pkg/sub/**`\n"
+                "- [Modify] `src/billing/**/*.py`\n"
+                "- [Modify] `app/(auth)/[id]/*.tsx`\n"
+                "- [Create] `migrations/001_orders.sql`\n"
+                "- [Modify] `Dockerfile`\n"
+                "- [Modify] `.github/workflows/ci.yml`\n",
+                encoding="utf-8",
+            )
+            errors, _ = spec_check.validate_change(f.change)
+            self.assertEqual(errors, [], f"unexpected errors: {errors}")
+
+            # Pattern matching & structural boundary wildcard refusal
+            declared = {p for _, _, p in spec_check._extract_file_ops(f.change)}
+            self.assertTrue(spec_check.file_plan_matches("src/orders/cart.py", declared))
+            self.assertFalse(spec_check.file_plan_matches("src/orders/sub/cart.py", declared))
+            self.assertFalse(spec_check.file_plan_matches("src/orders/cart.ts", declared))
+            self.assertTrue(spec_check.file_plan_matches("pkg/sub/a.py", declared))
+            self.assertTrue(spec_check.file_plan_matches("pkg/sub/deep/b.py", declared))
+            self.assertTrue(spec_check.file_plan_matches("src/billing/a.py", declared))
+            self.assertTrue(spec_check.file_plan_matches("src/billing/sub/a.py", declared))
+            self.assertTrue(spec_check.file_plan_matches("app/(auth)/[id]/page.tsx", declared))
+            self.assertTrue(spec_check.file_plan_matches("migrations/001_orders.sql", declared))
+            # Structural boundary file MUST NOT match a wildcard like pkg/sub/**
+            self.assertFalse(spec_check.file_plan_matches("pkg/sub/migrations/002.sql", declared))
+            self.assertFalse(spec_check.file_plan_matches("pkg/sub/schema.sql", declared))
+            self.assertFalse(spec_check.file_plan_matches("pkg/sub/Dockerfile", declared))
+
+        # 2) Broad top-level/single-segment wildcards & structural boundary wildcards MUST fail validate
+        bad_patterns = (
+            "*", "**", "*.py", "src/*", "src/**", "app/**", "lib/**", "packages/**", "src/orders*/*",
+            "migrations/*.sql", "db/migrations/**", "src/orders/*.sql", "db/schema.*",
+            "infra/prod/*.tf", "services/api/Dockerfile*", ".github/workflows/*",
+        )
+        for pat in bad_patterns:
+            with self.subTest(pattern=pat), Fixture() as f:
+                (f.change / "design.md").write_text(f"## File Plan\n- [Modify] `{pat}`\n", encoding="utf-8")
+                errors, _ = spec_check.validate_change(f.change)
+                self.assertTrue(any(pat in e for e in errors), f"{pat} should be rejected, got: {errors}")
+
+        # 3) Bidirectional overlap detection across exact paths and narrow globs
+        with tempfile.TemporaryDirectory() as tmp:
+            changes_root = Path(tmp) / "specs" / "changes"
+            ch_a = changes_root / "change-a"
+            ch_b = changes_root / "change-b"
+            (ch_a / "specs" / "orders").mkdir(parents=True)
+            (ch_b / "specs" / "billing").mkdir(parents=True)
+            (ch_a / "design.md").write_text("- [Modify] `src/orders/*.py`\n- [Modify] `pkg/sub/**`\n", encoding="utf-8")
+            (ch_b / "design.md").write_text("- [Modify] `src/orders/cart.py`\n- [Modify] `pkg/sub/nested/*.py`\n", encoding="utf-8")
+            collisions = spec_check.check_overlap(changes_root, include_worktrees=False)
+            joined = "\n".join(collisions)
+            self.assertIn("src/orders/*.py", joined)
+            self.assertIn("src/orders/cart.py", joined)
+            self.assertIn("pkg/sub/**", joined)
+            self.assertIn("pkg/sub/nested/*.py", joined)
+
+            # Disjoint globs (different extensions or sibling subdirs) MUST NOT collide
+            (ch_a / "design.md").write_text("- [Modify] `src/orders/*.py`\n- [Modify] `pkg/a/**`\n", encoding="utf-8")
+            (ch_b / "design.md").write_text("- [Modify] `src/orders/*.ts`\n- [Modify] `src/orders/sub/**`\n- [Modify] `pkg/b/**`\n", encoding="utf-8")
+            self.assertEqual(spec_check.check_overlap(changes_root, include_worktrees=False), [])
+
+    def test_dec03_capacity_limits_age_drain_only_and_legacy_unscoped(self) -> None:
+        from datetime import date
+
+        def _make_delta(cap_prefix: str, count: int, with_purpose: bool = True) -> str:
+            parts = [f"# {cap_prefix} (Delta)", ""]
+            if with_purpose:
+                parts += ["## Purpose", f"Handles {cap_prefix} behaviour.", ""]
+            parts += ["## ADDED Requirements", ""]
+            for i in range(1, count + 1):
+                parts += [
+                    f"### Requirement: [REQ-{cap_prefix.upper()}-{i:03d}] Rule {i}",
+                    f"The system SHALL enforce rule {i}.",
+                    "",
+                    f"#### Scenario: s{i}",
+                    f"- **WHEN** event {i} occurs",
+                    f"- **THEN** rule {i} applies",
+                    "",
+                ]
+            return "\n".join(parts)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ch = root / "specs" / "changes" / "big-orders"
+            (ch / "specs" / "orders").mkdir(parents=True)
+            (ch / "proposal.md").write_text(PROPOSAL, encoding="utf-8")
+            # 11 reqs (>10 soft, <=24 hard) + age 8d (>7d soft, <=14d hard) -> soft warnings only, 0 errors
+            (ch / "specs" / "orders" / "spec.md").write_text(_make_delta("ord", 11), encoding="utf-8")
+            (ch / "tasks.md").write_text(
+                "- [x] 1.1 deliver " + " ".join(f"[REQ-ORD-{i:03d}]" for i in range(1, 12)) + "\n",
+                encoding="utf-8",
+            )
+            (ch / ".openspec.yaml").write_text("phase: implementing\ncreated: 2026-12-14\n", encoding="utf-8")
+            errs, warns = spec_check.validate_change(ch, today=date(2026, 12, 22))
+            self.assertEqual(errs, [], errs)
+            self.assertTrue(any("11" in w for w in warns), warns)
+            self.assertTrue(any("8" in w or "7" in w for w in warns), warns)
+
+            # 25 reqs (>24 hard) on new package -> hard ERROR
+            (ch / "specs" / "orders" / "spec.md").write_text(_make_delta("ord", 25), encoding="utf-8")
+            (ch / "tasks.md").write_text(
+                "- [x] 1.1 deliver " + " ".join(f"[REQ-ORD-{i:03d}]" for i in range(1, 26)) + "\n",
+                encoding="utf-8",
+            )
+            errs, _ = spec_check.validate_change(ch, today=date(2026, 12, 22))
+            self.assertTrue(any("24" in e and "25" in e for e in errs), errs)
+
+            # Human max_deltas: 30 override allows 25 reqs with soft warning
+            (ch / ".openspec.yaml").write_text("phase: implementing\nmax_deltas: 30\n", encoding="utf-8")
+            errs, warns = spec_check.validate_change(ch, today=date(2026, 12, 22))
+            self.assertEqual(errs, [], errs)
+            self.assertTrue(any("25" in w for w in warns), warns)
+
+            # Invalid max_deltas value -> error
+            (ch / ".openspec.yaml").write_text("max_deltas: nope\n", encoding="utf-8")
+            errs, _ = spec_check.validate_change(ch, today=date(2026, 12, 22))
+            self.assertTrue(any("max_deltas" in e for e in errs), errs)
+
+            # 5 capabilities (>4 hard) on new package -> hard ERROR
+            (ch / ".openspec.yaml").write_text("phase: planning\n", encoding="utf-8")
+            (ch / "specs" / "orders" / "spec.md").write_text(_make_delta("ord", 1), encoding="utf-8")
+            all_ids = ["[REQ-ORD-001]"]
+            for idx, cname in enumerate(("billing", "auth", "shipping", "ledger"), 1):
+                (ch / "specs" / cname).mkdir(parents=True, exist_ok=True)
+                (ch / "specs" / cname / "spec.md").write_text(_make_delta(f"c{idx}", 1), encoding="utf-8")
+                all_ids.append(f"[REQ-C{idx}-001]")
+            (ch / "tasks.md").write_text("- [x] 1.1 deliver " + " ".join(all_ids) + "\n", encoding="utf-8")
+            errs, _ = spec_check.validate_change(ch, today=date(2026, 12, 22))
+            self.assertTrue(any("5" in e and "4" in e for e in errs), errs)
+
+            # legacy_unscoped: true downgrades over-limit caps & reqs to [DRAIN-ONLY] warning; merge_change succeeds!
+            (ch / ".openspec.yaml").write_text("legacy_unscoped: true\ncreated: 2026-12-01\n", encoding="utf-8")
+            errs, warns = spec_check.validate_change(ch, require_signoff=True, today=date(2026, 12, 22))
+            self.assertEqual(errs, [], errs)
+            self.assertTrue(any("[DRAIN-ONLY]" in w for w in warns), warns)
+            report = spec_check.merge_change(ch, root / "specs", write=True, retire=set())
+            self.assertTrue(any("[DRAIN-ONLY]" in ln for ln in report), report)
+
+            # Grandfathered helper checks (no magic dates, blocks agent-written meta)
+            self.assertTrue(spec_check.is_grandfathered_change(ch, root, meta_written_by_agent=False))
+            self.assertFalse(spec_check.is_grandfathered_change(ch, root, meta_written_by_agent=True))
+
+            # Non-legacy package open > 14 days enters [DRAIN-ONLY] warning without blocking fixes/archive
+            ch_old = root / "specs" / "changes" / "old-orders"
+            (ch_old / "specs" / "refunds").mkdir(parents=True)
+            (ch_old / ".openspec.yaml").write_text("created: 2026-12-01\n", encoding="utf-8")
+            (ch_old / "proposal.md").write_text(PROPOSAL, encoding="utf-8")
+            (ch_old / "specs" / "refunds" / "spec.md").write_text(_make_delta("ref", 1), encoding="utf-8")
+            (ch_old / "tasks.md").write_text("- [x] 1.1 deliver [REQ-REF-001]\n", encoding="utf-8")
+            errs_old, warns_old = spec_check.validate_change(ch_old, today=date(2026, 12, 22))
+            self.assertEqual(errs_old, [], errs_old)
+            self.assertTrue(any("[DRAIN-ONLY]" in w for w in warns_old), warns_old)
+
+    def test_h3_repo_root_no_self_lock_during_implementation(self) -> None:
+        with Fixture() as f:
+            (f.root / "src" / "orders").mkdir(parents=True)
+            (f.root / "src" / "orders" / "created_file.py").write_text("x = 1\n", encoding="utf-8")
+            (f.root / "src" / "orders" / "existing.py").write_text("y = 2\n", encoding="utf-8")
+            (f.change / "design.md").write_text(
+                "## File Plan\n"
+                "- [Create] `src/orders/created_file.py`\n"
+                "- [Delete] `src/orders/already_deleted.py`\n"
+                "- [Modify] `src/orders/existing.py`\n"
+                "- [Modify] `src/orders/*.py`\n",
+                encoding="utf-8",
+            )
+            # Pre-implementation (tasks_done == 0, phase planning): [Create] existing and [Delete] missing fail
+            errs_pre, _ = spec_check.validate_change(f.change, repo_root=f.root)
+            joined_pre = "\n".join(errs_pre)
+            self.assertIn("src/orders/created_file.py", joined_pre)
+            self.assertIn("src/orders/already_deleted.py", joined_pre)
+            self.assertNotIn("src/orders/*.py", joined_pre)
+
+            # Once phase enters implementing (or verified): no self-lock on Create/Delete
+            (f.change / ".openspec.yaml").write_text("phase: implementing\n", encoding="utf-8")
+            errs_impl, _ = spec_check.validate_change(f.change, repo_root=f.root)
+            self.assertEqual(errs_impl, [], errs_impl)
+
+            # Or once tasks_done > 0 (even without phase: implementing): no self-lock on Create/Delete
+            (f.change / ".openspec.yaml").unlink()
+            (f.change / "tasks.md").write_text(
+                (f.change / "tasks.md").read_text(encoding="utf-8").replace("- [ ]", "- [x]"),
+                encoding="utf-8",
+            )
+            errs_done, _ = spec_check.validate_change(f.change, repo_root=f.root)
+            self.assertEqual(errs_done, [], errs_done)
+
+    def test_h4_early_living_spec_collision_and_purpose_warning(self) -> None:
+        # Target living spec already exists with [REQ-AUTH-002] Idle session expiration
+        delta_purpose_and_collide = (
+            "# Auth Session (Delta)\n\n"
+            "## Purpose\nRedundant purpose on existing capability.\n\n"
+            "## ADDED Requirements\n\n"
+            "### Requirement: [REQ-AUTH-002] Duplicate ID against living\n"
+            "The system SHALL collide by ID.\n\n"
+            "#### Scenario: s1\n- **WHEN** called\n- **THEN** collides\n\n"
+            "### Requirement: [REQ-AUTH-099] Idle session expiration\n"
+            "The system SHALL collide by name.\n\n"
+            "#### Scenario: s2\n- **WHEN** called\n- **THEN** collides\n"
+        )
+        with Fixture(delta=delta_purpose_and_collide) as f:
+            errs, warns = spec_check.validate_change(f.change)
+        self.assertTrue(any("## Purpose" in w for w in warns), warns)
+        joined_errs = "\n".join(errs)
+        self.assertIn("REQ-AUTH-002", joined_errs)
+        self.assertIn("Idle session expiration", joined_errs)
+
+    def test_drift_missing_file_plan_and_wildcard_matching(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            repo.mkdir()
+            subprocess.run(["git", "init", "-b", "main"], cwd=repo, check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=repo, check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.name", "T"], cwd=repo, check=True, capture_output=True)
+            (repo / "src" / "orders").mkdir(parents=True)
+            (repo / "src" / "orders" / "cart.py").write_text("a = 1\n", encoding="utf-8")
+            (repo / "src" / "orders" / "pricing.py").write_text("b = 1\n", encoding="utf-8")
+            subprocess.run(["git", "add", "."], cwd=repo, check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-m", "base"], cwd=repo, check=True, capture_output=True)
+
+            ch = repo / "specs" / "changes" / "order-updates"
+            (ch / "specs" / "orders").mkdir(parents=True)
+            (ch / "proposal.md").write_text(PROPOSAL, encoding="utf-8")
+            (ch / "specs" / "orders" / "spec.md").write_text(
+                "# Orders (Delta)\n\n## Purpose\nManage orders.\n\n## ADDED Requirements\n\n"
+                "### Requirement: [REQ-ORD-001] Pricing\nThe system SHALL price orders.\n\n"
+                "#### Scenario: ok\n- **WHEN** priced\n- **THEN** returns total\n",
+                encoding="utf-8",
+            )
+            (ch / "tasks.md").write_text("- [x] 1.1 implement [REQ-ORD-001]\n", encoding="utf-8")
+
+            # Two changed prod files with NO File Plan -> MISSING_FILE_PLAN
+            (repo / "src" / "orders" / "cart.py").write_text("a = 2\n", encoding="utf-8")
+            (repo / "src" / "orders" / "pricing.py").write_text("b = 2\n", encoding="utf-8")
+            findings, _ = spec_check.drift_report(ch, git_base="HEAD", repo_root=repo)
+            self.assertTrue(any("MISSING_FILE_PLAN" in item for item in findings), findings)
+
+            # Adding narrow glob `src/orders/*.py` clears MISSING_FILE_PLAN and covers both files
+            (ch / "design.md").write_text("## File Plan\n- [Modify] `src/orders/*.py`\n", encoding="utf-8")
+            findings_glob, _ = spec_check.drift_report(ch, git_base="HEAD", repo_root=repo)
+            self.assertEqual(findings_glob, [], findings_glob)
+
+            # Structural boundary under src/orders/migrations/001.sql MUST STILL trigger UNASKED even with src/orders/**
+            (ch / "design.md").write_text("## File Plan\n- [Modify] `src/orders/**`\n", encoding="utf-8")
+            (repo / "src" / "orders" / "migrations").mkdir(parents=True)
+            (repo / "src" / "orders" / "migrations" / "001.sql").write_text("SELECT 1;\n", encoding="utf-8")
+            findings_struct, _ = spec_check.drift_report(ch, git_base="HEAD", repo_root=repo)
+            self.assertTrue(any("UNASKED" in item and "001.sql" in item for item in findings_struct), findings_struct)
+
+    def test_status_json_includes_capacity_age_ready_and_split_hint(self) -> None:
+        from datetime import date
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            repo.mkdir()
+            spec_check.init_specs(repo, dir_name="specs")
+            ch = repo / "specs" / "changes" / "orders-v2"
+            (ch / "specs" / "orders").mkdir(parents=True)
+            (ch / ".openspec.yaml").write_text("phase: verified\ncreated: 2026-12-01\n", encoding="utf-8")
+            (ch / "proposal.md").write_text(PROPOSAL, encoding="utf-8")
+            (ch / "design.md").write_text("## File Plan\n- [Modify] `src/orders/*.py`\n", encoding="utf-8")
+            (ch / "specs" / "orders" / "spec.md").write_text(
+                "# Orders (Delta)\n\n## Purpose\nOrders.\n\n## ADDED Requirements\n\n"
+                "### Requirement: [REQ-ORD-001] Create order\nThe system SHALL create orders.\n\n"
+                "#### Scenario: ok\n- **WHEN** submitted\n- **THEN** created\n",
+                encoding="utf-8",
+            )
+            (ch / "tasks.md").write_text("- [x] 1.1 build [REQ-ORD-001]\n", encoding="utf-8")
+
+            st = spec_check.repo_status(repo, include_worktrees=False, today=date(2026, 12, 22))
+            item = st["active_changes"][0]
+            self.assertEqual(item["reqs"], 1)
+            self.assertEqual(item["caps"], 1)
+            self.assertEqual(item["declared_files"], 1)
+            self.assertEqual(item["age_days"], 21)
+            self.assertTrue(item["ready_to_archive"])
+            self.assertIsNotNone(item["split_hint"])
+            self.assertIn("DRAIN-ONLY", str(item["split_hint"]))
+
 
 if __name__ == "__main__":
     unittest.main()

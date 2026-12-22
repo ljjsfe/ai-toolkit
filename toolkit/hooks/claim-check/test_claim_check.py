@@ -1057,6 +1057,214 @@ class ClaimCheckTests(unittest.TestCase):
             subprocess.run(["git", "commit", "-m", "human emergency"], cwd=root, check=True, capture_output=True)
             self.assertEqual(self._run_cli(unplanned_seq, {"stop_hook_active": False, "cwd": str(root)}), "")
 
+    def test_h1_living_spec_direct_edit_requires_audit_and_index_check(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "repo"
+            (root / "specs" / "billing").mkdir(parents=True)
+            (root / "specs" / "billing" / "spec.md").write_text("# Billing\n", encoding="utf-8")
+            (root / "specs" / "index.md").write_text("# Index\n", encoding="utf-8")
+
+            # Direct edit to living spec without audit -> BLOCKED
+            no_audit = [
+                user("fix typo in living spec"),
+                asst(tool("Edit", {"file_path": str(root / "specs/billing/spec.md")})),
+                tool_result(),
+                asst(text("Fixed typo, all done.")),
+            ]
+            out_no = self._run_cli(no_audit, {"stop_hook_active": False, "cwd": str(root)})
+            self.assertEqual(json.loads(out_no)["decision"], "block")
+            self.assertIn("audit", json.loads(out_no)["reason"])
+
+            # Audit only (missing check_indexes.py while specs/index.md exists) -> still BLOCKED
+            audit_only = no_audit[:-1] + [
+                asst(tool("Bash", {"command": "python3 spec_check.py audit specs"})),
+                tool_result(),
+                asst(text("Fixed typo and verified.")),
+            ]
+            out_only = self._run_cli(audit_only, {"stop_hook_active": False, "cwd": str(root)})
+            self.assertEqual(json.loads(out_only)["decision"], "block")
+
+            # Audit + check_indexes.py after edit -> ALLOWED
+            audit_both = no_audit[:-1] + [
+                asst(tool("Bash", {"command": "python3 spec_check.py audit specs && python3 check_indexes.py --root ."})),
+                tool_result(),
+                asst(text("Fixed typo and verified.")),
+            ]
+            self.assertEqual(self._run_cli(audit_both, {"stop_hook_active": False, "cwd": str(root)}), "")
+
+            # Without specs/index.md, audit alone is sufficient -> ALLOWED
+            (root / "specs" / "index.md").unlink()
+            self.assertEqual(self._run_cli(audit_only, {"stop_hook_active": False, "cwd": str(root)}), "")
+
+            # Shell write to openspec/specs/auth/spec.md (even after pytest) without audit -> BLOCKED by H1 audit gate
+            (root / "openspec" / "specs" / "auth").mkdir(parents=True)
+            shell_living = [
+                user("fix auth spec"),
+                asst(tool("Bash", {"command": "sed -i '' 's/a/b/' openspec/specs/auth/spec.md && pytest -q"})),
+                tool_result(),
+                asst(text("Done.")),
+            ]
+            out_sh = self._run_cli(shell_living, {"stop_hook_active": False, "cwd": str(root)})
+            self.assertEqual(json.loads(out_sh)["decision"], "block")
+            self.assertIn("audit", json.loads(out_sh)["reason"])
+
+    def test_h3_fenced_file_plan_does_not_bypass_open_decision_and_narrow_glob_works(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "repo"
+            (root / "specs" / "changes" / "open-rfc").mkdir(parents=True)
+            (root / "specs" / "changes" / "approved-orders").mkdir(parents=True)
+            (root / "specs" / "changes" / "open-rfc" / "proposal.md").write_text(
+                "# RFC\n\n## Decisions needing sign-off\n- [ ] [DEC-99] Unrelated open\n", encoding="utf-8",
+            )
+            (root / "specs" / "changes" / "approved-orders" / "proposal.md").write_text(
+                "# Orders\n\n## Decisions needing sign-off\n- [x] [DEC-01] Approved\n", encoding="utf-8",
+            )
+            # Fenced example inside design.md MUST NOT count as a real File Plan!
+            (root / "specs" / "changes" / "approved-orders" / "design.md").write_text(
+                "# Design\n\n```markdown\n- [Modify] `src/billing.py`\n```\n\n## File Plan\n- [Modify] `src/orders/*.py`\n",
+                encoding="utf-8",
+            )
+            seq_fenced = [
+                user("edit billing"),
+                asst(tool("Edit", {"file_path": str(root / "src/billing.py")})),
+                tool_result(),
+                asst(tool("Bash", {"command": "pytest -q"})),
+                tool_result(),
+                asst(text("Done.")),
+            ]
+            out_fenced = self._run_cli(seq_fenced, {"stop_hook_active": False, "cwd": str(root)})
+            self.assertEqual(json.loads(out_fenced)["decision"], "block")
+
+            # Narrow glob `- [Modify] src/orders/*.py` covers src/orders/cart.py -> ALLOWED!
+            seq_glob = [
+                user("edit cart"),
+                asst(tool("Edit", {"file_path": str(root / "src/orders/cart.py")})),
+                tool_result(),
+                asst(tool("Bash", {"command": "pytest -q"})),
+                tool_result(),
+                asst(text("Done.")),
+            ]
+            self.assertEqual(self._run_cli(seq_glob, {"stop_hook_active": False, "cwd": str(root)}), "")
+
+    def test_dec04_high_snr_vibe_spec_sync_gate(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "repo"
+            ch = root / "specs" / "changes" / "orders-v2"
+            (ch / "specs" / "orders").mkdir(parents=True)
+            (ch / "proposal.md").write_text(
+                "# Orders\n\n## Decisions needing sign-off\n- [x] [DEC-01] Approved\n", encoding="utf-8",
+            )
+            (ch / "specs" / "orders" / "spec.md").write_text("# Orders (Delta)\n", encoding="utf-8")
+
+            # 1) Single-file pure implementation bugfix + test (including sed -i / redirect) -> 0 false positive (ALLOWED)
+            single_bugfix = [
+                user("fix bug in cart"),
+                asst(tool("Edit", {"file_path": str(root / "src/orders/cart.py")})),
+                tool_result(),
+                asst(tool("Edit", {"file_path": str(root / "tests/test_cart.py")})),
+                tool_result(),
+                asst(tool("Bash", {"command": "pytest -q"})),
+                tool_result(),
+                asst(text("Fixed the bug and all tests pass.")),
+            ]
+            self.assertEqual(self._run_cli(single_bugfix, {"stop_hook_active": False, "cwd": str(root)}), "")
+
+            single_sed = [
+                user("fix typo in cart via sed"),
+                asst(tool("Bash", {"command": "sed -i '' 's/old/new/' src/orders/cart.py && pytest -q"})),
+                tool_result(),
+                asst(text("Fixed and all tests pass.")),
+            ]
+            self.assertEqual(self._run_cli(single_sed, {"stop_hook_active": False, "cwd": str(root)}), "")
+
+            single_echo = [
+                user("update version"),
+                asst(tool("Bash", {"command": 'echo "1.0" > src/orders/cart.py && pytest -q'})),
+                tool_result(),
+                asst(text("Fixed and all tests pass.")),
+            ]
+            self.assertEqual(self._run_cli(single_echo, {"stop_hook_active": False, "cwd": str(root)}), "")
+
+            # 2) >= 2 production source files without delta update, drift, or exemption -> BLOCKED once
+            multi_prod = [
+                user("update orders"),
+                asst(tool("Edit", {"file_path": str(root / "src/orders/cart.py")})),
+                tool_result(),
+                asst(tool("Edit", {"file_path": str(root / "src/orders/pricing.py")})),
+                tool_result(),
+                asst(tool("Bash", {"command": "pytest -q"})),
+                tool_result(),
+                asst(text("Implemented the changes and all tests pass.")),
+            ]
+            out_multi = self._run_cli(multi_prod, {"stop_hook_active": False, "cwd": str(root)})
+            self.assertEqual(json.loads(out_multi)["decision"], "block")
+            self.assertIn("spec_check.py drift", json.loads(out_multi)["reason"])
+            # Single-block behavior: stop_hook_active=True allows through
+            self.assertEqual(self._run_cli(multi_prod, {"stop_hook_active": True, "cwd": str(root)}), "")
+
+            # 3) 1 prod file + high-signal rule/config/contract/golden/register file -> BLOCKED
+            for sig_rel in (
+                "config/limits.yaml",
+                "rules/pricing.yaml",
+                "rules-source/tiers.json",
+                "tests/golden_orders.json",
+                "api/openapi.yaml",
+                "proto/orders.proto",
+                "api/schema.graphql",
+                "docs/risk-register.md",
+                "issue-tracker.md",
+            ):
+                seq_sig = [
+                    user("update feature"),
+                    asst(tool("Edit", {"file_path": str(root / "src/orders/cart.py")})),
+                    tool_result(),
+                    asst(tool("Edit", {"file_path": str(root / sig_rel)})),
+                    tool_result(),
+                    asst(tool("Bash", {"command": "pytest -q"})),
+                    tool_result(),
+                    asst(text("All done and tests pass.")),
+                ]
+                out_sig = self._run_cli(seq_sig, {"stop_hook_active": False, "cwd": str(root)})
+                self.assertEqual(json.loads(out_sig)["decision"], "block", sig_rel)
+
+            # 4) Exempted by explicit anchor in final reply -> ALLOWED
+            for exempt_msg in (
+                "Done; no spec delta needed for internal refactor.",
+                "All tests pass (spec unchanged).",
+                "已完成重构，未改对外行为，测试通过。",
+                "已修复，纯实现修复。",
+                "Implemented [REQ-ORD-001] and all tests pass.",
+            ):
+                seq_ex = multi_prod[:-1] + [asst(text(exempt_msg))]
+                self.assertEqual(self._run_cli(seq_ex, {"stop_hook_active": False, "cwd": str(root)}), "", exempt_msg)
+
+            # 5) Satisfied by updating delta spec (plus validate) or running spec_check.py drift after last edit -> ALLOWED
+            seq_delta = multi_prod[:-1] + [
+                asst(tool("Edit", {"file_path": str(ch / "specs/orders/spec.md")})),
+                tool_result(),
+                asst(tool("Bash", {"command": f"python3 spec_check.py validate {ch}"})),
+                tool_result(),
+                asst(text("All done and tests pass.")),
+            ]
+            self.assertEqual(self._run_cli(seq_delta, {"stop_hook_active": False, "cwd": str(root)}), "")
+
+            seq_drift = multi_prod[:-1] + [
+                asst(tool("Bash", {"command": f"python3 spec_check.py drift {ch}"})),
+                tool_result(),
+                asst(text("All done and tests pass.")),
+            ]
+            self.assertEqual(self._run_cli(seq_drift, {"stop_hook_active": False, "cwd": str(root)}), "")
+
+            # 6) skip_specs: true or proposal `No spec delta: observable behaviour unchanged` -> ALLOWED
+            (ch / ".openspec.yaml").write_text("skip_specs: true\n", encoding="utf-8")
+            self.assertEqual(self._run_cli(multi_prod, {"stop_hook_active": False, "cwd": str(root)}), "")
+            (ch / ".openspec.yaml").unlink()
+            (ch / "proposal.md").write_text(
+                "# Orders\n\nNo spec delta: observable behaviour unchanged.\n\n## Decisions needing sign-off\nNone\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(self._run_cli(multi_prod, {"stop_hook_active": False, "cwd": str(root)}), "")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -94,7 +94,10 @@ Draft artifacts in dependency order (`proposal` → delta `specs` + `design` →
 | `specs/<capability-path>/spec.md` | whenever observable behaviour changes | Delta spec (`ADDED` / `MODIFIED` / `REMOVED` / `RENAMED`) for that capability. If observable behaviour is unchanged (pure refactor, CI, tooling), omit `specs/` and write `No spec delta: observable behaviour unchanged` in `proposal.md` |
 | `design.md` | conditional | Write only when cross-cutting multiple modules/services, adding external dependencies or schema/state migrations, meeting numeric capacity/SLO/cost targets (from `system-design` or `agent-architecture`), or recording non-obvious trade-offs (`## Context`, `## Decisions` with rejected alternatives and **4-state ADR Impact Check**, `## File Plan` with explicit `[Create|Modify|Delete]` paths, `## Risks & rollout`). Skip when `proposal` + delta specs make the code obvious |
 | `tasks.md` (or `ai-hero/tickets/*.md`) | always | Vertical-slice checkboxes ordered by real blocking edges (`tdd`): `- [ ] 1.1 <behaviour delivered> [REQ-AUTH-001] — verify: <seam test or command>`. Every delta `[REQ-ID]` must be claimed by at least one slice, and every cited `[REQ-ID]`/`[DEC-NN]` must exist. For UI or public API/CLI slices, include a `product-qa` (`qa_audit.py`) verification step. When skipping `design.md`, include a compact `## File Plan` block (`- [Modify] \`src/path/file.py\`` / `- [Create] \`src/path/new.py\``) in `tasks.md` so the human approves explicit file boundaries up front. Each slice lands its own code, seam tests and doc updates; never push all tests or docs to a final phase |
-| `.openspec.yaml` | optional | Per-change metadata (`schema: spec-driven`, `phase: planning|approved|implementing|verified`, `skip_specs: true` for pure refactors with no observable delta) |
+| `.openspec.yaml` | optional | Per-change metadata (`schema: spec-driven`, `phase: planning|approved|implementing|verified`, `skip_specs: true` for pure refactors with no observable delta, `created: YYYY-MM-DD`) |
+
+- **Controlled File Plan granularity**: declare exact paths or narrow globs with depth ≥ 2 (`src/orders/*.py`, `pkg/sub/**`). Broad wildcards (`*`, `**`, `src/**`, `app/**`) and wildcards on structural boundaries (`migrations/`, `*.sql`, `schema.*`, `*.tf`, `Dockerfile*`, `.github/workflows/*`) are rejected. Omitting `## File Plan` on a new change bounds edits to one non-structural file; once declared on an in-progress change, any unlisted production edit is blocked until tasks finish.
+- **Per-change scope & age limits**: soft warnings above 10 requirement deltas, 3 capabilities, or 7 days open; hard limits at 24 deltas (human-overridable via `max_deltas:` in `.openspec.yaml`) and 4 capabilities. Changes open >14 days or human-marked `legacy_unscoped: true` over-limit packages enter `[DRAIN-ONLY]` mode — existing fixes, code completion, and `merge --write` stay unblocked while new capabilities and new `### Requirement:` additions are blocked. Agents must never write `legacy_unscoped` or `max_deltas`.
 
 Before requesting sign-off on a non-trivial or multi-capability change, run a **cold-read goldfish check**
 (`../design-discussion/references/builder-check.md`) so a zero-context subagent restates the proposal
@@ -123,6 +126,13 @@ or a cleaner mechanism, **pause before letting code drift from the artifacts**:
 - Technical adjustments inside agreed behaviour update `design.md` / `tasks.md` directly; changes
   that alter observable behaviour, public contracts, or a settled `[DEC-NN]` go back through
   `## Decisions needing sign-off` for user approval before coding past them.
+- Never hand-edit living specs (`specs/<cap>/spec.md`) while an active change is in flight — edit
+  the delta under `changes/<slug>/specs/` and merge via `spec_check.py merge --write` (standalone
+  typo fixes when no change is active must pass `spec_check.py audit`, plus `check_indexes.py` when
+  `index.md` exists).
+- When editing multiple production files or touching rules/config/contracts/golden cases/registers
+  under an active spec-bearing change, update the delta spec, run `spec_check.py drift`, or state
+  `no spec delta` / cite the covered `[REQ-...]` before claiming completion.
 
 ## Checking with the script
 

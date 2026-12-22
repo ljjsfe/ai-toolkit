@@ -14,8 +14,10 @@ part follows the write.
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import importlib.util
 import json
 import os
+import posixpath
 import re
 import shlex
 import subprocess
@@ -103,19 +105,38 @@ FAILED_OUTPUT_RE = re.compile(
     re.I,
 )
 CHANGE_SPEC_PATH_RE = re.compile(r"(?:^|/)(?:openspec/|specs/)?changes/(?!archive(?:/|$))([^/\s'\"]+)(?:/|$)")
+CHANGE_DELTA_SPEC_PATH_RE = re.compile(r"(?:^|/)(?:openspec/|specs/)?changes/(?!archive(?:/|$))[^/\s'\"]+/specs/.+/spec\.md$")
 CHANGE_MEMORY_PATH_RE = re.compile(
     r"(?:^|/)(?:openspec/|specs/)?changes/(?!archive(?:/|$))[^/\s'\"]+/(?:handoff\.md$|learnings\.md$|workers(?:/|$))"
 )
 CHANGE_ARCHIVE_PATH_RE = re.compile(r"(?:^|/)(?:openspec/|specs/)?changes/")
+LIVING_SPEC_PATH_RE = re.compile(r"^(?:openspec/)?specs/(?!changes(?:/|$)).+/spec\.md$")
+LIVING_SPEC_REL_FALLBACK_RE = re.compile(r"(?:^|/)(?:openspec/)?specs/(?!changes(?:/|$))(?:[^/\s'\"]+/)*spec\.md$")
 SPEC_CHECK_CMD_RE = re.compile(r"\bspec_check\.py\s+validate\b")
+SPEC_DRIFT_CMD_RE = re.compile(r"\bspec_check\.py\s+drift\b")
 SPEC_MERGE_WRITE_RE = re.compile(r"\bspec_check\.py\s+merge\b[^\n;&|]*--write\b")
 SPEC_AUDIT_CMD_RE = re.compile(r"\bspec_check\.py\s+audit\b")
 CHECK_INDEXES_CMD_RE = re.compile(r"\bcheck_indexes\.py\b")
 EMERGENCY_MAX_TTL_SECONDS = 24 * 3600 + 60
 UNCHECKED_DEC_RE = re.compile(r"^\s*(?:[-*+]|\d{1,9}[.)])\s*\[[^xX\]]\]\s*.*\[DEC-[A-Z0-9-]+\]", re.M)
+HIGH_SIGNAL_SYNC_RE = re.compile(
+    r"(?:^|/)(?:config|rules|rules-source)/|golden|(?:^|/)openapi[^/]*$|\.(?:proto|graphql)$|"
+    r"(?:^|/)[^/]*register[^/]*\.md$|(?:^|/)issue-tracker\.md$",
+    re.I,
+)
+SPEC_SYNC_EXEMPT_RE = re.compile(
+    r"\bno\s+spec\s+delta\b|\bspec\s+unchanged\b|未改对外行为|纯实现修复",
+    re.I,
+)
+REQ_ID_RE = re.compile(r"\[REQ-[A-Z0-9-]+\]")
 SPEC_VALIDATE_REASON = (
     "You edited change spec artifact(s) under `changes/<slug>/` this turn without running "
     "`spec_check.py validate` after the last spec edit. Run `spec_check.py validate` before claiming completion."
+)
+LIVING_SPEC_AUDIT_REASON = (
+    "You edited living spec file(s) (`specs/<cap>/spec.md`) directly this turn without running "
+    "`spec_check.py audit` (and `check_indexes.py` when `index.md` exists) after the last edit. "
+    "Run the living-spec audit before claiming completion."
 )
 OPEN_DEC_REASON = (
     "You edited production source files while an active `changes/<slug>/proposal.md` still has "
@@ -124,6 +145,13 @@ OPEN_DEC_REASON = (
 ARCHIVE_AUDIT_REASON = (
     "You merged or archived a spec change this turn without running post-merge `spec_check.py audit` "
     "(and `check_indexes.py` when `index.md` exists). Run the post-merge audit before claiming completion."
+)
+SPEC_SYNC_REASON = (
+    "You modified multiple production source files (or production code alongside rules/config/contracts/"
+    "golden cases/registers) while an active spec-bearing change exists, without updating "
+    "`changes/<slug>/specs/**/spec.md` or running `spec_check.py drift`. Sync the delta spec, run "
+    "`spec_check.py drift`, or state explicitly why no spec update is needed (`no spec delta`, "
+    "`spec unchanged`, `未改对外行为`, `纯实现修复`, or cite the covered `[REQ-...]`)."
 )
 REVIEW_REPORT = re.compile(r"spec conformance|findings \(standards\)|^\s*findings\s*:", re.I | re.M)
 SEVERE_FINDING = re.compile(r"\bP[01]\b")
@@ -1098,7 +1126,103 @@ _FILE_OP_SUFFIX_RE = re.compile(
 )
 
 
+_SPEC_CHECK_SENTINEL = object()
+_SPEC_CHECK_CACHE: object = _SPEC_CHECK_SENTINEL
+
+
+def _load_spec_check():
+    global _SPEC_CHECK_CACHE
+    if _SPEC_CHECK_CACHE is not _SPEC_CHECK_SENTINEL:
+        return _SPEC_CHECK_CACHE
+    candidates = [
+        Path(__file__).resolve().parents[2] / "engineering" / "skills" / "spec" / "scripts" / "spec_check.py",
+        Path.home() / ".agents" / "skills" / "spec" / "scripts" / "spec_check.py",
+    ]
+    for cand in candidates:
+        if cand.is_file():
+            spec = importlib.util.spec_from_file_location("_toolkit_spec_check_claim", cand)
+            if spec and spec.loader:
+                mod = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(mod)
+                _SPEC_CHECK_CACHE = mod
+                return mod
+    _SPEC_CHECK_CACHE = None
+    return None
+
+
+def _norm_rel_path(raw: str, repo_root: Path | None) -> str:
+    s = raw.strip().strip("'\"").replace("\\", "/")
+    if not s:
+        return ""
+    p = Path(s)
+    if repo_root is not None and p.is_absolute():
+        try:
+            s = p.resolve().relative_to(repo_root.resolve()).as_posix()
+        except ValueError:
+            pass
+    norm = posixpath.normpath(s)
+    while norm.startswith("./"):
+        norm = norm[2:]
+    return norm
+
+
+def _is_living_spec_path(raw: str, repo_root: Path | None) -> bool:
+    rel = _norm_rel_path(raw, repo_root)
+    if not rel or CHANGE_ARCHIVE_PATH_RE.search(rel) or "/changes/" in f"/{rel}":
+        return False
+    if repo_root is not None:
+        return bool(LIVING_SPEC_PATH_RE.match(rel))
+    return bool(LIVING_SPEC_REL_FALLBACK_RE.search(rel))
+
+
+def _is_high_signal_sync_path(rel: str) -> bool:
+    if not rel or rel.startswith(("specs/", "openspec/", "changes/", ".harness/")):
+        return False
+    return bool(HIGH_SIGNAL_SYNC_RE.search(rel))
+
+
+def _is_prod_source_path(rel: str) -> bool:
+    if not rel:
+        return False
+    mod = _load_spec_check()
+    if mod is not None and hasattr(mod, "is_production_source"):
+        return bool(mod.is_production_source(rel, allow_companion_configs=True))
+    low = rel.lower()
+    if low.startswith(("specs/", "openspec/", "changes/", "docs/", ".harness/", "tests/", "test/", "__tests__/")):
+        return False
+    return not low.endswith(DOC_SUFFIXES)
+
+
+def _file_plan_matches(rel: str, declared: set[str]) -> bool:
+    mod = _load_spec_check()
+    if mod is not None and hasattr(mod, "file_plan_matches"):
+        return bool(mod.file_plan_matches(rel, declared))
+    return rel in declared
+
+
+def _strip_markdown_fences(text: str) -> str:
+    out: list[str] = []
+    fence: str | None = None
+    for ln in text.splitlines():
+        m = re.match(r"^\s*(`{3,}|~{3,})", ln)
+        if m:
+            if fence is None:
+                fence = m.group(1)[0]
+            elif m.group(1)[0] == fence:
+                fence = None
+            continue
+        if fence is None:
+            out.append(ln)
+    return "\n".join(out)
+
+
 def _change_declared_files(change: Path) -> set[str]:
+    mod = _load_spec_check()
+    if mod is not None and hasattr(mod, "_extract_file_ops"):
+        try:
+            return {_norm_rel_path(rel_p, None) for _, _, rel_p in mod._extract_file_ops(change) if rel_p}
+        except Exception:
+            pass
     out: set[str] = set()
     files = [change / f for f in ("design.md", "tasks.md", "proposal.md") if (change / f).is_file()]
     tickets_dir = change / "ai-hero" / "tickets"
@@ -1106,7 +1230,7 @@ def _change_declared_files(change: Path) -> set[str]:
         files.extend(sorted(tickets_dir.glob("*.md")))
     for f in files:
         try:
-            txt = f.read_text(encoding="utf-8", errors="replace")
+            txt = _strip_markdown_fences(f.read_text(encoding="utf-8", errors="replace"))
         except OSError:
             continue
         for ln in txt.splitlines():
@@ -1120,6 +1244,67 @@ def _change_declared_files(change: Path) -> set[str]:
                 if p and ("/" in p or "." in p or p.lower() in _EXTENSIONLESS_FILES) and not re.fullmatch(r"\d+(?:\.\d+)+[A-Za-z]*", p):
                     out.add(p)
     return out
+
+
+def _has_active_spec_bearing_change(
+    repo_root: Path,
+    agent_created_emergencies: set[str] | None = None,
+) -> bool:
+    """True when the repo has an active non-parked change that is neither `skip_specs: true` nor `No spec delta`."""
+    if _emergency_active(repo_root, agent_created_emergencies):
+        return False
+    if not _is_managed_repo(repo_root):
+        return False
+    mod = _load_spec_check()
+    seen: set[Path] = set()
+    for changes_root in (
+        repo_root / "openspec" / "changes",
+        repo_root / "specs" / "changes",
+        repo_root / "changes",
+    ):
+        if not changes_root.is_dir():
+            continue
+        for d in sorted(changes_root.iterdir()):
+            if not d.is_dir() or d.name == "archive" or d.name.startswith("."):
+                continue
+            resolved = d.resolve()
+            if resolved in seen:
+                continue
+            seen.add(resolved)
+            if not any((d / f).exists() for f in ("proposal.md", ".openspec.yaml", "tasks.md", "specs")):
+                continue
+            if _change_is_parked(d):
+                continue
+            skip_specs = False
+            if mod is not None and hasattr(mod, "parse_change_meta"):
+                try:
+                    skip_specs = mod.parse_change_meta(d).get("skip_specs") is True
+                except Exception:
+                    skip_specs = False
+            elif (d / ".openspec.yaml").is_file():
+                try:
+                    skip_specs = bool(re.search(
+                        r"^\s*skip_specs\s*:\s*['\"]?true['\"]?\s*$",
+                        (d / ".openspec.yaml").read_text(encoding="utf-8", errors="replace"),
+                        re.I | re.M,
+                    ))
+                except OSError:
+                    skip_specs = False
+            if skip_specs:
+                continue
+            prop = d / "proposal.md"
+            if prop.is_file():
+                try:
+                    ptxt = prop.read_text(encoding="utf-8", errors="replace").lower()
+                except OSError:
+                    ptxt = ""
+                if (
+                    "no spec delta: observable behaviour unchanged" in ptxt
+                    or "no spec delta: observable behavior unchanged" in ptxt
+                ):
+                    continue
+            return True
+    return False
 
 
 def _has_open_active_decisions(
@@ -1175,14 +1360,86 @@ def _has_open_active_decisions(
                 norm_edited.add(rel)
         if norm_edited:
             open_declared = set().union(*(_change_declared_files(c) for c in open_changes))
-            if not (norm_edited & open_declared):
+            if not any(_file_plan_matches(p, open_declared) for p in norm_edited):
                 for ch in approved_changes:
                     declared = _change_declared_files(ch)
-                    if declared and norm_edited.issubset(declared):
+                    if declared and all(_file_plan_matches(p, declared) for p in norm_edited):
                         return False
     return True
 
 
+def _shell_write_target_paths(seg: str) -> list[str]:
+    """Extract only actual written file paths from a mutating shell segment (avoiding sed exprs / literals)."""
+    targets: list[str] = []
+    # 1) Inline interpreter literal write paths (python -c / node -e)
+    for pat in SCRIPT_LITERAL_WRITE_PATTERNS:
+        for m in pat.finditer(seg):
+            p = m.group(1).strip()
+            if p and not SCRATCH_TARGET_RE.match(p):
+                targets.append(p)
+    # 2) Output redirections (> / >>)
+    for m in REDIRECT_RE.finditer(seg):
+        t = m.group(1).strip("'\"")
+        if t and not SCRATCH_TARGET_RE.match(t) and not t.lower().endswith(CAPTURE_SUFFIXES):
+            targets.append(t)
+    # 3) Command-specific file operands (sed -i, perl -i, tee, cp, mv)
+    try:
+        toks = shlex.split(seg)
+    except ValueError:
+        toks = seg.split()
+    if toks:
+        cmd = Path(toks[0]).name
+        args = toks[1:]
+        if cmd == "tee":
+            for a in args:
+                if a.startswith("-") or SCRATCH_TARGET_RE.match(a):
+                    continue
+                targets.append(a)
+        elif cmd in ("cp", "mv"):
+            non_flags = [a for a in args if not a.startswith("-")]
+            if len(non_flags) >= 2 and not SCRATCH_TARGET_RE.match(non_flags[-1]):
+                targets.append(non_flags[-1])
+        elif cmd == "sed":
+            has_ef = any(a in ("-e", "-f") or a.startswith(("-e", "-f")) for a in args)
+            files: list[str] = []
+            i = 0
+            while i < len(args):
+                a = args[i]
+                if a in ("-e", "-f"):
+                    i += 2
+                    continue
+                if a == "-i" or (a.startswith("-") and not a.startswith("--") and a.endswith("i") and len(a) <= 4):
+                    i += 1
+                    # BSD sed `-i ''` or `-i .bak`: consume optional backup suffix if empty or starts with '.'
+                    if i < len(args) and (args[i] == "" or (args[i].startswith(".") and "/" not in args[i])):
+                        i += 1
+                    continue
+                if a.startswith("-"):
+                    i += 1
+                    continue
+                files.append(a)
+                i += 1
+            if not has_ef and files:
+                files = files[1:]  # drop sed script operand (e.g. 's/a/b/')
+            targets.extend(f for f in files if f and not SCRATCH_TARGET_RE.match(f))
+        elif cmd == "perl":
+            has_e = any(a in ("-e", "-E") or a.startswith(("-e", "-E")) for a in args)
+            files = []
+            i = 0
+            while i < len(args):
+                a = args[i]
+                if a in ("-e", "-E"):
+                    i += 2
+                    continue
+                if a.startswith("-"):
+                    i += 1
+                    continue
+                files.append(a)
+                i += 1
+            if not has_e and files:
+                files = files[1:]
+            targets.extend(f for f in files if f and not SCRATCH_TARGET_RE.match(f))
+    return targets
 def _has_spec_index(repo_root: Path | None) -> bool:
     if repo_root is None:
         return False
@@ -1191,24 +1448,33 @@ def _has_spec_index(repo_root: Path | None) -> bool:
 
 def active_harness_block_reason(entries: list[dict], final_text: str | None = None,
                                 cwd: str | None = None) -> str | None:
-    """Check Active Harness Stop-hook gates: spec validation, open [DEC-NN], and post-merge audit."""
+    """Check Active Harness Stop-hook gates: spec validation, living-spec audit, open [DEC-NN], archive audit, and Vibe Spec sync."""
     start = max((i for i, e in enumerate(entries) if _is_user_prompt(e)), default=-1)
     turn = entries[start + 1 :]
     failed_ids = _collect_failed_call_ids(turn)
+    repo_root = _find_managed_root(cwd)
     step = 0
     last_spec_edit = -1.0
     last_spec_check = -1.0
+    last_living_spec_edit = -1.0
     last_code_edit = -1.0
     last_merge_write = -1.0
     last_archive_mv = -1.0
     last_audit = -1.0
     last_index_check = -1.0
+    last_spec_drift = -1.0
+    last_sync_edit = -1.0
+    edited_delta_spec = False
     transcript_text = ""
     agent_emergencies: set[str] = set()
     edited_code_paths: set[str] = set()
+    edited_prod_files: set[str] = set()
+    edited_signal_files: set[str] = set()
 
     def inspect_cmd(cmd: str, failed: bool) -> None:
-        nonlocal last_spec_edit, last_spec_check, last_code_edit, last_merge_write, last_archive_mv, last_audit, last_index_check
+        nonlocal last_spec_edit, last_spec_check, last_living_spec_edit, last_code_edit
+        nonlocal last_merge_write, last_archive_mv, last_audit, last_index_check
+        nonlocal last_spec_drift, last_sync_edit, edited_delta_spec
         if failed:
             return
         if SPEC_MERGE_WRITE_RE.search(cmd):
@@ -1221,31 +1487,51 @@ def active_harness_block_reason(entries: list[dict], final_text: str | None = No
                 continue
             if kind == "mkdir":
                 continue
-            if SPEC_CHECK_CMD_RE.search(seg) or SPEC_MERGE_WRITE_RE.search(seg) or SPEC_AUDIT_CMD_RE.search(seg) or CHECK_INDEXES_CMD_RE.search(seg):
+            if (
+                SPEC_CHECK_CMD_RE.search(seg)
+                or SPEC_DRIFT_CMD_RE.search(seg)
+                or SPEC_MERGE_WRITE_RE.search(seg)
+                or SPEC_AUDIT_CMD_RE.search(seg)
+                or CHECK_INDEXES_CMD_RE.search(seg)
+            ):
                 continue
             if _segment_writes(seg.replace("<<HEREDOC", "")):
-                try:
-                    toks = shlex.split(seg)
-                except ValueError:
-                    toks = seg.split()
+                write_targets = _shell_write_target_paths(seg.replace("<<HEREDOC", ""))
                 matched_spec = False
-                for tok in toks:
-                    cleaned = tok.strip("<>'\"").replace("\\", "/")
-                    if CHANGE_SPEC_PATH_RE.search(cleaned) and not CHANGE_MEMORY_PATH_RE.search(cleaned):
-                        last_spec_edit = step
+                for raw_t in write_targets:
+                    cleaned = raw_t.strip("<>'\"").replace("\\", "/")
+                    if not cleaned:
+                        continue
+                    if CHANGE_SPEC_PATH_RE.search(cleaned):
+                        if not CHANGE_MEMORY_PATH_RE.search(cleaned):
+                            last_spec_edit = step
+                        if CHANGE_DELTA_SPEC_PATH_RE.search(cleaned):
+                            edited_delta_spec = True
                         matched_spec = True
-                        break
+                    elif _is_living_spec_path(cleaned, repo_root):
+                        last_living_spec_edit = step
+                        matched_spec = True
+                    else:
+                        rel_tok = _norm_rel_path(cleaned, repo_root)
+                        if _is_high_signal_sync_path(rel_tok):
+                            edited_signal_files.add(rel_tok)
+                            last_sync_edit = step
+                        if _is_prod_source_path(rel_tok):
+                            edited_prod_files.add(rel_tok)
+                            last_sync_edit = step
                 if not matched_spec:
                     last_code_edit = step
         if SPEC_CHECK_CMD_RE.search(cmd):
             last_spec_check = step + 0.5
+        if SPEC_DRIFT_CMD_RE.search(cmd):
+            last_spec_drift = step + 0.5
         if SPEC_AUDIT_CMD_RE.search(cmd):
             last_audit = step + 0.5
         if CHECK_INDEXES_CMD_RE.search(cmd):
             last_index_check = step + 0.5
 
     def record(name: str, args: object, call_id: str | None = None) -> None:
-        nonlocal last_spec_edit, last_code_edit
+        nonlocal last_spec_edit, last_living_spec_edit, last_code_edit, last_sync_edit, edited_delta_spec
         if name == "exec":
             for sub_name, sub_args in _extract_codex_exec_calls(args):
                 record(sub_name, sub_args, call_id)
@@ -1257,14 +1543,26 @@ def active_harness_block_reason(entries: list[dict], final_text: str | None = No
                 paths = _extract_edited_paths(name, parsed)
                 for p in paths:
                     norm_p = p.replace("\\", "/")
+                    rel_p = _norm_rel_path(norm_p, repo_root)
                     if ".harness/emergency" in norm_p:
                         agent_emergencies.add(norm_p.lstrip("./"))
                     if CHANGE_SPEC_PATH_RE.search(norm_p):
                         if not CHANGE_MEMORY_PATH_RE.search(norm_p):
                             last_spec_edit = step
-                    elif not p.strip().lower().endswith(DOC_SUFFIXES):
-                        last_code_edit = step
-                        edited_code_paths.add(norm_p)
+                        if CHANGE_DELTA_SPEC_PATH_RE.search(norm_p):
+                            edited_delta_spec = True
+                    elif _is_living_spec_path(norm_p, repo_root):
+                        last_living_spec_edit = step
+                    else:
+                        if _is_high_signal_sync_path(rel_p):
+                            edited_signal_files.add(rel_p)
+                            last_sync_edit = step
+                        if _is_prod_source_path(rel_p):
+                            edited_prod_files.add(rel_p)
+                            last_sync_edit = step
+                        if not p.strip().lower().endswith(DOC_SUFFIXES):
+                            last_code_edit = step
+                            edited_code_paths.add(norm_p)
             if _is_mcp_apply_edits(name) and isinstance(parsed, dict):
                 vcmd = parsed.get("verify")
                 if isinstance(vcmd, str) and vcmd.strip():
@@ -1334,7 +1632,13 @@ def active_harness_block_reason(entries: list[dict], final_text: str | None = No
         if not (archived_after_edit or merged_and_audited):
             return SPEC_VALIDATE_REASON
 
-    repo_root = _find_managed_root(cwd)
+    # H1: Direct edits to living specs (`specs/<cap>/spec.md`) require post-edit `spec_check.py audit` (+ `check_indexes.py`)
+    if last_living_spec_edit >= 0:
+        if last_audit < last_living_spec_edit:
+            return LIVING_SPEC_AUDIT_REASON
+        if _has_spec_index(repo_root) and last_index_check < last_living_spec_edit:
+            return LIVING_SPEC_AUDIT_REASON
+
     if last_code_edit >= 0 and repo_root is not None and _has_open_active_decisions(repo_root, agent_emergencies, edited_code_paths):
         return OPEN_DEC_REASON
 
@@ -1348,6 +1652,17 @@ def active_harness_block_reason(entries: list[dict], final_text: str | None = No
             return ARCHIVE_AUDIT_REASON
         if _has_spec_index(repo_root) and last_index_check < 0:
             return ARCHIVE_AUDIT_REASON
+
+    # [DEC-04]: High-SNR Vibe Spec sync Stop gate (single-file pure implementation bugfix stays 0-false-positive)
+    if repo_root is not None and not edited_delta_spec and last_spec_drift < last_sync_edit:
+        high_signal = (len(edited_prod_files) >= 2) or (
+            bool(edited_prod_files)
+            and bool(edited_signal_files)
+            and len(edited_prod_files | edited_signal_files) >= 2
+        )
+        if high_signal and not (SPEC_SYNC_EXEMPT_RE.search(text) or REQ_ID_RE.search(text)):
+            if _has_active_spec_bearing_change(repo_root, agent_emergencies):
+                return SPEC_SYNC_REASON
 
     return None
 

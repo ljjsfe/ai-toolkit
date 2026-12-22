@@ -450,10 +450,21 @@ class GuardCheckTests(unittest.TestCase):
                       tool_name="Edit", tool_input={"file_path": str(root / "src/billing/parser.py")})
             self.assertEqual(self._run_hook(p1, gdir).get("hookSpecificOutput", {}).get("permissionDecision"), "deny")
 
-            # After approval, multi-file edits under root-level changes/<slug>/ must succeed (zero deadlock)
+            # After approval (without File Plan): 1st production file allowed (H5 Tier 0 fallback), 2nd denied until File Plan added
             (ch / "proposal.md").write_text(VALID_PROPOSAL.format(decisions="- [x] [DEC-01] Approved"), encoding="utf-8")
             p2 = dict(REAL_CLAUDE_SAMPLE, cwd=str(root), transcript_path=str(transcript),
                       tool_name="Edit", tool_input={"file_path": str(root / "src/billing/quota.py")})
+            self.assertEqual(self._run_hook(p1, gdir), {})
+            (root / "src" / "billing" / "parser.py").write_text("def parse(x): return str(x)\n", encoding="utf-8")
+            out_p2_no_fp = self._run_hook(p2, gdir)
+            self.assertEqual(out_p2_no_fp.get("hookSpecificOutput", {}).get("permissionDecision"), "deny")
+            self.assertIn("File Plan", out_p2_no_fp["hookSpecificOutput"]["permissionDecisionReason"])
+
+            # Once File Plan declares both files, multi-file edits under root-level changes/<slug>/ succeed
+            (ch / "design.md").write_text(
+                "## File Plan\n- [Modify] `src/billing/parser.py`\n- [Modify] `src/billing/quota.py`\n",
+                encoding="utf-8",
+            )
             self.assertEqual(self._run_hook(p1, gdir), {})
             self.assertEqual(self._run_hook(p2, gdir), {})
 
@@ -684,9 +695,12 @@ class GuardCheckTests(unittest.TestCase):
             (parked / ".openspec.yaml").write_text("phase: parked\n", encoding="utf-8")
             self.assertEqual(self._run_hook(p_parser, gdir), {})
 
-            # Even without phase: parked, an approved active change is NOT frozen by an unrelated open draft
+            # Even without phase: parked, an approved active change with File Plan is NOT frozen by an unrelated open draft;
+            # without File Plan on feat-b, 2nd prod file (quota.py alongside parser.py in entries_f) is denied (H5)
             (parked / ".openspec.yaml").unlink()
-            add_change(changes, "feat-b", decisions="- [x] [DEC-01] Approved")
+            feat_b = add_change(changes, "feat-b", decisions="- [x] [DEC-01] Approved")
+            self.assertEqual(self._run_hook(p_quota, gdir).get("hookSpecificOutput", {}).get("permissionDecision"), "deny")
+            (feat_b / "design.md").write_text("## File Plan\n- [Modify] `src/billing/quota.py`\n", encoding="utf-8")
             self.assertEqual(self._run_hook(p_quota, gdir), {})
 
             # Deterministic A2 sign-off lock: checking off [DEC-99] in the SAME turn the proposal was created MUST be denied!
@@ -881,13 +895,22 @@ class GuardCheckTests(unittest.TestCase):
             self.assertIn("changes/<slug>/", out_unrel["hookSpecificOutput"]["permissionDecisionReason"])
             self.assertNotIn("git commit", out_unrel["hookSpecificOutput"]["permissionDecisionReason"])
 
-            # 2) Active in-progress approved change WITHOUT File Plan (tasks still `- [ ]`) MUST allow cross-cutting files
-            #    (Opus P0-1: src/billing/export.py, src/api/routes.py, src/models/invoice.py; Carbon P1-2: kebab-case auth-session & skip_specs)!
+            # 2) H5 dual-state: active in-progress NEW change WITHOUT File Plan denies 2nd cross-module file with File Plan hint;
+            #    human-marked `legacy_unscoped: true` (grandfathered) OR narrow File Plan allows cross-module edits!
             (done_ch / "tasks.md").write_text("- [ ] 1.1 enforce atomic quota [REQ-BILL-001]\n", encoding="utf-8")
             for cross_file in ("src/billing/export.py", "src/api/routes.py", "src/models/invoice.py"):
                 p_cross = dict(REAL_CLAUDE_SAMPLE, cwd=str(root), transcript_path=str(t),
                                tool_name="Edit", tool_input={"file_path": str(root / cross_file)})
+                out_c = self._run_hook(p_cross, gdir)
+                self.assertEqual(out_c.get("hookSpecificOutput", {}).get("permissionDecision"), "deny", cross_file)
+                self.assertIn("File Plan", out_c["hookSpecificOutput"]["permissionDecisionReason"])
+
+            (done_ch / ".openspec.yaml").write_text("legacy_unscoped: true\n", encoding="utf-8")
+            for cross_file in ("src/billing/export.py", "src/api/routes.py", "src/models/invoice.py"):
+                p_cross = dict(REAL_CLAUDE_SAMPLE, cwd=str(root), transcript_path=str(t),
+                               tool_name="Edit", tool_input={"file_path": str(root / cross_file)})
                 self.assertEqual(self._run_hook(p_cross, gdir), {}, cross_file)
+            (done_ch / ".openspec.yaml").unlink()
 
             # 3) Approved change WITH explicit File Plan allows listed files, denies unlisted 2nd file with File Plan guidance (not "create new change")
             (done_ch / "design.md").write_text("# Design\n\n## File Plan\n- [Modify] `src/billing/quota.py`\n", encoding="utf-8")
@@ -1647,6 +1670,192 @@ class GuardCheckTests(unittest.TestCase):
                 ]},
             )
             self.assertEqual(self._run_hook(p_batch, gdir), {})
+
+    def test_h1_living_spec_direct_edit_blocked_when_active_allowed_when_idle(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "repo"
+            root.mkdir()
+            changes = make_managed_repo(root, layout="openspec")
+            living = root / "openspec" / "specs" / "billing" / "spec.md"
+            living.parent.mkdir(parents=True, exist_ok=True)
+            living.write_text("# Billing\n\n## Purpose\nBilling.\n\n## Requirements\n", encoding="utf-8")
+            (root / "openspec" / "specs" / "index.md").write_text("# Index\n", encoding="utf-8")
+            subprocess.run(["git", "add", "."], cwd=root, check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-m", "seed living"], cwd=root, check=True, capture_output=True)
+            gdir = Path(tmp) / "guard"
+            t = Path(tmp) / "t.jsonl"
+            t.write_text(json.dumps({"type": "user", "message": {"content": "edit living spec"}}) + "\n", encoding="utf-8")
+
+            # No active changes -> direct living spec typo fix ALLOWED
+            p_living = dict(REAL_CLAUDE_SAMPLE, cwd=str(root), transcript_path=str(t),
+                            tool_name="Edit", tool_input={"file_path": str(living), "old_string": "Billing.", "new_string": "Billing domain."})
+            self.assertEqual(self._run_hook(p_living, gdir), {})
+
+            # Active change exists -> direct Edit / Bash redirect to living spec DENIED
+            ch = add_change(changes, "add-quota", decisions="- [x] [DEC-01] Approved")
+            out_edit = self._run_hook(p_living, gdir)
+            self.assertEqual(out_edit.get("hookSpecificOutput", {}).get("permissionDecision"), "deny")
+            self.assertIn("merge --write", out_edit["hookSpecificOutput"]["permissionDecisionReason"])
+
+            p_bash_living = dict(REAL_CLAUDE_SAMPLE, cwd=str(root), transcript_path=str(t),
+                                 tool_name="Bash", tool_input={"command": "echo 'hack' >> openspec/specs/billing/spec.md"})
+            self.assertEqual(self._run_hook(p_bash_living, gdir).get("hookSpecificOutput", {}).get("permissionDecision"), "deny")
+
+            # Editing index.md and running spec_check.py merge --write remain ALLOWED
+            p_idx = dict(REAL_CLAUDE_SAMPLE, cwd=str(root), transcript_path=str(t),
+                         tool_name="Edit", tool_input={"file_path": str(root / "openspec/specs/index.md")})
+            self.assertEqual(self._run_hook(p_idx, gdir), {})
+            p_merge = dict(REAL_CLAUDE_SAMPLE, cwd=str(root), transcript_path=str(t),
+                           tool_name="Bash", tool_input={"command": f"python3 spec_check.py merge {ch} --specs openspec/specs --write"})
+            self.assertEqual(self._run_hook(p_merge, gdir), {})
+
+    def test_h2_h5_dec01_file_plan_strict_single_file_tier0_and_narrow_globs(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "repo"
+            root.mkdir()
+            changes = make_managed_repo(root)
+            (root / "src" / "orders").mkdir(parents=True)
+            (root / "src" / "orders" / "cart.py").write_text("c = 1\n", encoding="utf-8")
+            (root / "src" / "orders" / "pricing.py").write_text("p = 1\n", encoding="utf-8")
+            (root / "src" / "orders" / "sub").mkdir(parents=True)
+            (root / "src" / "orders" / "sub" / "extra.py").write_text("e = 1\n", encoding="utf-8")
+            (root / "pkg" / "sub" / "deep").mkdir(parents=True)
+            (root / "pkg" / "sub" / "deep" / "worker.py").write_text("w = 1\n", encoding="utf-8")
+            subprocess.run(["git", "add", "."], cwd=root, check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-m", "seed orders"], cwd=root, check=True, capture_output=True)
+            gdir = Path(tmp) / "guard"
+            t = Path(tmp) / "t.jsonl"
+            t.write_text(json.dumps({"type": "user", "message": {"content": "implement"}}) + "\n", encoding="utf-8")
+
+            # H2: In-progress change WITH declared File Plan denies EVEN 1 unlisted file on a clean workspace!
+            ch = add_change(changes, "orders-plan", decisions="- [x] [DEC-01] Approved")
+            (ch / "design.md").write_text(
+                "## File Plan\n- [Modify] `src/orders/*.py`\n- [Modify] `pkg/sub/**`\n",
+                encoding="utf-8",
+            )
+            p_unlisted = dict(REAL_CLAUDE_SAMPLE, cwd=str(root), session_id="s-h2", transcript_path=str(t),
+                              tool_name="Edit", tool_input={"file_path": str(root / "src/billing/parser.py")})
+            out_h2 = self._run_hook(p_unlisted, gdir)
+            self.assertEqual(out_h2.get("hookSpecificOutput", {}).get("permissionDecision"), "deny")
+            self.assertIn("File Plan", out_h2["hookSpecificOutput"]["permissionDecisionReason"])
+
+            # Narrow globs allow matching non-structural files, reject non-matching subdir, and refuse structural boundaries
+            for ok_rel in ("src/orders/cart.py", "src/orders/pricing.py", "pkg/sub/deep/worker.py"):
+                p_ok = dict(REAL_CLAUDE_SAMPLE, cwd=str(root), session_id="s-h2", transcript_path=str(t),
+                            tool_name="Edit", tool_input={"file_path": str(root / ok_rel)})
+                self.assertEqual(self._run_hook(p_ok, gdir), {}, ok_rel)
+
+            for bad_rel in ("src/orders/sub/extra.py", "pkg/sub/migrations/001.sql", "pkg/sub/schema.sql", "pkg/sub/Dockerfile"):
+                p_bad = dict(REAL_CLAUDE_SAMPLE, cwd=str(root), session_id="s-h2", transcript_path=str(t),
+                             tool_name="Write", tool_input={"file_path": str(root / bad_rel), "content": "x"})
+                self.assertEqual(self._run_hook(p_bad, gdir).get("hookSpecificOutput", {}).get("permissionDecision"), "deny", bad_rel)
+
+            # Once all tasks are checked off [x], Tier 0 single-file hotfix resumes on clean workspace!
+            (ch / "tasks.md").write_text("- [x] 1.1 enforce atomic quota [REQ-BILL-001]\n", encoding="utf-8")
+            self.assertEqual(self._run_hook(p_unlisted, gdir), {})
+
+            # Broad wildcard (`src/**`) in File Plan fails validation and blocks even the 1st file edit!
+            (ch / "design.md").write_text("## File Plan\n- [Modify] `src/**`\n", encoding="utf-8")
+            (ch / "tasks.md").write_text("- [ ] 1.1 enforce atomic quota [REQ-BILL-001]\n", encoding="utf-8")
+            p_broad = dict(REAL_CLAUDE_SAMPLE, cwd=str(root), session_id="s-broad", transcript_path=str(t),
+                           tool_name="Edit", tool_input={"file_path": str(root / "src/orders/cart.py")})
+            out_broad = self._run_hook(p_broad, gdir)
+            self.assertEqual(out_broad.get("hookSpecificOutput", {}).get("permissionDecision"), "deny")
+            self.assertIn("broad wildcard", out_broad["hookSpecificOutput"]["permissionDecisionReason"])
+
+            # H5: New mini-change WITHOUT File Plan (T3 compat) allows 1st non-structural file + tests, blocks 2nd & structural
+            (ch / "design.md").unlink()
+            (ch / "tasks.md").write_text("- [ ] 1.1 enforce atomic quota [REQ-BILL-001]\n", encoding="utf-8")
+            p_f1 = dict(REAL_CLAUDE_SAMPLE, cwd=str(root), session_id="s-h5", transcript_path=str(t),
+                        tool_name="Edit", tool_input={"file_path": str(root / "src/orders/cart.py")})
+            self.assertEqual(self._run_hook(p_f1, gdir), {})
+            (root / "src" / "orders" / "cart.py").write_text("c = 2\n", encoding="utf-8")
+            p_test = dict(REAL_CLAUDE_SAMPLE, cwd=str(root), session_id="s-h5", transcript_path=str(t),
+                          tool_name="Write", tool_input={"file_path": str(root / "tests/test_cart.py"), "content": "pass\n"})
+            self.assertEqual(self._run_hook(p_test, gdir), {})
+            p_f2 = dict(REAL_CLAUDE_SAMPLE, cwd=str(root), session_id="s-h5", transcript_path=str(t),
+                        tool_name="Edit", tool_input={"file_path": str(root / "src/orders/pricing.py")})
+            out_f2 = self._run_hook(p_f2, gdir)
+            self.assertEqual(out_f2.get("hookSpecificOutput", {}).get("permissionDecision"), "deny")
+            self.assertIn("File Plan", out_f2["hookSpecificOutput"]["permissionDecisionReason"])
+
+    def test_dec02_meta_forging_blocked_and_dec03_drain_only_ratchet(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "repo"
+            root.mkdir()
+            changes = make_managed_repo(root)
+            ch = add_change(changes, "legacy-orders", decisions="- [x] [DEC-01] Approved")
+            # Build 25 requirements (>24 hard limit)
+            req_blocks = [
+                f"### Requirement: [REQ-BILL-{i:03d}] Rule {i}\nThe system SHALL do {i}.\n\n"
+                f"#### Scenario: s{i}\n- **WHEN** {i}\n- **THEN** ok\n"
+                for i in range(1, 26)
+            ]
+            (ch / "specs" / "billing" / "spec.md").write_text(
+                "# Billing (Delta)\n\n## Purpose\nBilling.\n\n## ADDED Requirements\n\n" + "\n".join(req_blocks),
+                encoding="utf-8",
+            )
+            (ch / "tasks.md").write_text(
+                "- [ ] 1.1 finish " + " ".join(f"[REQ-BILL-{i:03d}]" for i in range(1, 26)) + "\n",
+                encoding="utf-8",
+            )
+            gdir = Path(tmp) / "guard"
+            t = Path(tmp) / "t.jsonl"
+            t.write_text(json.dumps({"type": "user", "message": {"content": "work on legacy-orders"}}) + "\n", encoding="utf-8")
+
+            # [DEC-02]: Agent writing legacy_unscoped or max_deltas into .openspec.yaml via ANY tool is DENIED
+            for bad_call in (
+                ("Write", {"file_path": str(ch / ".openspec.yaml"), "content": "legacy_unscoped: true\n"}),
+                ("Write", {"file_path": str(ch / ".openspec.yaml"), "content": "max_deltas: 50\n"}),
+                ("Edit", {"file_path": str(ch / ".openspec.yaml"), "old_string": "phase: planning", "new_string": "phase: planning\nlegacy_unscoped: true"}),
+                ("apply_patch", {"input": f"*** Begin Patch\n*** Add File: specs/changes/legacy-orders/.openspec.yaml\n@@\n+max_deltas: 40\n*** End Patch"}),
+                ("Bash", {"command": f"echo 'legacy_unscoped: true' >> {ch / '.openspec.yaml'}"}),
+            ):
+                p_forge = dict(REAL_CLAUDE_SAMPLE, cwd=str(root), transcript_path=str(t),
+                               tool_name=bad_call[0], tool_input=bad_call[1])
+                self.assertEqual(
+                    self._run_hook(p_forge, gdir).get("hookSpecificOutput", {}).get("permissionDecision"),
+                    "deny",
+                    str(bad_call),
+                )
+
+            # Human sets legacy_unscoped: true on disk -> agent updating phase via Edit is ALLOWED
+            (ch / ".openspec.yaml").write_text("legacy_unscoped: true\nphase: approved\ncreated: 2020-01-01\n", encoding="utf-8")
+            p_phase = dict(REAL_CLAUDE_SAMPLE, cwd=str(root), transcript_path=str(t),
+                           tool_name="Edit", tool_input={"file_path": str(ch / ".openspec.yaml"), "old_string": "phase: approved", "new_string": "phase: implementing"})
+            self.assertEqual(self._run_hook(p_phase, gdir), {})
+
+            # [DEC-03] Ratchet on over-limit / >14d change:
+            # 1) Creating new capability spec -> DENIED
+            p_new_cap = dict(REAL_CLAUDE_SAMPLE, cwd=str(root), transcript_path=str(t),
+                             tool_name="Write", tool_input={"file_path": str(ch / "specs/shipping/spec.md"), "content": "# Shipping\n"})
+            self.assertEqual(self._run_hook(p_new_cap, gdir).get("hookSpecificOutput", {}).get("permissionDecision"), "deny")
+
+            # 2) Adding a new `### Requirement:` to existing spec.md -> DENIED
+            p_new_req = dict(REAL_CLAUDE_SAMPLE, cwd=str(root), transcript_path=str(t),
+                             tool_name="Edit", tool_input={
+                                 "file_path": str(ch / "specs/billing/spec.md"),
+                                 "old_string": "- **THEN** ok\n",
+                                 "new_string": "- **THEN** ok\n\n### Requirement: [REQ-BILL-026] Extra\nThe system SHALL sneak.\n",
+                             })
+            self.assertEqual(self._run_hook(p_new_req, gdir).get("hookSpecificOutput", {}).get("permissionDecision"), "deny")
+
+            # 3) Modifying existing wording/scenario, checking off tasks.md, editing code, and merge --write -> ALLOWED!
+            p_fix_wording = dict(REAL_CLAUDE_SAMPLE, cwd=str(root), transcript_path=str(t),
+                                 tool_name="Edit", tool_input={
+                                     "file_path": str(ch / "specs/billing/spec.md"),
+                                     "old_string": "The system SHALL do 1.",
+                                     "new_string": "The system SHALL enforce rule 1 precisely.",
+                                 })
+            self.assertEqual(self._run_hook(p_fix_wording, gdir), {})
+
+            p_task = dict(REAL_CLAUDE_SAMPLE, cwd=str(root), transcript_path=str(t),
+                          tool_name="Edit", tool_input={"file_path": str(ch / "tasks.md"), "old_string": "- [ ] 1.1", "new_string": "- [x] 1.1"})
+            self.assertEqual(self._run_hook(p_task, gdir), {})
+
+            p_code = dict(REAL_CLAUDE_SAMPLE, cwd=str(root), transcript_path=str(t),
+                          tool_name="Edit", tool_input={"file_path": str(root / "src/billing/quota.py")})
+            self.assertEqual(self._run_hook(p_code, gdir), {})
 
 
 if __name__ == "__main__":
