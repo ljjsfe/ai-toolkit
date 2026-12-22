@@ -42,7 +42,7 @@ EXEC_TOOLS = frozenset({
 })
 MCP_APPLY_EDITS_RE = re.compile(r"(?:^|[_-])(?:fast_)?apply_edits$")
 MCP_RUN_CHECKS_RE = re.compile(r"(?:^|[_-])(?:fast_)?run_checks$")
-PATCH_FILE_RE = re.compile(r"^\*\*\*\s+(Add|Update|Delete)\s+File:\s+(.+?)\s*$", re.M)
+PATCH_FILE_RE = re.compile(r"^\*\*\*\s+(?:(Add|Update|Delete)\s+File|(Move)\s+to):\s+(.+?)\s*$", re.M)
 UNCHECKED_DEC_RE = re.compile(r"^\s*(?:[-*+]|\d{1,9}[.)])\s*\[[^xX\]]\]\s*.*\[DEC-[A-Z0-9-]+\]", re.M)
 CHECKED_DEC_RE = re.compile(r"^\s*(?:[-*+]|\d{1,9}[.)])\s*\[[xX]\]\s*.*\[DEC-[A-Z0-9-]+\]", re.M)
 UNCHECKED_BOX_RE = re.compile(r"^\s*(?:[-*+]|\d{1,9}[.)])\s*\[[^xX\]]\]\s*(.*)$")
@@ -92,13 +92,13 @@ COMPANION_CONFIG_BASENAMES = frozenset({
 })
 DOC_SUFFIXES = (".md", ".mdx", ".rst", ".adoc", ".diff", ".patch", ".log", ".out", ".err", ".csv", ".tsv", ".stamp")
 CAPTURE_SUFFIXES = (".log", ".out", ".err")
-SCRATCH_TARGET_RE = re.compile(r"^(?:/dev/|/tmp/|/private/tmp/|/var/folders/|\$)")
+SCRATCH_TARGET_RE = re.compile(r"^(?:/dev/|/tmp/|/private/tmp/|/var/folders/|\$TMPDIR(?:/|$)|\$\{TMPDIR\}(?:/|$))")
 CONTENT_WRITERS_RE = re.compile(r"^\s*(?:echo|printf|cat|tee)\b")
 TEST_FILE_RE = re.compile(
     r"(?:^|/)(?:test_[^/]+|[^/]+_test\.[^/]+|[^/]+\.(?:test|spec)\.[^/]+|[A-Za-z0-9_]+(?:Test|Tests|IT|Spec)\.[^/]+)$",
 )
 STRUCTURAL_BOUNDARY_RE = re.compile(
-    r"(?:^|/)migrations/|\.sql$|(?:^|/)schema\.[^/]+$|\.tf(?:vars)?$|(?:^|/)Dockerfile(?:\.[^/]+)?$|(?:^|/)\.github/workflows/",
+    r"(?:^|/)migrations/|\.sql$|(?:^|/)schema\.[^/]+$|\.tf(?:vars)?$|(?:^|/)Dockerfile[^/]*$|(?:^|/)\.github/workflows/",
     re.I,
 )
 CHANGE_PROPOSAL_RE = re.compile(r"(?:^|/)(?:openspec/|specs/)?changes/(?!archive(?:/|$))([^/]+)/proposal\.md$")
@@ -108,7 +108,9 @@ CHANGE_NON_LOCKING_ARTIFACT_RE = re.compile(
 )
 CHANGE_META_RE = re.compile(r"(?:^|/)(?:openspec/|specs/)?changes/(?!archive(?:/|$))([^/]+)/\.openspec\.yaml$")
 CHANGE_DELTA_SPEC_RE = re.compile(r"^(?:openspec/|specs/)?changes/(?!archive(?:/|$))([^/]+)/specs/(.+)/spec\.md$")
+CHANGE_DELTA_SPECS_DIR_RE = re.compile(r"^(?:openspec/|specs/)?changes/(?!archive(?:/|$))([^/]+)/specs(?:/(.+))?$")
 LIVING_SPEC_PATH_RE = re.compile(r"^(?:openspec/)?specs/(?!changes(?:/|$)).+/spec\.md$")
+LIVING_SPEC_DIR_RE = re.compile(r"^(?:openspec/)?specs(?:/(?!changes(?:/|$)).+)?$")
 EMERGENCY_FILE_RE = re.compile(r"(?:^|/)\.harness/emergency(?:/|$)")
 FORBIDDEN_META_KEY_LINE_RE = re.compile(r"^\s*(?:legacy_unscoped|max_deltas)\s*:", re.I)
 FORBIDDEN_META_SHELL_RE = re.compile(r"\b(?:legacy_unscoped|max_deltas)\b", re.I)
@@ -193,6 +195,14 @@ def _split_segments(cmd: str) -> list[str]:
                 i += 1
             segs.append("".join(cur))
             cur = []
+        elif ch == "&":
+            prev_ch = cmd[i - 1] if i > 0 else ""
+            next_ch = cmd[i + 1] if i + 1 < len(cmd) else ""
+            if prev_ch in (">", "<") or next_ch == ">":
+                cur.append(ch)
+            else:
+                segs.append("".join(cur))
+                cur = []
         else:
             cur.append(ch)
         i += 1
@@ -256,6 +266,9 @@ def _strip_env_and_sudo(tokens: list[str]) -> list[str]:
     i = 0
     while i < len(tokens):
         tok = tokens[i]
+        if tok in ("if", "then", "elif", "else", "do", "while", "until", "!", "done", "fi"):
+            i += 1
+            continue
         if re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", tok):
             i += 1
             continue
@@ -684,7 +697,14 @@ def _extract_shell_write_targets(
     for body in interpreter_heredoc_bodies:
         out.extend(_extract_inline_script_targets(body, cwd=cwd, repo_root=repo_root))
 
-    return out
+    # Any non-TMPDIR shell variable expansion (e.g. `"$f"` in a `for` loop) is an unbounded dynamic write.
+    normalized_out: list[tuple[str, str]] = []
+    for m_op, tgt in out:
+        if "$" in tgt and not SCRATCH_TARGET_RE.match(tgt):
+            normalized_out.append((m_op, "<inline-script-write>"))
+        else:
+            normalized_out.append((m_op, tgt))
+    return normalized_out
 
 
 def _is_force_push_to_protected(cmd: str, repo_root: Path) -> bool:
@@ -1018,8 +1038,8 @@ def _extract_edit_targets(
     if name == "apply_patch":
         patch_text = _patch_text_of(parsed)
         return [
-            ({"Add": "create", "Update": "update", "Delete": "delete"}.get(op, "update"), path.strip())
-            for op, path in PATCH_FILE_RE.findall(patch_text)
+            ({"Add": "create", "Update": "update", "Delete": "delete", "Move": "create"}.get(op1 or op2, "update"), path.strip())
+            for op1, op2, path in PATCH_FILE_RE.findall(patch_text)
         ]
     if name in EDIT_TOOLS and isinstance(parsed, dict):
         if parsed.get("ArtifactMetadata"):
@@ -1138,165 +1158,278 @@ def _sets_parked_phase(name: str, args: object) -> bool:
     return False
 
 
-def _patch_lines_for_target(
-    patch_text: str, target_rel: str, cwd: Path | None, repo_root: Path | None
-) -> tuple[list[str], list[str]]:
-    """Extract (+added, -removed) lines from an apply_patch payload scoped to `target_rel`."""
-    added: list[str] = []
-    removed: list[str] = []
-    cur_match = False
+def _parse_meta_text(text: str) -> dict[str, object]:
+    """Parse flat key: value YAML (case-insensitive keys, strips inline comments)."""
+    data: dict[str, object] = {}
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#") or ":" not in line:
+            continue
+        key, _, val = line.partition(":")
+        key = key.strip().lower()
+        if not key or " " in key:
+            continue
+        val = re.sub(r"\s+#.*$", "", val).strip()
+        if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
+            val = val[1:-1]
+        low = val.lower()
+        if low == "true":
+            data[key] = True
+        elif low == "false":
+            data[key] = False
+        else:
+            data[key] = val
+    return data
+
+
+def _apply_patch_to_text(
+    patch_text: str, existing_text: str, target_rel: str, cwd: Path | None, repo_root: Path | None
+) -> tuple[bool, str]:
+    """Simulate an apply_patch section targeting `target_rel` in memory; fail-closed on Move-to or unmatched hunks."""
+    sections: list[tuple[str, str, list[str]]] = []
+    cur_op = ""
+    cur_rel = ""
+    cur_lines: list[str] = []
+    saw_move_for_target = False
     for ln in patch_text.splitlines():
         m = PATCH_FILE_RE.match(ln)
         if m:
-            raw_p = m.group(2).strip()
+            op = m.group(1) or m.group(2)
+            raw_p = m.group(3).strip()
             rel = _resolve_rel(raw_p, cwd, repo_root) if (cwd and repo_root) else _norm_repo_rel(raw_p)
-            cur_match = rel == target_rel
+            if op == "Move":
+                if rel == target_rel or cur_rel == target_rel:
+                    saw_move_for_target = True
+                continue
+            if cur_op:
+                sections.append((cur_op, cur_rel, cur_lines))
+            cur_op, cur_rel, cur_lines = op, rel or "", []
             continue
-        if ln.startswith("*** "):
-            cur_match = False
+        if ln.startswith("*** End Patch"):
+            if cur_op:
+                sections.append((cur_op, cur_rel, cur_lines))
+                cur_op = ""
             continue
-        if not cur_match:
-            continue
-        if ln.startswith("+") and not ln.startswith("+++"):
-            added.append(ln[1:])
-        elif ln.startswith("-") and not ln.startswith("---"):
-            removed.append(ln[1:])
-    return added, removed
+        if cur_op:
+            cur_lines.append(ln)
+    if cur_op:
+        sections.append((cur_op, cur_rel, cur_lines))
+    if saw_move_for_target:
+        return False, ""
+
+    matched = [s for s in sections if s[1] == target_rel]
+    if not matched:
+        return False, ""
+    cur = existing_text
+    for op, _rel, lines in matched:
+        if op == "Delete":
+            cur = ""
+        elif op == "Add":
+            added = [ln[1:] for ln in lines if ln.startswith("+") and not ln.startswith("+++")]
+            cur = "\n".join(added) + ("\n" if added else "")
+        elif op == "Update":
+            hunks: list[list[str]] = []
+            cur_hunk: list[str] = []
+            for ln in lines:
+                if ln.startswith("@@"):
+                    if cur_hunk:
+                        hunks.append(cur_hunk)
+                        cur_hunk = []
+                    continue
+                if ln.startswith(("+", "-", " ")):
+                    cur_hunk.append(ln)
+            if cur_hunk:
+                hunks.append(cur_hunk)
+            if not hunks:
+                return False, ""
+            for h in hunks:
+                old_lines = [ln[1:] for ln in h if ln.startswith((" ", "-"))]
+                new_lines = [ln[1:] for ln in h if ln.startswith((" ", "+"))]
+                old_block = "\n".join(old_lines)
+                new_block = "\n".join(new_lines)
+                if not old_lines:
+                    cur = cur + ("\n" if cur and not cur.endswith("\n") else "") + new_block + "\n"
+                elif old_block in cur:
+                    cur = cur.replace(old_block, new_block, 1)
+                else:
+                    return False, ""
+    return True, cur
 
 
-def _forbidden_meta_lines(text: str) -> list[str]:
-    return [ln.strip() for ln in text.splitlines() if FORBIDDEN_META_KEY_LINE_RE.match(ln)]
+def _extract_static_heredoc_overwrite(
+    cmd: str, target_rel: str, cwd: Path | None, repo_root: Path | None
+) -> tuple[bool, str]:
+    """If `cmd` is a single static `cat <<'EOF' > <target_rel>` overwrite, return (True, body); else (False, '')."""
+    matches = list(HEREDOC_RE.finditer(cmd))
+    if len(matches) != 1:
+        return False, ""
+    m = matches[0]
+    cleaned = HEREDOC_RE.sub(lambda hm: f" {hm.group(3)} ", cmd)
+    segs = _split_segments(cleaned)
+    if len(segs) != 1:
+        return False, ""
+    seg = _strip_subshell_parens(segs[0])
+    toks = _strip_env_and_sudo(_shlex_tokens(re.sub(r">>\s*\S+|>\s*\S+", "", seg)))
+    if not toks or Path(toks[0]).name != "cat":
+        return False, ""
+    if ">>" in _strip_quoted_text(seg):
+        return False, ""
+    redirs = [rm.group(1) or rm.group(2) or rm.group(3) or "" for rm in REDIRECT_RE.finditer(seg)]
+    if len(redirs) != 1:
+        return False, ""
+    rel = _resolve_rel(redirs[0], cwd, repo_root) if (cwd and repo_root) else _norm_repo_rel(redirs[0])
+    if rel != target_rel:
+        return False, ""
+    quote_ch = m.group(1)
+    body = m.group(4)
+    if not quote_ch and ("$(" in body or "`" in body):
+        return False, ""
+    return True, body
 
 
-def _writes_forbidden_meta_keys(
-    name: str, args: object, target_rel: str, cwd: Path | None = None, repo_root: Path | None = None
-) -> bool:
-    """True when a tool call writes/modifies `legacy_unscoped` or `max_deltas` in `.openspec.yaml`."""
+def _simulate_file_edit(
+    name: str,
+    args: object,
+    existing_text: str,
+    target_rel: str,
+    cwd: Path | None = None,
+    repo_root: Path | None = None,
+    allow_static_heredoc: bool = False,
+) -> tuple[bool, str]:
+    """Simulate a tool edit against `existing_text` in memory; returns (ok, after_text), fail-closed if opaque."""
     if name == "exec":
-        return any(_writes_forbidden_meta_keys(sn, sa, target_rel, cwd, repo_root) for sn, sa in _extract_codex_exec_calls(args))
+        cur = existing_text
+        touched = False
+        for sn, sa in _extract_codex_exec_calls(args):
+            sub_targets = _extract_edit_targets(sn, sa, cwd=cwd, repo_root=repo_root)
+            if not any((_resolve_rel(rt, cwd, repo_root) if (cwd and repo_root) else _norm_repo_rel(rt)) == target_rel for _, rt in sub_targets):
+                continue
+            ok, cur = _simulate_file_edit(sn, sa, cur, target_rel, cwd=cwd, repo_root=repo_root, allow_static_heredoc=allow_static_heredoc)
+            if not ok:
+                return False, ""
+            touched = True
+        return (True, cur) if touched else (False, "")
     parsed = _parse_args(args)
     if name in ("Write", "write_file") and isinstance(parsed, dict):
-        content = parsed.get("content") or parsed.get("Content") or ""
-        return isinstance(content, str) and bool(_forbidden_meta_lines(content))
+        content = parsed.get("content") if "content" in parsed else parsed.get("Content")
+        if not isinstance(content, str):
+            return False, ""
+        if _is_truthy_flag(parsed.get("Append")):
+            return True, existing_text + content
+        return True, content
     if name in ("Edit", "MultiEdit", "edit_file") and isinstance(parsed, dict):
-        pairs = [
-            (str(parsed.get("old_string") or parsed.get("Target") or ""),
-             str(parsed.get("new_string") or parsed.get("Replacement") or ""))
-        ]
-        for ed in (parsed.get("Edits") or parsed.get("edits") or []):
-            if isinstance(ed, dict):
-                pairs.append((str(ed.get("Target") or ed.get("old_string") or ""), str(ed.get("Replacement") or ed.get("new_string") or "")))
-        return any(_forbidden_meta_lines(n) != _forbidden_meta_lines(o) for o, n in pairs)
+        cur = existing_text
+        pairs: list[tuple[str, str, bool]] = []
+        raw_edits = parsed.get("Edits") or parsed.get("edits")
+        if isinstance(raw_edits, list) and raw_edits:
+            for ed in raw_edits:
+                if isinstance(ed, dict):
+                    t_s = ed.get("Target") if "Target" in ed else ed.get("old_string")
+                    r_s = ed.get("Replacement") if "Replacement" in ed else ed.get("new_string")
+                    if not isinstance(t_s, str) or not isinstance(r_s, str):
+                        return False, ""
+                    pairs.append((t_s, r_s, _is_truthy_flag(ed.get("replace_all") or ed.get("replaceAll"))))
+        else:
+            t_s = parsed.get("old_string") if "old_string" in parsed else parsed.get("Target")
+            r_s = parsed.get("new_string") if "new_string" in parsed else parsed.get("Replacement")
+            if not isinstance(t_s, str) or not isinstance(r_s, str):
+                return False, ""
+            pairs.append((t_s, r_s, _is_truthy_flag(parsed.get("replace_all") or parsed.get("replaceAll"))))
+        for t_s, r_s, rep_all in pairs:
+            if not t_s:
+                return False, ""
+            if t_s not in cur:
+                return False, ""
+            cur = cur.replace(t_s, r_s) if rep_all else cur.replace(t_s, r_s, 1)
+        return True, cur
     if _is_mcp_apply_edits(name) and isinstance(parsed, dict):
+        vcmd = parsed.get("verify")
+        if isinstance(vcmd, str) and vcmd.strip():
+            for _, rt in _extract_shell_write_targets(vcmd, cwd=cwd, repo_root=repo_root):
+                if (_resolve_rel(rt, cwd, repo_root) if (cwd and repo_root) else _norm_repo_rel(rt)) == target_rel:
+                    return False, ""
         raw_edits = parsed.get("edits")
         if isinstance(raw_edits, str):
             try:
                 raw_edits = json.loads(raw_edits)
             except json.JSONDecodeError:
-                raw_edits = []
+                return False, ""
+        cur = existing_text
+        touched = False
         for ed in raw_edits or []:
             if not isinstance(ed, dict) or not isinstance(ed.get("path"), str):
                 continue
             rel = _resolve_rel(ed["path"], cwd, repo_root) if (cwd and repo_root) else _norm_repo_rel(ed["path"])
             if rel != target_rel:
                 continue
-            if isinstance(ed.get("create"), str) and _forbidden_meta_lines(ed["create"]):
-                return True
-            for h in ed.get("hunks") or []:
-                if isinstance(h, dict):
-                    o, n = str(h.get("target") or ""), str(h.get("replacement") or "")
-                    if _forbidden_meta_lines(n) != _forbidden_meta_lines(o):
-                        return True
-        return any(FORBIDDEN_META_SHELL_RE.search(c) for c in _extract_shell_commands(name, parsed))
+            touched = True
+            if "create" in ed and ed.get("create") is not None:
+                if not isinstance(ed["create"], str):
+                    return False, ""
+                cur = ed["create"]
+            else:
+                hunks = ed.get("hunks")
+                if not isinstance(hunks, list) or not hunks:
+                    return False, ""
+                for h in hunks:
+                    if not isinstance(h, dict):
+                        return False, ""
+                    t_s, r_s = h.get("target"), h.get("replacement")
+                    if not isinstance(t_s, str) or not isinstance(r_s, str) or not t_s or t_s not in cur:
+                        return False, ""
+                    rep_all = _is_truthy_flag(h.get("replaceAll"))
+                    cur = cur.replace(t_s, r_s) if rep_all else cur.replace(t_s, r_s, 1)
+        return (True, cur) if touched else (False, "")
     if name == "apply_patch":
-        added, _ = _patch_lines_for_target(_patch_text_of(parsed), target_rel, cwd, repo_root)
-        return any(FORBIDDEN_META_KEY_LINE_RE.match(ln) for ln in added)
-    if name in EXEC_TOOLS or _is_mcp_run_checks(name):
-        return any(FORBIDDEN_META_SHELL_RE.search(c) for c in _extract_shell_commands(name, parsed))
-    return False
+        return _apply_patch_to_text(_patch_text_of(parsed), existing_text, target_rel, cwd, repo_root)
+    if allow_static_heredoc and name in EXEC_TOOLS:
+        cmd = _command_of(parsed)
+        if cmd:
+            return _extract_static_heredoc_overwrite(cmd, target_rel, cwd, repo_root)
+    return False, ""
 
 
-def _is_opaque_or_full_meta_write(
-    name: str, args: object, target_rel: str, cwd: Path | None = None, repo_root: Path | None = None
-) -> bool:
-    """True when an agent creates/overwrites `.openspec.yaml` wholesale, via shell, or touches forbidden keys."""
-    if name == "exec":
-        return any(_is_opaque_or_full_meta_write(sn, sa, target_rel, cwd, repo_root) for sn, sa in _extract_codex_exec_calls(args))
-    if _writes_forbidden_meta_keys(name, args, target_rel, cwd, repo_root):
-        return True
-    if name in ("Write", "write_file") or name in EXEC_TOOLS or _is_mcp_run_checks(name):
-        return True
-    parsed = _parse_args(args)
-    if _is_mcp_apply_edits(name) and isinstance(parsed, dict):
-        raw_edits = parsed.get("edits")
-        if isinstance(raw_edits, str):
-            try:
-                raw_edits = json.loads(raw_edits)
-            except json.JSONDecodeError:
-                raw_edits = []
-        for ed in raw_edits or []:
-            if isinstance(ed, dict) and isinstance(ed.get("path"), str):
-                rel = _resolve_rel(ed["path"], cwd, repo_root) if (cwd and repo_root) else _norm_repo_rel(ed["path"])
-                if rel == target_rel and isinstance(ed.get("create"), str):
-                    return True
-    if name == "apply_patch":
-        for op, raw_p in PATCH_FILE_RE.findall(_patch_text_of(parsed)):
-            rel = _resolve_rel(raw_p.strip(), cwd, repo_root) if (cwd and repo_root) else _norm_repo_rel(raw_p.strip())
-            if rel == target_rel and op == "Add":
-                return True
-    return False
+def _meta_tamper_violation(
+    name: str, args: object, existing_text: str, target_rel: str, cwd: Path | None = None, repo_root: Path | None = None
+) -> str | None:
+    """Return deny reason if tool call modifies protected `.openspec.yaml` keys or writes `.openspec.yaml` via shell."""
+    ok, after_text = _simulate_file_edit(name, args, existing_text, target_rel, cwd=cwd, repo_root=repo_root, allow_static_heredoc=False)
+    if not ok:
+        return (
+            f"Blocked: cannot modify `{target_rel}` via shell or unanalyzable patch/edit; "
+            "use a structured edit tool (`Edit`/`Write`) to update `phase:` or `skip_specs:` without touching "
+            "`legacy_unscoped`, `max_deltas`, or an existing `created:` date."
+        )
+    before = _parse_meta_text(existing_text)
+    after = _parse_meta_text(after_text)
+    if after.get("legacy_unscoped") != before.get("legacy_unscoped"):
+        return f"Blocked: agents cannot add or modify `legacy_unscoped` in `{target_rel}`; only a human may grant grandfathering."
+    if after.get("max_deltas") != before.get("max_deltas"):
+        return f"Blocked: agents cannot add or modify `max_deltas` in `{target_rel}`; only a human may set capacity overrides."
+    if before.get("created") not in (None, "") and after.get("created") != before.get("created"):
+        return f"Blocked: agents cannot modify or remove an existing `created:` date in `{target_rel}`."
+    return None
 
 
 def _count_req_headers(text: str) -> int:
+    mod = _load_spec_check()
+    if mod is not None and hasattr(mod, "strip_fences") and hasattr(mod, "REQ_RE"):
+        return sum(1 for ln in mod.strip_fences(text.splitlines()) if mod.REQ_RE.match(ln))
     return len(REQ_HDR_RE.findall(_strip_markdown_fences(text)))
 
 
-def _adds_new_requirement(
+def _ratchet_adds_requirement(
     name: str, args: object, existing_text: str, target_rel: str, cwd: Path | None = None, repo_root: Path | None = None
-) -> bool:
-    """True when an edit adds a new `### Requirement:` header to an existing delta spec.md."""
-    if name == "exec":
-        return any(_adds_new_requirement(sn, sa, existing_text, target_rel, cwd, repo_root) for sn, sa in _extract_codex_exec_calls(args))
-    parsed = _parse_args(args)
-    if name in ("Write", "write_file") and isinstance(parsed, dict):
-        content = parsed.get("content") or parsed.get("Content") or ""
-        return isinstance(content, str) and _count_req_headers(content) > _count_req_headers(existing_text)
-    if name in ("Edit", "MultiEdit", "edit_file") and isinstance(parsed, dict):
-        pairs = [
-            (str(parsed.get("old_string") or parsed.get("Target") or ""),
-             str(parsed.get("new_string") or parsed.get("Replacement") or ""))
-        ]
-        for ed in (parsed.get("Edits") or parsed.get("edits") or []):
-            if isinstance(ed, dict):
-                pairs.append((str(ed.get("Target") or ed.get("old_string") or ""), str(ed.get("Replacement") or ed.get("new_string") or "")))
-        return any(len(REQ_HDR_RE.findall(n)) > len(REQ_HDR_RE.findall(o)) for o, n in pairs)
-    if _is_mcp_apply_edits(name) and isinstance(parsed, dict):
-        raw_edits = parsed.get("edits")
-        if isinstance(raw_edits, str):
-            try:
-                raw_edits = json.loads(raw_edits)
-            except json.JSONDecodeError:
-                raw_edits = []
-        for ed in raw_edits or []:
-            if not isinstance(ed, dict) or not isinstance(ed.get("path"), str):
-                continue
-            rel = _resolve_rel(ed["path"], cwd, repo_root) if (cwd and repo_root) else _norm_repo_rel(ed["path"])
-            if rel != target_rel:
-                continue
-            if isinstance(ed.get("create"), str) and _count_req_headers(ed["create"]) > _count_req_headers(existing_text):
-                return True
-            for h in ed.get("hunks") or []:
-                if isinstance(h, dict):
-                    o, n = str(h.get("target") or ""), str(h.get("replacement") or "")
-                    if len(REQ_HDR_RE.findall(n)) > len(REQ_HDR_RE.findall(o)):
-                        return True
-        return any(bool(re.search(r"###\s+Requirement\s*:", c)) for c in _extract_shell_commands(name, parsed))
-    if name == "apply_patch":
-        added, removed = _patch_lines_for_target(_patch_text_of(parsed), target_rel, cwd, repo_root)
-        return sum(1 for ln in added if REQ_HDR_RE.match(ln)) > sum(1 for ln in removed if REQ_HDR_RE.match(ln))
-    if name in EXEC_TOOLS or _is_mcp_run_checks(name):
-        return any(bool(re.search(r"###\s+Requirement\s*:", c)) for c in _extract_shell_commands(name, parsed))
-    return False
+) -> tuple[bool, str]:
+    """Returns (blocked, reason_detail) when an edit to a ratchet-locked delta spec adds a requirement or is opaque."""
+    ok, after_text = _simulate_file_edit(name, args, existing_text, target_rel, cwd=cwd, repo_root=repo_root, allow_static_heredoc=True)
+    if not ok:
+        return True, "cannot modify a `[DRAIN-ONLY]` delta spec via opaque shell command or move-patch; use structured `Edit`/`Write`"
+    before_n = _count_req_headers(existing_text)
+    after_n = _count_req_headers(after_text)
+    if after_n > before_n:
+        return True, f"cannot add new `### Requirement:` ({before_n} -> {after_n}) to `{target_rel}`"
+    return False, ""
 
 
 # ---- path, git, receipt & transcript helpers -----------------------------------------------
@@ -1327,6 +1460,9 @@ def _resolve_rel(path_str: str, cwd: Path, repo_root: Path) -> str | None:
 
 
 def _is_production_source(rel_path: str, allow_companion_configs: bool = True) -> bool:
+    mod = _load_spec_check()
+    if mod is not None and hasattr(mod, "is_production_source"):
+        return bool(mod.is_production_source(rel_path, allow_companion_configs=allow_companion_configs))
     norm = _norm_repo_rel(rel_path)
     if norm.startswith(("/tmp/", "/private/tmp/")) or norm.startswith(NON_PROD_PREFIXES):
         return False
@@ -1701,7 +1837,12 @@ def _load_spec_check():
             spec = importlib.util.spec_from_file_location("_toolkit_spec_check", cand)
             if spec and spec.loader:
                 mod = importlib.util.module_from_spec(spec)
-                spec.loader.exec_module(mod)
+                sys.modules[spec.name] = mod
+                try:
+                    spec.loader.exec_module(mod)
+                except Exception:
+                    sys.modules.pop(spec.name, None)
+                    continue
                 _SPEC_CHECK_CACHE = mod
                 return mod
     _SPEC_CHECK_CACHE = None
@@ -1735,8 +1876,14 @@ def _change_capacity_status(change: Path) -> dict[str, object]:
 def _proposal_unchecked_decisions(proposal: Path) -> list[str]:
     if not proposal.is_file():
         return []
+    mod = _load_spec_check()
+    if mod is not None and hasattr(mod, "_unchecked_signoff_items"):
+        try:
+            return list(mod._unchecked_signoff_items(proposal))
+        except Exception:
+            pass
     try:
-        lines = proposal.read_text(encoding="utf-8", errors="replace").splitlines()
+        lines = _strip_markdown_fences(proposal.read_text(encoding="utf-8", errors="replace")).splitlines()
     except OSError:
         return []
     in_sec = False
@@ -1755,8 +1902,11 @@ def _proposal_unchecked_decisions(proposal: Path) -> list[str]:
 def _validate_active_change(change: Path) -> list[str]:
     mod = _load_spec_check()
     if mod is not None:
-        errors, _ = mod.validate_change(change, require_signoff=True)
-        return list(errors)
+        try:
+            errors, _ = mod.validate_change(change, require_signoff=True)
+            return list(errors)
+        except Exception as exc:
+            return [f"change validation error ({type(exc).__name__}): {exc}"]
     errors: list[str] = []
     prop = change / "proposal.md"
     if not prop.is_file():
@@ -1768,6 +1918,12 @@ def _validate_active_change(change: Path) -> list[str]:
 
 
 def _change_phase(change: Path) -> str:
+    mod = _load_spec_check()
+    if mod is not None and hasattr(mod, "parse_change_meta"):
+        try:
+            return str(mod.parse_change_meta(change).get("phase") or "").lower()
+        except Exception:
+            pass
     meta = change / ".openspec.yaml"
     if not meta.is_file():
         return ""
@@ -1775,7 +1931,7 @@ def _change_phase(change: Path) -> str:
         text = meta.read_text(encoding="utf-8", errors="replace")
     except OSError:
         return ""
-    m = re.search(r"^\s*phase\s*:\s*['\"]?([A-Za-z0-9_-]+)['\"]?\s*$", text, re.I | re.M)
+    m = re.search(r"^\s*phase\s*:\s*['\"]?([A-Za-z0-9_-]+)['\"]?\s*(?:#.*)?$", text, re.I | re.M)
     return m.group(1).lower() if m else ""
 
 
@@ -1829,6 +1985,9 @@ def _is_grandfathered_change(change: Path, repo_root: Path, meta_written_by_agen
 
 
 def _strip_markdown_fences(text: str) -> str:
+    mod = _load_spec_check()
+    if mod is not None and hasattr(mod, "strip_fences"):
+        return "\n".join(mod.strip_fences(text.splitlines()))
     out: list[str] = []
     fence: str | None = None
     for ln in text.splitlines():
@@ -2131,7 +2290,12 @@ def evaluate(payload: dict) -> dict:
     managed, _ = _active_changes(repo_root)
     touches_meta = any(
         (rel := _resolve_rel(raw_t, cwd, repo_root))
-        and (CHANGE_ANY_ARTIFACT_RE.search(rel) or EMERGENCY_FILE_RE.search(rel) or LIVING_SPEC_PATH_RE.search(rel))
+        and (
+            CHANGE_ANY_ARTIFACT_RE.search(rel)
+            or EMERGENCY_FILE_RE.search(rel)
+            or LIVING_SPEC_PATH_RE.search(rel)
+            or LIVING_SPEC_DIR_RE.match(rel)
+        )
         for _, raw_t in targets
     )
     if not managed and not touches_meta:
@@ -2173,7 +2337,7 @@ def evaluate(payload: dict) -> dict:
                 if CHANGE_META_RE.search(r):
                     if _sets_parked_phase(t_name, t_args):
                         same_turn_parked.add(slug)
-                    if _is_opaque_or_full_meta_write(t_name, t_args, r, cwd=cwd, repo_root=repo_root):
+                    if t_name in EXEC_TOOLS or _is_mcp_run_checks(t_name):
                         same_turn_meta_written.add(slug)
                 if CHANGE_NON_LOCKING_ARTIFACT_RE.search(r):
                     ch_dir = _find_change_dir_by_slug(repo_root, slug)
@@ -2222,24 +2386,25 @@ def evaluate(payload: dict) -> dict:
         m_meta = CHANGE_META_RE.search(rel)
         if m_meta:
             slug = m_meta.group(1)
-            if _writes_forbidden_meta_keys(tool_name, tool_input, rel, cwd=cwd, repo_root=repo_root):
-                same_turn_meta_written.add(slug)
-                if turn_key:
-                    rec = _read_receipt(gdir, turn_key)
-                    rec["meta_written"] = sorted(set(rec.get("meta_written", [])) | {slug})
-                    _write_receipt(gdir, turn_key, rec)
-                return _deny(
-                    is_agy,
-                    f"Blocked: agents cannot write `legacy_unscoped` or `max_deltas` into `{rel}`; "
-                    "only a human may grant grandfathering or capacity overrides.",
-                    is_claude=is_claude,
-                )
-            if _is_opaque_or_full_meta_write(tool_name, tool_input, rel, cwd=cwd, repo_root=repo_root):
-                same_turn_meta_written.add(slug)
-                if turn_key:
-                    rec = _read_receipt(gdir, turn_key)
-                    rec["meta_written"] = sorted(set(rec.get("meta_written", [])) | {slug})
-                    _write_receipt(gdir, turn_key, rec)
+            abs_meta = repo_root / rel
+            existing_meta = abs_meta.read_text(encoding="utf-8", errors="replace") if abs_meta.is_file() else ""
+            if mode == "delete":
+                before_meta = _parse_meta_text(existing_meta)
+                if before_meta.get("legacy_unscoped") is not None or before_meta.get("max_deltas") is not None or before_meta.get("created") not in (None, ""):
+                    return _deny(
+                        is_agy,
+                        f"Blocked: cannot delete `{rel}` while it holds protected metadata (`legacy_unscoped`/`max_deltas`/`created`).",
+                        is_claude=is_claude,
+                    )
+            else:
+                meta_err = _meta_tamper_violation(tool_name, tool_input, existing_meta, rel, cwd=cwd, repo_root=repo_root)
+                if meta_err:
+                    same_turn_meta_written.add(slug)
+                    if turn_key:
+                        rec = _read_receipt(gdir, turn_key)
+                        rec["meta_written"] = sorted(set(rec.get("meta_written", [])) | {slug})
+                        _write_receipt(gdir, turn_key, rec)
+                    return _deny(is_agy, meta_err, is_claude=is_claude)
             if _sets_parked_phase(tool_name, tool_input):
                 ch_dir = _find_change_dir_by_slug(repo_root, slug)
                 if ch_dir and _proposal_unchecked_decisions(ch_dir / "proposal.md"):
@@ -2254,11 +2419,19 @@ def evaluate(payload: dict) -> dict:
                     )
 
         m_delta = CHANGE_DELTA_SPEC_RE.search(rel)
-        if m_delta and mode != "delete":
-            slug = m_delta.group(1)
+        m_delta_dir = CHANGE_DELTA_SPECS_DIR_RE.search(rel) if not m_delta else None
+        if (m_delta or m_delta_dir) and mode != "delete":
+            slug = (m_delta or m_delta_dir).group(1)
             ch_dir = _find_change_dir_by_slug(repo_root, slug)
             if ch_dir and _change_capacity_status(ch_dir).get("ratchet_locked") and not _has_valid_emergency():
                 abs_delta = repo_root / rel
+                if m_delta_dir:
+                    return _deny(
+                        is_agy,
+                        f"Blocked ([DRAIN-ONLY] ratchet): `changes/{slug}/` exceeds scope/age limits; "
+                        f"cannot copy/write into `{rel}`. Split new capabilities into a separate `changes/<new-slug>/`.",
+                        is_claude=is_claude,
+                    )
                 if not abs_delta.is_file():
                     return _deny(
                         is_agy,
@@ -2267,12 +2440,12 @@ def evaluate(payload: dict) -> dict:
                         is_claude=is_claude,
                     )
                 existing_delta = abs_delta.read_text(encoding="utf-8", errors="replace")
-                if _adds_new_requirement(tool_name, tool_input, existing_delta, rel, cwd=cwd, repo_root=repo_root):
+                blocked_r, detail_r = _ratchet_adds_requirement(tool_name, tool_input, existing_delta, rel, cwd=cwd, repo_root=repo_root)
+                if blocked_r:
                     return _deny(
                         is_agy,
-                        f"Blocked ([DRAIN-ONLY] ratchet): `changes/{slug}/` exceeds scope/age limits; "
-                        f"cannot add new `### Requirement:` to `{rel}`. Only fixes to existing wording/scenarios, "
-                        "code completion, `tasks.md` updates, and `merge --write` are allowed.",
+                        f"Blocked ([DRAIN-ONLY] ratchet): `changes/{slug}/` exceeds scope/age limits; {detail_r}. "
+                        "Only fixes to existing wording/scenarios, code completion, `tasks.md` updates, and `merge --write` are allowed.",
                         is_claude=is_claude,
                     )
 
@@ -2330,15 +2503,31 @@ def evaluate(payload: dict) -> dict:
     # Re-discover active changes (including any parked in this turn so self-parking cannot bypass Rule 3)
     managed, active = _active_changes(repo_root, include_parked_slugs=same_turn_parked)
 
-    # H1: Block direct edits to living specs (`specs/<cap>/spec.md`) while any active change is in flight
+    # P0-3(b): Dynamic/unbounded inline script writes cannot bypass H1, ratchet, .openspec.yaml, or File Plan in managed repos
+    if managed and not _has_valid_emergency() and any(raw_t == "<inline-script-write>" for _, raw_t in targets):
+        return _deny(
+            is_agy,
+            "Blocked: dynamic or bulk shell/script write (<inline-script-write>) cannot be statically bounded to "
+            "File Plan, living-spec, or metadata rules. Use explicit literal paths or structured edit tools.",
+            is_claude=is_claude,
+        )
+
+    # H1: Block direct edits/deletes to living specs (`specs/<cap>/spec.md` or capability dirs) while any active change is in flight
     if managed and active and not _has_valid_emergency():
-        for _, raw_target in targets:
+        for mode, raw_target in targets:
             rel = _resolve_rel(raw_target, cwd, repo_root)
-            if rel and LIVING_SPEC_PATH_RE.search(rel):
+            if not rel:
+                continue
+            is_living_dir = bool(
+                LIVING_SPEC_DIR_RE.match(rel)
+                and (mode == "delete" or tool_name in EXEC_TOOLS or _is_mcp_run_checks(tool_name))
+                and (repo_root / rel).is_dir()
+            )
+            if LIVING_SPEC_PATH_RE.search(rel) or is_living_dir:
                 slugs_str = ", ".join(f"`changes/{ch.name}/`" for ch in active)
                 return _deny(
                     is_agy,
-                    f"Blocked: cannot directly edit living spec `{rel}` while active change(s) ({slugs_str}) are in flight. "
+                    f"Blocked: cannot directly modify living spec `{rel}` while active change(s) ({slugs_str}) are in flight. "
                     "Update the delta under `changes/<slug>/specs/` and run `spec_check.py merge --write`.",
                     is_claude=is_claude,
                 )
@@ -2513,15 +2702,15 @@ def evaluate(payload: dict) -> dict:
         if ch.name in same_turn_created or (declared and any(_file_plan_matches(p, declared) for p in prod_set)):
             return _deny(is_agy, msg, is_claude=is_claude)
 
-    # 2) Explicit File Plan match (exact or valid depth >= 2 narrow glob, never matching structural via wildcard) allows immediately
+    # 2) Explicit File Plan match (exact or valid depth >= 2 narrow glob; supports multi-change union for cross-change batch edits)
     check_set = set(prod_targets_tier0) or prod_set
-    for ch, declared in valid_declared:
-        if all(_file_plan_matches(p, declared) for p in check_set):
-            return _allow(is_agy)
+    approved_union: set[str] = set()
+    for _, declared in valid_declared:
+        approved_union.update(declared)
     for ch in legacy_stock:
-        declared_leg = _change_declared_files(ch)
-        if declared_leg and all(_file_plan_matches(p, declared_leg) for p in check_set):
-            return _allow(is_agy)
+        approved_union.update(_change_declared_files(ch))
+    if approved_union and all(_file_plan_matches(p, approved_union) for p in check_set):
+        return _allow(is_agy)
 
     # 3) Structural/irreversible boundaries ALWAYS require explicit exact File Plan declaration
     for rel in prod_targets_tier0:
@@ -2539,11 +2728,9 @@ def evaluate(payload: dict) -> dict:
         if _change_has_unchecked_tasks(ch):
             return _allow(is_agy)
 
-    # 5) Remaining blocking errors on undeclared open changes or changes with invalid File Plan patterns
-    for ch, msg in blocking_errors:
-        declared = _change_declared_files(ch)
-        if not declared or any(_validate_file_plan_pattern(pat) is not None for pat in declared):
-            return _deny(is_agy, msg, is_claude=is_claude)
+    # 5) Remaining blocking errors on active changes (prevents unapproved changes with File Plan from leaking into Tier 0)
+    if blocking_errors:
+        return _deny(is_agy, blocking_errors[0][1], is_claude=is_claude)
 
     # 6) H2: In-progress approved change WITH File Plan immediately denies even 1 unlisted production file (no Tier 0 leak)
     active_declared = [(ch, declared) for ch, declared in valid_declared if _change_has_unchecked_tasks(ch)]

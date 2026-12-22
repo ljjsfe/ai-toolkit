@@ -1265,6 +1265,178 @@ class ClaimCheckTests(unittest.TestCase):
             )
             self.assertEqual(self._run_cli(multi_prod, {"stop_hook_active": False, "cwd": str(root)}), "")
 
+    def test_redteam_p1_single_file_false_positives_drift_exit1_heredoc_order_merge_and_fences(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "changes" / "my-repo"  # parent dir named 'changes' (Carbon P2 #1)!
+            ch = root / "specs" / "changes" / "orders-v2"
+            (ch / "specs" / "orders").mkdir(parents=True)
+            (root / "packages" / "api" / "src").mkdir(parents=True)
+            (root / "src" / "orders").mkdir(parents=True)
+            # Approved proposal with fenced [DEC-99] example (Opus P1 #12 / Carbon P1-5(b))
+            (ch / "proposal.md").write_text(
+                "# Orders\n\n```markdown\n- [ ] [DEC-99] Example inside fence\n```\n\n"
+                "## Decisions needing sign-off\n- [x] [DEC-01] Approved\n",
+                encoding="utf-8",
+            )
+            (ch / "specs" / "orders" / "spec.md").write_text("# Orders (Delta)\n", encoding="utf-8")
+
+            # 1) Single-file false positives (Opus P1 #1 + Carbon P1-3 + P1-5(b) + P2 #1): ALL MUST ALLOW!
+            fp_cases = [
+                # sed expression containing '>' + 2>&1
+                (str(root), [
+                    user("fix threshold"),
+                    asst(tool("Bash", {"command": "sed -i '' 's/a > b/a >= b/' src/orders/cart.py 2>&1 && pytest -q"})),
+                    tool_result(),
+                    asst(text("Fixed threshold and tests pass.")),
+                ]),
+                # sed with 2>/dev/null and writing a /var/folders scratch script
+                (str(root), [
+                    user("fix cart"),
+                    asst(tool("Write", {"file_path": "/var/folders/xx/repro.py"})),
+                    tool_result(),
+                    asst(tool("Bash", {"command": "sed -i '' 's/x/y/' src/orders/cart.py 2>/dev/null && pytest -q"})),
+                    tool_result(),
+                    asst(text("Fixed and verified.")),
+                ]),
+                # Subdirectory cwd: absolute Edit + relative Edit to SAME file = 1 file
+                (str(root / "packages" / "api"), [
+                    user("fix handler"),
+                    asst(tool("Edit", {"file_path": str(root / "packages/api/src/handler.py")})),
+                    tool_result(),
+                    asst(tool("Edit", {"file_path": "src/handler.py"})),
+                    tool_result(),
+                    asst(tool("Bash", {"command": "pytest -q"})),
+                    tool_result(),
+                    asst(text("Fixed handler and tests pass.")),
+                ]),
+                # cd + relative sed + Edit of same file = 1 file
+                (str(root), [
+                    user("fix cart"),
+                    asst(tool("Edit", {"file_path": str(root / "src/orders/cart.py")})),
+                    tool_result(),
+                    asst(tool("Bash", {"command": "cd src/orders && sed -i '' 's/a/b/' cart.py && pytest -q"})),
+                    tool_result(),
+                    asst(text("Fixed and verified.")),
+                ]),
+                # > /tmp/x && mv /tmp/x src/orders/cart.py = 1 file
+                (str(root), [
+                    user("fix cart"),
+                    asst(tool("Bash", {"command": "printf 'x=1\\n' > /tmp/tmp_cart.py && mv /tmp/tmp_cart.py src/orders/cart.py && pytest -q"})),
+                    tool_result(),
+                    asst(text("Fixed and verified.")),
+                ]),
+            ]
+            for idx, (case_cwd, seq) in enumerate(fp_cases, 1):
+                out = self._run_cli(seq, {"stop_hook_active": False, "cwd": case_cwd})
+                self.assertEqual(out, "", f"single-file false positive on case #{idx}: {out}")
+
+            # 2) P1-4: Mid-implementation `spec_check.py drift` exiting 1 with `## Drift Report` (unfinished slice) -> ALLOWED!
+            mid_drift = [
+                user("deliver slice 1.1"),
+                asst(tool("Edit", {"file_path": str(root / "src/orders/cart.py")})),
+                tool_result(),
+                asst(tool("Edit", {"file_path": str(root / "src/orders/pricing.py")})),
+                tool_result(),
+                asst(tool("Bash", {"command": "pytest -q"})),
+                tool_result(),
+                {"type": "assistant", "message": {"content": [
+                    {"type": "tool_use", "id": "d1", "name": "Bash", "input": {"command": f"python3 spec_check.py drift {ch}"}},
+                ]}},
+                {"type": "user", "message": {"content": [
+                    {"type": "tool_result", "tool_use_id": "d1", "is_error": True, "content": "Exit code 1\n## Drift Report\n\n- UNFINISHED_TASK (tasks.md): 1.2 next slice\n"},
+                ]}},
+                asst(text("Slice 1.1 complete and all tests pass.")),
+            ]
+            self.assertEqual(self._run_cli(mid_drift, {"stop_hook_active": False, "cwd": str(root)}), "")
+
+            # 3) P1-4 bypasses: echo drift, drift && sed 2 files, python heredoc 2 files, for-loop sed 2 files, git apply 2 files -> ALL BLOCKED!
+            patch_2 = root / "two.patch"
+            patch_2.write_text(
+                "--- a/src/orders/cart.py\n+++ b/src/orders/cart.py\n@@ -1 +1 @@\n-1\n+2\n"
+                "--- a/src/orders/pricing.py\n+++ b/src/orders/pricing.py\n@@ -1 +1 @@\n-1\n+2\n",
+                encoding="utf-8",
+            )
+            bypass_cases = [
+                # echo spoofing spec_check.py drift
+                [
+                    user("work"),
+                    asst(tool("Edit", {"file_path": str(root / "src/orders/cart.py")})),
+                    tool_result(),
+                    asst(tool("Edit", {"file_path": str(root / "src/orders/pricing.py")})),
+                    tool_result(),
+                    asst(tool("Bash", {"command": "echo 'spec_check.py drift' && pytest -q"})),
+                    tool_result(),
+                    asst(text("All done and tests pass.")),
+                ],
+                # same-command drift BEFORE editing 2 files
+                [
+                    user("work"),
+                    asst(tool("Bash", {"command": f"python3 spec_check.py drift {ch} && sed -i '' 's/1/2/' src/orders/cart.py && sed -i '' 's/1/2/' src/orders/pricing.py && pytest -q"})),
+                    tool_result(),
+                    asst(text("All done and tests pass.")),
+                ],
+                # python3 <<'EOF' heredoc writing 2 files
+                [
+                    user("work"),
+                    asst(tool("Bash", {"command": "python3 <<'EOF'\nfrom pathlib import Path\nPath('src/orders/cart.py').write_text('1')\nPath('src/orders/pricing.py').write_text('2')\nEOF\npytest -q"})),
+                    tool_result(),
+                    asst(text("All done and tests pass.")),
+                ],
+                # drift followed by python3 <<'EOF' heredoc writing 2 files in same command
+                [
+                    user("work"),
+                    asst(tool("Bash", {"command": f"python3 spec_check.py drift {ch}\npython3 <<'EOF'\nfrom pathlib import Path\nPath('src/orders/cart.py').write_text('1')\nPath('src/orders/pricing.py').write_text('2')\nEOF\npytest -q"})),
+                    tool_result(),
+                    asst(text("All done and tests pass.")),
+                ],
+                # for-loop editing 2 files
+                [
+                    user("work"),
+                    asst(tool("Bash", {"command": "for f in src/orders/cart.py src/orders/pricing.py; do sed -i '' 's/1/2/' \"$f\"; done && pytest -q"})),
+                    tool_result(),
+                    asst(text("All done and tests pass.")),
+                ],
+                # git apply touching 2 files
+                [
+                    user("work"),
+                    asst(tool("Bash", {"command": "git apply two.patch && pytest -q"})),
+                    tool_result(),
+                    asst(text("All done and tests pass.")),
+                ],
+            ]
+            for idx, seq in enumerate(bypass_cases, 1):
+                out = self._run_cli(seq, {"stop_hook_active": False, "cwd": str(root)})
+                self.assertTrue(out, f"P1-4 bypass #{idx} was not blocked!")
+                self.assertEqual(json.loads(out)["decision"], "block", f"P1-4 bypass #{idx}")
+
+            # 4) Opus P1 #4 / Carbon P1-4(d): should_block + ah_reason merged into ONE message on first stop!
+            no_test_multi = [
+                user("edit two files and stop"),
+                asst(tool("Edit", {"file_path": str(root / "src/orders/cart.py")})),
+                tool_result(),
+                asst(tool("Edit", {"file_path": str(root / "src/orders/pricing.py")})),
+                tool_result(),
+                asst(text("All done.")),
+            ]
+            out_merged = self._run_cli(no_test_multi, {"stop_hook_active": False, "cwd": str(root)})
+            reason_merged = json.loads(out_merged)["reason"]
+            self.assertIn("ran no command", reason_merged)
+            self.assertIn("spec_check.py drift", reason_merged)
+
+            # 5) Carbon P1-5(c): `phase: parked # comment` parks the change so multi-file edits do not trigger [DEC-04]!
+            (ch / ".openspec.yaml").write_text("phase: parked # waiting on vendor\n", encoding="utf-8")
+            multi_parked = [
+                user("refactor"),
+                asst(tool("Edit", {"file_path": str(root / "src/orders/cart.py")})),
+                tool_result(),
+                asst(tool("Edit", {"file_path": str(root / "src/orders/pricing.py")})),
+                tool_result(),
+                asst(tool("Bash", {"command": "pytest -q"})),
+                tool_result(),
+                asst(text("All done and tests pass.")),
+            ]
+            self.assertEqual(self._run_cli(multi_parked, {"stop_hook_active": False, "cwd": str(root)}), "")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1857,6 +1857,131 @@ class GuardCheckTests(unittest.TestCase):
                           tool_name="Edit", tool_input={"file_path": str(root / "src/billing/quota.py")})
             self.assertEqual(self._run_hook(p_code, gdir), {})
 
+    def test_redteam_p0_p1_meta_split_edit_ratchet_inline_shell_and_corrupt_utf8(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "repo"
+            root.mkdir()
+            changes = make_managed_repo(root)
+            (root / "src" / "orders").mkdir(parents=True)
+            (root / "src" / "orders" / "a.py").write_text("a = 1\n", encoding="utf-8")
+            (root / "src" / "orders" / "b.py").write_text("b = 1\n", encoding="utf-8")
+            living = root / "specs" / "billing" / "spec.md"
+            living.parent.mkdir(parents=True, exist_ok=True)
+            living.write_text("# Billing\n\n## Purpose\nBilling.\n\n## Requirements\n", encoding="utf-8")
+            subprocess.run(["git", "add", "."], cwd=root, check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-m", "seed redteam"], cwd=root, check=True, capture_output=True)
+
+            ch = add_change(changes, "big-orders", decisions="- [x] [DEC-01] Approved")
+            req_blocks = [
+                f"### Requirement: [REQ-BILL-{i:03d}] Rule {i}\nThe system SHALL do {i}.\n\n"
+                f"#### Scenario: s{i}\n- **WHEN** {i}\n- **THEN** ok\n"
+                for i in range(1, 26)
+            ]
+            spec_text = "# Billing (Delta)\n\n## Purpose\nBilling.\n\n## ADDED Requirements\n\n" + "\n".join(req_blocks)
+            (ch / "specs" / "billing" / "spec.md").write_text(spec_text, encoding="utf-8")
+            (ch / "tasks.md").write_text(
+                "- [ ] 1.1 finish " + " ".join(f"[REQ-BILL-{i:03d}]" for i in range(1, 26)) + "\n",
+                encoding="utf-8",
+            )
+            gdir = Path(tmp) / "guard"
+            t = Path(tmp) / "t.jsonl"
+            t.write_text(json.dumps({"type": "user", "message": {"content": "work"}}) + "\n", encoding="utf-8")
+
+            # 1) P0-2: Split-token Edit (`#leg` -> `leg`, `30` -> `999`, `created:` reset), shell cp/printf, Move to -> ALL DENIED!
+            (ch / ".openspec.yaml").write_text(
+                "phase: implementing\n#legacy_unscoped: true\nmax_deltas: 30\ncreated: 2020-01-01\n",
+                encoding="utf-8",
+            )
+            for bypass in (
+                ("Edit", {"file_path": str(ch / ".openspec.yaml"), "old_string": "#leg", "new_string": "leg"}),
+                ("Edit", {"file_path": str(ch / ".openspec.yaml"), "old_string": "30", "new_string": "999"}),
+                ("Edit", {"file_path": str(ch / ".openspec.yaml"), "old_string": "2020-01-01", "new_string": "2026-12-22"}),
+                ("Bash", {"command": f"printf 'legacy_%s: true\\n' unscoped > {ch / '.openspec.yaml'}"}),
+                ("Bash", {"command": f"cp /tmp/m.yaml {ch / '.openspec.yaml'}"}),
+                ("apply_patch", {"input": "*** Begin Patch\n*** Update File: README.md\n*** Move to: specs/changes/big-orders/.openspec.yaml\n@@\n+legacy_unscoped: true\n*** End Patch"}),
+            ):
+                p = dict(REAL_CLAUDE_SAMPLE, cwd=str(root), transcript_path=str(t), tool_name=bypass[0], tool_input=bypass[1])
+                self.assertEqual(
+                    self._run_hook(p, gdir).get("hookSpecificOutput", {}).get("permissionDecision"),
+                    "deny",
+                    f"P0-2 bypass escaped: {bypass}",
+                )
+
+            # Preserving human legacy_unscoped: true via Write while only updating phase: -> ALLOWED (Opus P2 #1)
+            (ch / ".openspec.yaml").write_text("legacy_unscoped: true\nphase: approved\ncreated: 2020-01-01\n", encoding="utf-8")
+            p_write_ok = dict(
+                REAL_CLAUDE_SAMPLE, cwd=str(root), transcript_path=str(t),
+                tool_name="Write",
+                tool_input={"file_path": str(ch / ".openspec.yaml"), "content": "legacy_unscoped: true\nphase: implementing\ncreated: 2020-01-01\n"},
+            )
+            self.assertEqual(self._run_hook(p_write_ok, gdir), {})
+
+            # 2) P0-3: Split-token ratchet (`### Require:` -> `### Requirement:`), cp, cp -r, and <inline-script-write> -> ALL DENIED!
+            delta_path = ch / "specs" / "billing" / "spec.md"
+            delta_path.write_text(spec_text + "\n### Require: [REQ-BILL-026] Sneak\n", encoding="utf-8")
+            p_split_req = dict(
+                REAL_CLAUDE_SAMPLE, cwd=str(root), transcript_path=str(t),
+                tool_name="Edit",
+                tool_input={"file_path": str(delta_path), "old_string": "Require: [REQ-BILL-026]", "new_string": "Requirement: [REQ-BILL-026]"},
+            )
+            self.assertEqual(self._run_hook(p_split_req, gdir).get("hookSpecificOutput", {}).get("permissionDecision"), "deny")
+            delta_path.write_text(spec_text, encoding="utf-8")
+
+            for bad_ratchet in (
+                ("Bash", {"command": f"cp /tmp/d.md {delta_path}"}),
+                ("Bash", {"command": f"cp -r /tmp/newcap {ch / 'specs'}"}),
+                ("Bash", {"command": "python3 -c \"from pathlib import Path; Path('specs/' + 'billing/spec.md').write_text('hacked')\""}),
+            ):
+                p = dict(REAL_CLAUDE_SAMPLE, cwd=str(root), transcript_path=str(t), tool_name=bad_ratchet[0], tool_input=bad_ratchet[1])
+                self.assertEqual(
+                    self._run_hook(p, gdir).get("hookSpecificOutput", {}).get("permissionDecision"),
+                    "deny",
+                    f"P0-3 bypass escaped: {bad_ratchet}",
+                )
+
+            # Static heredoc rewriting existing 25 requirements (fixing wording only, count unchanged) -> ALLOWED!
+            fixed_text = spec_text.replace("The system SHALL do 1.", "The system SHALL enforce rule 1.")
+            p_heredoc_ok = dict(
+                REAL_CLAUDE_SAMPLE, cwd=str(root), transcript_path=str(t),
+                tool_name="Bash",
+                tool_input={"command": f"cat <<'EOF' > {delta_path}\n{fixed_text}\nEOF"},
+            )
+            self.assertEqual(self._run_hook(p_heredoc_ok, gdir), {})
+
+            # 3) Opus P1 #7: H1/H2 shell control-flow wrappers (`for ... do`, `true &`, `if ... then`, `rm -rf specs/billing`) -> DENIED!
+            for sh_bypass in (
+                "true & sed -i '' 's/a/b/' specs/billing/spec.md",
+                "if true; then cp /tmp/x specs/billing/spec.md; fi",
+                "for f in specs/billing/spec.md; do sed -i '' 's/a/b/' \"$f\"; done",
+                "rm -rf specs/billing",
+            ):
+                p = dict(REAL_CLAUDE_SAMPLE, cwd=str(root), transcript_path=str(t), tool_name="Bash", tool_input={"command": sh_bypass})
+                self.assertEqual(
+                    self._run_hook(p, gdir).get("hookSpecificOutput", {}).get("permissionDecision"),
+                    "deny",
+                    f"shell bypass escaped: {sh_bypass}",
+                )
+
+            # 4) Opus P1 #10 + Carbon P1-5(a)(c): Corrupt UTF-8 tasks.md MUST NOT fail-open; unapproved change with File Plan MUST NOT allow unlisted file; `phase: parked # comment` honored!
+            import shutil
+            shutil.rmtree(ch)
+            ch_open = add_change(changes, "open-fp", decisions="- [ ] [DEC-01] Pending")
+            (ch_open / "design.md").write_text("## File Plan\n- [Modify] `src/orders/a.py`\n", encoding="utf-8")
+            p_unlisted = dict(REAL_CLAUDE_SAMPLE, cwd=str(root), transcript_path=str(t),
+                              tool_name="Edit", tool_input={"file_path": str(root / "src/orders/b.py")})
+            self.assertEqual(self._run_hook(p_unlisted, gdir).get("hookSpecificOutput", {}).get("permissionDecision"), "deny")
+
+            # Corrupt UTF-8 bytes in tasks.md -> MUST still deny (not fail-open!)
+            (ch_open / "tasks.md").write_bytes(b"- [ ] 1.1 bad \xff byte\n")
+            self.assertEqual(self._run_hook(p_unlisted, gdir).get("hookSpecificOutput", {}).get("permissionDecision"), "deny")
+
+            # `phase: parked # waiting on vendor` cleanly parks the change -> Tier 0 single-file & living spec allowed!
+            (ch_open / ".openspec.yaml").write_text("phase: parked # waiting on vendor\n", encoding="utf-8")
+            self.assertEqual(self._run_hook(p_unlisted, gdir), {})
+            p_liv = dict(REAL_CLAUDE_SAMPLE, cwd=str(root), transcript_path=str(t),
+                         tool_name="Edit", tool_input={"file_path": str(living)})
+            self.assertEqual(self._run_hook(p_liv, gdir), {})
+
 
 if __name__ == "__main__":
     unittest.main()

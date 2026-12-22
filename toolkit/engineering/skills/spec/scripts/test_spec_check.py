@@ -1331,6 +1331,84 @@ class ActiveHarnessKernelTests(unittest.TestCase):
             self.assertIsNotNone(item["split_hint"])
             self.assertIn("DRAIN-ONLY", str(item["split_hint"]))
 
+    def test_redteam_p1_structural_dockerfile_globs_table_parser_and_post_merge_h4(self) -> None:
+        # 1) P1-1: Dockerfile-prod is structural; *.sql* / *.tf* / schema*.prisma / *Dockerfile* rejected;
+        #    overlap does NOT falsely collide glob vs exact structural boundary
+        self.assertTrue(spec_check.is_structural_boundary("pkg/sub/Dockerfile-prod"))
+        self.assertTrue(spec_check.is_structural_boundary("pkg/sub/Dockerfile_ci"))
+        self.assertFalse(spec_check.file_plan_matches("pkg/sub/Dockerfile-prod", {"pkg/sub/**"}))
+        for bad_pat in ("src/db/*.sql*", "infra/aws/*.tf*", "src/db/schema*.prisma", "deploy/app/*Dockerfile*"):
+            self.assertIsNotNone(spec_check.validate_file_plan_pattern(bad_pat), bad_pat)
+        self.assertFalse(spec_check.file_plan_patterns_overlap("src/orders/**", "src/orders/schema.sql"))
+        self.assertFalse(spec_check.file_plan_patterns_overlap("src/orders/migrations/001.sql", "src/orders/**"))
+        self.assertTrue(spec_check.file_plan_patterns_overlap("src/orders/**", "src/orders/cart.py"))
+
+        # 2) P1-2: Bold **[Modify] src/a.py**, Markdown suffix tables with prose, italics, and backslashes
+        with Fixture() as f:
+            (f.root / "README.md").write_text("# hi\n", encoding="utf-8")
+            (f.change / "design.md").write_text(
+                "## File Plan\n"
+                "| File | Action | Notes |\n"
+                "|---|---|---|\n"
+                "| `src/orders/pay.py` | [Modify] | e.g. retry logic |\n"
+                "| `src/orders/cart.py` | [Modify] | I/O timeout |\n"
+                "| [Create] | `src/routes/+page.svelte` | Create landing route |\n"
+                "- **[Modify] src/orders/bold.py**\n"
+                "- *[Modify]* `src/orders/refund.py`\n"
+                "- [Modify] *src/orders/invoice.py*\n"
+                "- `src/orders/suffix.py` — [Modify] — e.g. helper\n",
+                encoding="utf-8",
+            )
+            ops = {(op, p) for _, op, p in spec_check._extract_file_ops(f.change)}
+            self.assertEqual(
+                ops,
+                {
+                    ("modify", "src/orders/pay.py"),
+                    ("modify", "src/orders/cart.py"),
+                    ("create", "src/routes/+page.svelte"),
+                    ("modify", "src/orders/bold.py"),
+                    ("modify", "src/orders/refund.py"),
+                    ("modify", "src/orders/invoice.py"),
+                    ("modify", "src/orders/suffix.py"),
+                },
+            )
+            errs, _ = spec_check.validate_change(f.change)
+            self.assertEqual(errs, [], errs)
+
+            # Backslash traversal normalizes to README.md and is caught by --repo-root [Create] already exists
+            (f.change / "design.md").write_text("- [Create] `a\\b\\..\\..\\README.md`\n", encoding="utf-8")
+            errs_bs, _ = spec_check.validate_change(f.change, repo_root=f.root)
+            self.assertTrue(any("README.md" in e and "already exists" in e for e in errs_bs), errs_bs)
+
+        # 3) Opus P1 #5: Post-merge, pre-archive validate_change MUST NOT deadlock with H4 ADDED collision error
+        with Fixture() as f:
+            spec_check.merge_change(f.change, f.specs, write=True, retire=set())
+            errs_after, warns_after = spec_check.validate_change(f.change)
+            self.assertEqual(errs_after, [], f"post-merge validate deadlocked: {errs_after}")
+            self.assertTrue(any("already merged" in w for w in warns_after), warns_after)
+            # Re-running merge_change still aborts cleanly (no double-merge)
+            with self.assertRaises(spec_check.MergeError):
+                spec_check.merge_change(f.change, f.specs, write=False, retire=set())
+
+        # 4) Opus P2 #5: status sees root-level changes/<slug>/ alongside specs/
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "repo"
+            (root / "specs" / "billing").mkdir(parents=True)
+            (root / "specs" / "billing" / "spec.md").write_text(LIVING, encoding="utf-8")
+            ch = root / "changes" / "root-change"
+            (ch / "specs" / "orders").mkdir(parents=True)
+            (ch / "proposal.md").write_text(PROPOSAL, encoding="utf-8")
+            (ch / "specs" / "orders" / "spec.md").write_text(
+                "# Orders\n\n## Purpose\nOrders.\n\n## ADDED Requirements\n\n"
+                "### Requirement: [REQ-ORD-001] Order\nThe system SHALL work.\n\n"
+                "#### Scenario: s\n- **WHEN** a\n- **THEN** b\n",
+                encoding="utf-8",
+            )
+            (ch / "tasks.md").write_text("- [ ] 1.1 do [REQ-ORD-001]\n", encoding="utf-8")
+            st = spec_check.repo_status(root, include_worktrees=False)
+            self.assertTrue(st["managed"])
+            self.assertEqual([c["slug"] for c in st["active_changes"]], ["root-change"])
+
 
 if __name__ == "__main__":
     unittest.main()

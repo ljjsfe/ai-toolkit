@@ -52,14 +52,16 @@ RENAME_RE = re.compile(r"^\s*[-*]\s*(FROM|TO):\s*`?\s*(?:###\s+Requirement:\s*)?
 REQ_ID_RE = re.compile(r"\[REQ-[A-Z0-9-]+\]")
 DEC_ID_RE = re.compile(r"\[DEC-[A-Z0-9-]+\]")
 _FP_PATH_CHARS = r"\w./@()+\[\]$*-"
+_FP_TAG_WRAP = r"(?:\*{1,2}|_{1,2}|`)?"
 FILE_OP_PREFIX_RE = re.compile(
-    rf"(?:\*\*|`)?\[(Create|Modify|Delete)\](?:\*\*|`)?\s*(?::|—|–|-|\|)?\s*(?:`([^`\n]+)`|([{_FP_PATH_CHARS}]+))",
+    rf"{_FP_TAG_WRAP}\[(Create|Modify|Delete)\]{_FP_TAG_WRAP}\s*(?::|—|–|-|\|)?\s*(?:`([^`\n]+)`|([{_FP_PATH_CHARS}]+))",
     re.I,
 )
 FILE_OP_SUFFIX_RE = re.compile(
-    rf"(?:`([^`\n]+)`\s*(?::|—|–|-|\|)?\s*|([{_FP_PATH_CHARS}]+)(?:\s+(?:(?::|—|–|-|\|)\s*)?|\s*(?::|—|–|-|\|)\s*))(?:\*\*|`)?\[(Create|Modify|Delete)\](?:\*\*|`)?",
+    rf"(?:`([^`\n]+)`\s*(?::|—|–|-|\|)?\s*|([{_FP_PATH_CHARS}]+)(?:\s+(?:(?::|—|–|-|\|)\s*)?|\s*(?::|—|–|-|\|)\s*)){_FP_TAG_WRAP}\[(Create|Modify|Delete)\]{_FP_TAG_WRAP}",
     re.I,
 )
+_TABLE_OP_CELL_RE = re.compile(rf"^{_FP_TAG_WRAP}\[(Create|Modify|Delete)\]{_FP_TAG_WRAP}$", re.I)
 _EXTENSIONLESS_FILES = frozenset({
     "dockerfile", "makefile", "gemfile", "rakefile", "procfile",
     "justfile", "brewfile", "vagrantfile", "caddyfile", "containerfile",
@@ -86,7 +88,7 @@ TEST_FILE_RE = re.compile(
     r"(?:^|/)(?:test_[^/]+|[^/]+_test\.[^/]+|[^/]+\.(?:test|spec)\.[^/]+|[A-Za-z0-9_]+(?:Test|Tests|IT|Spec)\.[^/]+)$",
 )
 STRUCTURAL_BOUNDARY_RE = re.compile(
-    r"(?:^|/)migrations/|\.sql$|(?:^|/)schema\.[^/]+$|\.tf(?:vars)?$|(?:^|/)Dockerfile(?:\.[^/]+)?$|(?:^|/)\.github/workflows/",
+    r"(?:^|/)migrations/|\.sql$|(?:^|/)schema\.[^/]+$|\.tf(?:vars)?$|(?:^|/)Dockerfile[^/]*$|(?:^|/)\.github/workflows/",
     re.I,
 )
 STRUCTURAL_BOUNDARY_WILDCARD_RE = re.compile(
@@ -458,7 +460,24 @@ def is_structural_boundary(rel_path: str) -> bool:
 
 def is_structural_boundary_pattern(pattern: str) -> bool:
     norm_p = _norm_repo_rel(pattern)
-    return bool(STRUCTURAL_BOUNDARY_RE.search(norm_p) or STRUCTURAL_BOUNDARY_WILDCARD_RE.search(norm_p))
+    if STRUCTURAL_BOUNDARY_RE.search(norm_p) or STRUCTURAL_BOUNDARY_WILDCARD_RE.search(norm_p):
+        return True
+    segs = [s for s in norm_p.split("/") if s]
+    for seg in segs[:-1]:
+        if seg not in ("*", "**") and "migration" in seg.lower():
+            return True
+    if segs:
+        last = segs[-1]
+        low = last.lower()
+        if last not in ("*", "**"):
+            if (
+                re.search(r"\.sql(?:\*|$)", low)
+                or re.search(r"\.tf(?:vars)?(?:\*|$)", low)
+                or "dockerfile" in low
+                or re.match(r"^schema(?:[.*].*|\*.*)$", low)
+            ):
+                return True
+    return False
 
 
 def is_production_source(rel_path: str, allow_companion_configs: bool = True) -> bool:
@@ -571,8 +590,14 @@ def _expand_glob_segs(pattern: str) -> list[str]:
 def file_plan_patterns_overlap(p1: str, p2: str) -> bool:
     """Bidirectional collision check between exact paths and/or narrow globs."""
     n1, n2 = _norm_repo_rel(p1), _norm_repo_rel(p2)
-    if not is_file_plan_glob(n1) and not is_file_plan_glob(n2):
+    g1, g2 = is_file_plan_glob(n1), is_file_plan_glob(n2)
+    if not g1 and not g2:
         return n1 == n2
+    # Wildcards never match structural boundary files at runtime, so a glob and an exact structural path do not collide.
+    if g1 and not g2 and is_structural_boundary(n2):
+        return False
+    if g2 and not g1 and is_structural_boundary(n1):
+        return False
     s1, s2 = _expand_glob_segs(n1), _expand_glob_segs(n2)
     l1, l2 = len(s1), len(s2)
     memo: dict[tuple[int, int], bool] = {}
@@ -599,7 +624,7 @@ def file_plan_patterns_overlap(p1: str, p2: str) -> bool:
 
 
 def _clean_file_plan_path(raw: str, quoted: bool = False) -> str | None:
-    s = raw.strip().strip("`'\"").rstrip(",;:")
+    s = raw.strip().strip("`'\"").rstrip(",;:").replace("\\", "/")
     while s.endswith(")") and s.count(")") > s.count("("):
         s = s[:-1]
     while s.endswith("]") and s.count("]") > s.count("["):
@@ -607,8 +632,10 @@ def _clean_file_plan_path(raw: str, quoted: bool = False) -> str | None:
     if not quoted:
         if len(s) > 4 and s.startswith("**") and s.endswith("**") and not s.startswith("**/") and not s.endswith("/**"):
             s = s[2:-2]
-        elif len(s) > 2 and s.startswith("*") and s.endswith("*") and "/" not in s and "." not in s and not set(s) <= {"*"}:
+        elif len(s) > 2 and s.startswith("*") and s.endswith("*") and "*" not in s[1:-1]:
             s = s[1:-1]
+        elif len(s) > 2 and s.endswith("**") and not s.endswith("/**") and not set(s) <= {"*"}:
+            s = s[:-2]
     s = s.rstrip(".")
     if not s or s.startswith(("http://", "https://")) or re.fullmatch(r"\d+(?:\.\d+)+[A-Za-z]*", s):
         return None
@@ -622,6 +649,22 @@ def _clean_file_plan_path(raw: str, quoted: bool = False) -> str | None:
     return norm_p
 
 
+def _extract_cell_path(cell: str) -> tuple[bool, str] | None:
+    """Extract (is_quoted, normalized_path) from a Markdown table cell, rejecting multi-word prose."""
+    m_bt = re.search(r"`([^`\n]+)`", cell)
+    if m_bt:
+        cleaned = _clean_file_plan_path(m_bt.group(1), quoted=True)
+        if cleaned:
+            return True, cleaned
+        return None
+    toks = cell.strip().split()
+    if len(toks) == 1:
+        cleaned = _clean_file_plan_path(toks[0], quoted=False)
+        if cleaned:
+            return False, cleaned
+    return None
+
+
 def _extract_file_ops(change: Path) -> list[tuple[str, str, str]]:
     """Return (source_label, op_lower, posix_rel_path) for [Create|Modify|Delete] annotations."""
     candidates: list[tuple[str, Path]] = []
@@ -632,28 +675,63 @@ def _extract_file_ops(change: Path) -> list[tuple[str, str, str]]:
     candidates.extend(_task_files(change))
     found: list[tuple[str, str, str]] = []
     for label, p in candidates:
-        for ln in strip_fences(p.read_text(encoding="utf-8").splitlines()):
+        for ln in strip_fences(p.read_text(encoding="utf-8", errors="replace").splitlines()):
+            stripped_ln = ln.strip()
+            if stripped_ln.startswith("|") and "|" in stripped_ln[1:]:
+                cells = [c.strip() for c in stripped_ln.strip("|").split("|")]
+                for ci, cell in enumerate(cells):
+                    m_op = _TABLE_OP_CELL_RE.match(cell)
+                    if not m_op:
+                        continue
+                    op = m_op.group(1).lower()
+                    adj: list[tuple[bool, str]] = []
+                    if ci > 0:
+                        cand = _extract_cell_path(cells[ci - 1])
+                        if cand:
+                            adj.append(cand)
+                    if ci + 1 < len(cells):
+                        cand = _extract_cell_path(cells[ci + 1])
+                        if cand:
+                            adj.append(cand)
+                    if adj:
+                        chosen = next((p_val for is_q, p_val in adj if is_q), adj[0][1])
+                        found.append((label, op, chosen))
+                continue
             scan_ln = re.sub(
                 r"^\s*(?:[-*+]|\d{1,9}[.)])\s+(?:\[.\]\s+(?:\d+(?:\.\d+)+[A-Za-z]*\s+)?)?",
                 "",
                 ln,
             )
-            prefix_spans: list[tuple[int, int]] = []
+            prefix_hits: list[tuple[tuple[int, int], bool, str, str]] = []
             for m in FILE_OP_PREFIX_RE.finditer(scan_ln):
                 quoted = m.group(2) is not None
                 raw_p = m.group(2) if quoted else m.group(3)
-                op, norm_p = m.group(1).lower(), _clean_file_plan_path(raw_p, quoted=quoted)
+                norm_p = _clean_file_plan_path(raw_p, quoted=quoted)
                 if norm_p:
-                    found.append((label, op, norm_p))
-                    prefix_spans.append(m.span())
+                    prefix_hits.append((m.span(), quoted, m.group(1).lower(), norm_p))
+            suffix_hits: list[tuple[tuple[int, int], bool, str, str]] = []
             for m in FILE_OP_SUFFIX_RE.finditer(scan_ln):
-                if any(not (m.end() <= ps or m.start() >= pe) for ps, pe in prefix_spans):
-                    continue
                 quoted = m.group(1) is not None
                 raw_p = m.group(1) if quoted else m.group(2)
-                norm_p, op = _clean_file_plan_path(raw_p, quoted=quoted), m.group(3).lower()
+                norm_p = _clean_file_plan_path(raw_p, quoted=quoted)
                 if norm_p:
-                    found.append((label, op, norm_p))
+                    suffix_hits.append((m.span(), quoted, m.group(3).lower(), norm_p))
+            accepted_spans: list[tuple[int, int]] = []
+            for s_span, s_quoted, s_op, s_path in suffix_hits:
+                overlapping_p = [p for p in prefix_hits if not (s_span[1] <= p[0][0] or s_span[0] >= p[0][1])]
+                if s_quoted and overlapping_p and all(not p[1] for p in overlapping_p):
+                    found.append((label, s_op, s_path))
+                    accepted_spans.append(s_span)
+            for p_span, _p_quoted, p_op, p_path in prefix_hits:
+                if any(not (p_span[1] <= a[0] or p_span[0] >= a[1]) for a in accepted_spans):
+                    continue
+                found.append((label, p_op, p_path))
+                accepted_spans.append(p_span)
+            for s_span, _s_quoted, s_op, s_path in suffix_hits:
+                if any(not (s_span[1] <= a[0] or s_span[0] >= a[1]) for a in accepted_spans):
+                    continue
+                found.append((label, s_op, s_path))
+                accepted_spans.append(s_span)
     return found
 
 
@@ -890,6 +968,28 @@ def _living_blocks(living_path: Path | None) -> list[Block]:
     return blocks
 
 
+def _delta_already_merged(d: Delta, living_blocks: list[Block]) -> bool:
+    """True when every operation in `d` is already identically reflected in `living_blocks` (post-merge, pre-archive)."""
+    if not (d.added or d.modified or d.removed or d.renamed):
+        return False
+    by_name = {norm(b.name): b for b in living_blocks}
+    for frm, to in d.renamed:
+        if norm(frm) in by_name or norm(to) not in by_name:
+            return False
+    for rem in d.removed:
+        if norm(rem.name) in by_name:
+            return False
+    for b in d.added:
+        lb = by_name.get(norm(b.name))
+        if lb is None or lb.statement != b.statement or [norm(s) for s in lb.scenarios] != [norm(s) for s in b.scenarios]:
+            return False
+    for b in d.modified:
+        lb = by_name.get(norm(b.name))
+        if lb is None or lb.statement != b.statement or [norm(s) for s in lb.scenarios] != [norm(s) for s in b.scenarios]:
+            return False
+    return True
+
+
 def validate_change(change: Path, require_signoff: bool = False,
                     repo_root: Path | None = None,
                     today: date | None = None) -> tuple[list[str], list[str]]:
@@ -1010,29 +1110,34 @@ def validate_change(change: Path, require_signoff: bool = False,
 
         # H4: early living-spec collision & Purpose warning before archive/merge time
         if living_path is not None and living_path.is_file():
-            removed_or_renamed = sets["removed"] | set(froms)
-            surviving_living = [lb for lb in living_blocks if norm(lb.name) not in removed_or_renamed]
-            for b in d.added:
-                b_norm = norm(b.name)
-                b_title = norm(_strip_req_id(b.name))
-                b_ids = REQ_ID_RE.findall(b.name)
-                for lb in surviving_living:
-                    lb_norm = norm(lb.name)
-                    lb_title = norm(_strip_req_id(lb.name))
-                    if b_norm == lb_norm or (b_title and lb_title and b_title == lb_title):
-                        errors.append(
-                            f'{rel}:{b.line_no}: ADDED "{b.name}" already exists in living spec '
-                            f'(as "{lb.name}"); use MODIFIED instead'
-                        )
-                    lb_ids = REQ_ID_RE.findall(lb.name)
-                    for rid in b_ids:
-                        if rid in lb_ids:
+            if _delta_already_merged(d, living_blocks):
+                warnings.append(
+                    f"{rel}: delta is already merged into living spec; archive changes/{change.name}/ to changes/archive/"
+                )
+            else:
+                removed_or_renamed = sets["removed"] | set(froms)
+                surviving_living = [lb for lb in living_blocks if norm(lb.name) not in removed_or_renamed]
+                for b in d.added:
+                    b_norm = norm(b.name)
+                    b_title = norm(_strip_req_id(b.name))
+                    b_ids = REQ_ID_RE.findall(b.name)
+                    for lb in surviving_living:
+                        lb_norm = norm(lb.name)
+                        lb_title = norm(_strip_req_id(lb.name))
+                        if b_norm == lb_norm or (b_title and lb_title and b_title == lb_title):
                             errors.append(
-                                f'{rel}:{b.line_no}: ADDED "{b.name}" collides with existing {rid} '
-                                f'in living spec ("{lb.name}")'
+                                f'{rel}:{b.line_no}: ADDED "{b.name}" already exists in living spec '
+                                f'(as "{lb.name}"); use MODIFIED instead'
                             )
-            if d.purpose is not None:
-                warnings.append(f"{rel}: ## Purpose belongs only in a delta that creates a new capability")
+                        lb_ids = REQ_ID_RE.findall(lb.name)
+                        for rid in b_ids:
+                            if rid in lb_ids:
+                                errors.append(
+                                    f'{rel}:{b.line_no}: ADDED "{b.name}" collides with existing {rid} '
+                                    f'in living spec ("{lb.name}")'
+                                )
+                if d.purpose is not None:
+                    warnings.append(f"{rel}: ## Purpose belongs only in a delta that creates a new capability")
         elif d.purpose is not None and (d.modified or d.removed or d.renamed):
             warnings.append(f"{rel}: ## Purpose belongs only in a delta that creates a new capability")
         if d.purpose is not None and purpose_is_placeholder(d.purpose):
@@ -1100,7 +1205,7 @@ def validate_change(change: Path, require_signoff: bool = False,
         else:
             errors.append(
                 f"{caps_count} capabilities in one change exceed hard limit of {MAX_CAPABILITIES_HARD}; "
-                "split into focused capability changes"
+                "split into focused capability changes (or have a human mark `legacy_unscoped: true` for pre-existing packages)"
             )
     elif caps_count > MAX_CAPABILITIES_SOFT:
         warnings.append(f"{caps_count} capabilities in one change; consider splitting it (over {MAX_CAPABILITIES_SOFT})")
@@ -1138,14 +1243,6 @@ def _find_living_spec_for_change(change: Path, cap: str, repo_root: Path | None 
             return cand
     return None
 
-
-def _living_idless_names(living_path: Path | None) -> set[str]:
-    if living_path is None or not living_path.is_file():
-        return set()
-    doc = parse_doc(living_path)
-    body = doc.section("Requirements") or []
-    blocks, _ = parse_blocks(body, 0)
-    return {norm(b.name) for b in blocks if not REQ_ID_RE.search(b.name)}
 
 class MergeError(Exception):
     pass
@@ -1640,20 +1737,22 @@ def repo_status(root: Path, include_worktrees: bool = True, today: date | None =
     repo_root = Path(top_out.strip()).resolve() if top_out else resolved
 
     managed_dir: str | None = None
-    changes_root: Path | None = None
+    changes_roots: list[Path] = []
     if (repo_root / "openspec" / "specs").is_dir() or (repo_root / "openspec" / "changes").is_dir():
         managed_dir = "openspec"
-        changes_root = repo_root / "openspec" / "changes"
+        changes_roots.append(repo_root / "openspec" / "changes")
     elif (
         (repo_root / "specs" / "changes").is_dir()
         or (repo_root / "specs" / "index.md").is_file()
         or ((repo_root / "specs").is_dir() and any((repo_root / "specs").rglob("spec.md")))
     ):
         managed_dir = "specs"
-        changes_root = repo_root / "specs" / "changes"
+        changes_roots.append(repo_root / "specs" / "changes")
+        if (repo_root / "changes").is_dir():
+            changes_roots.append(repo_root / "changes")
 
     emergency_active = _has_active_emergency(repo_root)
-    if managed_dir is None or changes_root is None:
+    if managed_dir is None or not changes_roots:
         return {
             "managed": False,
             "managed_dir": None,
@@ -1664,8 +1763,16 @@ def repo_status(root: Path, include_worktrees: bool = True, today: date | None =
         }
 
     active_changes: list[dict[str, object]] = []
-    if changes_root.is_dir():
+    overlaps: list[str] = []
+    seen_ch: set[Path] = set()
+    for changes_root in changes_roots:
+        if not changes_root.is_dir():
+            continue
         for label, ch in _discover_active_changes(changes_root, include_worktrees=include_worktrees):
+            res_ch = ch.resolve()
+            if res_ch in seen_ch:
+                continue
+            seen_ch.add(res_ch)
             meta = parse_change_meta(ch)
             phase = str(meta.get("phase") or "planning").lower()
             skip_specs = str(meta.get("skip_specs", "")).lower() in ("true", "1", "yes")
@@ -1696,9 +1803,7 @@ def repo_status(root: Path, include_worktrees: bool = True, today: date | None =
                 "ready_to_archive": ready_to_archive,
                 "split_hint": cap_info["split_hint"],
             })
-        overlaps = check_overlap(changes_root, include_worktrees=include_worktrees)
-    else:
-        overlaps = []
+        overlaps.extend(check_overlap(changes_root, include_worktrees=include_worktrees))
 
     return {
         "managed": True,

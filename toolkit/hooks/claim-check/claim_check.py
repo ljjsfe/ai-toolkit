@@ -105,13 +105,25 @@ FAILED_OUTPUT_RE = re.compile(
     re.I,
 )
 CHANGE_SPEC_PATH_RE = re.compile(r"(?:^|/)(?:openspec/|specs/)?changes/(?!archive(?:/|$))([^/\s'\"]+)(?:/|$)")
+CHANGE_SPEC_REL_RE = re.compile(r"^(?:openspec/|specs/)?changes/(?!archive(?:/|$))([^/\s'\"]+)(?:/|$)")
 CHANGE_DELTA_SPEC_PATH_RE = re.compile(r"(?:^|/)(?:openspec/|specs/)?changes/(?!archive(?:/|$))[^/\s'\"]+/specs/.+/spec\.md$")
+CHANGE_DELTA_SPEC_REL_RE = re.compile(r"^(?:openspec/|specs/)?changes/(?!archive(?:/|$))[^/\s'\"]+/specs/.+/spec\.md$")
 CHANGE_MEMORY_PATH_RE = re.compile(
     r"(?:^|/)(?:openspec/|specs/)?changes/(?!archive(?:/|$))[^/\s'\"]+/(?:handoff\.md$|learnings\.md$|workers(?:/|$))"
+)
+CHANGE_MEMORY_REL_RE = re.compile(
+    r"^(?:openspec/|specs/)?changes/(?!archive(?:/|$))[^/\s'\"]+/(?:handoff\.md$|learnings\.md$|workers(?:/|$))"
 )
 CHANGE_ARCHIVE_PATH_RE = re.compile(r"(?:^|/)(?:openspec/|specs/)?changes/")
 LIVING_SPEC_PATH_RE = re.compile(r"^(?:openspec/)?specs/(?!changes(?:/|$)).+/spec\.md$")
 LIVING_SPEC_REL_FALLBACK_RE = re.compile(r"(?:^|/)(?:openspec/)?specs/(?!changes(?:/|$))(?:[^/\s'\"]+/)*spec\.md$")
+HEREDOC_INTERPRETER_RE = re.compile(
+    r"^\s*(?:(?:[A-Za-z_][A-Za-z0-9_]*=\S*\s+)*)(?:(?:sudo|env|command|nohup|time|nice)\s+)*"
+    r"(?:python(?:\d+(?:\.\d+)*)?|node|bash|sh|zsh|perl|ruby|php|osascript)\b"
+)
+NON_EXEC_SPEC_PROGS = frozenset({"echo", "printf", "cat", "grep", "rg", "ag", "true", "false"})
+ALL_REDIR_STRIP_RE = re.compile(r"""(?:\d+)?(?:&>>?|>>?|<>|<&|>&|<)\s*(?:"[^"]*"|'[^']*'|[^\s|&;<>'"]+)""")
+INPUT_REDIR_RE = re.compile(r"""(?<![<])<\s*(?![<&])(?:"([^"]+)"|'([^']+)'|([^\s|&;<>'"\)]+))""")
 SPEC_CHECK_CMD_RE = re.compile(r"\bspec_check\.py\s+validate\b")
 SPEC_DRIFT_CMD_RE = re.compile(r"\bspec_check\.py\s+drift\b")
 SPEC_MERGE_WRITE_RE = re.compile(r"\bspec_check\.py\s+merge\b[^\n;&|]*--write\b")
@@ -315,6 +327,14 @@ def split_segments(cmd: str) -> list[str]:
                 i += 1
             segs.append("".join(cur))
             cur = []
+        elif ch == "&":
+            prev_ch = cmd[i - 1] if i > 0 else ""
+            next_ch = cmd[i + 1] if i + 1 < len(cmd) else ""
+            if prev_ch in (">", "<") or next_ch == ">":
+                cur.append(ch)
+            else:
+                segs.append("".join(cur))
+                cur = []
         else:
             cur.append(ch)
         i += 1
@@ -815,6 +835,27 @@ def _edits_only_docs(name: str, args: object) -> bool:
     return bool(paths) and all(p.strip().lower().endswith(DOC_SUFFIXES) for p in paths)
 
 
+def _result_text(obj: dict) -> str:
+    texts: list[str] = []
+    for k in ("content", "output", "stdout", "stderr"):
+        val = obj.get(k)
+        if isinstance(val, str):
+            texts.append(val)
+        elif isinstance(val, list):
+            texts.extend(c.get("text", "") for c in val if isinstance(c, dict) and isinstance(c.get("text"), str))
+    return "\n".join(texts)
+
+
+def _is_valid_drift_report_output(obj: dict) -> bool:
+    txt = _result_text(obj)
+    return (
+        "## Drift Report" in txt
+        and "UNASKED:" not in txt
+        and "MISSING_FILE_PLAN:" not in txt
+        and "Traceback (most recent call last)" not in txt
+    )
+
+
 def _result_failed(obj: dict) -> bool:
     if obj.get("is_error") is True or obj.get("isError") is True:
         return True
@@ -829,19 +870,49 @@ def _result_failed(obj: dict) -> bool:
         explicit_ok = True
     if str(obj.get("status", "")).lower() in ("error", "failed", "canceled", "invalid"):
         return True
-    texts: list[str] = []
-    for k in ("content", "output", "stdout", "stderr"):
-        val = obj.get(k)
-        if isinstance(val, str):
-            texts.append(val)
-        elif isinstance(val, list):
-            texts.extend(c.get("text", "") for c in val if isinstance(c, dict) and isinstance(c.get("text"), str))
-    joined = "\n".join(texts)
+    joined = _result_text(obj)
     if not joined:
         return False
     if explicit_ok:
         return bool(HOOK_DENY_OUTPUT_RE.search(joined))
     return bool(FAILED_OUTPUT_RE.search(joined))
+
+
+def _collect_drift_report_ids(turn: list[dict]) -> set[str]:
+    """Call IDs whose output contains a clean `## Drift Report` (even if exit 1 from unfinished slices)."""
+    ok_ids: set[str] = set()
+    pending_agy_ids: list[str] = []
+    for row_idx, e in enumerate(turn):
+        etype = e.get("type")
+        if etype == "user":
+            msg = e.get("message")
+            content = msg.get("content") if isinstance(msg, dict) else None
+            if isinstance(content, list):
+                for c in content:
+                    if isinstance(c, dict) and c.get("type") == "tool_result" and _is_valid_drift_report_output(c):
+                        cid = c.get("tool_use_id") or c.get("id")
+                        if isinstance(cid, str):
+                            ok_ids.add(cid)
+        elif etype == "PLANNER_RESPONSE":
+            pending_agy_ids = []
+            for tc_idx, tc in enumerate(e.get("tool_calls") or []):
+                if isinstance(tc, dict):
+                    cid = tc.get("id") or tc.get("call_id") or f"agy:{row_idx}:{tc_idx}"
+                    pending_agy_ids.append(str(cid))
+        elif etype in ("TOOL_RESULT", "tool_result", "GENERIC"):
+            cid = e.get("tool_call_id") or e.get("call_id") or e.get("id")
+            if not isinstance(cid, str) and pending_agy_ids:
+                cid = pending_agy_ids.pop(0)
+            if isinstance(cid, str) and _is_valid_drift_report_output(e):
+                ok_ids.add(cid)
+        elif etype == "response_item":
+            p = e.get("payload", {})
+            if isinstance(p, dict) and p.get("type") in ("function_call_output", "custom_tool_call_output"):
+                if _is_valid_drift_report_output(p):
+                    cid = p.get("call_id") or p.get("id")
+                    if isinstance(cid, str):
+                        ok_ids.add(cid)
+    return ok_ids
 
 
 def _collect_failed_call_ids(turn: list[dict]) -> set[str]:
@@ -1100,14 +1171,20 @@ def _emergency_active(repo_root: Path, agent_created_emergencies: set[str] | Non
 
 
 def _change_is_parked(change: Path) -> bool:
+    mod = _load_spec_check()
+    if mod is not None and hasattr(mod, "parse_change_meta"):
+        try:
+            return str(mod.parse_change_meta(change).get("phase") or "").lower() in ("parked", "draft")
+        except Exception:
+            pass
     meta = change / ".openspec.yaml"
     if not meta.is_file():
         return False
     try:
-        txt = meta.read_text(encoding="utf-8")
+        txt = meta.read_text(encoding="utf-8", errors="replace")
     except OSError:
         return False
-    return bool(re.search(r"^\s*phase\s*:\s*['\"]?(?:parked|draft)['\"]?\s*$", txt, re.I | re.M))
+    return bool(re.search(r"^\s*phase\s*:\s*['\"]?(?:parked|draft)['\"]?\s*(?:#.*)?$", txt, re.I | re.M))
 
 
 _FP_PATH_CHARS = r"\w./@()+\[\]$-"
@@ -1143,31 +1220,45 @@ def _load_spec_check():
             spec = importlib.util.spec_from_file_location("_toolkit_spec_check_claim", cand)
             if spec and spec.loader:
                 mod = importlib.util.module_from_spec(spec)
-                spec.loader.exec_module(mod)
+                sys.modules[spec.name] = mod
+                try:
+                    spec.loader.exec_module(mod)
+                except Exception:
+                    sys.modules.pop(spec.name, None)
+                    continue
                 _SPEC_CHECK_CACHE = mod
                 return mod
     _SPEC_CHECK_CACHE = None
     return None
 
 
-def _norm_rel_path(raw: str, repo_root: Path | None) -> str:
+def _norm_rel_path(raw: str, repo_root: Path | None, cwd_path: Path | None = None) -> str:
+    """Resolve `raw` to a repo-relative POSIX path using `cwd_path`; return '' for out-of-repo / scratch paths."""
     s = raw.strip().strip("'\"").replace("\\", "/")
     if not s:
         return ""
-    p = Path(s)
-    if repo_root is not None and p.is_absolute():
+    if repo_root is not None:
+        if s.startswith("$") and SCRATCH_TARGET_RE.match(s):
+            return ""
+        p = Path(s)
+        if not p.is_absolute():
+            p = (cwd_path if cwd_path is not None else repo_root) / p
         try:
-            s = p.resolve().relative_to(repo_root.resolve()).as_posix()
+            rel = p.resolve().relative_to(repo_root.resolve()).as_posix()
         except ValueError:
-            pass
-    norm = posixpath.normpath(s)
+            return ""
+        norm = posixpath.normpath(rel)
+    else:
+        if SCRATCH_TARGET_RE.match(s):
+            return ""
+        norm = posixpath.normpath(s)
     while norm.startswith("./"):
         norm = norm[2:]
-    return norm
+    return "" if norm in ("", ".") or norm.startswith("..") else norm
 
 
-def _is_living_spec_path(raw: str, repo_root: Path | None) -> bool:
-    rel = _norm_rel_path(raw, repo_root)
+def _is_living_spec_path(raw: str, repo_root: Path | None, cwd_path: Path | None = None) -> bool:
+    rel = _norm_rel_path(raw, repo_root, cwd_path)
     if not rel or CHANGE_ARCHIVE_PATH_RE.search(rel) or "/changes/" in f"/{rel}":
         return False
     if repo_root is not None:
@@ -1201,6 +1292,9 @@ def _file_plan_matches(rel: str, declared: set[str]) -> bool:
 
 
 def _strip_markdown_fences(text: str) -> str:
+    mod = _load_spec_check()
+    if mod is not None and hasattr(mod, "strip_fences"):
+        return "\n".join(mod.strip_fences(text.splitlines()))
     out: list[str] = []
     fence: str | None = None
     for ln in text.splitlines():
@@ -1214,6 +1308,20 @@ def _strip_markdown_fences(text: str) -> str:
         if fence is None:
             out.append(ln)
     return "\n".join(out)
+
+
+def _proposal_has_open_decisions(prop: Path) -> bool:
+    mod = _load_spec_check()
+    if mod is not None and hasattr(mod, "_unchecked_signoff_items"):
+        try:
+            return bool(mod._unchecked_signoff_items(prop))
+        except Exception:
+            pass
+    try:
+        txt = _strip_markdown_fences(prop.read_text(encoding="utf-8", errors="replace"))
+    except OSError:
+        return False
+    return bool(UNCHECKED_DEC_RE.search(txt))
 
 
 def _change_declared_files(change: Path) -> set[str]:
@@ -1338,11 +1446,7 @@ def _has_open_active_decisions(
                 continue
             prop = d / "proposal.md"
             if prop.is_file():
-                try:
-                    txt = prop.read_text(encoding="utf-8", errors="replace")
-                except OSError:
-                    continue
-                if UNCHECKED_DEC_RE.search(txt):
+                if _proposal_has_open_decisions(prop):
                     open_changes.append(d)
                 else:
                     approved_changes.append(d)
@@ -1368,25 +1472,110 @@ def _has_open_active_decisions(
     return True
 
 
-def _shell_write_target_paths(seg: str) -> list[str]:
-    """Extract only actual written file paths from a mutating shell segment (avoiding sed exprs / literals)."""
+def _targets_from_patch_file(patch_path_str: str, cwd_path: Path | None) -> list[str]:
+    if not patch_path_str or patch_path_str == "-":
+        return []
+    p = Path(patch_path_str)
+    if not p.is_absolute() and cwd_path is not None:
+        p = cwd_path / p
+    if not p.is_file():
+        return []
+    try:
+        text = p.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return []
     targets: list[str] = []
+    last_minus = ""
+    for ln in text.splitlines():
+        if ln.startswith("--- "):
+            raw = ln[4:].split("\t", 1)[0].strip()
+            if raw.startswith(("a/", "b/")):
+                raw = raw[2:]
+            last_minus = "" if raw == "/dev/null" else raw
+        elif ln.startswith("+++ "):
+            raw = ln[4:].split("\t", 1)[0].strip()
+            if raw == "/dev/null":
+                if last_minus:
+                    targets.append(last_minus)
+            else:
+                if raw.startswith(("a/", "b/")):
+                    raw = raw[2:]
+                if raw:
+                    targets.append(raw)
+            last_minus = ""
+    return targets
+
+
+def _strip_shell_wrappers_and_keywords(toks: list[str]) -> list[str]:
+    i = 0
+    while i < len(toks):
+        t = toks[i]
+        if t in ("if", "then", "elif", "else", "do", "while", "until", "!", "done", "fi"):
+            i += 1
+            continue
+        if re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", t):
+            i += 1
+            continue
+        if Path(t).name in ("sudo", "env", "command", "nohup", "time", "nice"):
+            i += 1
+            continue
+        break
+    return toks[i:]
+
+
+def _expand_loop_target(tok: str, loop_vars: dict[str, list[str]]) -> list[str]:
+    m = re.fullmatch(r"\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?", tok)
+    if m and m.group(1) in loop_vars:
+        return list(loop_vars[m.group(1)])
+    return [tok]
+
+
+def _shell_write_target_paths(
+    seg: str,
+    cwd_path: Path | None = None,
+    loop_vars: dict[str, list[str]] | None = None,
+) -> list[str]:
+    """Extract only actual written file paths from a mutating shell segment (quoted-safe, redir-stripped)."""
+    targets: list[str] = []
+    lvars = loop_vars or {}
+    unquoted = _strip_quoted(seg)
+
     # 1) Inline interpreter literal write paths (python -c / node -e)
     for pat in SCRIPT_LITERAL_WRITE_PATTERNS:
         for m in pat.finditer(seg):
             p = m.group(1).strip()
             if p and not SCRATCH_TARGET_RE.match(p):
                 targets.append(p)
-    # 2) Output redirections (> / >>)
+
+    # 2) Unquoted output redirections (> / >>)
     for m in REDIRECT_RE.finditer(seg):
+        if m.start() < len(unquoted) and unquoted[m.start()] == " ":
+            continue
         t = m.group(1).strip("'\"")
         if t and not SCRATCH_TARGET_RE.match(t) and not t.lower().endswith(CAPTURE_SUFFIXES):
-            targets.append(t)
-    # 3) Command-specific file operands (sed -i, perl -i, tee, cp, mv)
+            targets.extend(_expand_loop_target(t, lvars))
+
+    input_redirs: list[str] = []
+    for m_in in INPUT_REDIR_RE.finditer(seg):
+        if m_in.start() < len(unquoted) and unquoted[m_in.start()] == " ":
+            continue
+        in_t = m_in.group(1) or m_in.group(2) or m_in.group(3) or ""
+        if in_t:
+            input_redirs.append(in_t)
+
+    # Strip all unquoted redirections (including 2>&1, 2>/dev/null, > out) before tokenizing operands
+    seg_no_redir = seg
+    for rm in reversed(list(ALL_REDIR_STRIP_RE.finditer(seg))):
+        if rm.start() < len(unquoted) and unquoted[rm.start()] == " ":
+            continue
+        seg_no_redir = seg_no_redir[: rm.start()] + " " + seg_no_redir[rm.end() :]
+
+    # 3) Command-specific file operands (sed -i, perl -i, tee, cp, mv, git apply, patch)
     try:
-        toks = shlex.split(seg)
+        raw_toks = shlex.split(seg_no_redir)
     except ValueError:
-        toks = seg.split()
+        raw_toks = seg_no_redir.split()
+    toks = _strip_shell_wrappers_and_keywords(raw_toks)
     if toks:
         cmd = Path(toks[0]).name
         args = toks[1:]
@@ -1394,11 +1583,11 @@ def _shell_write_target_paths(seg: str) -> list[str]:
             for a in args:
                 if a.startswith("-") or SCRATCH_TARGET_RE.match(a):
                     continue
-                targets.append(a)
+                targets.extend(_expand_loop_target(a, lvars))
         elif cmd in ("cp", "mv"):
             non_flags = [a for a in args if not a.startswith("-")]
             if len(non_flags) >= 2 and not SCRATCH_TARGET_RE.match(non_flags[-1]):
-                targets.append(non_flags[-1])
+                targets.extend(_expand_loop_target(non_flags[-1], lvars))
         elif cmd == "sed":
             has_ef = any(a in ("-e", "-f") or a.startswith(("-e", "-f")) for a in args)
             files: list[str] = []
@@ -1410,7 +1599,6 @@ def _shell_write_target_paths(seg: str) -> list[str]:
                     continue
                 if a == "-i" or (a.startswith("-") and not a.startswith("--") and a.endswith("i") and len(a) <= 4):
                     i += 1
-                    # BSD sed `-i ''` or `-i .bak`: consume optional backup suffix if empty or starts with '.'
                     if i < len(args) and (args[i] == "" or (args[i].startswith(".") and "/" not in args[i])):
                         i += 1
                     continue
@@ -1420,8 +1608,11 @@ def _shell_write_target_paths(seg: str) -> list[str]:
                 files.append(a)
                 i += 1
             if not has_ef and files:
-                files = files[1:]  # drop sed script operand (e.g. 's/a/b/')
-            targets.extend(f for f in files if f and not SCRATCH_TARGET_RE.match(f))
+                files = files[1:]
+            for f in files:
+                for exp in _expand_loop_target(f, lvars):
+                    if exp and not SCRATCH_TARGET_RE.match(exp):
+                        targets.append(exp)
         elif cmd == "perl":
             has_e = any(a in ("-e", "-E") or a.startswith(("-e", "-E")) for a in args)
             files = []
@@ -1438,8 +1629,42 @@ def _shell_write_target_paths(seg: str) -> list[str]:
                 i += 1
             if not has_e and files:
                 files = files[1:]
-            targets.extend(f for f in files if f and not SCRATCH_TARGET_RE.match(f))
+            for f in files:
+                for exp in _expand_loop_target(f, lvars):
+                    if exp and not SCRATCH_TARGET_RE.match(exp):
+                        targets.append(exp)
+        elif cmd == "git" and args and args[0] == "apply":
+            patch_args = [a for a in args[1:] if not a.startswith("-")]
+            for pf in (*patch_args, *input_redirs):
+                targets.extend(_targets_from_patch_file(pf, cwd_path))
+        elif cmd == "patch":
+            patch_inputs = list(input_redirs)
+            pos_files: list[str] = []
+            skip_next = False
+            for idx_t, t in enumerate(args):
+                if skip_next:
+                    skip_next = False
+                    continue
+                if t in ("-i", "--input") and idx_t + 1 < len(args):
+                    patch_inputs.append(args[idx_t + 1])
+                    skip_next = True
+                    continue
+                if t.startswith("--input="):
+                    patch_inputs.append(t.split("=", 1)[1])
+                    continue
+                if t in ("-p", "-d", "-o", "-r", "-F", "-b", "-B", "-Y", "-z", "-g", "-V"):
+                    skip_next = True
+                    continue
+                if t.startswith("-"):
+                    continue
+                pos_files.append(t)
+            if pos_files:
+                targets.extend(pos_files[:1])
+            for pf in patch_inputs:
+                targets.extend(_targets_from_patch_file(pf, cwd_path))
     return targets
+
+
 def _has_spec_index(repo_root: Path | None) -> bool:
     if repo_root is None:
         return False
@@ -1452,6 +1677,8 @@ def active_harness_block_reason(entries: list[dict], final_text: str | None = No
     start = max((i for i, e in enumerate(entries) if _is_user_prompt(e)), default=-1)
     turn = entries[start + 1 :]
     failed_ids = _collect_failed_call_ids(turn)
+    drift_ok_ids = _collect_drift_report_ids(turn)
+    cwd_path = Path(cwd).resolve() if cwd and Path(cwd).exists() else (Path(cwd) if cwd else None)
     repo_root = _find_managed_root(cwd)
     step = 0
     last_spec_edit = -1.0
@@ -1471,67 +1698,145 @@ def active_harness_block_reason(entries: list[dict], final_text: str | None = No
     edited_prod_files: set[str] = set()
     edited_signal_files: set[str] = set()
 
-    def inspect_cmd(cmd: str, failed: bool) -> None:
+    def _record_path_edit(raw_p: str, at_step: float, active_cwd: Path | None) -> bool:
+        """Record a single edited path at `at_step`; returns True if path was a spec/living-spec file."""
+        nonlocal last_spec_edit, last_living_spec_edit, last_code_edit, last_sync_edit, edited_delta_spec
+        norm_p = raw_p.strip("<>'\"").replace("\\", "/")
+        if not norm_p:
+            return False
+        rel_p = _norm_rel_path(norm_p, repo_root, active_cwd)
+        if ".harness/emergency" in norm_p:
+            agent_emergencies.add(rel_p or norm_p.lstrip("./"))
+        if repo_root is not None:
+            if not rel_p:
+                return False  # out-of-repo scratch file (e.g. /var/folders/..., /tmp/...)
+            is_chg_spec = bool(CHANGE_SPEC_REL_RE.match(rel_p))
+            is_chg_mem = bool(CHANGE_MEMORY_REL_RE.match(rel_p))
+            is_chg_delta = bool(CHANGE_DELTA_SPEC_REL_RE.match(rel_p))
+        else:
+            is_chg_spec = bool(CHANGE_SPEC_PATH_RE.search(norm_p))
+            is_chg_mem = bool(CHANGE_MEMORY_PATH_RE.search(norm_p))
+            is_chg_delta = bool(CHANGE_DELTA_SPEC_PATH_RE.search(norm_p))
+        if is_chg_spec:
+            if not is_chg_mem:
+                last_spec_edit = max(last_spec_edit, at_step)
+            if is_chg_delta:
+                edited_delta_spec = True
+            return True
+        if _is_living_spec_path(norm_p, repo_root, active_cwd):
+            last_living_spec_edit = max(last_living_spec_edit, at_step)
+            return True
+        if _is_high_signal_sync_path(rel_p):
+            edited_signal_files.add(rel_p)
+            last_sync_edit = max(last_sync_edit, at_step)
+        if _is_prod_source_path(rel_p):
+            edited_prod_files.add(rel_p)
+            last_sync_edit = max(last_sync_edit, at_step)
+        if not rel_p.lower().endswith(DOC_SUFFIXES):
+            last_code_edit = max(last_code_edit, at_step)
+            edited_code_paths.add(rel_p)
+        return False
+
+    def inspect_cmd(cmd: str, failed: bool, call_id: str | None = None) -> None:
         nonlocal last_spec_edit, last_spec_check, last_living_spec_edit, last_code_edit
         nonlocal last_merge_write, last_archive_mv, last_audit, last_index_check
         nonlocal last_spec_drift, last_sync_edit, edited_delta_spec
-        if failed:
+        allow_drift_only = failed and bool(call_id and call_id in drift_ok_ids)
+        if failed and not allow_drift_only:
             return
-        if SPEC_MERGE_WRITE_RE.search(cmd):
-            last_merge_write = step
-        marked = HEREDOC_RE.sub(lambda m: f" <<HEREDOC {m.group(3)} ", cmd)
-        for seg in split_segments(marked):
+        cur_cwd = cwd_path
+        loop_vars: dict[str, list[str]] = {}
+
+        # Index interpreter heredoc bodies so they are recorded at their exact segment step
+        heredoc_bodies: list[str] = []
+
+        def _replace_heredoc(hm: re.Match) -> str:
+            line_start = cmd.rfind("\n", 0, hm.start()) + 1
+            opener = cmd[line_start : hm.start()]
+            if HEREDOC_INTERPRETER_RE.match(opener):
+                idx_h = len(heredoc_bodies)
+                heredoc_bodies.append(hm.group(4))
+                return f" <<HEREDOC_{idx_h} {hm.group(3)} "
+            return f" <<HEREDOC {hm.group(3)} "
+
+        marked = HEREDOC_RE.sub(_replace_heredoc, cmd)
+        for seg_idx, seg in enumerate(split_segments(marked)):
+            seg_step = step + seg_idx * 0.001
+            # Record any interpreter heredoc literal writes attached to this exact segment
+            if not failed:
+                for hm_idx in re.findall(r"<<HEREDOC_(\d+)", seg):
+                    body = heredoc_bodies[int(hm_idx)]
+                    for pat in SCRIPT_LITERAL_WRITE_PATTERNS:
+                        for pm in pat.finditer(body):
+                            _record_path_edit(pm.group(1), seg_step, cur_cwd)
+            # Track `for var in items...` for subsequent `do ... "$var"` segment
+            m_for = re.match(r"^\s*for\s+([A-Za-z_][A-Za-z0-9_]*)\s+in\s+(.+)$", seg)
+            if m_for:
+                try:
+                    loop_vars[m_for.group(1)] = shlex.split(m_for.group(2))
+                except ValueError:
+                    loop_vars[m_for.group(1)] = m_for.group(2).split()
+                continue
+
+            try:
+                raw_toks = shlex.split(seg)
+            except ValueError:
+                raw_toks = seg.split()
+            stripped_toks = _strip_shell_wrappers_and_keywords(raw_toks)
+            prog = Path(stripped_toks[0]).name if stripped_toks else ""
+
+            if prog == "cd" and len(stripped_toks) >= 2:
+                target_dir = stripped_toks[1]
+                base = cur_cwd if cur_cwd is not None else repo_root
+                if base is not None:
+                    nd = Path(target_dir)
+                    cur_cwd = (nd if nd.is_absolute() else (base / nd)).resolve()
+                continue
+
+            # Mid-implementation `spec_check.py drift` (exit 1 with clean `## Drift Report`) only updates drift timestamp
+            if allow_drift_only:
+                if prog not in NON_EXEC_SPEC_PROGS and SPEC_DRIFT_CMD_RE.search(seg):
+                    last_spec_drift = max(last_spec_drift, seg_step)
+                continue
+
             kind = _archive_segment_kind(seg)
             if kind == "mv":
-                last_archive_mv = step
+                last_archive_mv = max(last_archive_mv, seg_step)
                 continue
             if kind == "mkdir":
                 continue
-            if (
-                SPEC_CHECK_CMD_RE.search(seg)
-                or SPEC_DRIFT_CMD_RE.search(seg)
-                or SPEC_MERGE_WRITE_RE.search(seg)
-                or SPEC_AUDIT_CMD_RE.search(seg)
-                or CHECK_INDEXES_CMD_RE.search(seg)
-            ):
+
+            is_spec_tool_seg = False
+            if prog not in NON_EXEC_SPEC_PROGS:
+                if SPEC_MERGE_WRITE_RE.search(seg):
+                    last_merge_write = max(last_merge_write, seg_step)
+                    is_spec_tool_seg = True
+                if SPEC_CHECK_CMD_RE.search(seg):
+                    last_spec_check = max(last_spec_check, seg_step)
+                    is_spec_tool_seg = True
+                if SPEC_DRIFT_CMD_RE.search(seg):
+                    last_spec_drift = max(last_spec_drift, seg_step)
+                    is_spec_tool_seg = True
+                if SPEC_AUDIT_CMD_RE.search(seg):
+                    last_audit = max(last_audit, seg_step)
+                    is_spec_tool_seg = True
+                if CHECK_INDEXES_CMD_RE.search(seg):
+                    last_index_check = max(last_index_check, seg_step)
+                    is_spec_tool_seg = True
+            if is_spec_tool_seg:
                 continue
-            if _segment_writes(seg.replace("<<HEREDOC", "")):
-                write_targets = _shell_write_target_paths(seg.replace("<<HEREDOC", ""))
+
+            seg_clean = re.sub(r"<<HEREDOC(?:_\d+)?", "", seg)
+            if _segment_writes(seg_clean):
+                write_targets = _shell_write_target_paths(seg_clean, cwd_path=cur_cwd, loop_vars=loop_vars)
                 matched_spec = False
                 for raw_t in write_targets:
-                    cleaned = raw_t.strip("<>'\"").replace("\\", "/")
-                    if not cleaned:
-                        continue
-                    if CHANGE_SPEC_PATH_RE.search(cleaned):
-                        if not CHANGE_MEMORY_PATH_RE.search(cleaned):
-                            last_spec_edit = step
-                        if CHANGE_DELTA_SPEC_PATH_RE.search(cleaned):
-                            edited_delta_spec = True
+                    if _record_path_edit(raw_t, seg_step, cur_cwd):
                         matched_spec = True
-                    elif _is_living_spec_path(cleaned, repo_root):
-                        last_living_spec_edit = step
-                        matched_spec = True
-                    else:
-                        rel_tok = _norm_rel_path(cleaned, repo_root)
-                        if _is_high_signal_sync_path(rel_tok):
-                            edited_signal_files.add(rel_tok)
-                            last_sync_edit = step
-                        if _is_prod_source_path(rel_tok):
-                            edited_prod_files.add(rel_tok)
-                            last_sync_edit = step
                 if not matched_spec:
-                    last_code_edit = step
-        if SPEC_CHECK_CMD_RE.search(cmd):
-            last_spec_check = step + 0.5
-        if SPEC_DRIFT_CMD_RE.search(cmd):
-            last_spec_drift = step + 0.5
-        if SPEC_AUDIT_CMD_RE.search(cmd):
-            last_audit = step + 0.5
-        if CHECK_INDEXES_CMD_RE.search(cmd):
-            last_index_check = step + 0.5
+                    last_code_edit = max(last_code_edit, seg_step)
 
     def record(name: str, args: object, call_id: str | None = None) -> None:
-        nonlocal last_spec_edit, last_living_spec_edit, last_code_edit, last_sync_edit, edited_delta_spec
         if name == "exec":
             for sub_name, sub_args in _extract_codex_exec_calls(args):
                 record(sub_name, sub_args, call_id)
@@ -1542,31 +1847,11 @@ def active_harness_block_reason(entries: list[dict], final_text: str | None = No
             if not failed:
                 paths = _extract_edited_paths(name, parsed)
                 for p in paths:
-                    norm_p = p.replace("\\", "/")
-                    rel_p = _norm_rel_path(norm_p, repo_root)
-                    if ".harness/emergency" in norm_p:
-                        agent_emergencies.add(norm_p.lstrip("./"))
-                    if CHANGE_SPEC_PATH_RE.search(norm_p):
-                        if not CHANGE_MEMORY_PATH_RE.search(norm_p):
-                            last_spec_edit = step
-                        if CHANGE_DELTA_SPEC_PATH_RE.search(norm_p):
-                            edited_delta_spec = True
-                    elif _is_living_spec_path(norm_p, repo_root):
-                        last_living_spec_edit = step
-                    else:
-                        if _is_high_signal_sync_path(rel_p):
-                            edited_signal_files.add(rel_p)
-                            last_sync_edit = step
-                        if _is_prod_source_path(rel_p):
-                            edited_prod_files.add(rel_p)
-                            last_sync_edit = step
-                        if not p.strip().lower().endswith(DOC_SUFFIXES):
-                            last_code_edit = step
-                            edited_code_paths.add(norm_p)
+                    _record_path_edit(p, step, cwd_path)
             if _is_mcp_apply_edits(name) and isinstance(parsed, dict):
                 vcmd = parsed.get("verify")
                 if isinstance(vcmd, str) and vcmd.strip():
-                    inspect_cmd(vcmd, failed)
+                    inspect_cmd(vcmd, failed, call_id=call_id)
         elif _is_mcp_run_checks(name) and isinstance(parsed, dict):
             raw_cmds = parsed.get("commands")
             if isinstance(raw_cmds, str):
@@ -1577,11 +1862,11 @@ def active_harness_block_reason(entries: list[dict], final_text: str | None = No
             for item in raw_cmds or []:
                 cstr = item.get("command") if isinstance(item, dict) else (item if isinstance(item, str) else "")
                 if cstr:
-                    inspect_cmd(cstr, failed)
+                    inspect_cmd(cstr, failed, call_id=call_id)
         elif name in RUN_TOOLS:
             cmd = _command_of(parsed)
             if cmd:
-                inspect_cmd(cmd, failed)
+                inspect_cmd(cmd, failed, call_id=call_id)
 
     for row_idx, e in enumerate(turn):
         etype = e.get("type")
@@ -1708,7 +1993,10 @@ def main() -> int:
             if path.is_file():
                 entries = _entries(path)
                 ah_reason = active_harness_block_reason(entries, cwd=cwd)
-                if should_block(entries):
+                sb = should_block(entries)
+                if sb and ah_reason:
+                    print(json.dumps({"decision": "continue", "reason": f"{REASON}\n\nAlso required: {ah_reason}"}))
+                elif sb:
                     print(json.dumps({"decision": "continue", "reason": REASON}))
                 elif ah_reason:
                     print(json.dumps({"decision": "continue", "reason": ah_reason}))
@@ -1731,7 +2019,10 @@ def main() -> int:
         entries = _entries(path)
         final = payload.get("last_assistant_message")
         ah_reason = active_harness_block_reason(entries, final, cwd=cwd)
-        if should_block(entries, final):
+        sb = should_block(entries, final)
+        if sb and ah_reason:
+            print(json.dumps({"decision": "block", "reason": f"{REASON}\n\nAlso required: {ah_reason}"}))
+        elif sb:
             print(json.dumps({"decision": "block", "reason": REASON}))
         elif ah_reason:
             print(json.dumps({"decision": "block", "reason": ah_reason}))
