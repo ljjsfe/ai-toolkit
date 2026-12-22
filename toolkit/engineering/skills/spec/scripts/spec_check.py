@@ -90,6 +90,7 @@ COMPANION_CONFIG_BASENAMES = frozenset({
     "setup.cfg", "setup.py", "tsconfig.json", "makefile", ".gitignore", ".editorconfig",
     ".prettierrc", ".eslintrc", "ruff.toml", "pytest.ini", "tox.ini", "license", "changelog",
     "credits.md", "readme", "conftest.py",
+    ".env.example", ".env.sample", ".env.template",
 })
 DOC_SUFFIXES = (".md", ".mdx", ".rst", ".adoc", ".diff", ".patch", ".log", ".out", ".err", ".csv", ".tsv", ".stamp")
 BACKUP_SUFFIXES = (".bak", ".orig", ".tmp")
@@ -1899,9 +1900,13 @@ def _plan_capability_with_base(
         receipt = _read_merge_receipt(change, living_path)
         if receipt is not None:
             can_resync, r_base_exists, r_base_text, _ = _reconstruct_base_from_receipt(living_path, base_text, receipt)
-            if can_resync:
-                base_exists = r_base_exists
-                base_text = r_base_text
+            if not can_resync:
+                raise MergeError(
+                    f'{cap}: living spec "{living_path}" has human edits to requirements previously merged from this change; '
+                    "reconcile those edits into the delta spec before re-running merge --write"
+                )
+            base_exists = r_base_exists
+            base_text = r_base_text
 
     if base_exists and base_text is not None:
         doc = parse_doc_text(base_text, living_path)

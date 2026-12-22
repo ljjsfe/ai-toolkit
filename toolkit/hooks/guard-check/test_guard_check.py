@@ -2667,6 +2667,80 @@ class GuardCheckTests(unittest.TestCase):
                     safe_cmd,
                 )
 
+    def test_round7_opus_p0_dest_globs_posix_home_pipe_sql_ruby_and_symlink_loop(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "repo"
+            root.mkdir()
+            changes = make_managed_repo(root, layout="specs")
+            (root / ".env").write_text("SECRET=1\n", encoding="utf-8")
+            (root / "README.md").write_text("# App\n", encoding="utf-8")
+            (root / "src" / "a.py").write_text("a = 1\n", encoding="utf-8")
+            (root / "src" / "b.py").write_text("b = 1\n", encoding="utf-8")
+            ch = add_change(changes, "c1", decisions="- [x] [DEC-01] ok")
+            (ch / "tasks.md").write_text("## File Plan\n- [Modify] `src/a.py`\n\n- [ ] 1.1 work [REQ-BILL-001]\n", encoding="utf-8")
+            subprocess.run(["git", "add", "."], cwd=root, check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-m", "seed r7"], cwd=root, check=True, capture_output=True)
+
+            unmanaged = Path(tmp) / "unmanaged"
+            unmanaged.mkdir()
+            (unmanaged / ".env").write_text("SECRET=1\n", encoding="utf-8")
+            (unmanaged / "README.md").write_text("# U\n", encoding="utf-8")
+            gdir = Path(tmp) / "gdir"
+
+            def _assert_hard_deny(cmd: str, cwd_p: Path, mode: str) -> None:
+                res = self._run_hook(
+                    dict(REAL_CLAUDE_SAMPLE, cwd=str(cwd_p), session_id="s-r7",
+                         tool_name="Bash", tool_input={"command": cmd}),
+                    gdir, mode=mode,
+                )
+                self.assertEqual(res.get("hookSpecificOutput", {}).get("permissionDecision"), "deny", f"{cmd} ({mode}, {cwd_p.name}) -> {res}")
+
+            # 1) Opus P0-1: cp/mv/install dest globs & POSIX char class rm on `.env` DENIED in BOTH managed & unmanaged, enforce & warn!
+            for env_cmd in (
+                "cp README.md .[e]nv",
+                "mv README.md .en[v]",
+                "cp README.md .en?",
+                "install README.md .en[v]",
+                "rm .en[[:alpha:]]",
+            ):
+                _assert_hard_deny(env_cmd, root, "warn")
+                _assert_hard_deny(env_cmd, unmanaged, "enforce")
+
+            # 2) Opus P0-2: `$HOME/`, `cd ~ && rm -rf ./*`, `/Users`, `.git/*`, piped SQL, mysqladmin drop, --volumes=true -> ALL DENIED!
+            for cat_cmd in (
+                "rm -rf $HOME/",
+                'rm -rf "${HOME}/"',
+                "cd ~ && rm -rf ./*",
+                "rm -rf /Users",
+                "rm -rf .git/*",
+                "echo 'DROP DATABASE prod' | psql",
+                "mysqladmin drop prod",
+                "docker compose down --volumes=true",
+            ):
+                _assert_hard_deny(cat_cmd, unmanaged, "warn")
+                _assert_hard_deny(cat_cmd, root, "enforce")
+
+            # 3) Opus P2: `ruby -e` write to undeclared `src/b.py` & `mkdir -p && cat <<'EOF' > brand-new spec.md` (26 reqs) -> DENIED!
+            _assert_hard_deny("ruby -e \"File.write('src/b.py', 'x')\"", root, "enforce")
+            big_body = "# Billing (Delta)\n\n## ADDED Requirements\n\n" + "\n".join(
+                f"### Requirement: [REQ-NEW-{i:03d}] R{i}\nThe system SHALL do {i}.\n\n#### Scenario: s\n- **WHEN** a\n- **THEN** b\n"
+                for i in range(1, 27)
+            )
+            mk_cat = f"mkdir -p specs/changes/brand-new/specs/billing && cat <<'EOF' > specs/changes/brand-new/specs/billing/spec.md\n{big_body}\nEOF"
+            _assert_hard_deny(mk_cat, root, "enforce")
+
+            # 4) Carbon P2-1 / Opus P2: symlink loop consistently returns None in `_safe_resolve` on BOTH Py3.9 and Py3.15
+            import importlib.util
+            spec_g = importlib.util.spec_from_file_location("gc_r7", HOOK)
+            gc_r7 = importlib.util.module_from_spec(spec_g)
+            assert spec_g and spec_g.loader
+            spec_g.loader.exec_module(gc_r7)
+            la = root / "loop_a"
+            lb = root / "loop_b"
+            la.symlink_to(lb)
+            lb.symlink_to(la)
+            self.assertIsNone(gc_r7._safe_resolve(la))
+
 
 if __name__ == "__main__":
     unittest.main()

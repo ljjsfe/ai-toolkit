@@ -21,6 +21,7 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 import ast
+import errno
 import glob
 import hashlib
 import importlib.util
@@ -93,6 +94,7 @@ COMPANION_CONFIG_BASENAMES = frozenset({
     "setup.cfg", "setup.py", "tsconfig.json", "makefile", ".gitignore", ".editorconfig",
     ".prettierrc", ".eslintrc", "ruff.toml", "pytest.ini", "tox.ini", "license", "changelog",
     "credits.md", "readme", "conftest.py",
+    ".env.example", ".env.sample", ".env.template",
 })
 DOC_SUFFIXES = (".md", ".mdx", ".rst", ".adoc", ".diff", ".patch", ".log", ".out", ".err", ".csv", ".tsv", ".stamp")
 BACKUP_SUFFIXES = (".bak", ".orig", ".tmp")
@@ -1215,9 +1217,30 @@ def _has_glob_meta(s: str) -> bool:
     return any(ch in s for ch in ("*", "?", "["))
 
 
+_POSIX_CHAR_CLASSES = {
+    "[:alpha:]": "A-Za-z",
+    "[:lower:]": "a-z",
+    "[:upper:]": "A-Z",
+    "[:digit:]": "0-9",
+    "[:alnum:]": "A-Za-z0-9",
+    "[:xdigit:]": "0-9A-Fa-f",
+    "[:word:]": "A-Za-z0-9_",
+    "[:ascii:]": "\x00-\x7f",
+    "[:graph:]": "!-~",
+    "[:print:]": " -~",
+    "[:punct:]": "!-/:-@\\[-`{-~",
+}
+
+
 def _expand_shell_glob(pat: str, eff_cwd: Path | None, limit: int = 200) -> list[str] | None:
-    """Expand shell glob against disk (returns list of matches, [] if none, None if >limit)."""
+    """Expand shell glob (including POSIX character classes like `[[:alpha:]]`) against disk (returns None if unexpandable or >limit)."""
     p_exp = _expand_tilde(pat)
+    if "[:" in p_exp:
+        for k, v in _POSIX_CHAR_CLASSES.items():
+            if k in p_exp:
+                p_exp = p_exp.replace(k, v)
+        if re.search(r"\[:[a-z]+:\]", p_exp):
+            return None
     full_pat = p_exp if os.path.isabs(p_exp) else (os.path.join(str(eff_cwd), p_exp) if eff_cwd is not None else p_exp)
     try:
         matches = sorted(glob.glob(full_pat, recursive=True))
@@ -1444,6 +1467,18 @@ def _extract_shell_write_targets(
             out.append(("update", "<inline-script-write>"))
             return
         dest_exp = _expand_tilde(dest_s)
+        # Opus P0-1: Expand shell globs in destination path (`cp README.md .[e]nv`, `mv README.md .en[v]`, `cp README.md .en?`, `install ... .en[v]`)
+        if _has_glob_meta(dest_exp) and not _is_literal_bracket_route(dest_exp, base_cwd):
+            d_matches = _expand_shell_glob(dest_exp, base_cwd)
+            if d_matches is None:
+                out.append(("update", "<inline-script-write>"))
+                return
+            if d_matches:
+                for dm in d_matches:
+                    _emit_concrete("update", dm, base_cwd, allow_secret_outside=True)
+                dest_exp = d_matches[-1]
+            else:
+                out.append(("update", "<inline-script-write>"))
         dest_abs = _resolve_with_cwd(dest_exp, base_cwd)
         dest_is_dir_hint = dest_exp.endswith("/") or dest_exp in (".", "..") or len(srcs) > 1 or _safe_is_dir(dest_abs)
 
@@ -1507,7 +1542,7 @@ def _extract_shell_write_targets(
                 else:
                     src_name = Path(src).name
                     if src_name and src_name not in (".", ".."):
-                        _emit_concrete("update", str(dest_abs / src_name), base_cwd)
+                        _emit_concrete("update", str(dest_abs / src_name), base_cwd, allow_secret_outside=True)
         else:
             if len(expanded_srcs) == 1:
                 src = expanded_srcs[0]
@@ -1519,15 +1554,15 @@ def _extract_shell_write_targets(
                     else:
                         for ch in children:
                             rel_ch = ch.relative_to(src_abs)
-                            _emit_concrete("update", str(dest_abs / rel_ch), base_cwd)
-                    _emit_concrete("update", str(dest_abs), base_cwd)
+                            _emit_concrete("update", str(dest_abs / rel_ch), base_cwd, allow_secret_outside=True)
+                    _emit_concrete("update", str(dest_abs), base_cwd, allow_secret_outside=True)
                     return
                 if is_recursive and not _safe_is_file(src_abs):
-                    _emit_concrete("update", str(dest_abs), base_cwd)
+                    _emit_concrete("update", str(dest_abs), base_cwd, allow_secret_outside=True)
                     if _not_scratch(str(dest_abs), cwd=base_cwd, repo_root=repo_root):
                         out.append(("update", "<inline-script-write>"))
                     return
-            _emit_concrete("update", str(dest_abs), base_cwd)
+            _emit_concrete("update", str(dest_abs), base_cwd, allow_secret_outside=True)
 
     for seg, enters, exits, _sep in _split_segments_with_scopes(cleaned_cmd):
         for _ in range(enters):
@@ -1678,7 +1713,7 @@ def _extract_shell_write_targets(
                         continue
                     if _is_output_capture_redirect(seg_clean_hd, tokens, exp_tilde):
                         continue
-                    _emit("update", exp_t, seg_cwd)
+                    _emit("update", exp_t, seg_cwd, allow_secret_outside=True)
 
             # 2. Interpreter heredocs attached to this segment (evaluated at exact cur_cwd!)
             for hd_id in seg_hd_ids:
@@ -1743,7 +1778,7 @@ def _extract_shell_write_targets(
                     for t in rest
                 )
                 for t in _non_flag_args(rest):
-                    _emit("delete", t, cur_cwd, recurse_delete=is_rec or prog == "rm")
+                    _emit("delete", t, cur_cwd, recurse_delete=is_rec or prog == "rm", allow_secret_outside=True)
             elif prog == "touch":
                 for t in _non_flag_args(rest):
                     _emit("create", t, cur_cwd)
@@ -1900,6 +1935,19 @@ def _extract_shell_write_targets(
                     else:
                         for t in targets:
                             _emit("update", t, cur_cwd)
+                elif prog == "ruby":
+                    rb_exprs = [rest[i + 1] for i, t in enumerate(rest) if t in ("-e", "-E") and i + 1 < len(rest)]
+                    for expr in rb_exprs:
+                        if re.search(r"\b(?:File\.(?:write|binwrite|open|delete|unlink|rename|truncate)|IO\.write|FileUtils\.)", expr):
+                            rb_paths = re.findall(
+                                r"""\b(?:File\.(?:write|binwrite|open|delete|unlink|truncate)|IO\.write|FileUtils\.(?:rm|rm_rf|rm_f|touch))\s*\(?\s*['"]([^'"]+)['"]""",
+                                expr,
+                            )
+                            if rb_paths:
+                                for rp in rb_paths:
+                                    _emit("update", rp, cur_cwd, allow_secret_outside=True)
+                            else:
+                                out.append(("update", "<inline-script-write>"))
             elif prog in ("awk", "gawk"):
                 has_inplace = any(t == "-iinplace" for t in rest) or any(
                     t == "-i" and idx + 1 < len(rest) and rest[idx + 1] == "inplace" for idx, t in enumerate(rest)
@@ -2877,9 +2925,11 @@ def _extract_static_heredoc_overwrite(
         return False, ""
     hd = heredocs[0]
     segs = _split_segments(cleaned)
-    if len(segs) != 1:
+    # Allow leading `mkdir -p ... && cat <<'EOF' > target` (Opus P2)
+    non_mkdir = [s for s in segs if not re.match(r"^\s*(?:mkdir\b|true\b|:\s*$)", _strip_subshell_parens(s))]
+    if len(non_mkdir) != 1:
         return False, ""
-    seg = _strip_subshell_parens(re.sub(r"<<HEREDOC_\d+", " ", segs[0]))
+    seg = _strip_subshell_parens(re.sub(r"<<HEREDOC_\d+", " ", non_mkdir[0]))
     toks = _strip_env_and_sudo(_shlex_tokens(REDIRECT_RE.sub(" ", seg)))
     if not toks or Path(toks[0]).name != "cat":
         return False, ""
@@ -3118,6 +3168,12 @@ def _ratchet_adds_requirement(
 
 def _safe_resolve(p: Path) -> Path | None:
     try:
+        if p.is_symlink():
+            try:
+                os.stat(p)
+            except OSError as exc:
+                if exc.errno == errno.ELOOP:
+                    return None
         return p.resolve()
     except (OSError, RuntimeError):
         return None
@@ -4175,9 +4231,12 @@ def _check_global_cmd(cmd: str, repo_root: Path, cwd: Path | None = None, _depth
             dirty_cache.append(bool(d))
         return dirty_cache[0]
 
-    for raw_seg in _split_segments(marked):
+    prev_piped_seg = ""
+    prev_sep = ""
+    for raw_seg, _, _, sep_after in _split_segments_with_scopes(marked):
         seg = _strip_subshell_parens(raw_seg)
         if not seg:
+            prev_sep = sep_after
             continue
         seg_hd_ids = re.findall(r"<<HEREDOC_(\d+)", seg)
         seg_clean = re.sub(r"<<HEREDOC_\d+", " ", seg)
@@ -4192,12 +4251,18 @@ def _check_global_cmd(cmd: str, repo_root: Path, cwd: Path | None = None, _depth
         prog = Path(tokens[0]).name if tokens else ""
         rest = tokens[1:] if tokens else []
 
-        # Track `cd` so `cd src && git add ..` resolves `..` accurately
+        # Track `cd` so `cd src && git add ..` and `cd ~ && rm -rf ./*` resolve accurately
         if prog == "cd":
             pos_cd = _non_flag_args(rest)
-            if pos_cd and "$" not in pos_cd[0]:
+            if not pos_cd:
+                cur_cwd = Path.home()
+            elif "$" not in pos_cd[0]:
                 p_d = Path(_expand_tilde(pos_cd[0]))
                 cur_cwd = p_d if p_d.is_absolute() else (cur_cwd / p_d)
+            elif pos_cd[0] in ("$HOME", "${HOME}"):
+                cur_cwd = Path.home()
+            prev_piped_seg = seg_clean
+            prev_sep = sep_after
             continue
 
         # Carbon P0-2: Inspect shell and Python heredoc bodies attached to this segment
@@ -4230,32 +4295,47 @@ def _check_global_cmd(cmd: str, repo_root: Path, cwd: Path | None = None, _depth
             if err:
                 return err
 
-        # Opus P1-7 / Carbon P2-2: Catastrophic non-Git red lines (always enforced in both enforce and warn modes)
+        # Opus P0-2 / P1-7 / Carbon P2-2: Catastrophic non-Git red lines (always enforced in both enforce and warn modes)
         if prog == "rm":
             is_rec = any(
                 t == "--recursive" or (t.startswith("-") and not t.startswith("--") and ("r" in t[1:] or "R" in t[1:]))
                 for t in rest
             )
             if is_rec:
+                home_str = str(Path.home())
                 home_res = _safe_resolve(Path.home())
                 for raw_t in _non_flag_args(rest):
+                    exp_t = raw_t.replace("${HOME}", home_str).replace("$HOME", home_str)
+                    exp_t = _expand_tilde(exp_t)
+                    # Strip trailing wildcard (`/*`, `/**`, `/.`, `/`) while preserving bare `/`
+                    base_t = re.sub(r"/(?:\*+|\.)?$", "", exp_t) if not re.match(r"^/+(?:\*+|\.)?$", exp_t) else "/"
+                    if not base_t:
+                        base_t = "/"
                     if (
-                        re.match(r"^/+(?:\*)?$", raw_t)
-                        or raw_t in ("~", "~/", "~/*", "$HOME", "${HOME}", "$HOME/*", "${HOME}/*")
-                        or raw_t.rstrip("/") == ".git"
-                        or raw_t.rstrip("/").endswith("/.git")
+                        re.match(r"^/+(?:\*+)?$", exp_t)
+                        or base_t == "/"
+                        or ".git" in Path(base_t).parts
                     ):
                         return f"Blocked: catastrophic recursive delete `{raw_t}` requires explicit human confirmation."
-                    p_t = Path(_expand_tilde(raw_t))
+                    p_t = Path(base_t)
                     if not p_t.is_absolute():
                         p_t = cur_cwd / p_t
                     rp_t = _safe_resolve(p_t)
-                    if rp_t is not None and (str(rp_t) == "/" or (home_res is not None and rp_t == home_res) or rp_t.name == ".git"):
-                        return f"Blocked: catastrophic recursive delete targeting `{rp_t}` requires explicit human confirmation."
-        if prog == "dropdb":
-            return "Blocked: `dropdb` permanently destroys a database; ask the user for explicit confirmation first."
+                    if rp_t is not None:
+                        covers_home = False
+                        if home_res is not None:
+                            try:
+                                home_res.relative_to(rp_t)
+                                covers_home = True
+                            except ValueError:
+                                covers_home = False
+                        if str(rp_t) == "/" or covers_home or ".git" in rp_t.parts:
+                            return f"Blocked: catastrophic recursive delete targeting `{raw_t}` requires explicit human confirmation."
+        if prog == "dropdb" or (prog == "mysqladmin" and "drop" in _non_flag_args(rest)):
+            return f"Blocked: `{prog}` permanently destroys a database; ask the user for explicit confirmation first."
         if prog in ("psql", "mysql", "mariadb", "sqlite3", "mongosh", "mongo", "clickhouse-client", "cockroach"):
-            sql_blob = " ".join(rest) + "\n" + "\n".join(hd_by_idx[h]["body"] for h in seg_hd_ids if h in hd_by_idx)
+            piped_sql = prev_piped_seg if prev_sep == "|" else ""
+            sql_blob = " ".join(rest) + "\n" + piped_sql + "\n" + "\n".join(hd_by_idx[h]["body"] for h in seg_hd_ids if h in hd_by_idx)
             if re.search(r"\b(?:DROP\s+(?:DATABASE|SCHEMA)|TRUNCATE\s+TABLE)\b|dropDatabase\s*\(", sql_blob, re.I):
                 return f"Blocked: destructive database statement in `{prog}` requires explicit human confirmation."
         if prog in ("docker", "docker-compose", "podman", "podman-compose"):
@@ -4264,14 +4344,24 @@ def _check_global_cmd(cmd: str, repo_root: Path, cwd: Path | None = None, _depth
             if is_compose and "down" in pos_dk:
                 down_idx = next((i for i, t in enumerate(rest) if t == "down"), -1)
                 after_down = rest[down_idx + 1 :] if down_idx >= 0 else []
-                if any(t in ("-v", "--volumes") or (t.startswith("-") and not t.startswith("--") and "v" in t[1:]) for t in after_down):
+                if any(
+                    t in ("-v", "--volumes")
+                    or (t.startswith("--volumes=") and t.split("=", 1)[1].lower() not in ("false", "0", "no"))
+                    or (t.startswith("-") and not t.startswith("--") and "v" in t[1:])
+                    for t in after_down
+                ):
                     return "Blocked: `docker compose down -v` destroys database/service volumes; ask the user for explicit confirmation first."
             elif len(pos_dk) >= 2 and pos_dk[0] == "volume" and pos_dk[1] in ("rm", "prune"):
                 return f"Blocked: `{prog} volume {pos_dk[1]}` permanently deletes volumes; ask the user for explicit confirmation first."
-            elif len(pos_dk) >= 2 and pos_dk[0] == "system" and pos_dk[1] == "prune" and "--volumes" in rest:
+            elif len(pos_dk) >= 2 and pos_dk[0] == "system" and pos_dk[1] == "prune" and any(
+                t == "--volumes" or (t.startswith("--volumes=") and t.split("=", 1)[1].lower() not in ("false", "0", "no"))
+                for t in rest
+            ):
                 return f"Blocked: `{prog} system prune --volumes` permanently deletes volumes; ask the user for explicit confirmation first."
 
         sub = _git_subcommand_with_cwd(tokens, cur_cwd)
+        prev_piped_seg = seg_clean
+        prev_sep = sep_after
         if sub:
             sub_name, sub_args, git_cwd = sub
             eff_git_cwd = git_cwd or cur_cwd

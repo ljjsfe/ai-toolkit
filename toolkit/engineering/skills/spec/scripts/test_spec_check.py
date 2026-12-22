@@ -2044,6 +2044,50 @@ class ActiveHarnessKernelTests(unittest.TestCase):
             (half / "tasks.md").write_text("## File Plan\n- [Modify] `src/sneak.py`\n\n- [ ] 1.1 sneak\n", encoding="utf-8")
             self.assertNotIn("src/sneak.py", spec_check._approved_sibling_declared_files(ch, repo))
 
+    def test_round7_carbon_p0_modified_resync_preserves_human_edits_and_env_example(self) -> None:
+        # Carbon P2-2: .env.example/.env.sample/.env.template treated as companion configs
+        for fn in (".env.example", ".env.sample", ".env.template"):
+            self.assertFalse(spec_check.is_production_source(fn, allow_companion_configs=True), fn)
+
+        # Carbon P0-1: MODIFIED delta merged once (receipt exists), then human edits living spec -> 2nd merge MUST abort & preserve!
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            (repo / "specs" / "auth").mkdir(parents=True)
+            living = repo / "specs" / "auth" / "spec.md"
+            living.write_text(
+                "# Auth\n\n## Purpose\nAuth cap.\n\n## Requirements\n\n"
+                "### Requirement: [REQ-A-001] Login\nThe system SHALL login.\n\n"
+                "#### Scenario: S\n- **WHEN** login\n- **THEN** token\n",
+                encoding="utf-8",
+            )
+            ch = repo / "specs" / "changes" / "c1"
+            (ch / "specs" / "auth").mkdir(parents=True)
+            (ch / "proposal.md").write_text(
+                "# P\n\n## Why\n" + "A" * 60 + "\n\n## What changes\n- X\n\n## Non-goals\n- Y\n\n## Decisions needing sign-off\n- [x] [DEC-01] Ok.\n",
+                encoding="utf-8",
+            )
+            (ch / "specs" / "auth" / "spec.md").write_text(
+                "# Auth (Delta)\n\n## MODIFIED Requirements\n\n"
+                "### Requirement: [REQ-A-001] Login\nThe system SHALL login v2 `[DEC-01]`.\n\n"
+                "#### Scenario: S\n- **WHEN** login\n- **THEN** v2 token\n",
+                encoding="utf-8",
+            )
+            (ch / "tasks.md").write_text("# Tasks\n\n## 1. S\n- [x] 1.1 S [REQ-A-001] [DEC-01]\n", encoding="utf-8")
+            subprocess.run(["git", "init", "-b", "main"], cwd=repo, check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=repo, check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.name", "T"], cwd=repo, check=True, capture_output=True)
+            subprocess.run(["git", "add", "."], cwd=repo, check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-m", "init"], cwd=repo, check=True, capture_output=True)
+
+            spec_check.merge_change(ch, repo / "specs", write=True, retire=set())
+            self.assertIn("v2 token", living.read_text(encoding="utf-8"))
+            # Human edits merged block directly (both uncommitted and committed must be protected!)
+            living.write_text(living.read_text(encoding="utf-8").replace("v2 token", "HUMAN_DIRECT_FIX"), encoding="utf-8")
+            with self.assertRaises(spec_check.MergeError) as ctx_h:
+                spec_check.merge_change(ch, repo / "specs", write=True, retire=set())
+            self.assertIn("human edits", str(ctx_h.exception))
+            self.assertIn("HUMAN_DIRECT_FIX", living.read_text(encoding="utf-8"))
+
 
 if __name__ == "__main__":
     unittest.main()
