@@ -1983,6 +1983,67 @@ class ActiveHarnessKernelTests(unittest.TestCase):
                 spec_check.merge_change(ch_a, pkg / "specs", write=False, retire=set(), strict_drift=True)
             self.assertIn("src/hotfix.py", str(ctx_s.exception))
 
+    def test_round6_ephemeral_src_build_drift_folding_and_missing_proposal(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            (repo / "specs" / "orders").mkdir(parents=True)
+            (repo / "src" / "build" / "migrations").mkdir(parents=True)
+            (repo / "src" / "build" / "compiler.py").write_text("c = 1\n", encoding="utf-8")
+            (repo / "src" / "build" / "migrations" / "1.sql").write_text("SELECT 1;\n", encoding="utf-8")
+            (repo / "build").mkdir(parents=True)
+            (repo / "build" / "tool.py").write_text("t = 1\n", encoding="utf-8")
+            (repo / "src" / "invoices").mkdir(parents=True)
+            (repo / "src" / "invoices" / "tax.py").write_text("x = 1\n", encoding="utf-8")
+            (repo / "src" / "sneak.py").write_text("s = 1\n", encoding="utf-8")
+            subprocess.run(["git", "init", "-b", "main"], cwd=repo, check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=repo, check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.name", "T"], cwd=repo, check=True, capture_output=True)
+            subprocess.run(["git", "add", "."], cwd=repo, check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-m", "init"], cwd=repo, check=True, capture_output=True)
+
+            # 1) Opus P1-1: `src/build/compiler.py`, `src/build/migrations/1.sql`, and git-tracked `build/tool.py` are NOT ephemeral!
+            self.assertFalse(spec_check.is_ephemeral_artifact("src/build/compiler.py", repo_root=repo))
+            self.assertTrue(spec_check.is_production_source("src/build/compiler.py", repo_root=repo))
+            self.assertFalse(spec_check.is_ephemeral_artifact("src/build/migrations/1.sql", repo_root=repo))
+            self.assertFalse(spec_check.is_ephemeral_artifact("build/tool.py", repo_root=repo))
+            self.assertTrue(spec_check.is_production_source("build/tool.py", repo_root=repo))
+            self.assertTrue(spec_check.is_ephemeral_artifact("dist/bundle.js", repo_root=repo))
+            self.assertTrue(spec_check.is_ephemeral_artifact("packages/web/dist/app.js", repo_root=repo))
+
+            # 2) Carbon P1-2 / Opus P2-1: Large 30-req brownfield change auto-folds unrelated backlog WITHOUT passing --git-base!
+            ch = repo / "specs" / "changes" / "mega-30"
+            ch.mkdir(parents=True)
+            (ch / "proposal.md").write_text(
+                "# Mega 30\n\n## Why\nLegacy brownfield migration across invoices, billing, reporting, and shipping services.\n\n"
+                "## What Changes\n- Drain legacy.\n\n## Impact\n- all\n\n## Decisions needing sign-off\n- [x] [DEC-01] ok\n",
+                encoding="utf-8",
+            )
+            task_lines = []
+            for cap, pref in (("invoices", "INV"), ("billing", "BIL"), ("reporting", "REP"), ("shipping", "SHP"), ("ledger", "LED")):
+                (ch / "specs" / cap).mkdir(parents=True)
+                blocks = [f"# {cap.title()} (Delta)\n\n## Purpose\nManage {cap}.\n\n## ADDED Requirements\n"]
+                for i in range(1, 7):
+                    rid = f"REQ-{pref}-{i:03d}"
+                    blocks.append(f"### Requirement: [{rid}] {cap} {i}\nThe system SHALL handle {cap} {i}.\n\n#### Scenario: ok\n- **WHEN** ok\n- **THEN** ok\n")
+                    task_lines.append(f"- [ ] {i}.1 deliver [{rid}]")
+                (ch / "specs" / cap / "spec.md").write_text("\n".join(blocks), encoding="utf-8")
+            (ch / "tasks.md").write_text("\n".join(task_lines) + "\n", encoding="utf-8")
+            subprocess.run(["git", "add", "."], cwd=repo, check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-m", "add mega-30"], cwd=repo, check=True, capture_output=True)
+            (repo / "src" / "invoices" / "tax.py").write_text("x = 2\n", encoding="utf-8")
+            _, rep_auto = spec_check.drift_report(ch, specs_root=repo / "specs", repo_root=repo, auto_git=True, full=False)
+            _, rep_full = spec_check.drift_report(ch, specs_root=repo / "specs", repo_root=repo, auto_git=True, full=True)
+            self.assertIn("BACKLOG_SUMMARY:", rep_auto, rep_auto)
+            self.assertIn("REQ-INV-001", rep_auto)
+            self.assertNotIn("REQ-LED-006", rep_auto)
+            self.assertLess(len(rep_auto.splitlines()), len(rep_full.splitlines()))
+
+            # 3) Carbon P1-3 / Opus P2-2: Dir without `proposal.md` MUST NOT pollute `_approved_sibling_declared_files`!
+            half = repo / "specs" / "changes" / "half-baked"
+            half.mkdir(parents=True)
+            (half / "tasks.md").write_text("## File Plan\n- [Modify] `src/sneak.py`\n\n- [ ] 1.1 sneak\n", encoding="utf-8")
+            self.assertNotIn("src/sneak.py", spec_check._approved_sibling_declared_files(ch, repo))
+
 
 if __name__ == "__main__":
     unittest.main()

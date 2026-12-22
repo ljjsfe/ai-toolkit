@@ -93,12 +93,14 @@ COMPANION_CONFIG_BASENAMES = frozenset({
 })
 DOC_SUFFIXES = (".md", ".mdx", ".rst", ".adoc", ".diff", ".patch", ".log", ".out", ".err", ".csv", ".tsv", ".stamp")
 BACKUP_SUFFIXES = (".bak", ".orig", ".tmp")
-EPHEMERAL_ARTIFACT_DIRS = frozenset({
+EPHEMERAL_CACHE_DIRS = frozenset({
     "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache",
     ".tox", ".nox", ".cache", "htmlcov", ".nyc_output",
-    ".venv", "venv", "node_modules", "dist", "build", "out", "target",
-    "coverage", ".next", ".nuxt", ".svelte-kit", ".parcel-cache", ".turbo", ".eggs",
+    ".venv", "venv", "node_modules",
+    ".next", ".nuxt", ".svelte-kit", ".parcel-cache", ".turbo", ".eggs",
 })
+ROOT_BUILD_ARTIFACT_DIRS = frozenset({"dist", "build", "out", "target", "coverage"})
+EPHEMERAL_ARTIFACT_DIRS = EPHEMERAL_CACHE_DIRS
 EPHEMERAL_ARTIFACT_BASENAME_RE = re.compile(
     r"^(?:\.coverage(?:\..+)?|coverage\.xml|cobertura\.xml|junit[^/]*\.xml|test-results[^/]*\.xml|report\.xml|\.ds_store|thumbs\.db)$",
     re.I,
@@ -521,11 +523,30 @@ def is_structural_boundary_pattern(pattern: str) -> bool:
     return False
 
 
-def is_ephemeral_artifact(rel_path: str) -> bool:
-    """True for cache/coverage/test-report/OS artifacts that must never count as production source or UNASKED drift."""
+def _is_git_tracked_rel(repo_root: Path | None, norm_p: str) -> bool:
+    if repo_root is None or not norm_p:
+        return False
+    out = _git_output(repo_root, ["ls-files", "--", norm_p])
+    return bool(out and out.strip())
+
+
+def is_ephemeral_artifact(rel_path: str, repo_root: Path | None = None) -> bool:
+    """True for cache/coverage/test-report/OS artifacts that must never count as production source or UNASKED drift.
+
+    Ambiguous build/output names (`dist`, `build`, `out`, `target`, `coverage`) only match at repo/package root
+    (never inside `src/build/...`) and never match structural boundaries or git-tracked source files (Opus P1-1).
+    """
     norm_p = _norm_repo_rel(rel_path)
+    if is_structural_boundary(norm_p):
+        return False
     parts = [p for p in norm_p.split("/") if p]
-    if any(p in EPHEMERAL_ARTIFACT_DIRS or p.endswith(".egg-info") for p in parts):
+    if any(p in EPHEMERAL_CACHE_DIRS or p.endswith(".egg-info") for p in parts):
+        return True
+    is_root_build = bool(
+        (parts and parts[0] in ROOT_BUILD_ARTIFACT_DIRS)
+        or (len(parts) >= 3 and parts[0] in ("packages", "apps", "services") and parts[2] in ROOT_BUILD_ARTIFACT_DIRS)
+    )
+    if is_root_build and not _is_git_tracked_rel(repo_root, norm_p):
         return True
     base = posixpath.basename(norm_p)
     if EPHEMERAL_ARTIFACT_BASENAME_RE.match(base):
@@ -533,11 +554,15 @@ def is_ephemeral_artifact(rel_path: str) -> bool:
     return norm_p.lower().endswith((".pyc", ".pyo"))
 
 
-def is_production_source(rel_path: str, allow_companion_configs: bool = True) -> bool:
+def is_production_source(rel_path: str, allow_companion_configs: bool = True, repo_root: Path | None = None) -> bool:
     norm_p = _norm_repo_rel(rel_path)
-    if norm_p.startswith(("/tmp/", "/private/tmp/")) or norm_p.startswith(NON_PROD_PREFIXES):
+    if norm_p.startswith(("/tmp/", "/private/tmp/")):
         return False
-    if is_ephemeral_artifact(norm_p):
+    if norm_p.startswith(NON_PROD_PREFIXES):
+        parts0 = norm_p.split("/", 1)[0]
+        if parts0 not in ROOT_BUILD_ARTIFACT_DIRS or not _is_git_tracked_rel(repo_root, norm_p):
+            return False
+    if is_ephemeral_artifact(norm_p, repo_root=repo_root):
         return False
     if TEST_DIR_SEG_RE.search(norm_p):
         return False
@@ -1984,7 +2009,7 @@ def _approved_sibling_declared_files(change: Path, managed_root: Path | None) ->
             if d.resolve() == ch_res:
                 continue
             prop = d / "proposal.md"
-            if prop.is_file() and _unchecked_signoff_items(prop):
+            if not prop.is_file() or _unchecked_signoff_items(prop):
                 continue
             out.update(p for _, _, p in _extract_file_ops(d))
     return out
@@ -2436,23 +2461,62 @@ def drift_report(change: Path, specs_root: Path | None = None, git_base: str | N
                 pkg_prefix = rel_pkg + "/"
         except (ValueError, OSError, RuntimeError):
             pkg_prefix = ""
+
+        # Split scope_base (whole change branch for UNASKED) from focus_base (latest slice for backlog folding; Carbon P1-2 / Opus P2-1)
+        focus_base = eff_base
+        if git_base is None and auto_git:
+            st_cur = _git_output(git_top, ["status", "--porcelain"])
+            if st_cur and st_cur.strip() and _git_output(git_top, ["rev-parse", "--verify", "HEAD"]):
+                focus_base = "HEAD"
+            elif _git_output(git_top, ["rev-parse", "--verify", "HEAD~1"]):
+                focus_base = "HEAD~1"
+
         diff_out = _git_output(git_top, ["diff", "--name-only", eff_base])
         if diff_out:
             changed_paths.update(ln.strip() for ln in diff_out.splitlines() if ln.strip())
         untracked = _git_output(git_top, ["ls-files", "--others", "--exclude-standard"])
-        if untracked:
-            changed_paths.update(ln.strip() for ln in untracked.splitlines() if ln.strip())
+        untracked_set = {ln.strip() for ln in (untracked or "").splitlines() if ln.strip()}
+        changed_paths.update(untracked_set)
+
+        focus_changed_raw: set[str] = set()
+        if focus_base == eff_base:
+            focus_changed_raw = set(changed_paths)
+        else:
+            f_diff = _git_output(git_top, ["diff", "--name-only", focus_base])
+            if f_diff:
+                focus_changed_raw.update(ln.strip() for ln in f_diff.splitlines() if ln.strip())
+            if focus_base == "HEAD":
+                focus_changed_raw.update(untracked_set)
+
         try:
             rel_change = change.resolve().relative_to(scope_root.resolve()).as_posix()
         except ValueError:
             rel_change = ""
+
+        def _strip_pkg(raw_p: str) -> str | None:
+            np = _norm_repo_rel(raw_p)
+            if pkg_prefix:
+                if not np.startswith(pkg_prefix):
+                    return None
+                return np[len(pkg_prefix):]
+            return np
+
         non_spec_changed: list[str] = []
         for p in sorted(changed_paths):
-            norm_p = _norm_repo_rel(p)
-            if pkg_prefix:
-                if not norm_p.startswith(pkg_prefix):
-                    continue
-                norm_p = norm_p[len(pkg_prefix):]
+            norm_p = _strip_pkg(p)
+            if norm_p is None:
+                continue
+            if rel_change and (norm_p.startswith(rel_change + "/") or norm_p == rel_change):
+                continue
+            if norm_p.startswith(("specs/", "openspec/", "changes/", ".harness/")):
+                continue
+            non_spec_changed.append(norm_p)
+
+        focus_non_spec: list[str] = []
+        for p in sorted(focus_changed_raw):
+            norm_p = _strip_pkg(p)
+            if norm_p is None:
+                continue
             if rel_change and norm_p.startswith(rel_change + "/"):
                 sub_rel = norm_p[len(rel_change) + 1 :]
                 if sub_rel.startswith("specs/") and sub_rel.endswith("/spec.md"):
@@ -2463,18 +2527,19 @@ def drift_report(change: Path, specs_root: Path | None = None, git_base: str | N
                 continue
             if norm_p.startswith(("specs/", "openspec/", "changes/", ".harness/")):
                 continue
-            non_spec_changed.append(norm_p)
+            focus_non_spec.append(norm_p)
             focus_paths.append(norm_p)
-        # Extract [REQ-ID]s touched in git diff of change artifacts
+
+        # Extract [REQ-ID]s touched in current slice (`focus_base`) of change artifacts
         if rel_change:
             git_rel_change = f"{pkg_prefix}{rel_change}" if pkg_prefix else rel_change
-            ch_diff = _git_output(git_top, ["diff", "-U0", eff_base, "--", git_rel_change]) or ""
+            ch_diff = _git_output(git_top, ["diff", "-U0", focus_base, "--", git_rel_change]) or ""
             for dln in ch_diff.splitlines():
                 if dln.startswith(("+", "-")) and not dln.startswith(("+++", "---")):
                     focus_req_ids.update(REQ_ID_RE.findall(dln))
-        # Match touched code paths to capabilities by stem/segment overlap
+        # Match recently touched code paths to capabilities by stem/segment overlap
         code_tokens = {
-            seg.lower() for fp in non_spec_changed
+            seg.lower() for fp in focus_non_spec
             for seg in re.split(r"[/._-]+", fp) if len(seg) >= 3
         }
         for cap_name in req_to_cap.values():
@@ -2483,7 +2548,7 @@ def drift_report(change: Path, specs_root: Path | None = None, git_base: str | N
                 focus_caps.add(cap_name)
         effective_declared = declared | (extra_declared or set())
         if not declared:
-            prod_changed = [p for p in non_spec_changed if is_production_source(p, allow_companion_configs=True)]
+            prod_changed = [p for p in non_spec_changed if is_production_source(p, allow_companion_configs=True, repo_root=scope_root)]
             struct_changed = [p for p in non_spec_changed if is_structural_boundary(p)]
             grandfathered = fp_mode == "disabled_legacy"
             if not grandfathered and (len(prod_changed) >= 2 or bool(struct_changed)):
@@ -2495,7 +2560,7 @@ def drift_report(change: Path, specs_root: Path | None = None, git_base: str | N
                 )
         else:
             for norm_p in non_spec_changed:
-                if not (is_production_source(norm_p, allow_companion_configs=True) or is_structural_boundary(norm_p)):
+                if not (is_production_source(norm_p, allow_companion_configs=True, repo_root=scope_root) or is_structural_boundary(norm_p)):
                     continue
                 if not file_plan_matches(norm_p, effective_declared):
                     findings.append(f"UNASKED: {norm_p} changed vs {eff_base} but not declared with [Create|Modify|Delete]")

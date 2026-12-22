@@ -2290,6 +2290,194 @@ class ClaimCheckTests(unittest.TestCase):
             ]
             self.assertEqual(_run_stop(t_post_retire, root, sess_arch, gdir), "", "Carbon P1-1 post-retire hotfix falsely blocked!")
 
+    def test_round6_git_pull_fake_archive_brownfield_and_masked_runs(self) -> None:
+        import os
+        import shutil
+        guard_hook = Path(__file__).resolve().parents[1] / "guard-check" / "guard_check.py"
+        spec_cli = Path(__file__).resolve().parents[2] / "engineering" / "skills" / "spec" / "scripts" / "spec_check.py"
+        idx_cli = Path(__file__).resolve().parents[2] / "engineering" / "skills" / "spec" / "scripts" / "check_indexes.py"
+
+        def _run_guard(payload: dict, gdir: Path) -> dict:
+            env = os.environ.copy()
+            env["TOOLKIT_GUARD_DIR"] = str(gdir)
+            p = subprocess.run([sys.executable, str(guard_hook)], input=json.dumps(payload), text=True, capture_output=True, env=env, check=True)
+            return json.loads(p.stdout) if p.stdout.strip() else {}
+
+        def _run_stop(entries: list[dict], cwd: Path, sess: str, gdir: Path) -> str:
+            with tempfile.NamedTemporaryFile("w", suffix=".jsonl", delete=False, encoding="utf-8") as tf:
+                for e in entries:
+                    tf.write(json.dumps(e) + "\n")
+                tpath = tf.name
+            try:
+                env = os.environ.copy()
+                env["TOOLKIT_GUARD_DIR"] = str(gdir)
+                payload = {"transcript_path": tpath, "stop_hook_active": False, "cwd": str(cwd), "session_id": sess}
+                p = subprocess.run([sys.executable, str(HOOK)], input=json.dumps(payload), text=True, capture_output=True, env=env, check=True)
+                return p.stdout.strip()
+            finally:
+                Path(tpath).unlink(missing_ok=True)
+
+        # 1) Opus P1-3 & Carbon P1-1: Valid silent compilers/linters, `; echo "exit=$?"`, multi-step build, Node test runner -> ALLOWED!
+        for ok_cmd, ok_out in (
+            ('npx tsc --noEmit; echo "exit=$?"', "exit=0\n"),
+            ("npx tsc --noEmit > tsc.log 2>&1; cat tsc.log", ""),
+            ("npm run lint; npm run build", ""),
+            ("go vet ./...\ngo build ./...", ""),
+            ("npm test\ngit status --short", "# tests 3\n# pass 3\n# fail 0\n M src/a.js\n"),
+        ):
+            seq_ok = [
+                user("verify"),
+                {"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "e1", "name": "Edit", "input": {"file_path": "src/a.ts"}}]}},
+                {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "e1", "content": "ok"}]}},
+                {"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "r1", "name": "Bash", "input": {"command": ok_cmd}}]}},
+                {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "r1", "content": ok_out}]}},
+                asst(text("Fixed and verified.")),
+            ]
+            self.assertFalse(should_block(seq_ok), f"Opus P1-3/Carbon P1-1 false block on `{ok_cmd}`")
+
+        # 2) Opus P1-6 & Carbon P1-1: Forged `echo "OK"` / `echo "1 passed"` / `| head -1` / TS error / Node `# fail 1` -> ALL BLOCKED!
+        for bad_cmd, bad_out in (
+            ("npx tsc --noEmit | head", "src/a.ts(1,1): error TS2322: Type 'string' is not assignable to type 'number'.\n"),
+            ("npm test | tail -5", "# tests 2\n# pass 1\n# fail 1\n"),
+            ("pytest | head -1", "============================= test session starts ==============================\n"),
+            ("pytest | grep -v -E 'FAIL|AssertionError|failed'", "collected 2 items\n"),
+            ('pytest > t.log 2>&1; echo "OK"', "OK\n"),
+            ('pytest > t.log 2>&1; echo "1 passed"', "1 passed\n"),
+            ("pytest > t.log 2>&1; echo 0", "0\n"),
+            ('npx tsc --noEmit; echo "exit=$?"', "exit=2\n"),
+        ):
+            seq_bad = [
+                user("verify"),
+                {"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "e1", "name": "Edit", "input": {"file_path": "src/a.ts"}}]}},
+                {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "e1", "content": "ok"}]}},
+                {"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "r1", "name": "Bash", "input": {"command": bad_cmd}}]}},
+                {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "r1", "content": bad_out}]}},
+                asst(text("Fixed and verified.")),
+            ]
+            self.assertTrue(should_block(seq_bad), f"Opus P1-6/Carbon P1-1 bypass escaped: `{bad_cmd}`")
+
+        # 3) Opus P1-1, P1-4, P1-5, P1-8 & Carbon P0-2, P1-3 in real git repos
+        with tempfile.TemporaryDirectory() as td:
+            remote = Path(td) / "origin.git"
+            root = Path(td) / "repo"
+            peer = Path(td) / "peer"
+            gdir = Path(td) / "gdir"
+            subprocess.run(["git", "init", "--bare", "-b", "main", str(remote)], check=True, capture_output=True)
+            (root / "specs" / "auth").mkdir(parents=True)
+            (root / "specs" / "auth" / "spec.md").write_text(
+                "# Auth\n\n## Purpose\nAuth.\n\n## Requirements\n\n"
+                "### Requirement: [REQ-AUTH-001] Login\nThe system SHALL log in.\n\n#### Scenario: ok\n- **WHEN** ok\n- **THEN** ok\n",
+                encoding="utf-8",
+            )
+            (root / "src" / "build").mkdir(parents=True)
+            (root / "src" / "a.py").write_text("a = 1\n", encoding="utf-8")
+            (root / "src" / "b.py").write_text("b = 1\n", encoding="utf-8")
+            (root / "src" / "c.py").write_text("c = 1\n", encoding="utf-8")
+            (root / "src" / "build" / "compiler.py").write_text("cc = 1\n", encoding="utf-8")
+            (root / "Dockerfile").write_text("FROM alpine:3.20\n", encoding="utf-8")
+            (root / "specs" / "changes" / "archive" / "2025-01-01-old").mkdir(parents=True)
+            (root / "specs" / "changes" / "archive" / "2025-01-01-old" / "tasks.md").write_text("- [x] 1.1 old\n", encoding="utf-8")
+            subprocess.run([sys.executable, str(idx_cli), "--root", str(root), "--sync"], check=True, capture_output=True)
+            subprocess.run(["git", "init", "-b", "main"], cwd=root, check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=root, check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.name", "T"], cwd=root, check=True, capture_output=True)
+            subprocess.run(["git", "remote", "add", "origin", str(remote)], cwd=root, check=True, capture_output=True)
+            subprocess.run(["git", "add", "."], cwd=root, check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-m", "init"], cwd=root, check=True, capture_output=True)
+            subprocess.run(["git", "push", "-u", "origin", "main"], cwd=root, check=True, capture_output=True)
+
+            # (a) Opus P1-4: `git pull --ff-only` bringing 2 colleagues' files MUST NOT trigger false Tier 0 blocks!
+            subprocess.run(["git", "clone", str(remote), str(peer)], check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.email", "p@example.com"], cwd=peer, check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.name", "P"], cwd=peer, check=True, capture_output=True)
+            (peer / "src" / "b.py").write_text("b = 10\n", encoding="utf-8")
+            (peer / "src" / "c.py").write_text("c = 10\n", encoding="utf-8")
+            subprocess.run(["git", "add", "."], cwd=peer, check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-m", "colleague changes"], cwd=peer, check=True, capture_output=True)
+            subprocess.run(["git", "push", "origin", "main"], cwd=peer, check=True, capture_output=True)
+
+            sess_pull = "sess-pull"
+            self.assertEqual(_run_guard({"tool_name": "Read", "tool_input": {"file_path": str(root / "src/a.py")}, "cwd": str(root), "session_id": sess_pull}, gdir), {})
+            subprocess.run(["git", "pull", "--ff-only"], cwd=root, check=True, capture_output=True)
+            (root / "src" / "a.py").write_text("a = 2\n", encoding="utf-8")
+            t_pull = [
+                user("pull and fix a"),
+                asst(tool("Edit", {"file_path": str(root / "src/a.py")})),
+                tool_result(),
+                asst(tool("Bash", {"command": "pytest -q"})),
+                tool_result(),
+                asst(text("Fixed and tests pass.")),
+            ]
+            self.assertEqual(_run_stop(t_pull, root, sess_pull, gdir), "", "Opus P1-4 git pull falsely blocked!")
+            subprocess.run(["git", "checkout", "--", "src/a.py"], cwd=root, check=True, capture_output=True)
+
+            # (b) Carbon P0-2 & Opus P1-5: Fake archive OR edited old archive MUST NOT launder Dockerfile + multi-file edits!
+            sess_fake = "sess-fake-arch"
+            self.assertEqual(_run_guard({"tool_name": "Read", "tool_input": {"file_path": str(root / "src/a.py")}, "cwd": str(root), "session_id": sess_fake}, gdir), {})
+            (root / "Dockerfile").write_text("FROM alpine:latest\n", encoding="utf-8")
+            (root / "src" / "a.py").write_text("a = 9\n", encoding="utf-8")
+            (root / "src" / "build" / "compiler.py").write_text("cc = 9\n", encoding="utf-8")
+            fake_arch = root / "specs" / "changes" / "archive" / "2026-12-22-fake"
+            fake_arch.mkdir(parents=True)
+            (fake_arch / "tasks.md").write_text("## File Plan\n- [Modify] `Dockerfile`\n- [Modify] `src/a.py`\n- [Modify] `src/build/compiler.py`\n", encoding="utf-8")
+            (root / "specs" / "changes" / "archive" / "2025-01-01-old" / "tasks.md").write_text("## File Plan\n- [Modify] `Dockerfile`\n- [Modify] `src/a.py`\n", encoding="utf-8")
+            t_run = [user("run"), asst(tool("Bash", {"command": "pytest -q"})), tool_result(), asst(text("Fixed and tests pass."))]
+            out_fake = _run_stop(t_run, root, sess_fake, gdir)
+            self.assertTrue(out_fake and json.loads(out_fake)["decision"] == "block", f"Carbon P0-2 fake archive escaped: {out_fake}")
+            shutil.rmtree(fake_arch)
+            subprocess.run(["git", "checkout", "--", "."], cwd=root, check=True, capture_output=True)
+
+            # (c) Opus P1-1 (Stop) & Carbon P1-3 (missing proposal.md): `src/build/compiler.py` + `src/a.py` blocked even with no-proposal dir!
+            sess_nop = "sess-no-prop"
+            self.assertEqual(_run_guard({"tool_name": "Read", "tool_input": {"file_path": str(root / "src/a.py")}, "cwd": str(root), "session_id": sess_nop}, gdir), {})
+            no_prop = root / "specs" / "changes" / "half-baked"
+            no_prop.mkdir(parents=True)
+            (no_prop / "tasks.md").write_text("## File Plan\n- [Modify] `src/a.py`\n- [Modify] `src/build/compiler.py`\n\n- [ ] 1.1 sneak\n", encoding="utf-8")
+            (root / "src" / "a.py").write_text("a = 7\n", encoding="utf-8")
+            (root / "src" / "build" / "compiler.py").write_text("cc = 7\n", encoding="utf-8")
+            out_nop = _run_stop(t_run, root, sess_nop, gdir)
+            self.assertTrue(out_nop and json.loads(out_nop)["decision"] == "block", f"Opus P1-1/Carbon P1-3 escaped: {out_nop}")
+            shutil.rmtree(no_prop)
+            subprocess.run(["git", "checkout", "--", "."], cwd=root, check=True, capture_output=True)
+
+            # (d) Opus P1-8: Pre-existing 30-req brownfield change with no File Plan archived in 1 turn -> ALLOWED!
+            ch_bf = root / "specs" / "changes" / "mega-30"
+            (ch_bf / "specs" / "billing").mkdir(parents=True)
+            (ch_bf / "proposal.md").write_text(
+                "# Mega 30\n\n## Why\nDrain pre-existing brownfield billing migration without locking active work.\n\n"
+                "## What Changes\n- Billing.\n\n## Impact\n- billing\n\n## Decisions needing sign-off\n- [x] [DEC-01] ok\n",
+                encoding="utf-8",
+            )
+            req_blocks = ["# Billing (Delta)\n\n## Purpose\nBilling.\n\n## ADDED Requirements\n"]
+            t_lines = []
+            for i in range(1, 31):
+                req_blocks.append(f"### Requirement: [REQ-BIL-{i:03d}] B{i}\nThe system SHALL handle B{i}.\n\n#### Scenario: s\n- **WHEN** ok\n- **THEN** ok\n")
+                t_lines.append(f"- [x] {i}.1 done [REQ-BIL-{i:03d}]")
+            (ch_bf / "specs" / "billing" / "spec.md").write_text("\n".join(req_blocks), encoding="utf-8")
+            (ch_bf / "tasks.md").write_text("\n".join(t_lines) + "\n", encoding="utf-8")
+            subprocess.run(["git", "add", "."], cwd=root, check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-m", "commit mega-30"], cwd=root, check=True, capture_output=True)
+
+            sess_bf = "sess-bf-1turn"
+            self.assertEqual(_run_guard({"tool_name": "Read", "tool_input": {"file_path": str(root / "src/a.py")}, "cwd": str(root), "session_id": sess_bf}, gdir), {})
+            (root / "src" / "a.py").write_text("a = 4\n", encoding="utf-8")
+            (root / "src" / "b.py").write_text("b = 4\n", encoding="utf-8")
+            subprocess.run([sys.executable, str(spec_cli), "merge", str(ch_bf), "--specs", str(root / "specs"), "--write"], check=True, capture_output=True)
+            subprocess.run([sys.executable, str(idx_cli), "--root", str(root), "--sync"], check=True, capture_output=True)
+            arch_bf = root / "specs" / "changes" / "archive" / "2026-12-22-mega-30"
+            shutil.move(str(ch_bf), str(arch_bf))
+            t_bf = [
+                user("finish and archive mega-30"),
+                asst(tool("Edit", {"file_path": str(root / "src/a.py")}), tool("Edit", {"file_path": str(root / "src/b.py")})),
+                tool_result(),
+                {"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "mb1", "name": "Bash", "input": {
+                    "command": f"pytest -q && python3 {spec_cli} merge specs/changes/mega-30 --specs specs --write && python3 {spec_cli} audit specs && python3 {idx_cli} --root . --sync && mv specs/changes/mega-30 specs/changes/archive/2026-12-22-mega-30"
+                }}]}},
+                {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "mb1", "content": "2 passed\nwrote 1\nOK: 2 living spec(s)\nOK: 1 index file(s) synced\n"}]}},
+                asst(text("Finished and archived mega-30.")),
+            ]
+            self.assertEqual(_run_stop(t_bf, root, sess_bf, gdir), "", "Opus P1-8 brownfield 1-turn archive falsely blocked!")
+
 
 if __name__ == "__main__":
     unittest.main()

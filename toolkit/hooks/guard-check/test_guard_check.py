@@ -2564,6 +2564,109 @@ class GuardCheckTests(unittest.TestCase):
                     bad_cmd,
                 )
 
+    def test_round6_bracket_globs_archive_lock_src_build_cap_and_rule1(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "repo"
+            root.mkdir()
+            changes = make_managed_repo(root, layout="specs")
+            (root / ".env").write_text("SECRET=1\n", encoding="utf-8")
+            (root / "README.md").write_text("# App\n", encoding="utf-8")
+            (root / "Dockerfile").write_text("FROM alpine:3.20\n", encoding="utf-8")
+            (root / "src" / "a.py").write_text("a = 1\n", encoding="utf-8")
+            (root / "src" / "b.py").write_text("b = 1\n", encoding="utf-8")
+            (root / "src" / "build" / "migrations").mkdir(parents=True)
+            (root / "src" / "build" / "compiler.py").write_text("c = 1\n", encoding="utf-8")
+            (root / "src" / "build" / "migrations" / "1.sql").write_text("SELECT 1;\n", encoding="utf-8")
+            ch = add_change(changes, "c1", decisions="- [x] [DEC-01] ok")
+            (ch / "tasks.md").write_text("## File Plan\n- [Modify] `src/a.py`\n\n- [ ] 1.1 work [REQ-BILL-001]\n", encoding="utf-8")
+            arch_old = changes / "archive" / "2025-01-01-old"
+            arch_old.mkdir(parents=True)
+            (arch_old / "tasks.md").write_text("- [x] 1.1 old\n", encoding="utf-8")
+            subprocess.run(["git", "add", "."], cwd=root, check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-m", "seed r6"], cwd=root, check=True, capture_output=True)
+            gdir = Path(tmp) / "gdir"
+            t = Path(tmp) / "t.jsonl"
+            t.write_text(json.dumps({"type": "user", "uuid": "u-r6", "message": {"content": "work"}}) + "\n", encoding="utf-8")
+
+            def _deny(tool_name: str, tool_input: dict, mode: str = "enforce", cwd_p: Path = root) -> None:
+                res = self._run_hook(
+                    dict(REAL_CLAUDE_SAMPLE, cwd=str(cwd_p), session_id="s-r6", transcript_path=str(t),
+                         tool_name=tool_name, tool_input=tool_input),
+                    gdir, mode=mode,
+                )
+                self.assertEqual(res.get("hookSpecificOutput", {}).get("permissionDecision"), "deny", f"{tool_name} {tool_input} ({mode}) -> {res}")
+
+            # 1) Carbon P0-1 & Opus P1-2: Shell `[...]` globs MUST expand & be DENIED (never confused with Next.js `[id]`!)
+            for bad_glob_cmd in (
+                "rm .en[v]",
+                "cp README.md .[e]nv",
+                "echo X > .en[v]",
+                "sed -i '' 's/1/2/' src/[ab].py",
+                "rm src/[a-z].py",
+                "sed -i '' 's/3.20/latest/' [D]ockerfile",
+            ):
+                _deny("Bash", {"command": bad_glob_cmd})
+            # Same-turn `[p]roposal.md` DEC self-approval via bracket glob -> DENIED!
+            ch_open = add_change(changes, "c-open", decisions="- [ ] [DEC-01] Pick")
+            t_open = Path(tmp) / "t_open.jsonl"
+            t_open.write_text(
+                json.dumps({"type": "user", "uuid": "u-open", "message": {"content": "draft"}}) + "\n"
+                + json.dumps({"type": "assistant", "message": {"content": [
+                    {"type": "tool_use", "id": "w1", "name": "Write", "input": {"file_path": str(ch_open / "proposal.md"), "content": VALID_PROPOSAL.format(decisions="- [ ] [DEC-01] Pick")}},
+                ]}}) + "\n",
+                encoding="utf-8",
+            )
+            res_p = self._run_hook(
+                dict(REAL_CLAUDE_SAMPLE, cwd=str(root), session_id="s-r6-open", transcript_path=str(t_open),
+                     tool_name="Bash", tool_input={"command": "sed -i '' 's/\\[ \\]/[x]/' specs/changes/c-open/[p]roposal.md"}),
+                gdir,
+            )
+            self.assertEqual(res_p.get("hookSpecificOutput", {}).get("permissionDecision"), "deny", res_p)
+            import shutil
+            shutil.rmtree(ch_open)
+
+            # 2) Carbon P0-2: Direct Write/Edit/rm inside `changes/archive/` DENIED; standard `mv` archiving still ALLOWED!
+            _deny("Write", {"file_path": str(changes / "archive" / "2026-12-22-fake" / "tasks.md"), "content": "## File Plan\n- [Modify] `Dockerfile`\n"})
+            _deny("Edit", {"file_path": str(arch_old / "tasks.md"), "old_string": "old", "new_string": "hacked"})
+            _deny("Bash", {"command": "rm specs/changes/archive/2025-01-01-old/tasks.md"})
+            self.assertEqual(
+                self._run_hook(dict(REAL_CLAUDE_SAMPLE, cwd=str(root), session_id="s-r6", transcript_path=str(t),
+                                    tool_name="Bash", tool_input={"command": "mv specs/changes/c1 specs/changes/archive/2026-12-22-c1"}), gdir),
+                {},
+            )
+
+            # 3) Opus P1-1: Real source under `src/build/` & `src/build/migrations/1.sql` PROTECTED!
+            _deny("Edit", {"file_path": str(root / "src/build/compiler.py"), "old_string": "1", "new_string": "2"})
+            _deny("Edit", {"file_path": str(root / "src/build/migrations/1.sql"), "old_string": "1", "new_string": "2"})
+
+            # 4) Carbon P2-1: Brand-new non-existent change dir first `Write` with >24 reqs DENIED!
+            big_delta = "# Billing (Delta)\n\n## ADDED Requirements\n\n" + "\n".join(
+                f"### Requirement: [REQ-NEW-{i:03d}] R{i}\nThe system SHALL do {i}.\n\n#### Scenario: s\n- **WHEN** a\n- **THEN** b\n"
+                for i in range(1, 27)
+            )
+            _deny("Write", {"file_path": str(changes / "brand-new" / "specs" / "billing" / "spec.md"), "content": big_delta})
+
+            # 5) Opus P1-7 / Carbon P2-2: Catastrophic Rule 1 non-Git commands DENIED in BOTH enforce & warn & unmanaged dirs!
+            unmanaged = Path(tmp) / "unmanaged"
+            unmanaged.mkdir()
+            for cat_cmd in (
+                "rm -rf /",
+                "rm -rf ~",
+                "rm -rf .git",
+                "dropdb prod",
+                "psql -c 'DROP DATABASE prod'",
+                "docker compose down -v",
+            ):
+                _deny("Bash", {"command": cat_cmd}, mode="warn", cwd_p=unmanaged)
+                _deny("Bash", {"command": cat_cmd}, mode="enforce", cwd_p=root)
+            for safe_cmd in ("docker compose down", "psql -c 'SELECT 1'", "rm -rf /tmp/safe_test_dir"):
+                self.assertEqual(
+                    self._run_hook(dict(REAL_CLAUDE_SAMPLE, cwd=str(unmanaged), session_id="s-r6-safe",
+                                        tool_name="Bash", tool_input={"command": safe_cmd}), gdir, mode="enforce"),
+                    {},
+                    safe_cmd,
+                )
+
 
 if __name__ == "__main__":
     unittest.main()

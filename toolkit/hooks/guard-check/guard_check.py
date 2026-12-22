@@ -105,10 +105,11 @@ CAPTURE_ONLY_PROGS = frozenset({
 })
 EPHEMERAL_CLEANUP_DIRS = frozenset({
     ".pytest_cache", "__pycache__", ".mypy_cache", ".ruff_cache", ".tox", ".nox",
-    ".venv", "venv", "node_modules", "dist", "build", "out", "target", ".cache",
-    "coverage", ".next", ".nuxt", ".svelte-kit", ".parcel-cache", ".turbo",
+    ".venv", "venv", "node_modules", ".cache",
+    ".next", ".nuxt", ".svelte-kit", ".parcel-cache", ".turbo",
     "htmlcov", ".eggs",
 })
+ROOT_BUILD_ARTIFACT_DIRS = frozenset({"dist", "build", "out", "target", "coverage"})
 EPHEMERAL_GLOB_SUFFIXES = (".log", ".out", ".err", ".tmp", ".bak", ".orig", ".pyc", ".pyo", ".swp")
 EPHEMERAL_ARTIFACT_BASENAME_RE = re.compile(
     r"^(?:\.coverage(?:\..+)?|coverage\.xml|cobertura\.xml|junit[^/]*\.xml|test-results[^/]*\.xml|report\.xml|\.ds_store|thumbs\.db)$",
@@ -132,6 +133,7 @@ STRUCTURAL_BOUNDARY_RE = re.compile(
 )
 CHANGE_PROPOSAL_RE = re.compile(r"(?:^|/)(?:openspec/|specs/)?changes/(?!archive(?:/|$))([^/]+)/proposal\.md$")
 CHANGE_ANY_ARTIFACT_RE = re.compile(r"(?:^|/)(?:openspec/|specs/)?changes/(?!archive(?:/|$))([^/]+)(?:/|$)")
+ARCHIVE_ANY_PATH_RE = re.compile(r"(?:^|/)(?:openspec/|specs/)?changes/archive(?:/|$)")
 CHANGE_DIR_PREFIX_RE = re.compile(r"^((?:openspec/|specs/)?changes/(?!archive(?:/|$))([^/]+))(?:/|$)")
 CHANGE_NON_LOCKING_ARTIFACT_RE = re.compile(
     r"(?:^|/)(?:openspec/|specs/)?changes/(?!archive(?:/|$))([^/]+)/(?:handoff\.md$|learnings\.md$|design\.md$|workers(?:/|$))"
@@ -632,7 +634,7 @@ def _is_output_capture_redirect(seg: str, tokens: list[str], target: str) -> boo
 
 
 def _is_ephemeral_or_ignored_path(abs_p: Path, repo_root: Path | None) -> bool:
-    """True for repo-relative cache/build/artifact paths (`.pytest_cache`, `dist`, `.coverage`, `.DS_Store`) or gitignored paths."""
+    """True for repo-relative cache/root-build/artifact paths or gitignored paths (never structural or git-tracked source)."""
     rel_str = str(abs_p).replace("\\", "/")
     if repo_root is not None:
         rr = _safe_resolve(repo_root)
@@ -647,11 +649,39 @@ def _is_ephemeral_or_ignored_path(abs_p: Path, repo_root: Path | None) -> bool:
                 rel_str = abs_p.relative_to(repo_root).as_posix()
             except ValueError:
                 rel_str = abs_p.name
-    parts = [p for p in rel_str.split("/") if p]
+    norm_rel = _norm_repo_rel(rel_str)
+    if STRUCTURAL_BOUNDARY_RE.search(norm_rel):
+        return False
+    parts = [p for p in norm_rel.split("/") if p]
     if any(p.lower() in ("specs", "openspec", "changes", ".harness") for p in parts):
         return False
+    mod = _load_spec_check()
+    if mod is not None and hasattr(mod, "is_ephemeral_artifact"):
+        try:
+            if mod.is_ephemeral_artifact(norm_rel, repo_root=repo_root):
+                return True
+        except TypeError:
+            if mod.is_ephemeral_artifact(norm_rel):
+                return True
     if any(p in EPHEMERAL_CLEANUP_DIRS or p.endswith(".egg-info") for p in parts):
         return True
+    is_root_build = bool(
+        (parts and parts[0] in ROOT_BUILD_ARTIFACT_DIRS)
+        or (len(parts) >= 3 and parts[0] in ("packages", "apps", "services") and parts[2] in ROOT_BUILD_ARTIFACT_DIRS)
+    )
+    if is_root_build:
+        tracked = False
+        if repo_root is not None and _safe_exists(repo_root / ".git"):
+            try:
+                rt = subprocess.run(
+                    ["git", "ls-files", "--", norm_rel],
+                    cwd=repo_root, capture_output=True, text=True, check=False, timeout=2,
+                )
+                tracked = bool(rt.returncode == 0 and rt.stdout.strip())
+            except (OSError, subprocess.SubprocessError):
+                tracked = False
+        if not tracked:
+            return True
     base = parts[-1] if parts else abs_p.name
     if EPHEMERAL_ARTIFACT_BASENAME_RE.match(base) or CAPTURE_TXT_BASENAME_RE.match(base) or base.lower().endswith((".pyc", ".pyo")):
         return True
@@ -1230,16 +1260,46 @@ def _expand_shell_vars(raw: str, shell_vars: dict[str, str], loop_vars: dict[str
     return [expanded]
 
 
+_BRACKET_ROUTE_DIR_SEG_RE = re.compile(
+    r"^\[(?:\[)?(?:\.\.\.)?[A-Za-z_][A-Za-z0-9_]*(?:=[A-Za-z_][A-Za-z0-9_]*)?\]?\]$"
+)
+_BRACKET_ROUTE_LEAF_RE = re.compile(
+    r"^\[(?:\[)?(?:\.\.\.)?[A-Za-z_][A-Za-z0-9_]*(?:=[A-Za-z_][A-Za-z0-9_]*)?\]?\]\."
+    r"(?:tsx|ts|jsx|js|mjs|cjs|svelte|vue|astro|mdx)$",
+    re.I,
+)
+
+
 def _is_literal_bracket_route(raw_p: str, base_cwd: Path | None) -> bool:
-    """True for Next.js/SvelteKit dynamic routes like `app/(auth)/[id]/page.tsx` or `[...slug]` (NOT shell globs!)."""
+    """True ONLY for real Next.js/SvelteKit dynamic routes — NEVER shell `[...]` globs like `.en[v]` or `src/[ab].py`."""
     if "*" in raw_p or "?" in raw_p or "[" not in raw_p:
         return False
     p = Path(_expand_tilde(raw_p))
     if not p.is_absolute() and base_cwd is not None:
         p = base_cwd / p
-    if _safe_exists(p) or _safe_exists(p.parent):
+    # 1) Exact literal path exists on disk via lstat (no glob expansion!)
+    if _safe_exists(p):
         return True
-    return bool(re.search(r"(?:^|/)\[\.{0,3}[A-Za-z0-9_=-]+\](?:/|$)", raw_p.replace("\\", "/")))
+    # 2) Non-existent new route: every segment containing `[` must be a pure framework route segment
+    #    (never partial filename globs like `.[e]nv`, `[p]roposal.md`, `[D]ockerfile`, `[ab].py`, `[a-z].py`)
+    #    AND must NOT expand to any existing file via shell globbing.
+    parts = [seg for seg in raw_p.replace("\\", "/").split("/") if seg]
+    if not parts:
+        return False
+    saw_bracket = False
+    for idx, seg in enumerate(parts):
+        if "[" not in seg and "]" not in seg:
+            continue
+        saw_bracket = True
+        is_last = idx == len(parts) - 1
+        if is_last:
+            if not _BRACKET_ROUTE_LEAF_RE.match(seg):
+                return False
+        elif not _BRACKET_ROUTE_DIR_SEG_RE.match(seg):
+            return False
+    if not saw_bracket:
+        return False
+    return not _expand_shell_glob(raw_p, base_cwd)
 
 
 def _extract_shell_write_targets(
@@ -1313,6 +1373,12 @@ def _extract_shell_write_targets(
                         _emit_concrete(mode, mp, base_cwd, recurse_delete=recurse_delete, allow_secret_outside=allow_secret_outside)
                 else:
                     _emit_concrete(mode, b_item, base_cwd, recurse_delete=recurse_delete, allow_secret_outside=allow_secret_outside)
+                    # Defense-in-depth (Opus P1-2 / Carbon P0-1): if a literal bracket path ALSO matches other files as a glob, emit them too
+                    if _has_glob_meta(b_item):
+                        lit_abs = str(_resolve_with_cwd(b_item, base_cwd))
+                        for mp in _expand_shell_glob(b_item, base_cwd):
+                            if str(_resolve_with_cwd(mp, base_cwd)) != lit_abs:
+                                _emit_concrete(mode, mp, base_cwd, recurse_delete=recurse_delete, allow_secret_outside=allow_secret_outside)
 
     def _emit_concrete(
         mode: str,
@@ -3206,10 +3272,13 @@ def _resolve_rel(
         return None
 
 
-def _is_production_source(rel_path: str, allow_companion_configs: bool = True) -> bool:
+def _is_production_source(rel_path: str, allow_companion_configs: bool = True, repo_root: Path | None = None) -> bool:
     mod = _load_spec_check()
     if mod is not None and hasattr(mod, "is_production_source"):
-        return bool(mod.is_production_source(rel_path, allow_companion_configs=allow_companion_configs))
+        try:
+            return bool(mod.is_production_source(rel_path, allow_companion_configs=allow_companion_configs, repo_root=repo_root))
+        except TypeError:
+            return bool(mod.is_production_source(rel_path, allow_companion_configs=allow_companion_configs))
     norm = _norm_repo_rel(rel_path)
     if norm.startswith(("/tmp/", "/private/tmp/")) or norm.startswith(NON_PROD_PREFIXES):
         return False
@@ -4161,6 +4230,47 @@ def _check_global_cmd(cmd: str, repo_root: Path, cwd: Path | None = None, _depth
             if err:
                 return err
 
+        # Opus P1-7 / Carbon P2-2: Catastrophic non-Git red lines (always enforced in both enforce and warn modes)
+        if prog == "rm":
+            is_rec = any(
+                t == "--recursive" or (t.startswith("-") and not t.startswith("--") and ("r" in t[1:] or "R" in t[1:]))
+                for t in rest
+            )
+            if is_rec:
+                home_res = _safe_resolve(Path.home())
+                for raw_t in _non_flag_args(rest):
+                    if (
+                        re.match(r"^/+(?:\*)?$", raw_t)
+                        or raw_t in ("~", "~/", "~/*", "$HOME", "${HOME}", "$HOME/*", "${HOME}/*")
+                        or raw_t.rstrip("/") == ".git"
+                        or raw_t.rstrip("/").endswith("/.git")
+                    ):
+                        return f"Blocked: catastrophic recursive delete `{raw_t}` requires explicit human confirmation."
+                    p_t = Path(_expand_tilde(raw_t))
+                    if not p_t.is_absolute():
+                        p_t = cur_cwd / p_t
+                    rp_t = _safe_resolve(p_t)
+                    if rp_t is not None and (str(rp_t) == "/" or (home_res is not None and rp_t == home_res) or rp_t.name == ".git"):
+                        return f"Blocked: catastrophic recursive delete targeting `{rp_t}` requires explicit human confirmation."
+        if prog == "dropdb":
+            return "Blocked: `dropdb` permanently destroys a database; ask the user for explicit confirmation first."
+        if prog in ("psql", "mysql", "mariadb", "sqlite3", "mongosh", "mongo", "clickhouse-client", "cockroach"):
+            sql_blob = " ".join(rest) + "\n" + "\n".join(hd_by_idx[h]["body"] for h in seg_hd_ids if h in hd_by_idx)
+            if re.search(r"\b(?:DROP\s+(?:DATABASE|SCHEMA)|TRUNCATE\s+TABLE)\b|dropDatabase\s*\(", sql_blob, re.I):
+                return f"Blocked: destructive database statement in `{prog}` requires explicit human confirmation."
+        if prog in ("docker", "docker-compose", "podman", "podman-compose"):
+            pos_dk = _non_flag_args(rest)
+            is_compose = prog.endswith("-compose") or (bool(pos_dk) and pos_dk[0] == "compose")
+            if is_compose and "down" in pos_dk:
+                down_idx = next((i for i, t in enumerate(rest) if t == "down"), -1)
+                after_down = rest[down_idx + 1 :] if down_idx >= 0 else []
+                if any(t in ("-v", "--volumes") or (t.startswith("-") and not t.startswith("--") and "v" in t[1:]) for t in after_down):
+                    return "Blocked: `docker compose down -v` destroys database/service volumes; ask the user for explicit confirmation first."
+            elif len(pos_dk) >= 2 and pos_dk[0] == "volume" and pos_dk[1] in ("rm", "prune"):
+                return f"Blocked: `{prog} volume {pos_dk[1]}` permanently deletes volumes; ask the user for explicit confirmation first."
+            elif len(pos_dk) >= 2 and pos_dk[0] == "system" and pos_dk[1] == "prune" and "--volumes" in rest:
+                return f"Blocked: `{prog} system prune --volumes` permanently deletes volumes; ask the user for explicit confirmation first."
+
         sub = _git_subcommand_with_cwd(tokens, cur_cwd)
         if sub:
             sub_name, sub_args, git_cwd = sub
@@ -4507,6 +4617,15 @@ def _evaluate_for_root(
                 _write_receipt(gdir, rk, rec)
             continue
 
+        # Carbon P0-2 / Opus P1-5: Archived changes are immutable history (only standard whole-package archive mv allowed)
+        if mode != "archive" and _rx_search(ARCHIVE_ANY_PATH_RE, rel, ci):
+            return _deny(
+                is_agy,
+                f"Blocked: `{rel}` is inside `changes/archive/`, which is immutable history; "
+                "cannot create, edit, or delete archived change artifacts directly.",
+                is_claude=is_claude,
+            )
+
         m_meta = _rx_search(CHANGE_META_RE, rel, ci)
         if m_meta:
             slug = m_meta.group(1)
@@ -4560,8 +4679,8 @@ def _evaluate_for_root(
         if (m_delta or m_delta_dir) and mode != "delete":
             slug = (m_delta or m_delta_dir).group(1)
             ch_dir, _ck = _resolve_change_dir_from_rel(repo_root, rel, ci)
-            if ch_dir and _safe_is_dir(ch_dir) and not _has_valid_emergency():
-                cap_st = _change_capacity_status(ch_dir, baseline_ref=sess_base_head)
+            if ch_dir and not _has_valid_emergency():
+                cap_st = _change_capacity_status(ch_dir, baseline_ref=sess_base_head) if _safe_is_dir(ch_dir) else {}
                 abs_delta = repo_root / rel
                 if cap_st.get("ratchet_locked"):
                     if m_delta_dir:
@@ -4731,9 +4850,9 @@ def _evaluate_for_root(
         # Opus P1-2: Deleting a session-captured output file (e.g., `rm out.txt` / `rm custom.txt`) is allowed in both Tier 0 and Tier 1
         if t_mode == "delete" and rel in captured_outs:
             continue
-        if _is_production_source(rel, allow_companion_configs=True):
+        if _is_production_source(rel, allow_companion_configs=True, repo_root=repo_root):
             prod_targets_tier0.append(rel)
-        if _is_production_source(rel, allow_companion_configs=False):
+        if _is_production_source(rel, allow_companion_configs=False, repo_root=repo_root):
             prod_targets_strict.append(rel)
     if not prod_targets_strict or not managed:
         return _allow(is_agy)
@@ -4802,7 +4921,7 @@ def _evaluate_for_root(
                     continue
                 for _, raw_p in _extract_edit_targets(t_name, t_args, cwd=cwd, repo_root=repo_root):
                     r = _resolve_rel(raw_p, cwd, repo_root, case_insensitive=ci)
-                    if r and r not in captured_outs and _is_production_source(r, allow_companion_configs=True):
+                    if r and r not in captured_outs and _is_production_source(r, allow_companion_configs=True, repo_root=repo_root):
                         turn_edits.add(r)
 
         # Primary Tier 0 source of truth: git dirty files minus session baseline snapshot & captured outputs
@@ -4817,7 +4936,7 @@ def _evaluate_for_root(
             for rel in dirty - baseline:
                 if rel in t0_captured_outs:
                     continue
-                if _is_production_source(rel, allow_companion_configs=True):
+                if _is_production_source(rel, allow_companion_configs=True, repo_root=repo_root):
                     touched.add(rel)
 
         # Allow deleting a captured output file created in this session (e.g., `rm custom_out.txt`)
@@ -4830,7 +4949,7 @@ def _evaluate_for_root(
                 if r in t0_captured_outs:
                     continue
                 if dirty is None or r in dirty:
-                    if _is_production_source(r, allow_companion_configs=True):
+                    if _is_production_source(r, allow_companion_configs=True, repo_root=repo_root):
                         touched.add(r)
 
         projected = touched | set(prod_targets_tier0)
