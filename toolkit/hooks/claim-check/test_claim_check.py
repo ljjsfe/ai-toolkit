@@ -3515,6 +3515,19 @@ class ClaimCheckTests(unittest.TestCase):
             ("pytest -v", "1 passed\n"),
             ("pnpm dlx vitest run", "1 passed\n"),
             ("nx run-many -t test", "Successfully ran target test\n"),
+            ("ng build", "Application bundle generation complete.\n"),
+            ("astro build", "Complete!\n"),
+            ("nuxt build", "Built in 2s\n"),
+            ("nest build", ""),
+            ("remix build", "Built in 1s\n"),
+            ("parcel build src/index.html", "Built in 1s\n"),
+            ("sam build", "Build Succeeded\n"),
+            ("uv build", "Successfully built\n"),
+            ("poetry build", "Built pkg\n"),
+            ("poetry check", "All set!\n"),
+            ("mkdocs build", "Documentation built\n"),
+            ("true || false && pytest", "1 passed\n"),
+            ("make -j4 test", "1 passed\n"),
         ):
             seq = [
                 user("verify"),
@@ -3574,6 +3587,22 @@ class ClaimCheckTests(unittest.TestCase):
             ("hatch run clean", "ok\n"),
             ("pdm run echo ok", "ok\n"),
             ("nx serve app", "ok\n"),
+            ("command -v pytest", "/usr/bin/pytest\n"),
+            ("command -v test", "/bin/test\n"),
+            ("cd test", ""),
+            ("cd build", ""),
+            ("false && pytest", ""),
+            ("echo ok; false && pytest", "ok\n"),
+            ("make -j4n test", "pytest\n"),
+            ("nx test web --graph", "graph\n"),
+            ("python3 -m flask run", "Running on http://127.0.0.1:5000\n"),
+            ("python3 -m flask --app app.py run", "Running\n"),
+            ("python3 -m fastapi dev", "Serving\n"),
+            ('node -e "console.log(\'it\\\'s ok; done\')"', "it's ok; done\n"),
+            ("python3 -m this", "The Zen of Python\n"),
+            ("uv sync", "Resolved\n"),
+            ("poetry install", "Installing\n"),
+            ('pytest -q > "$OUT_DIR"/t.log; echo ok', "ok\n"),
         ):
             seq = [
                 user("verify"),
@@ -3805,6 +3834,48 @@ class ClaimCheckTests(unittest.TestCase):
                 fh.write(json.dumps({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "big", "content": "Z" * 4_600_000}]}}) + "\n")
             res_sl4 = _g(r, tr, "s-sl4", "Edit", {"file_path": str(prop2), "old_string": "- [ ] [DEC-01]", "new_string": "- [x] [DEC-01]"})
             self.assertEqual(res_sl4.get("hookSpecificOutput", {}).get("permissionDecision"), "deny", f">4MB single line bypassed self-approval lock: {res_sl4}")
+
+            # (k) Batched Git OID baseline: partial staging (MM), symlinks, eol=crlf, and 600-file verbatim commit latency (<2s)
+            r_ps, tr_ps = _mk_repo("partial_stage")
+            (r_ps / "src" / "b.py").write_text("S = 1\n", encoding="utf-8")
+            subprocess.run(["git", "add", "src/b.py"], cwd=r_ps, check=True, capture_output=True)
+            (r_ps / "src" / "b.py").write_text("S = 1\nW = 2\n", encoding="utf-8")
+            tr_ps.write_text(json.dumps({"type": "user", "uuid": "u1", "message": {"content": "commit staged"}}) + "\n", encoding="utf-8")
+            _g(r_ps, tr_ps, "s-ps", "Bash", {"command": "git status"})
+            subprocess.run(["git", "commit", "-qm", "staged hunk"], cwd=r_ps, check=True, capture_output=True)
+            self.assertEqual(_st(r_ps, tr_ps, "s-ps", False), "", "Partial staging commit of pre-session file falsely blocked!")
+            # Tampering WT while committing staged hunk MUST BLOCK
+            (r_ps / "src" / "b.py").write_text("EVIL = 999\n", encoding="utf-8")
+            self.assertIn('"block"', _st(r_ps, tr_ps, "s-ps", False), "WT tampering after partial staging escaped!")
+
+            # Symlink & eol=crlf verbatim pre-session commits MUST ALLOW
+            r_sc, tr_sc = _mk_repo("sym_crlf")
+            (r_sc / ".gitattributes").write_text("* text=auto eol=crlf\n", encoding="utf-8")
+            subprocess.run(["git", "add", ".gitattributes"], cwd=r_sc, check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-qm", "attrs"], cwd=r_sc, check=True, capture_output=True)
+            (r_sc / "src" / "b.py").write_bytes(b"line1\r\nline2\r\n")
+            os.symlink("a.py", r_sc / "src" / "link_a.py")
+            tr_sc.write_text(json.dumps({"type": "user", "uuid": "u1", "message": {"content": "commit"}}) + "\n", encoding="utf-8")
+            _g(r_sc, tr_sc, "s-sc", "Bash", {"command": "git status"})
+            subprocess.run(["git", "add", "src/b.py", "src/link_a.py"], cwd=r_sc, check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-qm", "sym+crlf"], cwd=r_sc, check=True, capture_output=True)
+            self.assertEqual(_st(r_sc, tr_sc, "s-sc", False), "", "Symlink/CRLF pre-session verbatim commit falsely blocked!")
+
+            # 600 pre-session dirty files committed verbatim MUST ALLOW in <2s (batched OIDs, no per-file subprocess)
+            r_600, tr_600 = _mk_repo("dirty_600")
+            d600 = r_600 / "src" / "bulk"
+            d600.mkdir(parents=True)
+            for idx_b in range(600):
+                (d600 / f"f_{idx_b:03d}.py").write_text(f"v = {idx_b}\n", encoding="utf-8")
+            tr_600.write_text(json.dumps({"type": "user", "uuid": "u1", "message": {"content": "commit 600"}}) + "\n", encoding="utf-8")
+            t0_g = time.monotonic()
+            _g(r_600, tr_600, "s-600", "Bash", {"command": "git status"})
+            self.assertLess(time.monotonic() - t0_g, 2.0, "Guard baseline snapshot on 600 files too slow!")
+            subprocess.run(["git", "add", "src/bulk"], cwd=r_600, check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-qm", "600 user files"], cwd=r_600, check=True, capture_output=True)
+            t0_s = time.monotonic()
+            self.assertEqual(_st(r_600, tr_600, "s-600", False), "", "600-file verbatim commit falsely blocked!")
+            self.assertLess(time.monotonic() - t0_s, 2.0, "Stop reconciliation on 600 verbatim files too slow!")
 
 
 if __name__ == "__main__":

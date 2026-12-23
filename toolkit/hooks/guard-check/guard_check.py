@@ -98,8 +98,10 @@ from _harness_git import (  # noqa: E402
     _git_has_stash,
     _git_head_sha,
     _git_in_progress_op,
+    _git_index_oids,
     _git_stash_oids,
     _git_unmerged_files,
+    _git_working_tree_oids,
     compute_core_digest,
     read_git_head_fast,
 )
@@ -116,6 +118,7 @@ from _harness_shell import (  # noqa: E402
     _extract_git_head_revert_paths_from_tokens,
     _extract_herestring_texts,
     _extract_nested_shell_scripts,
+    _extract_redir_matches,
     _extract_shell_functions,
     _find_exec_is_pure_rm_placeholder,
     _find_extract_exec_clauses,
@@ -140,7 +143,6 @@ from _harness_shell import (  # noqa: E402
     _strip_subshell_parens,
     _unfold_literals,
     _unfold_small_literals,
-    _unescape_redir_match,
     extract_node_script_info,
     extract_python_ast_info,
     extract_shell_write_targets as _extract_shell_write_targets,
@@ -170,7 +172,8 @@ _SYSTEM_CRITICAL_ROOTS = frozenset({
     "/private/etc", "/private/var",
 })
 _SQL_CLIENT_PROGS = frozenset({
-    "psql", "mysql", "mariadb", "sqlite3", "duckdb", "mongosh", "mongo", "clickhouse-client", "clickhouse", "cockroach",
+    "psql", "mysql", "mariadb", "sqlite3", "duckdb", "mongosh", "mongo",
+    "clickhouse-client", "clickhouse-local", "clickhouse", "cockroach",
 })
 _SQL_QUERY_VALUE_FLAGS = frozenset({"-c", "--command", "-e", "--execute", "-q", "--query", "--eval"})
 _SQL_NON_QUERY_VALUE_FLAGS = frozenset({
@@ -433,7 +436,7 @@ def _extract_static_heredoc_overwrite(
     toks = _strip_env_and_sudo(_shlex_tokens(REDIRECT_RE.sub(" ", seg)))
     if not toks or Path(toks[0]).name != "cat" or ">>" in _strip_quoted_text(seg):
         return False, ""
-    redirs = [rm.group(1) or rm.group(2) or rm.group(3) or "" for rm in REDIRECT_RE.finditer(seg)]
+    redirs = [t for _, t in _extract_redir_matches(seg, regex=REDIRECT_RE) if t]
     if len(redirs) != 1:
         return False, ""
     ci = _is_case_insensitive_fs(repo_root) if repo_root is not None else False
@@ -1209,16 +1212,11 @@ def _check_global_cmd(
                 prev_sep = sep_after
                 continue
 
-            # Collect unquoted input redirections `< file` and strip them from command tokens
+            # Strip unquoted input redirections `< file` before tokenizing, then expand paths with full `seg_vars`
             in_file_texts: list[str] = []
             seg_no_in = seg_clean
-            uq_in = _strip_quoted_text(seg_clean)
-            in_matches = [m_i for m_i in INPUT_REDIRECT_RE.finditer(seg_clean) if not (m_i.start() < len(uq_in) and uq_in[m_i.start()] == " ")]
-            for m_i in reversed(in_matches):
-                in_raw = _unescape_redir_match(m_i).strip("'\"")
-                if in_raw:
-                    in_raw = _unfold_small_literals(in_raw, folded_map) if folded_map else in_raw
-                    in_file_texts.append(_read_local_text_file(_expand_shell_vars(in_raw, global_vars, loop_vars)[0], cur_cwd))
+            in_matches = _extract_redir_matches(seg_clean, regex=INPUT_REDIRECT_RE, folded_map=folded_map)
+            for m_i, _ in reversed(in_matches):
                 seg_no_in = seg_no_in[: m_i.start()] + " " + seg_no_in[m_i.end() :]
 
             seg_vars = dict(global_vars)
@@ -1232,6 +1230,9 @@ def _check_global_cmd(
                 k, _, v = rt.partition("=")
                 if "$(" not in v and "`" not in v:
                     seg_vars[k] = _expand_tilde(_expand_shell_vars(v, seg_vars, loop_vars)[0])
+            for _, in_raw in in_matches:
+                if in_raw:
+                    in_file_texts.append(_read_local_text_file(_expand_shell_vars(in_raw, seg_vars, loop_vars)[0], cur_cwd))
 
             pre_toks = _strip_env_and_sudo(raw_toks_in)
             exp_tokens = _expand_tokens_with_wordsplit(seg_no_in, pre_toks, seg_vars, loop_vars, array_vars)
@@ -1422,61 +1423,61 @@ def _check_global_cmd(
                     sql_rest = rest[ch_idx + 1 :]
                 else:
                     sql_rest = rest
+                # Parse SQL CLI flags accurately so queries starting with `-- comment` are NEVER dropped as CLI flags
+                sql_parts: list[str] = []
+                i_sq = 0
+                while i_sq < len(sql_rest):
+                    tok = sql_rest[i_sq]
+                    if tok in _SQL_QUERY_VALUE_FLAGS and i_sq + 1 < len(sql_rest):
+                        sql_parts.append(_unfold_literals(sql_rest[i_sq + 1], folded_map))
+                        i_sq += 2
+                        continue
+                    if tok in ("-f", "--file") and i_sq + 1 < len(sql_rest):
+                        sql_parts.append(_read_local_text_file(_unfold_small_literals(sql_rest[i_sq + 1], folded_map), cur_cwd))
+                        i_sq += 2
+                        continue
+                    if tok.startswith("-f") and len(tok) > 2 and not tok.startswith("--"):
+                        sql_parts.append(_read_local_text_file(_unfold_small_literals(tok[2:], folded_map), cur_cwd))
+                        i_sq += 1
+                        continue
+                    if tok.startswith("--file=") and len(tok) > 7:
+                        sql_parts.append(_read_local_text_file(_unfold_small_literals(tok.split("=", 1)[1], folded_map), cur_cwd))
+                        i_sq += 1
+                        continue
+                    if tok in _SQL_NON_QUERY_VALUE_FLAGS and i_sq + 1 < len(sql_rest):
+                        i_sq += 2
+                        continue
+                    if tok.startswith("--") and "=" in tok and not any(ch.isspace() for ch in tok.partition("=")[0]):
+                        opt_k, _, opt_v = tok.partition("=")
+                        if opt_k in _SQL_QUERY_VALUE_FLAGS:
+                            sql_parts.append(_unfold_literals(opt_v, folded_map))
+                        i_sq += 1
+                        continue
+                    if tok.startswith(("-c", "-e", "-q")) and len(tok) > 2 and not tok.startswith("--"):
+                        sql_parts.append(_unfold_literals(tok[2:], folded_map))
+                        i_sq += 1
+                        continue
+                    if tok.startswith("-") and not any(ch.isspace() for ch in tok):
+                        i_sq += 1
+                        continue
+                    sql_parts.append(_unfold_literals(tok, folded_map))
+                    i_sq += 1
+                if joined_stdin:
+                    sql_parts.append(joined_stdin)
+                raw_sql = "\n".join(sql_parts)
+                if prog == "sqlite3":
+                    for m_rd in re.finditer(r"(?m)(?:^|\s)\.read\s+(['\"]?)([^\s'\";]+)\1", raw_sql):
+                        sql_parts.append(_read_local_text_file(m_rd.group(2), cur_cwd))
+                    raw_sql = "\n".join(sql_parts)
+                is_bs_sql = prog in ("mysql", "mariadb", "clickhouse-client", "clickhouse-local", "clickhouse")
+                stripped_sql = _strip_sql_literals_and_comments(raw_sql, backslash_escapes=is_bs_sql)
                 is_mem_sqlite = (
                     prog in ("sqlite3", "duckdb")
                     and ":memory:" in _non_flag_args(sql_rest)[:1]
-                    and (prog != "duckdb" or "attach" not in " ".join(sql_rest).lower())
+                    and not re.search(r"\bATTACH\b", stripped_sql, re.I)
                 )
-                if not is_mem_sqlite:
-                    # Parse SQL CLI flags accurately so queries starting with `-- comment` are NEVER dropped as CLI flags
-                    sql_parts: list[str] = []
-                    i_sq = 0
-                    while i_sq < len(sql_rest):
-                        tok = sql_rest[i_sq]
-                        if tok in _SQL_QUERY_VALUE_FLAGS and i_sq + 1 < len(sql_rest):
-                            sql_parts.append(_unfold_literals(sql_rest[i_sq + 1], folded_map))
-                            i_sq += 2
-                            continue
-                        if tok in ("-f", "--file") and i_sq + 1 < len(sql_rest):
-                            sql_parts.append(_read_local_text_file(_unfold_small_literals(sql_rest[i_sq + 1], folded_map), cur_cwd))
-                            i_sq += 2
-                            continue
-                        if tok.startswith("-f") and len(tok) > 2 and not tok.startswith("--"):
-                            sql_parts.append(_read_local_text_file(_unfold_small_literals(tok[2:], folded_map), cur_cwd))
-                            i_sq += 1
-                            continue
-                        if tok.startswith("--file=") and len(tok) > 7:
-                            sql_parts.append(_read_local_text_file(_unfold_small_literals(tok.split("=", 1)[1], folded_map), cur_cwd))
-                            i_sq += 1
-                            continue
-                        if tok in _SQL_NON_QUERY_VALUE_FLAGS and i_sq + 1 < len(sql_rest):
-                            i_sq += 2
-                            continue
-                        if tok.startswith("--") and "=" in tok and not any(ch.isspace() for ch in tok.partition("=")[0]):
-                            opt_k, _, opt_v = tok.partition("=")
-                            if opt_k in _SQL_QUERY_VALUE_FLAGS:
-                                sql_parts.append(_unfold_literals(opt_v, folded_map))
-                            i_sq += 1
-                            continue
-                        if tok.startswith(("-c", "-e", "-q")) and len(tok) > 2 and not tok.startswith("--"):
-                            sql_parts.append(_unfold_literals(tok[2:], folded_map))
-                            i_sq += 1
-                            continue
-                        if tok.startswith("-") and not any(ch.isspace() for ch in tok):
-                            i_sq += 1
-                            continue
-                        sql_parts.append(_unfold_literals(tok, folded_map))
-                        i_sq += 1
-                    if joined_stdin:
-                        sql_parts.append(joined_stdin)
-                    raw_sql = "\n".join(sql_parts)
-                    if prog == "sqlite3":
-                        for m_rd in re.finditer(r"(?m)(?:^|\s)\.read\s+(['\"]?)([^\s'\";]+)\1", raw_sql):
-                            sql_parts.append(_read_local_text_file(m_rd.group(2), cur_cwd))
-                        raw_sql = "\n".join(sql_parts)
-                    is_bs_sql = prog in ("mysql", "mariadb", "clickhouse-client", "clickhouse")
-                    if SQL_DESTRUCTIVE_RE.search(_strip_sql_literals_and_comments(raw_sql, backslash_escapes=is_bs_sql)):
-                        return f"Blocked: destructive database statement in `{prog}` requires explicit human confirmation."
+                if not is_mem_sqlite and SQL_DESTRUCTIVE_RE.search(stripped_sql):
+                    return f"Blocked: destructive database statement in `{prog}` requires explicit human confirmation."
 
             if prog in ("docker", "docker-compose", "podman", "podman-compose"):
                 dk_err = _check_docker_rule1(prog, rest)
@@ -1671,6 +1672,8 @@ def _sync_session_receipt(gdir: Path, repo_root: Path, session_id: str, cur_turn
         if d0 is not None:
             srec["baseline_dirty"] = sorted(d0)
             srec["baseline_dirty_hashes"] = _git_dirty_hashes(repo_root, d0)
+            srec["baseline_wt_oids"] = _git_working_tree_oids(repo_root, d0)
+            srec["baseline_index_oids"] = _git_index_oids(repo_root, d0)
             s_changed = True
     if "baseline_head" not in srec:
         h0 = _git_head_sha(repo_root)
@@ -2363,14 +2366,10 @@ def _extract_capture_output_rels(tool_name: str, tool_input: object, cwd: Path, 
         for seg, _, _, _ in _split_segments_with_scopes(marked):
             if ">" not in seg:
                 continue
-            unquoted = _strip_quoted_text(seg)
-            seg_no_redir, redirs = seg, []
-            for m in REDIRECT_RE.finditer(seg):
-                if m.start() < len(unquoted) and unquoted[m.start()] == " ":
-                    continue
-                t = m.group(1) or m.group(2) or m.group(3) or ""
-                if t:
-                    redirs.append(t)
+            r_matches = _extract_redir_matches(seg, regex=REDIRECT_RE)
+            seg_no_redir = seg
+            redirs = [t for _, t in r_matches if t]
+            for m, _ in reversed(r_matches):
                 seg_no_redir = seg_no_redir[: m.start()] + " " + seg_no_redir[m.end() :]
             tokens = _strip_env_and_sudo(_shlex_tokens(seg_no_redir))
             for tgt in redirs:

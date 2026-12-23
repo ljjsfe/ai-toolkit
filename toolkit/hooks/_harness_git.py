@@ -520,34 +520,131 @@ def _git_blob_sha1(path: Path) -> str:
         return ""
 
 
+def _git_toplevel_path(repo_root: Path) -> Path:
+    try:
+        r = subprocess.run(
+            ["git", "rev-parse", "--show-toplevel"],
+            cwd=repo_root, capture_output=True, text=True, check=False, timeout=2,
+        )
+        if r.returncode == 0 and r.stdout.strip():
+            return Path(r.stdout.strip())
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return repo_root
+
+
+def _git_index_oids(repo_root: Path, paths: set[str] | list[str]) -> dict[str, str]:
+    """Return `{rel: index_blob_oid}` via batched `git ls-files -s -z` (O(1) subprocesses)."""
+    plist = sorted(paths)
+    if not plist:
+        return {}
+    res: dict[str, str] = {}
+    for start in range(0, len(plist), 400):
+        chunk = plist[start : start + 400]
+        try:
+            r = subprocess.run(
+                ["git", "-c", "core.quotepath=false", "ls-files", "-s", "-z", "--", *chunk],
+                cwd=repo_root, capture_output=True, check=False, timeout=3,
+            )
+        except (OSError, subprocess.SubprocessError):
+            continue
+        if r.returncode != 0:
+            continue
+        for rel in chunk:
+            res[rel] = "__DELETED__"
+        for entry in r.stdout.decode("utf-8", errors="replace").split("\x00"):
+            if "\t" not in entry:
+                continue
+            meta_s, p_s = entry.split("\t", 1)
+            parts = meta_s.split()
+            if len(parts) >= 2:
+                norm_p = _strip_dot_slash(posixpath.normpath(unicodedata.normalize("NFC", p_s.replace("\\", "/"))))
+                res[norm_p] = parts[1]
+    return res
+
+
+def _git_working_tree_oids(repo_root: Path, paths: set[str] | list[str]) -> dict[str, str]:
+    """Return `{rel: git_blob_oid_or_DELETED}` via batched `git hash-object --stdin-paths` (CRLF & symlink accurate)."""
+    plist = sorted(paths)
+    if not plist:
+        return {}
+    res: dict[str, str] = {}
+    regular: list[str] = []
+    for rel in plist:
+        p = repo_root / rel
+        try:
+            if os.path.islink(p):
+                tgt = os.readlink(p).encode("utf-8", errors="surrogateescape")
+                h = hashlib.sha1()
+                h.update(f"blob {len(tgt)}\x00".encode("ascii"))
+                h.update(tgt)
+                res[rel] = h.hexdigest()
+            elif not p.exists():
+                res[rel] = "__DELETED__"
+            elif p.is_file():
+                if "\n" in rel or "\r" in rel:
+                    res[rel] = _git_blob_sha1(p) or "__DELETED__"
+                else:
+                    regular.append(rel)
+            else:
+                res[rel] = "__DELETED__"
+        except OSError:
+            res[rel] = "__DELETED__"
+    if regular:
+        prefix = _git_toplevel_prefix(repo_root)
+        git_top = _git_toplevel_path(repo_root) if prefix else repo_root
+        for start in range(0, len(regular), 400):
+            chunk = regular[start : start + 400]
+            git_paths = [f"{prefix}/{rel}" if prefix else rel for rel in chunk]
+            try:
+                r = subprocess.run(
+                    ["git", "hash-object", "--stdin-paths"],
+                    input="\n".join(git_paths) + "\n",
+                    cwd=git_top, capture_output=True, text=True, check=False, timeout=5,
+                )
+                oids = [ln.strip() for ln in r.stdout.splitlines()] if r.returncode == 0 else []
+                if len(oids) == len(chunk):
+                    for rel, oid in zip(chunk, oids):
+                        res[rel] = oid
+                    continue
+            except (OSError, subprocess.SubprocessError):
+                pass
+            for rel in chunk:
+                res[rel] = _git_blob_sha1(repo_root / rel) or "__DELETED__"
+    return res
+
+
 def _ls_blob_oids(repo_root: Path, treeish: str, paths: list[str], prefix: str) -> dict[str, str]:
     if not paths:
         return {}
     prefix_slash = f"{prefix}/" if prefix else ""
-    git_paths = [f"{prefix}/{p}" if prefix else p for p in sorted(paths)]
-    try:
-        lr = subprocess.run(
-            ["git", "-c", "core.quotepath=false", "ls-tree", "-z", treeish, "--", *git_paths],
-            cwd=repo_root, capture_output=True, check=False, timeout=2,
-        )
-    except (OSError, subprocess.SubprocessError):
-        return {}
-    if lr.returncode != 0:
-        return {}
+    plist = sorted(paths)
     res: dict[str, str] = {}
-    for entry in lr.stdout.decode("utf-8", errors="replace").split("\x00"):
-        if "\t" not in entry:
+    for start in range(0, len(plist), 400):
+        chunk = plist[start : start + 400]
+        git_paths = [f"{prefix}/{p}" if prefix else p for p in chunk]
+        try:
+            lr = subprocess.run(
+                ["git", "-c", "core.quotepath=false", "ls-tree", "--full-tree", "-z", treeish, "--", *git_paths],
+                cwd=repo_root, capture_output=True, check=False, timeout=3,
+            )
+        except (OSError, subprocess.SubprocessError):
             continue
-        meta_s, p_s = entry.split("\t", 1)
-        parts = meta_s.split()
-        if len(parts) < 3:
+        if lr.returncode != 0:
             continue
-        norm_p = _strip_dot_slash(posixpath.normpath(unicodedata.normalize("NFC", p_s.replace("\\", "/"))))
-        if prefix_slash:
-            if not norm_p.startswith(prefix_slash):
+        for entry in lr.stdout.decode("utf-8", errors="replace").split("\x00"):
+            if "\t" not in entry:
                 continue
-            norm_p = norm_p[len(prefix_slash):]
-        res[norm_p] = parts[2]
+            meta_s, p_s = entry.split("\t", 1)
+            parts = meta_s.split()
+            if len(parts) < 3:
+                continue
+            norm_p = _strip_dot_slash(posixpath.normpath(unicodedata.normalize("NFC", p_s.replace("\\", "/"))))
+            if prefix_slash:
+                if not norm_p.startswith(prefix_slash):
+                    continue
+                norm_p = norm_p[len(prefix_slash):]
+            res[norm_p] = parts[2]
     return res
 
 
@@ -933,25 +1030,6 @@ def _git_committed_files_since(
         return set(), set()
 
 
-def _git_head_blob_sha256(repo_root: Path, rel: str) -> str:
-    """Return SHA-256 of `HEAD:<rel>` (or `'__DELETED__'` if absent in HEAD, `''` on git error)."""
-    prefix = _git_toplevel_prefix(repo_root)
-    git_rel = f"{prefix}/{rel}" if prefix else rel
-    try:
-        r = subprocess.run(
-            ["git", "show", f"HEAD:{git_rel}"],
-            cwd=repo_root, capture_output=True, check=False, timeout=1,
-        )
-        if r.returncode != 0:
-            err = r.stderr.decode("utf-8", errors="replace").lower()
-            if "does not exist" in err or "exists on disk, but not in" in err or "path '" in err:
-                return "__DELETED__"
-            return ""
-        return hashlib.sha256(r.stdout).hexdigest()
-    except (OSError, subprocess.SubprocessError):
-        return ""
-
-
 def _filter_external_working_tree_files(
     repo_root: Path,
     newly_dirty: set[str],
@@ -963,37 +1041,69 @@ def _filter_external_working_tree_files(
     """Exclude dirty/committed files matching verbatim pre-session dirty edits, stashes, active merges, or inter-turn human edits."""
     if not newly_dirty:
         return newly_dirty
-    # 0. Verbatim pre-session dirty edits (e.g. user asked agent to commit their own pre-existing edits)
-    #    For committed files, verify BOTH HEAD:<rel> AND working-tree content match `baseline_dirty_hashes`.
+    prefix = _git_toplevel_prefix(repo_root)
+    # 0. Verbatim pre-session dirty edits (batched Git blob OID algebra: handles partial staging, CRLF, symlinks, & 600+ files in O(1) calls)
+    base_wt_oids = srec.get("baseline_wt_oids")
+    base_idx_oids = srec.get("baseline_index_oids")
     base_dirty_h = srec.get("baseline_dirty_hashes")
-    if isinstance(base_dirty_h, dict) and base_dirty_h:
+    c_set = committed_since or set()
+    if (isinstance(base_wt_oids, dict) and base_wt_oids) or (isinstance(base_idx_oids, dict) and base_idx_oids):
+        bw = base_wt_oids if isinstance(base_wt_oids, dict) else {}
+        bi = base_idx_oids if isinstance(base_idx_oids, dict) else {}
+        cands = [rel for rel in newly_dirty if rel in bw or rel in bi]
+        if cands:
+            cur_wt_oids = _git_working_tree_oids(repo_root, cands)
+            comm_cands = [rel for rel in cands if rel in c_set]
+            head_oids = _ls_blob_oids(repo_root, "HEAD", comm_cands, prefix) if comm_cands else {}
+            exempt0: set[str] = set()
+            for rel in cands:
+                wt_oid = cur_wt_oids.get(rel, "__DELETED__")
+                if rel in c_set:
+                    head_oid = head_oids.get(rel, "__DELETED__")
+                    head_ok = (rel in bw and head_oid == bw[rel]) or (rel in bi and head_oid == bi[rel])
+                    wt_ok = (rel in bw and wt_oid == bw[rel]) or (wt_oid == head_oid)
+                    if head_ok and wt_ok:
+                        exempt0.add(rel)
+                elif rel in bw and wt_oid == bw[rel]:
+                    exempt0.add(rel)
+            if exempt0:
+                newly_dirty = newly_dirty - exempt0
+                if not newly_dirty:
+                    return newly_dirty
+    elif isinstance(base_dirty_h, dict) and base_dirty_h:
+        # Legacy receipt fallback without `baseline_wt_oids`
         kept0: set[str] = set()
         for rel in newly_dirty:
             expected_h = base_dirty_h.get(rel)
-            if expected_h:
-                cur_h = _file_sha256(repo_root / rel) or "__DELETED__"
-                if cur_h == expected_h:
-                    if not committed_since or rel not in committed_since or _git_head_blob_sha256(repo_root, rel) == expected_h:
-                        continue
+            if expected_h and (_file_sha256(repo_root / rel) or "__DELETED__") == expected_h and rel not in c_set:
+                continue
             kept0.add(rel)
         newly_dirty = kept0
         if not newly_dirty:
             return newly_dirty
     # 1. Inter-turn external human edits recorded between Stop and next turn start
     ext_human = srec.get("external_human_hashes")
-    if isinstance(ext_human, dict) and ext_human:
-        kept: set[str] = set()
-        for rel in newly_dirty:
-            expected_h = ext_human.get(rel)
-            if expected_h:
-                cur_h = _file_sha256(repo_root / rel) or "__DELETED__"
-                if cur_h == expected_h:
-                    if not committed_since or rel not in committed_since or _git_head_blob_sha256(repo_root, rel) == expected_h:
-                        continue
-            kept.add(rel)
-        newly_dirty = kept
-        if not newly_dirty:
-            return newly_dirty
+    ext_human_oids = srec.get("external_human_oids")
+    if (isinstance(ext_human_oids, dict) and ext_human_oids) or (isinstance(ext_human, dict) and ext_human):
+        eh_o = ext_human_oids if isinstance(ext_human_oids, dict) else {}
+        eh_h = ext_human if isinstance(ext_human, dict) else {}
+        cands_h = [rel for rel in newly_dirty if rel in eh_o or rel in eh_h]
+        if cands_h:
+            cur_wt_h = _git_working_tree_oids(repo_root, [r for r in cands_h if r in eh_o]) if eh_o else {}
+            comm_h = [r for r in cands_h if r in c_set]
+            head_h_oids = _ls_blob_oids(repo_root, "HEAD", comm_h, prefix) if (comm_h and eh_o) else {}
+            exempt1: set[str] = set()
+            for rel in cands_h:
+                if rel in eh_o:
+                    wt_oid = cur_wt_h.get(rel, "__DELETED__")
+                    if wt_oid == eh_o[rel] and (rel not in c_set or head_h_oids.get(rel, "__DELETED__") == eh_o[rel]):
+                        exempt1.add(rel)
+                elif rel in eh_h and rel not in c_set and (_file_sha256(repo_root / rel) or "__DELETED__") == eh_h[rel]:
+                    exempt1.add(rel)
+            if exempt1:
+                newly_dirty = newly_dirty - exempt1
+                if not newly_dirty:
+                    return newly_dirty
 
     baseline_head = str(srec.get("baseline_head") or "").strip()
     excluded = session_created_shas | ({baseline_head} if baseline_head else set())
@@ -1020,7 +1130,6 @@ def _filter_external_working_tree_files(
                 ext_treeishes.extend(s for s in b_refs.values() if isinstance(s, str) and s not in excluded)
     if not ext_treeishes:
         return newly_dirty
-    prefix = _git_toplevel_prefix(repo_root)
     wt_oids = {p: _git_blob_sha1(repo_root / p) for p in newly_dirty}
     wt_oids = {p: oid for p, oid in wt_oids.items() if oid}
     if not wt_oids:
@@ -1078,11 +1187,16 @@ def _absorb_inter_turn_human_edits(
         if isinstance(last_dirty, dict):
             cur_dirty = _git_dirty_hashes(repo_root)
             ext_hashes = dict(srec.get("external_human_hashes") or {})
+            newly_ext: list[str] = []
             for rel, digest in cur_dirty.items():
                 if last_dirty.get(rel) != digest and blocked_hashes.get(rel) != digest:
                     ext_hashes[rel] = digest
+                    newly_ext.append(rel)
             if ext_hashes != (srec.get("external_human_hashes") or {}):
                 srec["external_human_hashes"] = ext_hashes
+                ext_oids = dict(srec.get("external_human_oids") or {})
+                ext_oids.update(_git_working_tree_oids(repo_root, newly_ext))
+                srec["external_human_oids"] = ext_oids
                 changed = True
         srec["stop_completed"] = False
         changed = True
@@ -1112,11 +1226,16 @@ def _absorb_inter_turn_human_edits(
                     srec["external_commit_shas"] = ext_commits
                     changed = True
             ext_hashes = dict(srec.get("external_human_hashes") or {})
+            newly_ext_i: list[str] = []
             for rel, digest in cur_dirty.items():
                 if rel not in attributed and last_dirty.get(rel) != digest and blocked_hashes.get(rel) != digest:
                     ext_hashes[rel] = digest
+                    newly_ext_i.append(rel)
             if ext_hashes != (srec.get("external_human_hashes") or {}):
                 srec["external_human_hashes"] = ext_hashes
+                ext_oids = dict(srec.get("external_human_oids") or {})
+                ext_oids.update(_git_working_tree_oids(repo_root, newly_ext_i))
+                srec["external_human_oids"] = ext_oids
                 changed = True
 
     if cur_turn_fp and cur_turn_fp != prev_fp:

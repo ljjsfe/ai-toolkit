@@ -159,11 +159,10 @@ HEREDOC_INTERPRETER_RE = re.compile(
     r"^\s*(?:(?:[A-Za-z_][A-Za-z0-9_]*=\S*\s+)*)(?:(?:sudo|env|command|nohup|time|nice|exec|doas|stdbuf)\s+)*"
     r"(?:python(?:\d+(?:\.\d+)*)?|node|bash|sh|zsh|perl|ruby|php|osascript)\b"
 )
-_HEREDOC_OPENER_RE = re.compile(
-    r"""(?<!<)<<(-?)\s*(?!<)((?:'[^'\n]*'|"(?:\\.|[^"\\\n])*"|\\[^\s|&;<>()\n]|[^\s|&;<>()'"\\\n])+)"""
-)
-REDIRECT_RE = re.compile(r"""(?<![>=-])(?:&>>?|(?:[012])?(?:>>?|>\|\s*))\s*(?!&)(?:"((?:\\.|[^"\\])+)"|'([^']+)'|([^\s|&;<>'"\)]+))""")
-INPUT_REDIRECT_RE = re.compile(r"""(?<![<])<\s*(?![<&])(?:"((?:\\.|[^"\\])+)"|'([^']+)'|([^\s|&;<>'"\)]+))""")
+_SHELL_WORD_ATOM_PAT = r"""(?:\$'(?:\\.|[^'\\\n])*'|'[^'\n]*'|"(?:\\.|[^"\\\n])*"|\\[^\n]|[^\s|&;<>()'"\\\n])+"""
+_HEREDOC_OPENER_RE = re.compile(rf"""(?<!<)<<(-?)\s*(?!<)({_SHELL_WORD_ATOM_PAT})""")
+REDIRECT_RE = re.compile(rf"""(?<![>=-])(?:&>>?|(?:[012])?(?:>>?|>\|\s*))\s*(?!&)({_SHELL_WORD_ATOM_PAT})""")
+INPUT_REDIRECT_RE = re.compile(rf"""(?<![<])<\s*(?![<&])({_SHELL_WORD_ATOM_PAT})""")
 
 RECEIPT_TTL_SECONDS = 24 * 3600
 EMERGENCY_MAX_TTL_SECONDS = 24 * 3600 + 60
@@ -555,8 +554,48 @@ def _git_is_tracked_cached(rr_str: str, index_mtime_ns: int, rel: str) -> bool:
         return False
 
 
+_GIT_IGNORED_BATCH_CACHE: dict[tuple[str, int, str], bool] = {}
+
+
+def _prime_git_ignored_cache(repo_root: Path | None, rel_paths: set[str] | list[str]) -> None:
+    """Batch-populate `_GIT_IGNORED_BATCH_CACHE` via a single `git check-ignore -z --stdin` call for >=4 paths."""
+    if repo_root is None or len(rel_paths) < 4:
+        return
+    rr = _safe_resolve(repo_root)
+    if rr is None:
+        return
+    rr_str = str(rr)
+    gi_m = _gitignore_mtime_ns(rr_str)
+    missing = [r for r in rel_paths if r and (rr_str, gi_m, r) not in _GIT_IGNORED_BATCH_CACHE]
+    if len(missing) < 4:
+        return
+    for start in range(0, len(missing), 400):
+        chunk = missing[start : start + 400]
+        try:
+            r = subprocess.run(
+                ["git", "check-ignore", "-z", "--stdin"],
+                input=("\x00".join(chunk) + "\x00").encode("utf-8", errors="surrogateescape"),
+                cwd=rr_str, capture_output=True, check=False, timeout=3,
+            )
+        except (OSError, subprocess.SubprocessError):
+            continue
+        if r.returncode not in (0, 1):
+            continue
+        ignored = {
+            _norm_repo_rel(p)
+            for p in r.stdout.decode("utf-8", errors="replace").split("\x00")
+            if p
+        }
+        for rel in chunk:
+            _GIT_IGNORED_BATCH_CACHE[(rr_str, gi_m, rel)] = rel in ignored
+
+
 @lru_cache(maxsize=4096)
 def _git_is_ignored_cached(rr_str: str, gi_mtime_ns: int, rel: str, also_dir: bool) -> bool:
+    if not also_dir:
+        cached = _GIT_IGNORED_BATCH_CACHE.get((rr_str, gi_mtime_ns, rel))
+        if cached is not None:
+            return cached
     args = ["git", "check-ignore", "--", rel]
     if also_dir and not rel.endswith("/"):
         args.append(f"{rel}/")

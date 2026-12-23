@@ -3035,8 +3035,10 @@ class GuardCheckTests(unittest.TestCase):
             (root / "specs" / "auth").mkdir(parents=True)
             (root / "specs" / "auth" / "spec.md").write_text("# Auth\n", encoding="utf-8")
             (root / "specs" / "changes" / "feat-lin").mkdir(parents=True)
+            (root / "specs" / "changes" / "feat-lin" / ".openspec.yaml").write_text("skip_specs: true\nphase: implementing\n", encoding="utf-8")
             (root / "specs" / "changes" / "feat-lin" / "proposal.md").write_text(
-                "# Lin\n\n## Decisions needing sign-off\n- [x] [DEC-01] ok\n", encoding="utf-8"
+                "# Lin\n\n## Why\n" + ("Linear shell lexer regression fixture. " * 3) + "\n\n## What changes\n- edit a.py\n\n## Decisions needing sign-off\n- [x] [DEC-01] ok\n",
+                encoding="utf-8",
             )
             (root / "specs" / "changes" / "feat-lin" / "tasks.md").write_text(
                 "## File Plan\n- [Modify] `src/a.py`\n\n- [ ] 1.1 edit a\n", encoding="utf-8"
@@ -3210,6 +3212,7 @@ class GuardCheckTests(unittest.TestCase):
             #    git rev-parse toplevel, >512KB psql -f, and SQL dialect escaping/quoted identifiers.
             long_q = "SELECT 1; " * 210
             (root / "big_sql.sql").write_text(("SELECT 1;\n" * 120_000) + "DROP TABLE users;\n", encoding="utf-8")
+            (root / "attach_wipe.sql").write_text("ATTACH 'a.db' AS a; DROP TABLE a.users;\n", encoding="utf-8")
             for nested_bad in (
                 'echo "$(echo \'"\')' + ("A" * 2100) + '" >/dev/null && rm -rf ~',
                 'echo "`echo \'"\'`' + ("A" * 2100) + '" >/dev/null && git push --force origin main',
@@ -3279,6 +3282,18 @@ class GuardCheckTests(unittest.TestCase):
                 "git push -f origin :",
                 'R=$(git rev-parse --show-toplevel); rm -rf "$R"',
                 'find ~ | while read f; do rm -rf "$f"; done',
+                'echo x > "$PWD"/.env',
+                r"echo x > my\ dir/.env",
+                'D=.; psql < "$D"/wipe.sql',
+                'psql < "$PWD"/wipe.sql',
+                "cat <<$'EOF' > /tmp/msg.txt\ndon't\nEOF\nrm -rf ~",
+                "kubectl exec db --request-timeout 5s -- rm -rf /",
+                "psql -c \"DO LANGUAGE 'plpgsql' $$ BEGIN DROP TABLE users; END $$\"",
+                'psql -c "DO $$ BEGIN EXECUTE $q$ DROP TABLE users $q$; END $$"',
+                "psql -c \"DO $$ BEGIN EXECUTE 'DROP TABLE users'; END $$\"",
+                "duckdb :memory: < attach_wipe.sql",
+                "sqlite3 :memory: \"ATTACH DATABASE 'a.db' AS a; DROP TABLE a.users;\"",
+                'clickhouse-local -q "DROP TABLE events"',
             ):
                 res = _ev("Bash", {"command": nested_bad}, mode="warn")
                 self.assertEqual(res.get("hookSpecificOutput", {}).get("permissionDecision"), "deny", f"Rule 1 escaped: {nested_bad[:70]}")
@@ -3303,8 +3318,17 @@ class GuardCheckTests(unittest.TestCase):
                 'echo "$(cat <<< "don\'t")"',
                 'find . -name "*.pyc" | xargs rm -f',
                 'ssh host "ls -la /tmp"',
+                'pytest > "$OUT_DIR"/pytest.log',
+                'duckdb :memory: "CREATE TABLE attachments (id INT); DROP TABLE attachments;"',
+                'command -v pytest',
+                'D=src; echo hi > "$D"/a.py',
             ):
                 self.assertEqual(_ev("Bash", {"command": safe_extra}), {}, f"False positive: {safe_extra}")
+            self.assertEqual(
+                _ev("Bash", {"command": 'D=src; echo hi > "$D"/b.py'}).get("hookSpecificOutput", {}).get("permissionDecision"),
+                "deny",
+                "Compound redirect to undeclared src/b.py must be denied",
+            )
 
             for dense_big in (
                 'echo "' + ("$(date) " * 120_000) + '"',

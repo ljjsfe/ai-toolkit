@@ -34,6 +34,7 @@ from _harness_common import (
     SCRATCH_TARGET_RE,
     SHELL_PROGS,
     _HEREDOC_OPENER_RE,
+    _SHELL_WORD_ATOM_PAT,
     _expand_tilde,
     _find_managed_root_for_path,
     _is_ephemeral_or_ignored_path,
@@ -78,19 +79,25 @@ _BARE_LONG_ALNUM_RE = re.compile(r"(?<![A-Za-z0-9_./-])[A-Za-z0-9_]{4096,}(?![A-
 _DQ_SPECIAL_RE = re.compile(r'(?:\\.)+|["`]|\$\(', re.DOTALL)
 _DQ_INNER_RE = re.compile(r'(?:\\.)+|\$\(|\$\{[^}]*\}|\$[A-Za-z_][A-Za-z0-9_]*|`', re.DOTALL)
 _DQ_UNESC_RE = re.compile(r'\\(["\\$`])')
-_SUB_HEREDOC_RE = re.compile(
-    r"""<<(-?)\s*(?!<)((?:'[^'\n]*'|"(?:\\.|[^"\\\n])*"|\\[^\s|&;<>()\n]|[^\s|&;<>()'"\\\n])+)"""
-)
+_SUB_HEREDOC_RE = re.compile(rf"""<<(-?)\s*(?!<)({_SHELL_WORD_ATOM_PAT})""")
 _SQL_DOLLAR_TAG_RE = re.compile(r"\$(?:[A-Za-z_][A-Za-z0-9_]*)?\$")
 
 
 def _parse_heredoc_delim_token(raw_tok: str) -> tuple[str, str]:
-    """Apply POSIX §2.7.4 quote removal to a heredoc delimiter token; returns `(delim, quote_marker)`."""
+    """Apply POSIX §2.7.4 quote removal to a heredoc delimiter token (incl. `$'...'`); returns `(delim, quote_marker)`."""
     chars: list[str] = []
     quoted = False
     i, n = 0, len(raw_tok)
     while i < n:
         ch = raw_tok[i]
+        if ch == "$" and i + 1 < n and raw_tok[i + 1] == "'":
+            quoted = True
+            end = _skip_ansi_squote(raw_tok, i)
+            dec_seg = _decode_ansi_c_quotes(raw_tok[i:end])
+            dec_toks = _shlex_tokens(dec_seg)
+            chars.append(dec_toks[0] if dec_toks else raw_tok[i + 2 : max(i + 2, end - 1)])
+            i = end
+            continue
         if ch == "'":
             quoted = True
             end = raw_tok.find("'", i + 1)
@@ -122,10 +129,69 @@ def _parse_heredoc_delim_token(raw_tok: str) -> tuple[str, str]:
     return "".join(chars), ("'" if quoted else "")
 
 
-def _unescape_redir_match(m: re.Match[str]) -> str:
-    if m.group(1) is not None:
-        return _DQ_UNESC_RE.sub(r"\1", m.group(1))
-    return m.group(2) or m.group(3) or ""
+def _unquote_redir_word(raw_word: str) -> str:
+    """Apply POSIX quote removal to a compound redirect target word while preserving `$VAR` in unquoted/double-quoted parts."""
+    if not raw_word:
+        return ""
+    if "'" not in raw_word and '"' not in raw_word and "\\" not in raw_word:
+        return raw_word
+    out: list[str] = []
+    i, n = 0, len(raw_word)
+    while i < n:
+        ch = raw_word[i]
+        if ch == "$" and i + 1 < n and raw_word[i + 1] == "'":
+            end = _skip_ansi_squote(raw_word, i)
+            dec_seg = _decode_ansi_c_quotes(raw_word[i:end])
+            dec_toks = _shlex_tokens(dec_seg)
+            out.append(dec_toks[0] if dec_toks else raw_word[i + 2 : max(i + 2, end - 1)])
+            i = end
+            continue
+        if ch == "'":
+            end = raw_word.find("'", i + 1)
+            if end == -1:
+                out.append(raw_word[i + 1 :])
+                break
+            out.append(raw_word[i + 1 : end])
+            i = end + 1
+            continue
+        if ch == '"':
+            i += 1
+            while i < n and raw_word[i] != '"':
+                if raw_word[i] == "\\" and i + 1 < n and raw_word[i + 1] in ('"', "\\", "$", "`"):
+                    out.append(raw_word[i + 1])
+                    i += 2
+                    continue
+                out.append(raw_word[i])
+                i += 1
+            i += 1
+            continue
+        if ch == "\\" and i + 1 < n:
+            out.append(raw_word[i + 1])
+            i += 2
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _extract_redir_matches(
+    seg: str,
+    *,
+    regex: re.Pattern[str] = REDIRECT_RE,
+    unquoted: str | None = None,
+    folded_map: dict[str, str] | None = None,
+) -> list[tuple[re.Match[str], str]]:
+    """Shared POSIX compound-word redirect target extractor (eliminates duplicated regex unpacking across hooks)."""
+    uq = unquoted if unquoted is not None else _strip_quoted_text(seg)
+    res: list[tuple[re.Match[str], str]] = []
+    for m in regex.finditer(seg):
+        if m.start() < len(uq) and uq[m.start()] == " ":
+            continue
+        raw_t = _unquote_redir_word(m.group(1) or "")
+        if folded_map and raw_t:
+            raw_t = _unfold_small_literals(raw_t, folded_map)
+        res.append((m, raw_t))
+    return res
 
 
 # ---- Single-pass O(N) lossless literal folder & SQL sanitizer ------------------------------
@@ -499,27 +565,38 @@ def _strip_sql_literals_and_comments(sql: str, *, backslash_escapes: bool = Fals
                 and (i == 1 or not (sql[i - 2].isalnum() or sql[i - 2] == "_"))
             )
             allow_bs = backslash_escapes or pg_esc_str
-            out.append(" ")
+            is_exec_sql = bool(re.search(r"\bEXECUTE\s*$", "".join(out[-24:]), re.I))
+            inner_q: list[str] = []
             i += 1
             while i < n:
                 if sql[i] == "'":
                     if i + 1 < n and sql[i + 1] == "'":
+                        if is_exec_sql:
+                            inner_q.append("'")
                         i += 2
                         continue
                     i += 1
                     break
                 if allow_bs and sql[i] == "\\" and i + 1 < n:
+                    if is_exec_sql:
+                        inner_q.append(sql[i + 1])
                     i += 2
                     continue
+                if is_exec_sql:
+                    inner_q.append(sql[i])
                 i += 1
+            if is_exec_sql and inner_q:
+                out.append(" " + _strip_sql_literals_and_comments("".join(inner_q), backslash_escapes=backslash_escapes) + " ")
+            else:
+                out.append(" ")
             continue
         if ch == "$" and not backslash_escapes:
             m_dq = _SQL_DOLLAR_TAG_RE.match(sql, i)
             if m_dq:
                 tag = m_dq.group(0)
                 end_dq = sql.find(tag, m_dq.end())
-                prev_tail = "".join(out[-32:])
-                if re.search(r"\bDO(?:\s+LANGUAGE\s+[A-Za-z_][A-Za-z0-9_]*)?\s*$", prev_tail, re.I):
+                prev_tail = "".join(out[-36:])
+                if re.search(r"\b(?:DO(?:\s+LANGUAGE(?:\s+[A-Za-z_][A-Za-z0-9_]*|\s+))?|EXECUTE)\s*$", prev_tail, re.I):
                     inner_end = end_dq if end_dq != -1 else n
                     out.append(" " + _strip_sql_literals_and_comments(sql[m_dq.end() : inner_end], backslash_escapes=False) + " ")
                 else:
@@ -1473,6 +1550,19 @@ def _strip_shell_wrappers(tokens: list[str]) -> list[str]:
                 if opt in ("-u", "-C", "--chdir") and i < len(toks):
                     i += 1
             continue
+        if base == "command":
+            # `command -v`/`-V` is a read-only PATH lookup, NOT a command wrapper
+            j_c = i + 1
+            is_lookup = False
+            while j_c < len(toks) and toks[j_c].startswith("-"):
+                if toks[j_c] == "--":
+                    break
+                if any(c in ("v", "V") for c in toks[j_c][1:]):
+                    is_lookup = True
+                    break
+                j_c += 1
+            if is_lookup:
+                break
         spec = _WRAPPER_SPEC.get(base)
         if spec is not None:
             has_opts, val_flags, has_dur = spec
@@ -1994,29 +2084,25 @@ def _extract_kubectl_exec_inner(tokens: list[str]) -> str | None:
         "-n", "--namespace", "--context", "--kubeconfig", "--cluster", "--user",
         "-s", "--server", "--token", "--as", "--as-group", "--certificate-authority",
     })
-    exec_vflags = global_vflags | frozenset({"-c", "--container", "-f", "--filename", "--pod-running-timeout"})
     i = 0
     while i < len(rest) and rest[i].startswith("-"):
         i += 2 if rest[i] in global_vflags else 1
     if i >= len(rest) or rest[i] != "exec":
         return None
-    i += 1
-    while i < len(rest):
-        if rest[i] == "--":
-            return " ".join(shlex.quote(x) for x in rest[i + 1 :]) if i + 1 < len(rest) else None
-        if rest[i].startswith("-"):
-            i += 2 if rest[i] in exec_vflags else 1
-            continue
-        break
-    i += 1  # skip pod/resource name
-    while i < len(rest) and rest[i].startswith("-"):
-        if rest[i] == "--":
-            i += 1
-            break
-        i += 2 if rest[i] in exec_vflags else 1
-    if i >= len(rest):
+    after_exec = rest[i + 1 :]
+    if "--" in after_exec:
+        dd = after_exec.index("--")
+        return " ".join(shlex.quote(x) for x in after_exec[dd + 1 :]) if dd + 1 < len(after_exec) else None
+    exec_vflags = global_vflags | frozenset({"-c", "--container", "-f", "--filename", "--pod-running-timeout", "--request-timeout"})
+    j = 0
+    while j < len(after_exec) and after_exec[j].startswith("-"):
+        j += 2 if after_exec[j] in exec_vflags else 1
+    j += 1  # skip pod/resource name
+    while j < len(after_exec) and after_exec[j].startswith("-"):
+        j += 2 if after_exec[j] in exec_vflags else 1
+    if j >= len(after_exec):
         return None
-    return " ".join(shlex.quote(x) for x in rest[i:])
+    return " ".join(shlex.quote(x) for x in after_exec[j:])
 
 
 def _extract_nested_shell_scripts(
@@ -3511,26 +3597,13 @@ def extract_shell_write_targets(
 
             unquoted = _strip_quoted_text(seg_clean_hd)
             seg_no_redir = seg_clean_hd
-            redir_matches: list[tuple[re.Match[str], str]] = []
-            for m in REDIRECT_RE.finditer(seg_clean_hd):
-                if m.start() < len(unquoted) and unquoted[m.start()] == " ":
-                    continue
-                rt_r = _unescape_redir_match(m)
-                redir_matches.append((m, _unfold_small_literals(rt_r, folded_map) if folded_map else rt_r))
+            redir_matches = _extract_redir_matches(seg_clean_hd, regex=REDIRECT_RE, unquoted=unquoted, folded_map=folded_map)
             for m, _ in reversed(redir_matches):
                 seg_no_redir = seg_no_redir[: m.start()] + " " + seg_no_redir[m.end() :]
 
-            input_redirs: list[str] = []
-            uq2 = _strip_quoted_text(seg_no_redir)
-            in_matches: list[re.Match[str]] = []
-            for m_in in INPUT_REDIRECT_RE.finditer(seg_no_redir):
-                if m_in.start() < len(uq2) and uq2[m_in.start()] == " ":
-                    continue
-                in_t = _unescape_redir_match(m_in)
-                if in_t:
-                    input_redirs.append(in_t)
-                    in_matches.append(m_in)
-            for m_in in reversed(in_matches):
+            in_matches_pairs = _extract_redir_matches(seg_no_redir, regex=INPUT_REDIRECT_RE, folded_map=folded_map)
+            input_redirs = [t for _, t in in_matches_pairs if t]
+            for m_in, _ in reversed(in_matches_pairs):
                 seg_no_redir = seg_no_redir[: m_in.start()] + " " + seg_no_redir[m_in.end() :]
 
             uq3 = _strip_quoted_text(seg_no_redir)

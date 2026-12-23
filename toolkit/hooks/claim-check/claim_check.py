@@ -37,9 +37,9 @@ from _harness_common import (  # noqa: E402
     HOOK_DENY_OUTPUT_RE,
     LIVING_SPEC_PATH_RE,
     PATCH_FILE_RE,
-    REDIRECT_RE,
     RUN_TOOL_PREFIXES,
     SHELL_PROGS,
+    _SHELL_WORD_ATOM_PAT,
     _change_declared_files,
     _collect_failed_call_ids,
     _command_of,
@@ -62,6 +62,7 @@ from _harness_common import (  # noqa: E402
     _load_transcript_entries as _entries,
     _parse_args,
     _parse_yaml_simple_exact,
+    _prime_git_ignored_cache,
     _read_receipt,
     _receipt_dir,
     _receipt_path,
@@ -84,6 +85,7 @@ from _harness_git import (  # noqa: E402
     _git_dirty_hashes,
     _git_ls_tree_ref,
     _git_show_ref,
+    _git_working_tree_oids,
     read_git_head_fast,
 )
 from _harness_shell import (  # noqa: E402
@@ -94,6 +96,7 @@ from _harness_shell import (  # noqa: E402
     _extract_git_head_revert_paths_from_tokens,
     _extract_kubectl_exec_inner,
     _extract_nested_shell_scripts,
+    _extract_redir_matches,
     _format_printf_args,
     _git_subcommand_with_cwd,
     _non_flag_args,
@@ -161,7 +164,7 @@ CHANGE_MEMORY_REL_RE = re.compile(
 )
 CHANGE_ARCHIVE_PATH_RE = re.compile(r"(?:^|/)(?:openspec/|specs/)?changes/")
 LIVING_SPEC_REL_FALLBACK_RE = re.compile(r"(?:^|/)(?:openspec/)?specs/(?!changes(?:/|$))(?:[^/\s'\"]+/)*spec\.md$")
-ALL_REDIR_STRIP_RE = re.compile(r"""(?:\d+)?(?:&>>?|>>?|<>|<&|>&|<)\s*(?:"[^"]*"|'[^']*'|[^\s|&;<>'"]+)""")
+ALL_REDIR_STRIP_RE = re.compile(rf"""(?:\d+)?(?:&>>?|>>?|>\|\s*|<>|<&|>&|<)\s*{_SHELL_WORD_ATOM_PAT}""")
 
 HIGH_SIGNAL_SYNC_RE = re.compile(
     r"(?:^|/)(?:config|rules|rules-source)/|golden|(?:^|/)openapi[^/]*$|\.(?:proto|graphql)$|"
@@ -239,6 +242,8 @@ _SUBCMD_VERIFY_PROGS: dict[str, frozenset[str]] = {
     "tofu": frozenset({"validate", "plan", "test", "apply"}),
     "helm": frozenset({"lint", "template", "test"}),
     "hatch": frozenset({"test", "build"}),
+    "uv": frozenset({"build"}),
+    "poetry": frozenset({"build", "check"}),
     "rails": frozenset({"test", "spec"}),
     "dune": frozenset({"test", "runtest", "build"}),
     "forge": frozenset({"test", "build", "coverage", "verify-contract", "lint"}),
@@ -275,12 +280,15 @@ _PY_NON_VERIFY_MODS = frozenset({
     "pip", "pip3", "wheel", "twine", "virtualenv", "venv", "ensurepip", "setuptools", "flit", "hatchling",
     "uvicorn", "gunicorn", "hypercorn", "granian", "spec_check", "check_indexes",
 })
+_PY_SERVER_MODS = frozenset({
+    "flask", "fastapi", "streamlit", "gradio", "jupyter", "notebook", "bokeh", "dash", "sanic",
+})
 _GENERIC_VERIFY_SUBCMDS = frozenset({
-    "test", "check", "lint", "typecheck", "verify", "validate", "ci", "e2e", "audit", "vet",
+    "test", "check", "lint", "typecheck", "verify", "validate", "ci", "e2e", "audit", "vet", "build", "compile",
 })
 _GENERIC_NON_VERIFY_PROGS = frozenset({
     "git", "docker", "docker-compose", "podman", "podman-compose", "kubectl",
-    "npm", "pnpm", "yarn", "bun", "pip", "pip3", "uv", "poetry", "pipenv", "rye", "conda", "pipx",
+    "npm", "pnpm", "yarn", "bun", "pip", "pip3", "pipenv", "rye", "conda", "pipx",
     "brew", "apt", "apt-get", "yum", "dnf", "pacman", "apk", "cmake", "spec_check.py", "check_indexes.py",
 })
 _NON_VERIFY_TASK_SUFFIXES = (
@@ -294,11 +302,16 @@ _NON_VERIFY_TASK_PREFIXES = ("db:", "dependency:", "versions:", "wrapper:", "arc
 _NON_VERIFY_SHELL_UTILS = frozenset({
     "echo", "printf", "true", "false", "cat", "ls", "pwd", "grep", "egrep", "fgrep", "rg", "ag", "ack",
     "head", "tail", "wc", "sed", "gsed", "awk", "gawk", "sleep", "date", "seq", "git",
-    "rm", "cp", "mv", "mkdir", "touch", "chmod", "chown", "find", "fd", "fdfind", "which", "id", "whoami",
-    "uname", "env", "printenv", "sort", "uniq", "cut", "tr", "tee", "yes", "stat", "readlink", "realpath",
-    "dirname", "basename", "tree", "du", "df", "man", "tldr", "less", "more", "bat", "exa", "eza", "lsd",
-    "file", "strings", "hexdump", "xxd", "od", "diff", "cmp", "comm", "jq", "yq", "fzf", "open", "xdg-open",
-    "pbcopy", "pbpaste",
+    "rm", "cp", "mv", "mkdir", "rmdir", "ln", "touch", "chmod", "chown", "find", "fd", "fdfind",
+    "which", "id", "whoami", "hostname", "uname", "env", "printenv", "sort", "uniq", "cut", "tr", "tee",
+    "yes", "stat", "readlink", "realpath", "dirname", "basename", "tree", "du", "df", "man", "tldr",
+    "less", "more", "bat", "exa", "eza", "lsd", "file", "strings", "hexdump", "xxd", "od", "diff", "cmp",
+    "comm", "jq", "yq", "fzf", "open", "xdg-open", "pbcopy", "pbpaste",
+    "cd", "pushd", "popd", "dirs", "command", "type", "builtin", "hash", "alias", "unalias", "export",
+    "unset", "set", "shopt", "local", "declare", "typeset", "readonly", "read", "test", "[", "[[", ":",
+    "source", ".", "exit", "return", "shift", "trap", "wait", "kill", "jobs", "fg", "bg", "umask", "ulimit",
+    "tar", "zip", "unzip", "gzip", "gunzip", "xz", "ssh", "scp", "rsync", "sftp", "ping", "ps", "lsof",
+    "free", "uptime", "mktemp", "base64", "shasum", "sha256sum", "md5", "md5sum", "dd", "install", "patch",
 })
 _SHORT_V_IS_VERSION_PROGS = frozenset({
     "tsc", "vue-tsc", "eslint", "prettier", "biome", "vite", "next", "webpack", "esbuild",
@@ -325,18 +338,30 @@ _UNMASKED_HARD_FAILURE_RE = re.compile(
     r"^\s*#\s*fail\s+[1-9]\d*\b|^\s*not ok\s+\d+\b|\b(?:TEST|BUILD)\s+FAILED\b|\berror TS\d+\b)"
 )
 _PY_STDLIB_MODS: frozenset[str] = getattr(sys, "stdlib_module_names", frozenset()) | frozenset({
-    "abc", "argparse", "ast", "asyncio", "base64", "bisect", "builtins", "calendar", "cProfile",
-    "collections", "concurrent", "configparser", "contextlib", "copy", "csv", "ctypes", "dataclasses",
-    "datetime", "decimal", "difflib", "dis", "email", "ensurepip", "enum", "errno", "fnmatch", "fractions",
-    "functools", "gc", "glob", "gzip", "hashlib", "heapq", "hmac", "html", "http", "idlelib",
-    "importlib", "inspect", "io", "itertools", "json", "keyword", "locale", "logging",
-    "math", "mimetypes", "modulefinder", "multiprocessing", "numbers", "operator", "os", "pathlib", "pdb",
-    "pickle", "platform", "posixpath", "pprint", "profile", "pstats", "pydoc", "queue", "random", "re", "runpy",
-    "secrets", "select", "shlex", "shutil", "signal", "site", "socket", "sqlite3", "ssl", "stat",
-    "statistics", "string", "struct", "subprocess", "sys", "sysconfig", "tabnanny", "tarfile", "tempfile",
-    "textwrap", "threading", "time", "timeit", "tokenize", "tomllib", "trace", "traceback", "turtledemo",
-    "types", "typing", "unicodedata", "unittest", "urllib", "uuid", "venv", "warnings", "weakref",
-    "webbrowser", "xml", "zipapp", "zipfile", "zlib",
+    "__future__", "__hello__", "abc", "aifc", "antigravity", "argparse", "array", "ast", "asynchat",
+    "asyncio", "asyncore", "atexit", "audioop", "base64", "bdb", "binascii", "binhex", "bisect",
+    "builtins", "bz2", "calendar", "cgi", "cgitb", "chunk", "cmath", "cmd", "code", "codecs", "codeop",
+    "collections", "colorsys", "compileall", "concurrent", "configparser", "contextlib", "contextvars",
+    "copy", "copyreg", "cProfile", "crypt", "csv", "ctypes", "curses", "dataclasses", "datetime", "dbm",
+    "decimal", "difflib", "dis", "distutils", "doctest", "email", "encodings", "ensurepip", "enum",
+    "errno", "faulthandler", "fcntl", "filecmp", "fileinput", "fnmatch", "formatter", "fractions",
+    "ftplib", "functools", "gc", "getopt", "getpass", "gettext", "glob", "graphlib", "grp", "gzip",
+    "hashlib", "heapq", "hmac", "html", "http", "idlelib", "imaplib", "imghdr", "imp", "importlib",
+    "inspect", "io", "ipaddress", "itertools", "json", "keyword", "lib2to3", "linecache", "locale",
+    "logging", "lzma", "mailbox", "mailcap", "marshal", "math", "mimetypes", "mmap", "modulefinder",
+    "msilib", "msvcrt", "multiprocessing", "netrc", "nis", "nntplib", "ntpath", "numbers", "operator",
+    "optparse", "os", "ossaudiodev", "parser", "pathlib", "pdb", "pickle", "pickletools", "pipes",
+    "pkgutil", "platform", "plistlib", "poplib", "posix", "posixpath", "pprint", "profile", "pstats",
+    "pty", "pwd", "py_compile", "pyclbr", "pydoc", "queue", "quopri", "random", "re", "readline",
+    "reprlib", "resource", "rlcompleter", "runpy", "sched", "secrets", "select", "selectors", "shelve",
+    "shlex", "shutil", "signal", "site", "smtpd", "smtplib", "sndhdr", "socket", "socketserver", "spwd",
+    "sqlite3", "ssl", "stat", "statistics", "string", "stringprep", "struct", "subprocess", "sunau",
+    "symbol", "symtable", "sys", "sysconfig", "syslog", "tabnanny", "tarfile", "telnetlib", "tempfile",
+    "termios", "textwrap", "this", "threading", "time", "timeit", "tkinter", "token", "tokenize",
+    "tomllib", "trace", "traceback", "tracemalloc", "tty", "turtle", "turtledemo", "types", "typing",
+    "unicodedata", "unittest", "urllib", "uu", "uuid", "venv", "warnings", "wave", "weakref",
+    "webbrowser", "winreg", "winsound", "wsgiref", "xdrlib", "xml", "xmlrpc", "zipapp", "zipfile",
+    "zipimport", "zlib", "zoneinfo",
 })
 _HOST_FLAG_PROGS = frozenset({
     "psql", "mysql", "mariadb", "redis-cli", "ssh", "scp", "sftp", "curl",
@@ -663,8 +688,10 @@ def _is_pure_print_script(prog: str, rest: list[str], stdin_code: str | None = N
     if prog.startswith("python"):
         return _is_pure_print_python(code)
     if prog == "node":
+        js_str = r"""(?:'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*"|`(?:\\.|[^`\\])*`)"""
+        js_atom = rf"(?:{js_str}|\d+|\w+)"
         node_trivial_stmt = re.compile(
-            r"""^\s*(?:(?:console\.(?:log|info|warn|error)|process\.(?:stdout|stderr)\.write)\s*\(\s*(?:['"`][^'"`]*['"`]|\d+|\w+)\s*\)|process\.exit\s*\(\s*0?\s*\)|(?:const|let|var)\s+\w+\s*=\s*(?:['"`][^'"`]*['"`]|\d+|true|false|null|undefined)|['"`][^'"`]*['"`]|true|false|null|undefined|\d+(?:\s*[+\-*/]\s*\d+)*)\s*$"""
+            rf"^\s*(?:(?:console\.(?:log|info|warn|error)|process\.(?:stdout|stderr)\.write)\s*\(\s*{js_atom}(?:\s*,\s*{js_atom})*\s*\)|process\.exit\s*\(\s*0?\s*\)|(?:const|let|var)\s+\w+\s*=\s*(?:{js_str}|\d+|true|false|null|undefined)|{js_str}|true|false|null|undefined|\d+(?:\s*[+\-*/]\s*\d+)*)\s*$"
         )
         stmts: list[str] = []
         cur_s: list[str] = []
@@ -696,7 +723,7 @@ def _is_pure_print_script(prog: str, rest: list[str], stdin_code: str | None = N
             stmts.append(tail_s)
         return not stmts or all(bool(node_trivial_stmt.match(s)) for s in stmts)
     if prog in ("ruby", "perl", "php"):
-        return bool(re.fullmatch(r"""\s*(?:(?:puts|print|printf|echo)\s*\(?\s*['"][^'"]*['"]\s*\)?\s*;?\s*)+""", code))
+        return bool(re.fullmatch(r"""\s*(?:(?:puts|print|printf|echo)\s*\(?\s*(?:'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*")\s*\)?\s*;?\s*)+""", code))
     return False
 
 
@@ -797,6 +824,8 @@ _RUNNER_VFLAGS: dict[str, frozenset[str]] = {
     "composer": frozenset({"-d", "--working-dir"}),
     "swift": frozenset({"--package-path", "--scratch-path", "--build-path"}),
     "meson": frozenset({"-C"}),
+    "uv": frozenset({"--directory", "--project", "--python", "--config-file"}),
+    "poetry": frozenset({"-C", "--directory", "-P", "--project"}),
     "make": frozenset({"-f", "--file", "--makefile", "-C", "--directory", "-I", "--include-dir", "-o", "--old-file", "--assume-old", "-W", "--what-if", "--new-file", "--assume-new", "-E", "--eval"}),
     "gmake": frozenset({"-f", "--file", "--makefile", "-C", "--directory", "-I", "--include-dir", "-o", "--old-file", "--assume-old", "-W", "--what-if", "--new-file", "--assume-new", "-E", "--eval"}),
     "gradle": frozenset({"-b", "--build-file", "-c", "--settings-file", "-D", "-P", "-I", "--init-script", "-p", "--project-dir", "-g", "--gradle-user-home", "--max-workers", "--console", "--warning-mode"}),
@@ -862,11 +891,19 @@ def _build_runner_accepts(prog: str, rest: list[str], cwd_s: str, repo_s: str) -
             if t in ("-q", "--question", "-t", "--touch"):
                 return False
             if t.startswith("-") and not t.startswith("--") and len(t) > 1:
-                for ch_m in t[1:]:
-                    if ch_m in ("f", "C", "I", "o", "W", "E", "j", "l"):
+                idx_m = 1
+                while idx_m < len(t):
+                    ch_m = t[idx_m]
+                    if ch_m in ("f", "C", "I", "o", "W", "E"):
                         break
+                    if ch_m in ("j", "l"):
+                        idx_m += 1
+                        while idx_m < len(t) and (t[idx_m].isdigit() or (ch_m == "l" and t[idx_m] == ".")):
+                            idx_m += 1
+                        continue
                     if ch_m in ("n", "q", "t"):
                         return False
+                    idx_m += 1
         targets = _pos_args_skipping(rest, vflags, opt_num_flags=frozenset({"-j", "--jobs", "-l", "--load-average"}), skip_kv=True)
         return not targets or any(not _is_non_verify_task_name(prog, tgt) for tgt in targets)
     if prog in ("gradle", "gradlew"):
@@ -894,6 +931,8 @@ def _build_runner_accepts(prog: str, rest: list[str], cwd_s: str, repo_s: str) -
         targets = [w[0] for raw_t in _pos_args_skipping(rest, vflags) for sub_c in raw_t.split(";") for w in [sub_c.strip().split()] if w]
         return not targets or any(not _is_non_verify_task_name(prog, tgt) for tgt in targets)
     if prog == "nx":
+        if any(t == "--graph" or t.startswith("--graph=") for t in rest):
+            return False
         explicit_targets: list[str] = []
         for idx_n, tok_n in enumerate(rest):
             if tok_n in ("-t", "--target", "--targets") and idx_n + 1 < len(rest):
@@ -1036,7 +1075,7 @@ def _is_verification_segment(
             return False
         sub_toks = rest[pos_idx[1] :]
         t_head = Path(sub_toks[0]).name
-        if t_head in _NON_VERIFY_SHELL_UTILS or t_head in ("spec_check.py", "check_indexes.py"):
+        if (t_head in _NON_VERIFY_SHELL_UTILS and t_head not in _GENERIC_VERIFY_SUBCMDS) or t_head in ("spec_check.py", "check_indexes.py"):
             return False
         if (
             t_head in _DEDICATED_VERIFY_PROGS
@@ -1118,6 +1157,11 @@ def _is_verification_segment(
                 if mod_name in _PY_STDLIB_MODS or mod_name in _PY_NON_VERIFY_MODS:
                     return False
                 mod_pos = _non_flag_args(rest[idx + 2 :])
+                if mod_name in _PY_SERVER_MODS and (
+                    not mod_pos
+                    or any(p.lower() in ("run", "dev", "serve", "start", "server", "runserver", "lab", "notebook") for p in mod_pos)
+                ):
+                    return False
                 return not (mod_pos and _is_non_verify_task_name("python", mod_pos[0]))
             if t == "-c" or (t.startswith("-") and not t.startswith("--") and "c" in t[1:]):
                 return not _is_pure_print_script(prog, rest)
@@ -1340,6 +1384,20 @@ def _entry_writes(entry: dict[str, object]) -> bool:
     return False
 
 
+def _is_unreachable_and_chain(entries: list[dict[str, object]], idx: int) -> bool:
+    """True when `entries[idx]` is gated by `&&` after an unconditional `false` (`false && pytest`), respecting `||` precedence."""
+    j = idx - 1
+    while j >= 0 and entries[j].get("sep_after") == "&&":
+        prev_sep = entries[j - 1].get("sep_after") if j > 0 else ""
+        if prev_sep != "||":
+            toks_j = _unwrap_transparent_runners([str(t) for t in (entries[j].get("tokens") or [])])
+            seg_j = str(entries[j].get("seg") or "").strip()
+            if (toks_j and Path(toks_j[0]).name == "false") or re.fullmatch(r"!\s+true(?:\s.*)?", seg_j):
+                return True
+        j -= 1
+    return False
+
+
 def _verification_run_accepted(
     cmd: str, out_s: str, has_out: bool, _depth: int = 0, cwd_s: str = "", repo_s: str = ""
 ) -> bool:
@@ -1367,7 +1425,7 @@ def _verification_run_accepted(
     verif_indices: list[int] = []
     inline_masked = False
     for i, entry in enumerate(after):
-        if entry.get("is_meta"):
+        if entry.get("is_meta") or _is_unreachable_and_chain(after, i):
             continue
         seg_s = str(entry["seg"])
         toks_s = [str(t) for t in (entry.get("tokens") or [])]
@@ -1414,13 +1472,7 @@ def _verification_run_accepted(
     for i in verif_indices[:-1]:
         if after[i]["sep_after"] in (";", "\n", "||"):
             seg_i = str(after[i]["seg_clean"])
-            unq_i = _strip_quoted(seg_i)
-            redirs_i = [
-                (m.group(1) or m.group(2) or m.group(3) or "").strip("'\"")
-                for m in REDIRECT_RE.finditer(seg_i)
-                if not (m.start() < len(unq_i) and unq_i[m.start()] == " ")
-            ]
-            redirs_i = [r for r in redirs_i if r]
+            redirs_i = [r for _, r in _extract_redir_matches(seg_i) if r]
             if redirs_i:
                 later = after[i + 1 :]
                 if not any(any(Path(r).name in str(e["seg_clean"]) for r in redirs_i if r != "/dev/null") for e in later):
@@ -1471,13 +1523,7 @@ def _verification_run_accepted(
         return True
 
     if not inline_masked and not has_trap_mask and not has_or_mask and _is_silent_verify_segment(v_seg) and v_sep != "||":
-        unq_v = _strip_quoted(v_seg)
-        v_redirs = [
-            (m.group(1) or m.group(2) or m.group(3) or "").strip("'\"")
-            for m in REDIRECT_RE.finditer(v_seg)
-            if not (m.start() < len(unq_v) and unq_v[m.start()] == " ")
-        ]
-        v_redirs = [r for r in v_redirs if r]
+        v_redirs = [r for _, r in _extract_redir_matches(v_seg) if r]
         reads_redir = any(any(Path(r).name in str(e["seg_clean"]) for r in v_redirs if r != "/dev/null") for e in trailing)
         silent_out = eff_out if _trailing_has_selective_filter(trailing, is_pipe=False) else _strip_pkg_mgr_banners(eff_out)
         if silent_out.strip() == "" and (not v_redirs or reads_redir):
@@ -1497,6 +1543,7 @@ def _shell_effect(cmd: str, cwd_s: str = "", repo_s: str = "") -> tuple[bool, bo
     after = trace[last_write + 1 :] if last_write >= 0 else trace
     runs = any(
         not e.get("is_meta")
+        and not _is_unreachable_and_chain(after, i_a)
         and _is_verification_segment(
             str(e["seg"]),
             e.get("writes"),
@@ -1505,7 +1552,7 @@ def _shell_effect(cmd: str, cwd_s: str = "", repo_s: str = "") -> tuple[bool, bo
             cwd_s=cwd_s,
             repo_s=repo_s,
         )
-        for e in after
+        for i_a, e in enumerate(after)
     )
     return last_write >= 0, runs
 
@@ -2378,13 +2425,26 @@ def _record_stop_blocked_state(repo_root: Path, session_id: str, flagged_files: 
         _write_guard_session_receipt(repo_root, session_id, srec)
 
 
-def _unchanged_baseline_dirty(repo_root: Path, srec: dict, baseline: set[str]) -> set[str]:
-    """Return pre-session dirty paths whose on-disk content still matches `baseline_dirty_hashes`."""
+def _unchanged_baseline_dirty(
+    repo_root: Path, srec: dict, baseline: set[str], cur_dirty: set[str] | None = None
+) -> set[str]:
+    """Return pre-session dirty paths still dirty on disk whose content matches baseline OIDs/hashes (O(1) batched)."""
+    cands = (baseline & cur_dirty) if cur_dirty is not None else baseline
+    if not cands:
+        return set()
+    base_wt_oids = srec.get("baseline_wt_oids")
+    if isinstance(base_wt_oids, dict) and base_wt_oids:
+        to_check = [r for r in cands if r in base_wt_oids]
+        cur_oids = _git_working_tree_oids(repo_root, to_check) if to_check else {}
+        return {
+            r for r in cands
+            if r not in base_wt_oids or cur_oids.get(r, "__DELETED__") == base_wt_oids[r]
+        }
     base_dirty_h = srec.get("baseline_dirty_hashes")
     if not isinstance(base_dirty_h, dict) or not base_dirty_h:
-        return baseline
+        return cands
     return {
-        r for r in baseline
+        r for r in cands
         if r not in base_dirty_h or (_file_sha256(repo_root / r) or "__DELETED__") == base_dirty_h[r]
     }
 
@@ -2404,6 +2464,7 @@ def _git_reconcile_block_reason(
     require_living_audit: bool = True,
     turn_ran_any_tool: bool = True,
     cur_turn_fp: str = "",
+    state_sink: dict[str, object] | None = None,
 ) -> tuple[str | None, bool, dict[str, str]]:
     """Stop-time ground-truth git reconciliation against guard_check's session baseline."""
     srec = _read_guard_session_receipt(repo_root, session_id)
@@ -2454,7 +2515,7 @@ def _git_reconcile_block_reason(
         if baseline_head
         else (set(), set())
     )
-    unchanged_base = _unchanged_baseline_dirty(repo_root, srec, baseline)
+    unchanged_base = _unchanged_baseline_dirty(repo_root, srec, baseline, cur_dirty)
     raw_newly_dirty = {
         r for r in ((cur_dirty - unchanged_base) | committed_since)
         if r not in captured_outs and not _is_reconcile_noise(r, repo_root=repo_root)
@@ -2462,12 +2523,16 @@ def _git_reconcile_block_reason(
     newly_dirty = _filter_external_working_tree_files(
         repo_root, raw_newly_dirty, srec, session_created_shas, committed_since=committed_since
     )
+    if state_sink is not None:
+        state_sink["cur_dirty"] = cur_dirty
+        state_sink["newly_dirty"] = newly_dirty
     exempt_git_paths.update(raw_newly_dirty - newly_dirty)
     if exempt_git_paths:
         edited_prod_files.difference_update(exempt_git_paths)
         edited_signal_files.difference_update(exempt_git_paths)
     if not newly_dirty:
         return None, False, {}
+    _prime_git_ignored_cache(repo_root, newly_dirty)
 
     def _block(msg: str) -> tuple[str, bool, dict[str, str]]:
         _record_stop_blocked_state(repo_root, session_id, newly_dirty)
@@ -2595,35 +2660,48 @@ def _persist_reconciled_git_state(
     unverified_prod_files: set[str] | None = None,
     clear_unverified_prod: bool = False,
     mark_stop_completed: bool = True,
+    reconciled_state: dict[str, object] | None = None,
 ) -> None:
     srec = _read_guard_session_receipt(repo_root, session_id)
     if srec is None or not isinstance(srec.get("baseline_dirty"), list):
         return
-    baseline = {str(x) for x in srec["baseline_dirty"] if isinstance(x, str)}
-    baseline_head = str(srec.get("baseline_head") or "").strip()
-    baseline_refs = srec.get("baseline_refs") if isinstance(srec.get("baseline_refs"), dict) else None
-    baseline_ts = int(srec.get("baseline_ts") or 0)
-    external_commit_shas = srec.get("external_commit_shas") if isinstance(srec.get("external_commit_shas"), list) else None
-    cur_dirty = _git_dirty_files(repo_root)
-    if cur_dirty is None:
-        return
-    committed_since, _ = (
-        _git_committed_files_since(
-            repo_root, baseline_head,
-            baseline_refs=baseline_refs,
-            external_commit_shas=external_commit_shas,
-            baseline_ts=baseline_ts,
+    pre_cur = reconciled_state.get("cur_dirty") if isinstance(reconciled_state, dict) else None
+    pre_new = reconciled_state.get("newly_dirty") if isinstance(reconciled_state, dict) else None
+    if isinstance(pre_cur, set) and isinstance(pre_new, set):
+        cur_dirty = pre_cur
+        persist_paths = pre_new
+    else:
+        baseline = {str(x) for x in srec["baseline_dirty"] if isinstance(x, str)}
+        baseline_head = str(srec.get("baseline_head") or "").strip()
+        baseline_refs = srec.get("baseline_refs") if isinstance(srec.get("baseline_refs"), dict) else None
+        baseline_ts = int(srec.get("baseline_ts") or 0)
+        external_commit_shas = srec.get("external_commit_shas") if isinstance(srec.get("external_commit_shas"), list) else None
+        cur_dirty = _git_dirty_files(repo_root)
+        if cur_dirty is None:
+            return
+        committed_since, session_created_shas = (
+            _git_committed_files_since(
+                repo_root, baseline_head,
+                baseline_refs=baseline_refs,
+                external_commit_shas=external_commit_shas,
+                baseline_ts=baseline_ts,
+            )
+            if baseline_head
+            else (set(), set())
         )
-        if baseline_head
-        else (set(), set())
-    )
+        unchanged_base = _unchanged_baseline_dirty(repo_root, srec, baseline, cur_dirty)
+        persist_paths = _filter_external_working_tree_files(
+            repo_root, (cur_dirty - unchanged_base) | committed_since, srec, session_created_shas,
+            committed_since=committed_since,
+        )
     rec_liv = dict(srec.get("reconciled_living_hashes") or {}) if isinstance(srec.get("reconciled_living_hashes"), dict) else {}
     rec_prod = dict(srec.get("reconciled_prod_hashes") or {}) if isinstance(srec.get("reconciled_prod_hashes"), dict) else {}
     rec_arch = dict(srec.get("reconciled_archives") or {}) if isinstance(srec.get("reconciled_archives"), dict) else {}
     unver_prod = dict(srec.get("unverified_prod_hashes") or {}) if isinstance(srec.get("unverified_prod_hashes"), dict) else {}
-    unchanged_base = _unchanged_baseline_dirty(repo_root, srec, baseline)
     changed = False
-    for rel in (cur_dirty - unchanged_base) | committed_since:
+    if persist_paths:
+        _prime_git_ignored_cache(repo_root, persist_paths)
+    for rel in persist_paths:
         h = _file_sha256(repo_root / rel)
         if audited_living and LIVING_SPEC_PATH_RE.match(rel):
             liv_h = h or "__DELETED__"
@@ -2694,7 +2772,7 @@ def _has_overflowed_turn_unverified_edit(repo_root: Path | None, session_id: str
         cur_dirty = _git_dirty_files(repo_root)
         if cur_dirty:
             baseline = {str(x) for x in (srec.get("baseline_dirty") or []) if isinstance(x, str)}
-            unchanged_base = _unchanged_baseline_dirty(repo_root, srec, baseline)
+            unchanged_base = _unchanged_baseline_dirty(repo_root, srec, baseline, cur_dirty)
             rec_prod = srec.get("reconciled_prod_hashes") if isinstance(srec.get("reconciled_prod_hashes"), dict) else {}
             for rel in cur_dirty - unchanged_base:
                 if _is_reconcile_noise(rel, repo_root=repo_root):
@@ -3133,6 +3211,7 @@ def active_harness_block_reason(
     git_block: str | None = None
     added_dirty_prod = False
     verified_archive_digests: dict[str, str] = {}
+    recon_state: dict[str, object] = {}
     if repo_root is not None and session_id:
         git_block, added_dirty_prod, verified_archive_digests = _git_reconcile_block_reason(
             repo_root, session_id, agent_emergencies,
@@ -3143,6 +3222,7 @@ def active_harness_block_reason(
             require_living_audit=claiming,
             turn_ran_any_tool=bool(st["had_any_tool"]),
             cur_turn_fp=cur_turn_fp,
+            state_sink=recon_state,
         )
 
     is_pure_merge_or_archive = (last_merge_write >= 0 or last_archive_mv >= 0) and not turn_had_sync_edits
@@ -3172,6 +3252,7 @@ def active_harness_block_reason(
                 repo_root, session_id, audited_living=audited_living,
                 include_prod=not unverified_edit, verified_archives=verified_archive_digests,
                 clear_unverified_prod=ran_verify and not unverified_edit,
+                reconciled_state=recon_state,
             )
             _update_unsynced_watermark()
         return None
@@ -3185,6 +3266,7 @@ def active_harness_block_reason(
                 include_prod=not unverified_edit, verified_archives=verified_archive_digests,
                 unverified_prod_files=(edited_prod_files | edited_code_paths) if unverified_edit else None,
                 clear_unverified_prod=ran_verify and not unverified_edit,
+                reconciled_state=recon_state,
             )
             _update_unsynced_watermark()
         return None
@@ -3195,6 +3277,7 @@ def active_harness_block_reason(
         _persist_reconciled_git_state(
             repo_root, session_id, audited_living=False, include_prod=False,
             verified_archives=verified_archive_digests, mark_stop_completed=False,
+            reconciled_state=recon_state,
         )
     if added_dirty_prod and not turn_had_sync_edits and last_merge_write < 0 and last_archive_mv < 0:
         last_sync_edit = float(st["step"])
@@ -3249,6 +3332,7 @@ def active_harness_block_reason(
         _persist_reconciled_git_state(
             repo_root, session_id, audited_living=audited_living, include_prod=True,
             verified_archives=verified_archive_digests, clear_unverified_prod=True,
+            reconciled_state=recon_state,
         )
     return None
 
