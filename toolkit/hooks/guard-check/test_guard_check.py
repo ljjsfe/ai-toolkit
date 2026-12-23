@@ -3480,6 +3480,43 @@ class GuardCheckTests(unittest.TestCase):
                 "deny",
             )
 
+            # Timestamped /tmp log capture variables & `cd` into quoted dynamic route directories
+            (root / "app" / "[id]").mkdir(parents=True, exist_ok=True)
+            (ch / "tasks.md").write_text(
+                "## File Plan\n"
+                "- [Create] `app/[new]/page.tsx`\n"
+                "- [Create] `app/[id]/page.tsx`\n"
+                "- [Modify] `src/a.py`\n\n"
+                "- [ ] 1.1 create routes [REQ-BILL-001]\n",
+                encoding="utf-8",
+            )
+            for ok_ergo in (
+                'LOG="/tmp/t-$(date +%s).log"; npm test > "$LOG" 2>&1',
+                'LOG="/tmp/run-$(uuidgen).log"; pytest > "$LOG" 2>&1',
+                'LOG="/tmp/t-$(git rev-parse --short HEAD).log"; pytest > "$LOG"',
+                'LOG="results-$(date +%Y%m%d).log"; pytest > "$LOG"',
+                "cd 'app/[id]' && echo x > page.tsx",
+                "mkdir -p 'app/[new]' && cd 'app/[new]' && echo x > page.tsx",
+            ):
+                self.assertEqual(_ev("Bash", {"command": ok_ergo}), {}, f"False deny on daily ergonomics: {ok_ergo}")
+            for bad_ergo in (
+                'LOG="/tmp/$(python3 -c \'print("../.env")\')"; echo pwn > "$LOG"',
+                'X="src/$(date +%s).py"; echo x > "$X"',
+                "cd 'app/[other]' && echo x > page.tsx",
+                "cd app/[ab] && echo x > page.tsx",
+            ):
+                self.assertEqual(
+                    _ev("Bash", {"command": bad_ergo}).get("hookSpecificOutput", {}).get("permissionDecision"),
+                    "deny",
+                    f"Dynamic/undeclared write escaped: {bad_ergo}",
+                )
+
+            # 200KB nested `{ ` must remain O(N) well under 1.5s
+            import time
+            t0_br = time.monotonic()
+            _ev("Bash", {"command": ("{ " * 100_000) + "echo hi"}, mode="warn")
+            self.assertLess(time.monotonic() - t0_br, 1.5, "Nested brace lexing regressed to quadratic!")
+
 
 if __name__ == "__main__":
     unittest.main()

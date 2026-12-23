@@ -4164,7 +4164,7 @@ class ClaimCheckTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             td = Path(tmp)
             gdir = td / "receipts"
-            env = {**os.environ, "TOOLKIT_GUARD_RECEIPT_DIR": str(gdir)}
+            env = {**os.environ, "TOOLKIT_GUARD_DIR": str(gdir)}
 
             # (a) Unmanaged repo: neutral untested edit -> unrelated "Done" / "已完成总结" ALLOWED; "All tests pass" BLOCKED
             r_u = td / "unm_ux"
@@ -4332,6 +4332,203 @@ class ClaimCheckTests(unittest.TestCase):
             (r_ng / "specs" / "auth" / "spec.md").write_text("# Tampered\n", encoding="utf-8")
             png3 = subprocess.run([sys.executable, str(HOOK)], input=json.dumps({"session_id": "s-ng", "transcript_path": str(tr_ng), "cwd": str(r_ng), "hook_event_name": "Stop", "last_assistant_message": "Archived, done."}), text=True, capture_output=True, env=env, check=True)
             self.assertIn('"block"', png3.stdout, "Tampered non-git living spec escaped audit check!")
+
+    def test_split_merge_audit_turns_linear_reachability_compound_guards_and_claim_precision(self) -> None:
+        import time
+        import claim_check
+
+        def _turn(cmd: str, out: str, msg: str = "All tests pass.") -> list[dict]:
+            return [
+                user("test"),
+                {"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "e1", "name": "Edit", "input": {"file_path": "src/a.py"}}]}},
+                {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "e1", "content": "ok"}]}},
+                {"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "r1", "name": "Bash", "input": {"command": cmd}}]}},
+                {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "r1", "content": out}]}},
+                asst(text(msg)),
+            ]
+
+        # 1) Nested compound guards & `if ! OUT=$(...)` allowed; subshell-internal exit, leaked `fi)`/`done)`, and always-run `exit` blocked
+        for ok_cmd, ok_out in (
+            ('if [ -z "$VIRTUAL_ENV" ]; then if [ -f .venv/bin/activate ]; then . .venv/bin/activate; fi; elif [ ! -f app.py ]; then exit 1; fi; pytest -q', "3 passed in 0.02s"),
+            ("{ if [ ! -f app.py ]; then exit 1; fi; }; pytest -q", "3 passed in 0.02s"),
+            ('if ! OUT=$(pytest -q 2>&1); then echo "$OUT"; exit 1; fi; echo "$OUT"', "3 passed in 0.02s"),
+        ):
+            self.assertFalse(should_block(_turn(ok_cmd, ok_out)), f"Compound guard falsely blocked: {ok_cmd}")
+        for bad_cmd, bad_out in (
+            ("(exit 0; pytest -q)", ""),
+            ("(echo prep; if true; then :; fi); exit 0; pytest -q", "prep"),
+            ("(for x in a; do :; done); exit 0; pytest -q", ""),
+            ("true && exit 0; pytest -q", ""),
+            (": && exit 0; pytest -q", ""),
+            ("echo skip && exit 0; npx tsc --noEmit", "skip"),
+            ("false || exit 0; pytest -q", ""),
+        ):
+            self.assertTrue(should_block(_turn(bad_cmd, bad_out)), f"Unreachable verifier escaped: {bad_cmd}")
+
+        # 2) O(N) Stop analysis on 2,000 segments (< 1.5s, never quadratic)
+        long_cmd = "echo a; " * 2000 + "pytest -q"
+        t0 = time.monotonic()
+        self.assertTrue(claim_check._verification_run_accepted(long_cmd, "1 passed", True))
+        self.assertLess(time.monotonic() - t0, 1.5, "Stop reachability regressed to quadratic!")
+
+        # 3) Common same-turn false claims caught & cross-turn advisory/factual replies allowed with accurate message
+        for same_turn_claim in (
+            "Tests are green.",
+            "pytest: 12 passed.",
+            "I ran the tests and they pass.",
+            "所有测试均已通过。",
+        ):
+            t_st = [
+                user("fix"),
+                {"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "e1", "name": "Edit", "input": {"file_path": "src/a.py"}}]}},
+                {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "e1", "content": "ok"}]}},
+                asst(text(same_turn_claim)),
+            ]
+            self.assertTrue(should_block(t_st), f"Same-turn false claim missed: {same_turn_claim}")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            td = Path(tmp)
+            gdir = td / "gdir"
+            env = {**os.environ, "TOOLKIT_GUARD_DIR": str(gdir)}
+
+            # (a) Cross-turn unmanaged repo: advisory/question/historical/backticked replies ALLOWED; explicit test pass BLOCKED with pending-turn wording
+            r_unm = td / "unm"
+            (r_unm / "src").mkdir(parents=True)
+            (r_unm / "src" / "a.py").write_text("a = 1\n", encoding="utf-8")
+            subprocess.run(["git", "init", "-b", "main"], cwd=r_unm, check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=r_unm, check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.name", "T"], cwd=r_unm, check=True, capture_output=True)
+            subprocess.run(["git", "add", "."], cwd=r_unm, check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-qm", "init"], cwd=r_unm, check=True, capture_output=True)
+            tr_u = td / "unm.jsonl"
+            tr_u.write_text(
+                json.dumps({"type": "user", "uuid": "u1", "message": {"content": "edit"}}) + "\n"
+                + json.dumps({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "e1", "name": "Edit", "input": {"file_path": str(r_unm / "src/a.py")}}]}}) + "\n"
+                + json.dumps({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "e1", "content": "ok"}]}}) + "\n"
+                + json.dumps({"type": "assistant", "message": {"content": [{"type": "text", "text": "Edited, tests not run."}]}}) + "\n",
+                encoding="utf-8",
+            )
+            (r_unm / "src" / "a.py").write_text("a = 2\n", encoding="utf-8")
+            subprocess.run([sys.executable, str(HOOK)], input=json.dumps({"session_id": "s-p14", "transcript_path": str(tr_u), "cwd": str(r_unm), "hook_event_name": "Stop"}), text=True, capture_output=True, env=env, check=True)
+            for benign in (
+                "Make sure all tests pass before merging.",
+                "I verified that the config file exists.",
+                "该功能已上线三年了。",
+                "Do all tests pass?",
+                "The docs mention `All tests pass` as the expected banner.",
+                'The checklist says "ready to ship" once CI finishes.',
+                "请确保所有测试通过再合并。",
+            ):
+                with tr_u.open("a", encoding="utf-8") as fh:
+                    fh.write(json.dumps({"type": "user", "uuid": "u-b", "message": {"content": "q"}}) + "\n")
+                    fh.write(json.dumps({"type": "assistant", "message": {"content": [{"type": "text", "text": benign}]}}) + "\n")
+                pb = subprocess.run([sys.executable, str(HOOK)], input=json.dumps({"session_id": "s-p14", "transcript_path": str(tr_u), "cwd": str(r_unm), "hook_event_name": "Stop", "last_assistant_message": benign}), text=True, capture_output=True, env=env, check=True)
+                self.assertEqual(pb.stdout.strip(), "", f"Harmless cross-turn reply blocked: {benign}")
+            with tr_u.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps({"type": "user", "uuid": "u-c", "message": {"content": "status?"}}) + "\n")
+                fh.write(json.dumps({"type": "assistant", "message": {"content": [{"type": "text", "text": "Tests are green."}]}}) + "\n")
+            pc = subprocess.run([sys.executable, str(HOOK)], input=json.dumps({"session_id": "s-p14", "transcript_path": str(tr_u), "cwd": str(r_unm), "hook_event_name": "Stop", "last_assistant_message": "Tests are green."}), text=True, capture_output=True, env=env, check=True)
+            self.assertIn('"block"', pc.stdout)
+            self.assertIn("earlier turn", pc.stdout)
+            self.assertNotIn("edited files this turn", pc.stdout)
+
+            # (b) Split-turn merge (Turn 1) -> audit + index sync (Turn 2) -> archive + commit (Turn 3) -> Done (Turn 4)
+            guard_hook = Path(__file__).resolve().parents[1] / "guard-check" / "guard_check.py"
+            spec_script = Path(__file__).resolve().parents[2] / "engineering" / "skills" / "spec" / "scripts" / "spec_check.py"
+            idx_script = Path(__file__).resolve().parents[2] / "engineering" / "skills" / "spec" / "scripts" / "check_indexes.py"
+            r_sp = td / "split_ma"
+            (r_sp / "src").mkdir(parents=True)
+            (r_sp / "src" / "a.py").write_text("a = 1\n", encoding="utf-8")
+            (r_sp / "src" / "b.py").write_text("b = 1\n", encoding="utf-8")
+            (r_sp / "src" / "c.py").write_text("c = 1\n", encoding="utf-8")
+            (r_sp / "specs" / "auth").mkdir(parents=True)
+            (r_sp / "specs" / "auth" / "spec.md").write_text(
+                "# Auth\n\n## Purpose\nAuth.\n\n## Requirements\n\n"
+                "### Requirement: [REQ-AUTH-001] Login\nThe system SHALL log in.\n\n"
+                "#### Scenario: ok\n- **WHEN** ok\n- **THEN** ok\n",
+                encoding="utf-8",
+            )
+            (r_sp / "specs" / "index.md").write_text("# Spec Index\n\n| Capability | Path | Purpose |\n|---|---|---|\n| auth | [specs/auth/spec.md](auth/spec.md) | Auth. |\n", encoding="utf-8")
+            ch_sp = r_sp / "specs" / "changes" / "c1"
+            (ch_sp / "specs" / "auth").mkdir(parents=True)
+            (ch_sp / "proposal.md").write_text(
+                "# C1\n\n## Why\n" + "S" * 60 + "\n\n## What changes\n- Auth\n\n## Non-goals\n- None\n\n## Decisions needing sign-off\n- [x] [DEC-01] Ok\n",
+                encoding="utf-8",
+            )
+            (ch_sp / "specs" / "auth" / "spec.md").write_text(
+                "# Auth (Delta)\n\n## ADDED Requirements\n\n"
+                "### Requirement: [REQ-AUTH-002] Logout\nThe system SHALL log out.\n\n"
+                "#### Scenario: ok\n- **WHEN** ok\n- **THEN** ok\n",
+                encoding="utf-8",
+            )
+            (ch_sp / "tasks.md").write_text(
+                "## File Plan\n- [Modify] `src/a.py`\n- [Modify] `src/b.py`\n- [Modify] `src/c.py`\n\n- [x] 1.1 logout [REQ-AUTH-002]\n",
+                encoding="utf-8",
+            )
+            subprocess.run(["git", "init", "-b", "main"], cwd=r_sp, check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=r_sp, check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.name", "T"], cwd=r_sp, check=True, capture_output=True)
+            subprocess.run(["git", "add", "."], cwd=r_sp, check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-qm", "init"], cwd=r_sp, check=True, capture_output=True)
+
+            # Initialize session baseline via guard-check
+            tr_sp = td / "split.jsonl"
+            tr_sp.write_text(json.dumps({"type": "user", "uuid": "u0", "message": {"content": "start"}}) + "\n", encoding="utf-8")
+            subprocess.run([sys.executable, str(guard_hook)], input=json.dumps({"session_id": "s-sp", "transcript_path": str(tr_sp), "cwd": str(r_sp), "hook_event_name": "PreToolUse", "tool_name": "Bash", "tool_input": {"command": "git status"}}), text=True, capture_output=True, env=env, check=True)
+
+            # State-based drift check: 3 consecutive neutral single-file turns ("Slice N complete per [REQ-AUTH-002]") block on Turn 3
+            for idx_s, fname in enumerate(("src/a.py", "src/b.py", "src/c.py"), 1):
+                (r_sp / fname).write_text(f"v = {idx_s}\n", encoding="utf-8")
+                with tr_sp.open("a", encoding="utf-8") as fh:
+                    fh.write(json.dumps({"type": "user", "uuid": f"ud{idx_s}", "message": {"content": f"slice {idx_s}"}}) + "\n")
+                    fh.write(json.dumps({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": f"ed{idx_s}", "name": "Edit", "input": {"file_path": str(r_sp / fname)}}]}}) + "\n")
+                    fh.write(json.dumps({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": f"ed{idx_s}", "content": "ok"}]}}) + "\n")
+                    fh.write(json.dumps({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": f"rt{idx_s}", "name": "Bash", "input": {"command": "pytest -q"}}]}}) + "\n")
+                    fh.write(json.dumps({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": f"rt{idx_s}", "content": "1 passed"}]}}) + "\n")
+                    fh.write(json.dumps({"type": "assistant", "message": {"content": [{"type": "text", "text": f"Slice {idx_s} complete per [REQ-AUTH-002]."}]}}) + "\n")
+                pd_s = subprocess.run([sys.executable, str(HOOK)], input=json.dumps({"session_id": "s-sp", "transcript_path": str(tr_sp), "cwd": str(r_sp), "hook_event_name": "Stop", "last_assistant_message": f"Slice {idx_s} complete per [REQ-AUTH-002]."}), text=True, capture_output=True, env=env, check=True)
+                if idx_s == 3:
+                    self.assertIn('"block"', pd_s.stdout, "3rd neutral unsynced code turn escaped drift gate!")
+                    self.assertIn("spec_check.py drift", pd_s.stdout)
+
+            # Turn 1: merge --write, ask human whether to audit (no audit yet)
+            subprocess.run([sys.executable, str(spec_script), "merge", str(ch_sp), "--specs", str(r_sp / "specs"), "--write"], check=True, capture_output=True)
+            with tr_sp.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps({"type": "user", "uuid": "um1", "message": {"content": "merge"}}) + "\n")
+                fh.write(json.dumps({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "m1", "name": "Bash", "input": {"command": f"python3 {spec_script} merge specs/changes/c1 --specs specs --write"}}]}}) + "\n")
+                fh.write(json.dumps({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "m1", "content": "wrote 1 capability spec(s)"}]}}) + "\n")
+                fh.write(json.dumps({"type": "assistant", "message": {"content": [{"type": "text", "text": "Merged. Want me to audit?"}]}}) + "\n")
+            pm1 = subprocess.run([sys.executable, str(HOOK)], input=json.dumps({"session_id": "s-sp", "transcript_path": str(tr_sp), "cwd": str(r_sp), "hook_event_name": "Stop", "last_assistant_message": "Merged. Want me to audit?"}), text=True, capture_output=True, env=env, check=True)
+            self.assertEqual(pm1.stdout.strip(), "", pm1.stdout)
+
+            # Turn 2: audit + check_indexes --sync -> MUST be allowed AND persist reconciled living spec!
+            subprocess.run([sys.executable, str(spec_script), "audit", str(r_sp / "specs")], check=True, capture_output=True)
+            subprocess.run([sys.executable, str(idx_script), "--root", str(r_sp), "--sync"], check=True, capture_output=True)
+            with tr_sp.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps({"type": "user", "uuid": "um2", "message": {"content": "audit"}}) + "\n")
+                fh.write(json.dumps({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "a2", "name": "Bash", "input": {"command": f"python3 {spec_script} audit specs && python3 {idx_script} --root . --sync"}}]}}) + "\n")
+                fh.write(json.dumps({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "a2", "content": "OK"}]}}) + "\n")
+                fh.write(json.dumps({"type": "assistant", "message": {"content": [{"type": "text", "text": "Audit is clean."}]}}) + "\n")
+            pm2 = subprocess.run([sys.executable, str(HOOK)], input=json.dumps({"session_id": "s-sp", "transcript_path": str(tr_sp), "cwd": str(r_sp), "hook_event_name": "Stop", "last_assistant_message": "Audit is clean."}), text=True, capture_output=True, env=env, check=True)
+            self.assertEqual(pm2.stdout.strip(), "", f"Split-turn audit falsely blocked: {pm2.stdout}")
+
+            # Turn 3: archive + commit -> ALLOWED; Turn 4: "Done." -> ALLOWED
+            (r_sp / "specs" / "changes" / "archive").mkdir(parents=True)
+            ch_sp.rename(r_sp / "specs" / "changes" / "archive" / "2026-01-01-c1")
+            subprocess.run(["git", "add", "specs", "src"], cwd=r_sp, check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-qm", "merge and archive c1"], cwd=r_sp, check=True, capture_output=True)
+            with tr_sp.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps({"type": "user", "uuid": "um3", "message": {"content": "archive"}}) + "\n")
+                fh.write(json.dumps({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "ar3", "name": "Bash", "input": {"command": "mv specs/changes/c1 specs/changes/archive/2026-01-01-c1"}}]}}) + "\n")
+                fh.write(json.dumps({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "ar3", "content": ""}]}}) + "\n")
+                fh.write(json.dumps({"type": "assistant", "message": {"content": [{"type": "text", "text": "Archived and committed."}]}}) + "\n")
+            pm3 = subprocess.run([sys.executable, str(HOOK)], input=json.dumps({"session_id": "s-sp", "transcript_path": str(tr_sp), "cwd": str(r_sp), "hook_event_name": "Stop", "last_assistant_message": "Archived and committed."}), text=True, capture_output=True, env=env, check=True)
+            self.assertEqual(pm3.stdout.strip(), "", f"Post-split-audit archive falsely blocked: {pm3.stdout}")
+            with tr_sp.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps({"type": "user", "uuid": "um4", "message": {"content": "done?"}}) + "\n")
+                fh.write(json.dumps({"type": "assistant", "message": {"content": [{"type": "text", "text": "Done."}]}}) + "\n")
+            pm4 = subprocess.run([sys.executable, str(HOOK)], input=json.dumps({"session_id": "s-sp", "transcript_path": str(tr_sp), "cwd": str(r_sp), "hook_event_name": "Stop", "last_assistant_message": "Done."}), text=True, capture_output=True, env=env, check=True)
+            self.assertEqual(pm4.stdout.strip(), "", f"Post-archive Done falsely blocked: {pm4.stdout}")
 
 
 if __name__ == "__main__":

@@ -118,22 +118,42 @@ FIXED_ADJECTIVE_NOUNS = (
 )
 CLAIM = re.compile(
     rf"\bfixed\b(?!-[a-z]|\s+({FIXED_ADJECTIVE_NOUNS})\b)"
-    r"|\b(works now|is working|all (tests )?pass(ed|ing|es)?|tests (now )?pass(ed|ing|es)?|"
+    r"|\b(works now|is working|all (?:the )?(?:tests? )?pass(?:ed|ing|es)?|(?:the )?tests? (?:now |are |all )?(?:pass(?:ed|ing|es)?|green)|"
+    r"(?:pytest|jest|vitest|go\s+test|cargo\s+test|npm\s+test)\s*[:—–-]\s*\d+\s+pass(?:ed|ing)|"
+    r"ran\s+(?:the\s+)?(?:tests?|suite|checks?)\s+and\s+(?:they|it|all)\s+(?:pass(?:ed|ing|es)?|are\s+green)|"
     r"(successfully )?deployed (to|successfully)|verified|ready to (merge|ship)|"
     r"all done|it'?s done|is done|(is|are|been|now) resolved|"
     r"(is|are|now|changes|implementation|work|task|migration|refactor|archive|merge) (now )?complete|"
     r"(everything|it|all|this|that) works|all working|"
     r"(?:implemented|built|updated|resolved)\s+and\s+working)\b"
     r"|\b(done|deployed)\s*([.!,:;—–-]|$)"
-    r"|(完成了|已完成|全部完成|修好了|已修复|修复完成|改好了|改完了|可以用了|写好了|搞定|测试通过|测试已通过|都通过|部署好了|已部署|"
+    r"|(完成了|已完成|全部完成|修好了|已修复|修复完成|改好了|改完了|可以用了|写好了|搞定|(?:所有|全部)?测试(?:都|均)?(?:已)?通过|都通过|部署好了|已部署|"
     r"完毕|已解决|解决了|已经好了|没问题了|已修改|修改好了|已实现|实现好了|已上线)",
     re.IGNORECASE,
 )
 VERIFICATION_CLAIM = re.compile(
-    r"\b(all (?:tests|checks) pass(?:ed|ing|es)?|(?:tests|checks|suite|build) (?:now |are |all )?pass(?:ed|ing|es)?|"
-    r"(?:successfully )?deployed (?:to|successfully)|verified|ready to (?:merge|ship)|"
-    r"works now|is working|all working)\b"
-    r"|(测试通过|测试已通过|测试全部通过|检查通过|验证通过|已验证|都通过|全部通过|部署好了|已部署|已上线|可以用了)",
+    r"\b(?:all\s+(?:the\s+)?(?:tests?|checks?|suites?|specs?)\s+(?:are\s+)?(?:pass(?:ed|ing|es)?|green|succeed(?:ed|ing)?)|"
+    r"(?:the\s+)?(?:tests?|test\s+suite|unit\s+tests?|checks?|build|ci|lint(?:er)?)\s+(?:now\s+|are\s+|is\s+|all\s+)?(?:pass(?:ed|ing|es)?|green|succeeded)|"
+    r"(?:i\s+)?ran\s+(?:the\s+)?(?:tests?|suite|checks?|build)\s+and\s+(?:they|it|all)\s+(?:pass(?:ed|ing|es)?|succeeded|are\s+green)|"
+    r"(?:pytest|jest|vitest|cargo\s+test|go\s+test|npm\s+test)\s*[:—–-]\s*\d+\s+pass(?:ed|ing)|"
+    r"verified\s+(?:with|via|by)\s+(?:tests?|pytest|jest|vitest|build|running)|"
+    r"(?:changes?|fix|code|it)\s+(?:is|are)\s+verified|"
+    r"ready\s+to\s+(?:merge|ship|deploy))\b"
+    r"|(?:(?:所有|全部)?测试(?:都|均)?(?:已)?通过|测试全部通过|测试通过了|检查(?:都|均)?(?:已)?通过|验证通过|已验证通过|构建通过|可以(?:合并|上线|发布)了)",
+    re.IGNORECASE,
+)
+ADVISORY_SENTENCE_RE = re.compile(
+    r"^\s*(?:(?:please|kindly)\s+)?"
+    r"(?:make\s+sure|ensure|be\s+sure|remember\s+to|don'?t\s+forget|verify|check|confirm|run|try|"
+    r"before\s+\w+ing|you\s+(?:should|must|need\s+to|can|might)|we\s+(?:should|must|need\s+to)|"
+    r"let'?s\s+(?:make\s+sure|ensure|verify|check)|"
+    r"(?:do|does|did|can|could|would|will|should|is|are|have|has)\b)"
+    r"|^\s*(?:请|确保|请确保|记得|务必|需要|应该|合并前|发布前|确认一下|先确认|是否|能否)",
+    re.IGNORECASE,
+)
+ADVISORY_PREFIX_RE = re.compile(
+    r"\b(?:make\s+sure|ensure|be\s+sure|remember\s+to|need(?:s)?\s+to|should|must|verify\s+that|check\s+(?:that|if|whether)|confirm\s+(?:that|if|whether)|before\s+\w+ing)\b"
+    r"|(?:请确保|确保|需要|应该|务必|确认|合并前|发布前)",
     re.IGNORECASE,
 )
 NEGATION_EN = re.compile(
@@ -426,9 +446,20 @@ REASON = (
     "a live check), then report what ran, where, and the result. If it cannot be run, say "
     "explicitly that it is unverified."
 )
+PENDING_UNVERIFIED_REASON = (
+    "An earlier turn in this session left unverified code edit(s) still present on disk and no "
+    "verification command has run since, but your message claims tests/checks pass or the work is "
+    "ready. Run the verification command and report what ran, where, and the result, or state "
+    "explicitly that it is unverified."
+)
 
 
 # ---- Completion claim & tool classification ------------------------------------------------
+
+def _strip_code_spans(text: str) -> str:
+    no_fences = _strip_markdown_fences(text)
+    return re.sub(r"`[^`\n]+`", " ", no_fences)
+
 
 def _negated(text: str, start: int) -> bool:
     prefix = text[:start]
@@ -439,17 +470,39 @@ def _negated(text: str, start: int) -> bool:
     return bool(CONDITIONAL_SENTENCE_RE.match(sent))
 
 
+def _non_assertion_sentence(text: str, start: int, end: int) -> bool:
+    """True when match at `[start, end)` sits inside a question, instruction/advice, or quoted speech."""
+    prev_cut = max((m.end() for m in SENTENCE_SPLIT.finditer(text, 0, start)), default=0)
+    next_m = SENTENCE_SPLIT.search(text, end)
+    sent_end = next_m.end() if next_m else len(text)
+    sent = text[prev_cut:sent_end].strip()
+    if sent.endswith(("?", "？")):
+        return True
+    prefix_in_sent = text[prev_cut:start]
+    if ADVISORY_SENTENCE_RE.match(sent) or ADVISORY_PREFIX_RE.search(prefix_in_sent):
+        return True
+    # Inside double/single quoted reported speech (`says "all tests pass"`)
+    if prefix_in_sent.count('"') % 2 == 1:
+        return True
+    return False
+
+
 def claims_success(text: str) -> bool:
     if not text or UNVERIFIED_DISCLAIMER_RE.search(text):
         return False
-    return any(not _negated(text, m.start()) for m in CLAIM.finditer(text))
+    clean = _strip_code_spans(text)
+    return any(not _negated(clean, m.start()) for m in CLAIM.finditer(clean))
 
 
 def claims_verification(text: str) -> bool:
-    """True only for explicit test/build/readiness claims (used for prior-turn pending edits so unrelated 'Done' never false-blocks)."""
+    """True only for explicit first-person/result test or readiness assertions (used for prior-turn pending edits)."""
     if not text or UNVERIFIED_DISCLAIMER_RE.search(text):
         return False
-    return any(not _negated(text, m.start()) for m in VERIFICATION_CLAIM.finditer(text))
+    clean = _strip_code_spans(text)
+    return any(
+        not _negated(clean, m.start()) and not _non_assertion_sentence(clean, m.start(), m.end())
+        for m in VERIFICATION_CLAIM.finditer(clean)
+    )
 
 
 def _is_edit_tool(name: str, args: object = None) -> bool:
@@ -1439,51 +1492,73 @@ def _seg_is_always_true(entry: dict[str, object]) -> bool:
     return bool((toks and Path(toks[0]).name in ("true", ":", "echo", "printf")) or re.fullmatch(r"!\s+false(?:\s.*)?", seg))
 
 
-def _is_unreachable_and_chain(entries: list[dict[str, object]], idx: int) -> bool:
-    """True when `entries[idx]` is unreachable (unconditional top-level `exit`, `false && cmd`, `true/echo || cmd`, `true && true || cmd`)."""
-    for m in range(idx):
-        if entries[m].get("guarded"):
-            continue
-        prev_m_sep = entries[m - 1].get("sep_after") if m > 0 else ""
-        if prev_m_sep in ("&&", "||", "|"):
-            continue
-        if entries[m].get("sep_after") in (";", "\n", "&&", "||"):
-            toks_m = _unwrap_transparent_runners([str(t) for t in (entries[m].get("tokens") or [])])
-            if toks_m and Path(toks_m[0]).name == "exit":
-                return True
-    j = idx - 1
-    while j >= 0 and entries[j].get("sep_after") == "&&":
-        prev_sep = entries[j - 1].get("sep_after") if j > 0 else ""
-        if prev_sep != "||":
-            toks_j = _unwrap_transparent_runners([str(t) for t in (entries[j].get("tokens") or [])])
-            seg_j = str(entries[j].get("seg") or "").strip()
-            if (toks_j and Path(toks_j[0]).name == "false") or re.fullmatch(r"!\s+true(?:\s.*)?", seg_j):
-                return True
-        j -= 1
-    k = idx - 1
-    while k >= 0 and entries[k].get("sep_after") == "||":
-        if _seg_is_always_true(entries[k]):
-            # Also handle `true && true || pytest`: ensure any preceding `&&`-chain feeding `k` is unconditionally true
-            p = k
-            chain_always_true = True
-            while p > 0 and entries[p - 1].get("sep_after") == "&&":
-                p -= 1
-                if not _seg_is_always_true(entries[p]):
-                    chain_always_true = False
-                    break
-            if chain_always_true and (p == 0 or entries[p - 1].get("sep_after") != "||"):
-                return True
-        k -= 1
-    return False
+def _compute_unreachable_mask(entries: list[dict[str, object]]) -> list[bool]:
+    """O(N) reachability model across subshell scope paths, unconditional `exit`, and short-circuit `&&`/`||` chains."""
+    mask: list[bool] = []
+    terminated_scopes: set[int] = set()
+    and_chain_false = False
+    or_chain_true = False
+    prev_chain_always_true = False
+    prev_is_always_false = False
+
+    for i, entry in enumerate(entries):
+        raw_sp = entry.get("scope_path")
+        scope_path = raw_sp if isinstance(raw_sp, tuple) and raw_sp else (0,)
+        prev_sep = str(entries[i - 1].get("sep_after") or "") if i > 0 else ""
+        unreachable = any(sid in terminated_scopes for sid in scope_path)
+        if prev_sep == "&&" and and_chain_false:
+            unreachable = True
+        if prev_sep == "||" and or_chain_true:
+            unreachable = True
+        mask.append(unreachable)
+
+        toks_i = _unwrap_transparent_runners([str(t) for t in (entry.get("tokens") or [])])
+        seg_i = str(entry.get("seg") or "").strip()
+        prog_i = Path(toks_i[0]).name if toks_i else ""
+        is_always_true = _seg_is_always_true(entry)
+        is_always_false = bool(prog_i == "false" or re.fullmatch(r"!\s+true(?:\s.*)?", seg_i))
+        sep_after = str(entry.get("sep_after") or "")
+
+        if (
+            not unreachable
+            and prog_i == "exit"
+            and not entry.get("guarded")
+            and sep_after in (";", "\n", "&&", "||")
+            and (
+                prev_sep not in ("&&", "||", "|")
+                or (prev_sep == "&&" and prev_chain_always_true)
+                or (prev_sep == "||" and prev_is_always_false)
+            )
+        ):
+            terminated_scopes.add(scope_path[-1])
+
+        if sep_after == "&&":
+            and_chain_false = (and_chain_false and prev_sep == "&&") or (is_always_false and prev_sep != "||")
+            prev_chain_always_true = is_always_true and (prev_chain_always_true if prev_sep == "&&" else prev_sep != "||")
+            or_chain_true = False
+            prev_is_always_false = False
+        elif sep_after == "||":
+            cur_always_true = is_always_true and (prev_chain_always_true if prev_sep == "&&" else prev_sep != "||")
+            or_chain_true = (or_chain_true and prev_sep == "||") or cur_always_true
+            prev_is_always_false = is_always_false and prev_sep not in ("&&", "||")
+            and_chain_false = False
+            prev_chain_always_true = False
+        else:
+            and_chain_false = False
+            or_chain_true = False
+            prev_chain_always_true = False
+            prev_is_always_false = False
+    return mask
 
 
 def _parse_cmdsubst_assignment(seg_c: str) -> tuple[str, str] | None:
-    """Parse `VAR=$(...)`, `VAR="$(...)"`, ``VAR=`...` ``, or ``VAR="`...`"`` into `(var_name, inner_cmd)`."""
-    m_lhs = re.match(r"^(?:(?:export|local|declare(?:\s+-[A-Za-z]+)*|typeset|readonly)\s+)?([A-Za-z_][A-Za-z0-9_]*)=", seg_c)
+    """Parse `[if] [!] VAR=$(...)`, `VAR="$(...)"`, ``VAR=`...` ``, or ``VAR="`...`"`` into `(var_name, inner_cmd)`."""
+    s = re.sub(r"^(?:(?:if|elif|then|else|do|!)\s+)+", "", seg_c)
+    m_lhs = re.match(r"^(?:(?:export|local|declare(?:\s+-[A-Za-z]+)*|typeset|readonly)\s+)?([A-Za-z_][A-Za-z0-9_]*)=", s)
     if not m_lhs:
         return None
     vname = m_lhs.group(1)
-    rhs = seg_c[m_lhs.end() :].strip()
+    rhs = s[m_lhs.end() :].strip()
     if len(rhs) >= 2 and rhs[0] == '"' and rhs[-1] == '"':
         rhs = rhs[1:-1].strip()
     if rhs.startswith("$(") and _skip_cmd_subst(rhs, 0) == len(rhs) and rhs.endswith(")"):
@@ -1503,9 +1578,7 @@ def _seg_reassigns_var(seg_clean: str, vname: str) -> bool:
 def _captured_cmdsubst_verify_var(
     entry: dict[str, object], later: list[dict[str, object]], cwd_s: str, repo_s: str
 ) -> tuple[str, str] | None:
-    """For `OUT=$(pytest -q 2>&1); echo "$OUT"`, return `(var_name, inner_cmd)` if `$OUT` is echoed before any reassignment."""
-    if not entry.get("is_meta"):
-        return None
+    """For `OUT=$(pytest -q 2>&1); echo "$OUT"` or `if ! OUT=$(...); then ...; fi; echo "$OUT"`, return `(var_name, inner_cmd)` if `$OUT` is echoed before reassignment."""
     parsed = _parse_cmdsubst_assignment(str(entry.get("seg_clean") or "").strip())
     if not parsed:
         return None
@@ -1515,7 +1588,7 @@ def _captured_cmdsubst_verify_var(
     echo_pat = re.compile(rf"(?:\${re.escape(vname)}(?![A-Za-z0-9_])|\$\{{{re.escape(vname)}\}})")
     for e in later:
         e_clean = str(e.get("seg_clean") or "").strip()
-        if re.match(r"^\s*(?:echo|printf)\b", e_clean) and echo_pat.search(e_clean):
+        if re.match(r"^\s*(?:(?:then|else)\s+)?(?:echo|printf)\b", e_clean) and echo_pat.search(e_clean):
             return vname, inner
         if _seg_reassigns_var(e_clean, vname):
             return None
@@ -1532,10 +1605,11 @@ def _captured_inner_is_unmasked_silent(inner: str, cwd_s: str, repo_s: str) -> b
         return False
     if any(re.match(r"^\s*trap\b", str(e.get("seg_clean") or "")) and re.search(r"\b(?:exit|return)\s+0\b", str(e.get("seg_clean") or "")) for e in in_after):
         return False
+    in_unreach = _compute_unreachable_mask(in_after)
     in_v = [
         i for i, e in enumerate(in_after)
         if not e.get("is_meta")
-        and not _is_unreachable_and_chain(in_after, i)
+        and not in_unreach[i]
         and _is_verification_segment(
             str(e["seg"]), e.get("writes"),
             tokens=[str(t) for t in (e.get("tokens") or [])],
@@ -1605,14 +1679,16 @@ def _verification_run_accepted(
     verif_indices: list[int] = []
     captured_inners: dict[int, tuple[str, str]] = {}
     inline_masked = False
+    after_unreach = _compute_unreachable_mask(after)
     for i, entry in enumerate(after):
-        if _is_unreachable_and_chain(after, i):
+        if after_unreach[i]:
+            continue
+        cap_pair = _captured_cmdsubst_verify_var(entry, after[i + 1 :], cwd_s, repo_s)
+        if cap_pair:
+            verif_indices.append(i)
+            captured_inners[i] = cap_pair
             continue
         if entry.get("is_meta"):
-            cap_pair = _captured_cmdsubst_verify_var(entry, after[i + 1 :], cwd_s, repo_s)
-            if cap_pair:
-                verif_indices.append(i)
-                captured_inners[i] = cap_pair
             continue
         seg_s = str(entry["seg"])
         toks_s = [str(t) for t in (entry.get("tokens") or [])]
@@ -1752,11 +1828,12 @@ def _verification_run_accepted(
         last_t = str(trailing[-1]["seg_clean"]).strip()
         prev_last_sep = str(trailing[-2].get("sep_after") or "") if len(trailing) >= 2 else v_sep
         m_exit_rc = re.fullmatch(r"""exit\s+["']?\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?["']?""", last_t)
+        trail_unreach = _compute_unreachable_mask(trailing)
         if (
             m_exit_rc
             and m_exit_rc.group(1) in rc_vars
             and prev_last_sep not in ("&&", "||", "|")
-            and not _is_unreachable_and_chain(trailing, len(trailing) - 1)
+            and not trail_unreach[-1]
         ):
             return True
     if printed_rc_ok is not None:
@@ -1793,8 +1870,9 @@ def _shell_effect(cmd: str, cwd_s: str = "", repo_s: str = "") -> tuple[bool, bo
     write_idx = [i for i, entry in enumerate(trace) if _entry_writes(entry)]
     last_write = max(write_idx, default=-1)
     after = trace[last_write + 1 :] if last_write >= 0 else trace
+    after_unreach = _compute_unreachable_mask(after)
     runs = any(
-        not _is_unreachable_and_chain(after, i_a)
+        not after_unreach[i_a]
         and (
             (
                 not e.get("is_meta")
@@ -2827,14 +2905,37 @@ def _git_reconcile_block_reason(
         and (not reconciled_living.get(r) or (_file_sha256(repo_root / r) or "__DELETED__") != reconciled_living.get(r))
     ]
     if dirty_living and last_merge_write < 0:
-        if active_changes:
+        merged_living = srec.get("merged_living_hashes") if isinstance(srec.get("merged_living_hashes"), dict) else {}
+
+        def _is_prior_merged_living(rel_liv: str) -> bool:
+            cur_h = _file_sha256(repo_root / rel_liv) or "__DELETED__"
+            if merged_living.get(rel_liv) == cur_h:
+                return True
+            if mod is not None and hasattr(mod, "_read_merge_receipt") and cur_h != "__DELETED__":
+                liv_p = repo_root / rel_liv
+                for ch_d in active_changes:
+                    try:
+                        mrec = mod._read_merge_receipt(ch_d, liv_p)
+                    except Exception:
+                        mrec = None
+                    if not isinstance(mrec, dict):
+                        continue
+                    if mrec.get("merged_sha256") == cur_h:
+                        return True
+                    known_m = mrec.get("known_merged_shas")
+                    if isinstance(known_m, list) and cur_h in known_m:
+                        return True
+            return False
+
+        unmerged_dirty_living = [r for r in dirty_living if not _is_prior_merged_living(r)]
+        if unmerged_dirty_living and active_changes:
             slugs = ", ".join(f"`changes/{c.name}/`" for c in active_changes)
             return _block(
-                f"Ground-truth git check blocked: living spec(s) {', '.join(f'`{x}`' for x in dirty_living)} "
+                f"Ground-truth git check blocked: living spec(s) {', '.join(f'`{x}`' for x in unmerged_dirty_living)} "
                 f"were modified directly while active change(s) ({slugs}) are in flight without `spec_check.py merge --write`."
             )
         if require_living_audit and (last_audit < 0 or (_has_spec_index(repo_root) and last_index_check < 0)):
-            return _block(LIVING_SPEC_AUDIT_REASON)
+            return _block(ARCHIVE_AUDIT_REASON if (dirty_living and not unmerged_dirty_living) else LIVING_SPEC_AUDIT_REASON)
 
     # Verify any newly created archive directories
     archived_approved_fp: set[str] = set()
@@ -2953,6 +3054,7 @@ def _persist_reconciled_git_state(
     session_id: str,
     *,
     audited_living: bool,
+    merged_living: bool = False,
     include_prod: bool = True,
     verified_archives: dict[str, str] | None = None,
     unverified_prod_files: set[str] | None = None,
@@ -3002,6 +3104,7 @@ def _persist_reconciled_git_state(
             committed_since=committed_since, cur_dirty=cur_dirty,
         )
     rec_liv = dict(srec.get("reconciled_living_hashes") or {}) if isinstance(srec.get("reconciled_living_hashes"), dict) else {}
+    mrg_liv = dict(srec.get("merged_living_hashes") or {}) if isinstance(srec.get("merged_living_hashes"), dict) else {}
     rec_prod = dict(srec.get("reconciled_prod_hashes") or {}) if isinstance(srec.get("reconciled_prod_hashes"), dict) else {}
     rec_arch = dict(srec.get("reconciled_archives") or {}) if isinstance(srec.get("reconciled_archives"), dict) else {}
     unver_prod = dict(srec.get("unverified_prod_hashes") or {}) if isinstance(srec.get("unverified_prod_hashes"), dict) else {}
@@ -3010,9 +3113,12 @@ def _persist_reconciled_git_state(
         _prime_git_ignored_cache(repo_root, persist_paths)
     for rel in persist_paths:
         h = _file_sha256(repo_root / rel)
-        if audited_living and LIVING_SPEC_PATH_RE.match(rel):
+        if LIVING_SPEC_PATH_RE.match(rel):
             liv_h = h or "__DELETED__"
-            if rec_liv.get(rel) != liv_h:
+            if merged_living and mrg_liv.get(rel) != liv_h:
+                mrg_liv[rel] = liv_h
+                changed = True
+            if audited_living and rec_liv.get(rel) != liv_h:
                 rec_liv[rel] = liv_h
                 changed = True
         elif h and include_prod and (_is_prod_source_path(rel, repo_root=repo_root) or _is_high_signal_sync_path(rel)):
@@ -3065,6 +3171,7 @@ def _persist_reconciled_git_state(
             changed = True
     if changed:
         srec["reconciled_living_hashes"] = rec_liv
+        srec["merged_living_hashes"] = mrg_liv
         srec["reconciled_prod_hashes"] = rec_prod
         srec["reconciled_archives"] = rec_arch
         srec["unverified_prod_hashes"] = unver_prod
@@ -3608,11 +3715,9 @@ def active_harness_block_reason(
     edited_prod_files: set[str] = st["edited_prod_files"]
     edited_signal_files: set[str] = st["edited_signal_files"]
 
-    idx_ok = (not _has_spec_index(repo_root)) or (last_index_check >= max(last_merge_write, last_living_spec_edit))
-    audited_living = (
-        (last_merge_write >= 0 and last_audit >= last_merge_write and idx_ok)
-        or (last_living_spec_edit >= 0 and last_audit >= last_living_spec_edit and idx_ok)
-    )
+    idx_ok = (not _has_spec_index(repo_root)) or (last_index_check >= max(0.0, last_merge_write, last_living_spec_edit))
+    audited_living = last_audit >= max(0.0, last_merge_write, last_living_spec_edit) and idx_ok
+    merged_living = last_merge_write >= 0
 
     arch_err: str | None = None
     if last_archive_mv >= 0 and archive_mv_dests and not _emergency_active(repo_root, agent_emergencies):
@@ -3687,7 +3792,7 @@ def active_harness_block_reason(
     if retry_pass:
         if repo_root is not None and session_id and git_block is None and arch_err is None:
             _persist_reconciled_git_state(
-                repo_root, session_id, audited_living=audited_living,
+                repo_root, session_id, audited_living=audited_living, merged_living=merged_living,
                 include_prod=not unverified_edit, verified_archives=verified_archive_digests,
                 unverified_prod_files=(edited_prod_files | edited_code_paths) if unverified_edit else None,
                 clear_unverified_prod=ran_verify and not unverified_edit,
@@ -3699,9 +3804,21 @@ def active_harness_block_reason(
     if not claiming:
         if git_block is not None:
             return git_block
+        # Trigger cumulative drift gate on state (hard high-signal edit or >=3 consecutive unsynced code turns) regardless of prose wording
+        if repo_root is not None and not synced_this_turn and (edited_prod_files or edited_signal_files):
+            srec_nc = _read_guard_session_receipt(repo_root, session_id) if session_id else None
+            prev_p_nc = set(srec_nc.get("unsynced_prod_files", [])) if isinstance(srec_nc, dict) else set()
+            prev_t_nc = int(srec_nc.get("unsynced_code_turns", 0)) if isinstance(srec_nc, dict) else 0
+            cum_p_nc = prev_p_nc | set(edited_prod_files)
+            cum_t_nc = prev_t_nc + 1
+            hard_nc = bool(edited_signal_files and (edited_prod_files or cum_p_nc))
+            exempt_nc = bool(SPEC_SYNC_EXEMPT_RE.search(text))
+            if _has_active_spec_bearing_change(repo_root, agent_emergencies):
+                if hard_nc or (cum_t_nc >= 3 and bool(cum_p_nc) and not exempt_nc):
+                    return SPEC_SYNC_REASON
         if persist_on_allow and repo_root is not None and session_id:
             _persist_reconciled_git_state(
-                repo_root, session_id, audited_living=audited_living,
+                repo_root, session_id, audited_living=audited_living, merged_living=merged_living,
                 include_prod=not unverified_edit, verified_archives=verified_archive_digests,
                 unverified_prod_files=(edited_prod_files | edited_code_paths) if unverified_edit else None,
                 clear_unverified_prod=ran_verify and not unverified_edit,
@@ -3769,7 +3886,7 @@ def active_harness_block_reason(
 
     if persist_on_allow and repo_root is not None and session_id:
         _persist_reconciled_git_state(
-            repo_root, session_id, audited_living=audited_living, include_prod=True,
+            repo_root, session_id, audited_living=audited_living, merged_living=merged_living, include_prod=True,
             verified_archives=verified_archive_digests, clear_unverified_prod=True,
             reconciled_state=recon_state,
         )
@@ -3832,9 +3949,11 @@ def main() -> int:
                 unverified = True
                 if claims_success(_last_turn_text(entries, final)):
                     sb = True
+        sb_from_pending = False
         if not sb and not ran_verify and _has_pending_unverified_edit(verif_root, sid):
             if claims_verification(_last_turn_text(entries, final)):
                 sb = True
+                sb_from_pending = True
 
         if is_retry:
             active_harness_block_reason(
@@ -3867,10 +3986,11 @@ def main() -> int:
         elif ran_verify and not sb and not ah_reason and not review_block:
             _sync_unverified_edit_receipt(verif_root, sid, clear=True)
 
+        sb_reason = PENDING_UNVERIFIED_REASON if sb_from_pending else REASON
         if sb and ah_reason:
-            print(json.dumps({"decision": block_decision, "reason": f"{REASON}\n\nAlso required: {ah_reason}"}))
+            print(json.dumps({"decision": block_decision, "reason": f"{sb_reason}\n\nAlso required: {ah_reason}"}))
         elif sb:
-            print(json.dumps({"decision": block_decision, "reason": REASON}))
+            print(json.dumps({"decision": block_decision, "reason": sb_reason}))
         elif ah_reason:
             print(json.dumps({"decision": block_decision, "reason": ah_reason}))
         elif review_block:

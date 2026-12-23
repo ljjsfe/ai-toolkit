@@ -70,8 +70,8 @@ requirement is met:
    logging and error handling are not findings.
 3. Fix and recheck at most three times. When a pass surfaces multiple findings, group them by
    earliest failure (`origin: <path>::<stage>`) per `debugging` rather than stacking symptom
-   patches; if the same origin recurs or items remain open after the third pass, stop and report
-   or escalate to `design-discussion`.
+   patches; on the third recurrence of the same origin or if items remain open after the third
+   pass, stop and report or escalate to `design-discussion`.
 
 Say "ready" only when every item is covered or not applicable and no finding is open; otherwise
 name each open item. When verifying a `spec` change package (or auditing a living spec against
