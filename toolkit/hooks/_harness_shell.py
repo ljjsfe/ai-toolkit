@@ -554,9 +554,25 @@ def _strip_sql_literals_and_comments(sql: str, *, backslash_escapes: bool = Fals
     - MySQL/MariaDB `#` line comments are stripped, while executable conditional comments `/*!50000 ... */` keep inner SQL.
     """
     out: list[str] = []
+    cur_word: list[str] = []
+    in_execute_stmt = False
     i, n = 0, len(sql)
     while i < n:
         ch = sql[i]
+        if ch.isalnum() or ch == "_":
+            cur_word.append(ch)
+            out.append(ch)
+            i += 1
+            continue
+        if cur_word:
+            if "".join(cur_word).upper() == "EXECUTE":
+                in_execute_stmt = True
+            cur_word = []
+        if ch == ";":
+            in_execute_stmt = False
+            out.append(ch)
+            i += 1
+            continue
         if ch == "'":
             pg_esc_str = (
                 not backslash_escapes
@@ -565,27 +581,26 @@ def _strip_sql_literals_and_comments(sql: str, *, backslash_escapes: bool = Fals
                 and (i == 1 or not (sql[i - 2].isalnum() or sql[i - 2] == "_"))
             )
             allow_bs = backslash_escapes or pg_esc_str
-            is_exec_sql = bool(re.search(r"\bEXECUTE\s*$", "".join(out[-24:]), re.I))
             inner_q: list[str] = []
             i += 1
             while i < n:
                 if sql[i] == "'":
                     if i + 1 < n and sql[i + 1] == "'":
-                        if is_exec_sql:
+                        if in_execute_stmt:
                             inner_q.append("'")
                         i += 2
                         continue
                     i += 1
                     break
                 if allow_bs and sql[i] == "\\" and i + 1 < n:
-                    if is_exec_sql:
+                    if in_execute_stmt:
                         inner_q.append(sql[i + 1])
                     i += 2
                     continue
-                if is_exec_sql:
+                if in_execute_stmt:
                     inner_q.append(sql[i])
                 i += 1
-            if is_exec_sql and inner_q:
+            if in_execute_stmt and inner_q:
                 out.append(" " + _strip_sql_literals_and_comments("".join(inner_q), backslash_escapes=backslash_escapes) + " ")
             else:
                 out.append(" ")
@@ -596,7 +611,7 @@ def _strip_sql_literals_and_comments(sql: str, *, backslash_escapes: bool = Fals
                 tag = m_dq.group(0)
                 end_dq = sql.find(tag, m_dq.end())
                 prev_tail = "".join(out[-36:])
-                if re.search(r"\b(?:DO(?:\s+LANGUAGE(?:\s+[A-Za-z_][A-Za-z0-9_]*|\s+))?|EXECUTE)\s*$", prev_tail, re.I):
+                if in_execute_stmt or re.search(r"\bDO(?:\s+LANGUAGE(?:\s+[A-Za-z_][A-Za-z0-9_]*|\s+))?\s*$", prev_tail, re.I):
                     inner_end = end_dq if end_dq != -1 else n
                     out.append(" " + _strip_sql_literals_and_comments(sql[m_dq.end() : inner_end], backslash_escapes=False) + " ")
                 else:
@@ -3580,7 +3595,7 @@ def extract_shell_write_targets(
                     )
                 )
 
-            if not REDIRECT_RE.search(_strip_quoted_text(seg)):
+            if not _extract_redir_matches(seg, regex=REDIRECT_RE):
                 assign_toks = [_unfold_small_literals(t, folded_map) for t in _shlex_tokens(seg_clean_hd)] if folded_map else _shlex_tokens(seg_clean_hd)
                 if _consume_var_assignments(assign_toks, shell_vars, array_vars=array_vars, raw_seg=seg):
                     if segment_sink is not None and _depth == 0:

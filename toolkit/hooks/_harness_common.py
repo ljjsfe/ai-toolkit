@@ -159,15 +159,16 @@ HEREDOC_INTERPRETER_RE = re.compile(
     r"^\s*(?:(?:[A-Za-z_][A-Za-z0-9_]*=\S*\s+)*)(?:(?:sudo|env|command|nohup|time|nice|exec|doas|stdbuf)\s+)*"
     r"(?:python(?:\d+(?:\.\d+)*)?|node|bash|sh|zsh|perl|ruby|php|osascript)\b"
 )
-_SHELL_WORD_ATOM_PAT = r"""(?:\$'(?:\\.|[^'\\\n])*'|'[^'\n]*'|"(?:\\.|[^"\\\n])*"|\\[^\n]|[^\s|&;<>()'"\\\n])+"""
+_SHELL_WORD_ATOM_PAT = r"""(?:\$'(?:\\.|[^'\\\n])*'|\$\([^()\n]*\)|'[^'\n]*'|"(?:\\.|[^"\\\n])*"|\\[^\n]|[^\s|&;<>()'"\\\n])+"""
 _HEREDOC_OPENER_RE = re.compile(rf"""(?<!<)<<(-?)\s*(?!<)({_SHELL_WORD_ATOM_PAT})""")
-REDIRECT_RE = re.compile(rf"""(?<![>=-])(?:&>>?|(?:[012])?(?:>>?|>\|\s*))\s*(?!&)({_SHELL_WORD_ATOM_PAT})""")
+REDIRECT_RE = re.compile(rf"""(?<![>=-])(?:&>>?|>&(?![ \t]*(?:\d+|-)(?:\s|$|[|&;<>)]))|(?:[012])?(?:>>?|>\|\s*))\s*(?!&)({_SHELL_WORD_ATOM_PAT})""")
 INPUT_REDIRECT_RE = re.compile(rf"""(?<![<])<\s*(?![<&])({_SHELL_WORD_ATOM_PAT})""")
 
 RECEIPT_TTL_SECONDS = 24 * 3600
 EMERGENCY_MAX_TTL_SECONDS = 24 * 3600 + 60
 TRANSCRIPT_TAIL_BYTES = 4 * 1024 * 1024
 MAX_SHELL_PARSE_BYTES = 131_072
+MAX_CONTENT_HASH_BYTES = 32 * 1024 * 1024
 
 
 # ---- Guard mode & unified JSONL warn logging -----------------------------------------------
@@ -286,6 +287,9 @@ def _file_sha256(p: Path) -> str:
     try:
         if not p.is_file():
             return ""
+        st = p.stat()
+        if st.st_size > MAX_CONTENT_HASH_BYTES:
+            return f"stat:{st.st_size}:{st.st_mtime_ns}"
         return hashlib.sha256(p.read_bytes()).hexdigest()
     except (OSError, RuntimeError):
         return ""

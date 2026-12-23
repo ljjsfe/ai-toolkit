@@ -217,11 +217,11 @@ _DEDICATED_VERIFY_PROGS = frozenset({
     "tsc", "vue-tsc", "svelte-check", "mypy", "pyright", "basedpyright", "flake8",
     "pylint", "pyflakes", "bandit", "vulture", "shellcheck", "hadolint", "stylelint",
     "oxlint", "golangci-lint", "staticcheck", "phpstan", "psalm", "ktlint", "detekt",
-    "swiftlint", "clang-tidy", "cppcheck", "yamllint", "markdownlint", "actionlint",
+    "swiftlint", "clang-tidy", "cppcheck", "yamllint", "markdownlint", "actionlint", "ansible-lint",
     "tflint", "trivy", "semgrep", "gitleaks", "checkov", "xcodebuild",
     "make", "gmake", "just", "task", "poe", "ninja", "buck2", "gradle", "gradlew", "mvn",
     "mvnw", "ant", "sbt", "lein", "rebar3", "stack", "cabal", "rake", "tsx", "ts-node",
-    "pre-commit", "next", "vite", "webpack", "esbuild", "rollup", "turbo", "nx", "lerna",
+    "pre-commit", "next", "vite", "webpack", "esbuild", "rollup", "turbo", "nx", "lerna", "moon",
     "biome", "eslint", "ruff", "black", "isort", "prettier", "gofmt", "rubocop", "sqlfluff",
     "gcc", "g++", "clang", "clang++", "rustc", "javac",
 })
@@ -247,6 +247,8 @@ _SUBCMD_VERIFY_PROGS: dict[str, frozenset[str]] = {
     "rails": frozenset({"test", "spec"}),
     "dune": frozenset({"test", "runtest", "build"}),
     "forge": frozenset({"test", "build", "coverage", "verify-contract", "lint"}),
+    "cdk": frozenset({"synth", "diff", "doctor"}),
+    "expo": frozenset({"export", "doctor"}),
 }
 _LIVE_PROBE_PROGS = frozenset({
     "curl", "http", "xh", "wget", "grpcurl", "websocat",
@@ -275,6 +277,7 @@ _NON_VERIFY_TASK_EXACT = frozenset({
     "migrate", "migration", "makemigrations", "upgrade", "downgrade", "seed", "reset", "prune", "gc", "telemetry", "daemon", "bin",
     "report", "graph", "show", "repair", "changed", "diff", "site", "logs", "tail", "open",
     "gen", "generate", "codegen", "doc", "docs", "runserver", "noop", "echo", "true", "false", "print", "hello",
+    "new", "dbshell", "collectstatic", "createsuperuser", "startapp", "startproject",
 })
 _PY_NON_VERIFY_MODS = frozenset({
     "pip", "pip3", "wheel", "twine", "virtualenv", "venv", "ensurepip", "setuptools", "flit", "hatchling",
@@ -311,7 +314,7 @@ _NON_VERIFY_SHELL_UTILS = frozenset({
     "unset", "set", "shopt", "local", "declare", "typeset", "readonly", "read", "test", "[", "[[", ":",
     "source", ".", "exit", "return", "shift", "trap", "wait", "kill", "jobs", "fg", "bg", "umask", "ulimit",
     "tar", "zip", "unzip", "gzip", "gunzip", "xz", "ssh", "scp", "rsync", "sftp", "ping", "ps", "lsof",
-    "free", "uptime", "mktemp", "base64", "shasum", "sha256sum", "md5", "md5sum", "dd", "install", "patch",
+    "free", "uptime", "mktemp", "base64", "shasum", "sha256sum", "md5", "md5sum", "dd", "install", "patch", "crontab",
 })
 _SHORT_V_IS_VERSION_PROGS = frozenset({
     "tsc", "vue-tsc", "eslint", "prettier", "biome", "vite", "next", "webpack", "esbuild",
@@ -320,7 +323,7 @@ _SHORT_V_IS_VERSION_PROGS = frozenset({
 })
 _BUILD_TASK_RUNNERS = frozenset({
     "make", "gmake", "just", "task", "poe", "rake", "gradle", "gradlew",
-    "mvn", "mvnw", "nx", "turbo", "lerna", "sbt", "ant",
+    "mvn", "mvnw", "nx", "turbo", "lerna", "moon", "sbt", "ant",
 })
 _NON_VERIFY_SUBCMDS: dict[str, frozenset[str]] = {
     "playwright": frozenset({"install", "install-deps", "uninstall", "codegen", "show-report", "open", "cr", "ff", "wk", "pdf", "screenshot", "show-trace", "clear-cache"}),
@@ -803,7 +806,7 @@ def _is_non_verify_task_name(prog: str, task: str) -> bool:
         return t in ("clean", "help", "site", "deploy") or t.startswith(_NON_VERIFY_TASK_PREFIXES)
     if prog in ("gradle", "gradlew"):
         t = t.lstrip(":").split(":")[-1]
-    elif prog == "nx" and ":" in t:
+    elif prog in ("nx", "moon") and ":" in t:
         parts = t.split(":")
         t_rest = ":".join(parts[1:])
         if t_rest.endswith(_NON_VERIFY_TASK_SUFFIXES):
@@ -949,7 +952,7 @@ def _build_runner_accepts(prog: str, rest: list[str], cwd_s: str, repo_s: str) -
         if pos and pos[0].lower() == "run":
             return len(pos) >= 2 and not _is_non_verify_task_name(prog, pos[1])
         return bool(pos) and pos[0].lower() not in ("g", "generate", "add") and not _is_non_verify_task_name(prog, pos[0])
-    if prog == "turbo":
+    if prog in ("turbo", "moon"):
         pos = _pos_args_skipping(rest, vflags)
         if pos and pos[0].lower() == "run":
             pos = pos[1:]
@@ -1093,7 +1096,11 @@ def _is_verification_segment(
             return False
         if prog == "cargo" and pos and pos[0] == "fmt":
             return "--check" in rest
+        if prog == "cargo" and pos and pos[0] in ("test", "nextest", "bench") and "--no-run" in rest:
+            return False
         return bool(pos and pos[0] in _SUBCMD_VERIFY_PROGS[prog])
+    if prog in ("clojure", "clj"):
+        return any(re.match(r"^-[MXAT]:.*(?:test|check|lint|build)", t, re.I) for t in rest)
     if prog in ("npm", "pnpm", "yarn", "bun"):
         pos_pkg: list[str] = []
         i = 0
@@ -1173,7 +1180,13 @@ def _is_verification_segment(
             if t.startswith("-"):
                 idx += 1
                 continue
-            return Path(t).name not in ("spec_check.py", "check_indexes.py")
+            script_base = Path(t).name
+            if script_base in ("spec_check.py", "check_indexes.py"):
+                return False
+            if script_base in ("manage.py", "wsgi.py", "asgi.py"):
+                sub_pos = _non_flag_args(rest[idx + 1 :])
+                return bool(sub_pos) and not _is_non_verify_task_name("python", sub_pos[0])
+            return True
         return False
     if prog in ("node", "ruby", "perl", "php"):
         if prog == "node" and ("--test" in rest or any(t.startswith("--test-") for t in rest)):
@@ -1385,7 +1398,7 @@ def _entry_writes(entry: dict[str, object]) -> bool:
 
 
 def _is_unreachable_and_chain(entries: list[dict[str, object]], idx: int) -> bool:
-    """True when `entries[idx]` is gated by `&&` after an unconditional `false` (`false && pytest`), respecting `||` precedence."""
+    """True when `entries[idx]` is short-circuited (`false && cmd` or `true || cmd`), respecting `&&`/`||` precedence."""
     j = idx - 1
     while j >= 0 and entries[j].get("sep_after") == "&&":
         prev_sep = entries[j - 1].get("sep_after") if j > 0 else ""
@@ -1395,6 +1408,15 @@ def _is_unreachable_and_chain(entries: list[dict[str, object]], idx: int) -> boo
             if (toks_j and Path(toks_j[0]).name == "false") or re.fullmatch(r"!\s+true(?:\s.*)?", seg_j):
                 return True
         j -= 1
+    k = idx - 1
+    while k >= 0 and entries[k].get("sep_after") == "||":
+        prev_sep = entries[k - 1].get("sep_after") if k > 0 else ""
+        if prev_sep != "&&":
+            toks_k = _unwrap_transparent_runners([str(t) for t in (entries[k].get("tokens") or [])])
+            seg_k = str(entries[k].get("seg") or "").strip()
+            if (toks_k and Path(toks_k[0]).name in ("true", ":")) or re.fullmatch(r"!\s+false(?:\s.*)?", seg_k):
+                return True
+        k -= 1
     return False
 
 
@@ -2303,10 +2325,14 @@ def _check_reconciled_file_plan_and_tier0(
     in_progress_fp_slugs: list[str] = []
     has_unbounded_legacy = False
     degraded_undeclared_slugs: list[str] = []
+    open_dec_slugs: list[str] = []
 
     for ch in active_changes:
         prop = ch / "proposal.md"
-        if not prop.is_file() or _proposal_has_open_decisions(prop):
+        if not prop.is_file():
+            continue
+        if _proposal_has_open_decisions(prop):
+            open_dec_slugs.append(ch.name)
             continue
         declared = _change_declared_files(ch)
         has_open_tasks = False
@@ -2354,7 +2380,8 @@ def _check_reconciled_file_plan_and_tier0(
             slugs = ", ".join(f"`changes/{s}/`" for s in in_progress_fp_slugs)
             return (
                 f"Ground-truth git check blocked: {', '.join(unlisted)} changed outside the "
-                f"approved File Plan of in-progress {slugs}. Revert out-of-scope edits or update the File Plan."
+                f"approved File Plan of in-progress {slugs}. Revert out-of-scope edits or update the File Plan "
+                "(if a pre-commit hook reformatted a pre-session file, ask the user or declare it in File Plan)."
             )
     elif not has_unbounded_legacy:
         unreconciled_struct: list[str] = []
@@ -2387,16 +2414,20 @@ def _check_reconciled_file_plan_and_tier0(
                     new_txt = None
                 if old_txt is not None and new_txt is not None and old_txt == new_txt:
                     eff_count = 1
-        max_unreconciled = 0 if (archive_mv_dests and archived_approved_fp and not archived_brownfield_ok) else 1
+        max_unreconciled = 0 if (open_dec_slugs or (archive_mv_dests and archived_approved_fp and not archived_brownfield_ok)) else 1
         if eff_count > max_unreconciled and not (archived_brownfield_ok and not active_changes):
             ctx_lbl = (
-                f"active {', '.join(f'`changes/{s}/`' for s in degraded_undeclared_slugs)} has no `## File Plan`"
-                if degraded_undeclared_slugs
-                else "no approved `changes/<slug>/` covers this edit (Tier 0 single-file boundary)"
+                f"active {', '.join(f'`changes/{s}/`' for s in open_dec_slugs)} still has unchecked `[DEC-NN]` sign-off item(s)"
+                if open_dec_slugs
+                else (
+                    f"active {', '.join(f'`changes/{s}/`' for s in degraded_undeclared_slugs)} has no `## File Plan`"
+                    if degraded_undeclared_slugs
+                    else "no approved `changes/<slug>/` covers this edit (Tier 0 single-file boundary)"
+                )
             )
             return (
-                f"Ground-truth git check blocked: {len(unreconciled_prod)} production files changed "
-                f"({', '.join(unreconciled_prod[:5])}) while {ctx_lbl}. Declare a `## File Plan` or revert extra edits."
+                f"Ground-truth git check blocked: {len(unreconciled_prod)} production file(s) changed "
+                f"({', '.join(unreconciled_prod[:5])}) while {ctx_lbl}. Obtain sign-off / declare a `## File Plan` or revert extra edits."
             )
     return None
 

@@ -93,7 +93,6 @@ from _harness_git import (  # noqa: E402
     _git_all_refs,
     _git_current_branch,
     _git_dirty_files,
-    _git_dirty_hashes,
     _git_file_exists_in_head,
     _git_has_stash,
     _git_head_sha,
@@ -1015,9 +1014,10 @@ def _check_git_rule1(exp_tokens: list[str], cur_cwd: Path, repo_root: Path, has_
         is_force_add = any(t == "--force" or _short_opt_has_flag(t, "f") for t in sub_args)
         if is_force_add and any(_is_secret_path(p) for p in pos_add):
             return "Blocked: force-staging secret/key file(s) (`git add -f .env`/keys) is forbidden."
-        if any(_is_all_flag(t) or t == "--update" or _short_opt_has_flag(t, "A") or _short_opt_has_flag(t, "u") for t in sub_args) or any(
-            _path_covers_repo_root(p, eff_git_cwd, git_root) for p in pos_add
-        ):
+        is_all_flag = any(_is_all_flag(t) or _short_opt_has_flag(t, "A") for t in sub_args)
+        is_u_flag = any(t == "--update" or _short_opt_has_flag(t, "u") for t in sub_args)
+        covers_root = any(_path_covers_repo_root(p, eff_git_cwd, git_root) for p in pos_add)
+        if is_all_flag or covers_root or (is_u_flag and not pos_add):
             return "Blocked: bulk `git add`/`stage` (`-A`, `--all`, `-u`, `--update`, `.`, `..`, `:/`, `*`) is forbidden; stage explicit files for this task only."
     if sub_name == "commit":
         if any(_is_all_flag(t) or _short_opt_has_flag(t, "a", value_opts="mFCcuSt") for t in sub_args) or any(
@@ -1624,7 +1624,7 @@ def _is_strictly_readonly_shell_cmd(cmd: str) -> bool:
         seg = _strip_subshell_parens(raw_seg)
         if not seg:
             continue
-        if REDIRECT_RE.search(_strip_quoted_text(seg)):
+        if _extract_redir_matches(seg, regex=REDIRECT_RE):
             return False
         toks = _strip_env_and_sudo(_shlex_tokens(seg))
         if not toks:
@@ -1671,7 +1671,6 @@ def _sync_session_receipt(gdir: Path, repo_root: Path, session_id: str, cur_turn
         d0 = _git_dirty_files(repo_root)
         if d0 is not None:
             srec["baseline_dirty"] = sorted(d0)
-            srec["baseline_dirty_hashes"] = _git_dirty_hashes(repo_root, d0)
             srec["baseline_wt_oids"] = _git_working_tree_oids(repo_root, d0)
             srec["baseline_index_oids"] = _git_index_oids(repo_root, d0)
             s_changed = True
@@ -2468,10 +2467,17 @@ def evaluate(payload: dict) -> dict:
     cwd = Path(str(cwd_raw)) if cwd_raw else Path.cwd()
     eff_cwd = _tool_cwd(_parse_args(tool_input), cwd) or cwd
     cwd_repo_root = _find_repo_root(eff_cwd)
+    early_targets = _extract_edit_targets(tool_name, tool_input, cwd=cwd, repo_root=cwd_repo_root)
+
+    # Always evaluate Rule 1 global safety BEFORE git baseline snapshots so large working trees can never timeout Rule 1
+    global_err = _check_global_guardrails(
+        tool_name, tool_input, cwd_repo_root, cwd=cwd, precomputed_targets=early_targets
+    )
+    if global_err:
+        return _deny(is_agy, global_err, hard=True, is_claude=is_claude)
 
     cwd_managed = _find_managed_root_for_path(eff_cwd)
     early_base_head: str | None = None
-    early_targets = _extract_edit_targets(tool_name, tool_input, cwd=cwd, repo_root=cwd_repo_root)
     tp_path_ev = Path(transcript_path) if isinstance(transcript_path, str) and transcript_path.strip() else None
     resolved_turn_fp = turn_id
     if cwd_managed is not None and session_id:
@@ -2505,12 +2511,6 @@ def evaluate(payload: dict) -> dict:
                 print(lag_msg, file=sys.stderr)
                 return {"hookSpecificOutput": {"hookEventName": "PreToolUse", "additionalContext": lag_msg}}
         return _allow(is_agy)
-
-    global_err = _check_global_guardrails(
-        tool_name, tool_input, cwd_repo_root, cwd=cwd, precomputed_targets=early_targets
-    )
-    if global_err:
-        return _deny(is_agy, global_err, hard=True, is_claude=is_claude)
 
     if cwd_managed is not None:
         commit_cap_err = _check_commit_capacity_guard(tool_name, tool_input, cwd_managed, early_base_head)

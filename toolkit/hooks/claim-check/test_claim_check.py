@@ -3528,6 +3528,13 @@ class ClaimCheckTests(unittest.TestCase):
             ("mkdocs build", "Documentation built\n"),
             ("true || false && pytest", "1 passed\n"),
             ("make -j4 test", "1 passed\n"),
+            ("ansible-lint site.yml", ""),
+            ("cdk synth", "Resources:\n"),
+            ("clojure -M:test", "Ran 5 tests\n"),
+            ("moon run web:test", "1 passed\n"),
+            ("expo export", "Exported\n"),
+            ("python3 manage.py test", "OK\n"),
+            ("false && true || pytest", "1 passed\n"),
         ):
             seq = [
                 user("verify"),
@@ -3603,6 +3610,14 @@ class ClaimCheckTests(unittest.TestCase):
             ("uv sync", "Resolved\n"),
             ("poetry install", "Installing\n"),
             ('pytest -q > "$OUT_DIR"/t.log; echo ok', "ok\n"),
+            ("true || pytest", ""),
+            (": || pytest", ""),
+            ("python3 manage.py runserver", "Starting development server\n"),
+            ("python3 manage.py migrate", "Applying migrations\n"),
+            ("cargo test --no-run", "Finished test\n"),
+            ("ng new build", "CREATE build/\n"),
+            ("crontab build", ""),
+            ("moon run web:dev", "dev server\n"),
         ):
             seq = [
                 user("verify"),
@@ -3876,6 +3891,38 @@ class ClaimCheckTests(unittest.TestCase):
             t0_s = time.monotonic()
             self.assertEqual(_st(r_600, tr_600, "s-600", False), "", "600-file verbatim commit falsely blocked!")
             self.assertLess(time.monotonic() - t0_s, 2.0, "Stop reconciliation on 600 verbatim files too slow!")
+
+            # (l) Open [DEC-01] + opaque 1-file write without completion claim MUST BLOCK; 4GB sparse untracked file stays <1.5s
+            r_od1, tr_od1 = _mk_repo("open_dec_1file")
+            (r_od1 / "specs" / "changes" / "c1" / "proposal.md").write_text(
+                "# C1\n\n## Why\n" + ("x" * 60) + "\n\n## What changes\n- a\n\n## Decisions needing sign-off\n- [ ] [DEC-01] pending\n",
+                encoding="utf-8",
+            )
+            subprocess.run(["git", "add", "."], cwd=r_od1, check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-qm", "open dec"], cwd=r_od1, check=True, capture_output=True)
+            tr_od1.write_text(json.dumps({"type": "user", "uuid": "u1", "message": {"content": "go"}}) + "\n", encoding="utf-8")
+            _g(r_od1, tr_od1, "s-od1", "Bash", {"command": "ls"})
+            subprocess.run(["make", "gen"], cwd=r_od1, check=True, capture_output=True)
+            self.assertIn('"block"', _st(r_od1, tr_od1, "s-od1", False), "Open [DEC-01] + opaque 1-file write escaped Stop!")
+
+            r_4g, tr_4g = _mk_repo("sparse_4gb")
+            wb = r_4g / "weights.bin"
+            with wb.open("wb") as bfh:
+                bfh.truncate(4 * 1024 * 1024 * 1024)
+            tr_4g.write_text(json.dumps({"type": "user", "uuid": "u1", "message": {"content": "check"}}) + "\n", encoding="utf-8")
+            t0_4g = time.monotonic()
+            _g(r_4g, tr_4g, "s-4g", "Bash", {"command": "git status"})
+            self.assertLess(time.monotonic() - t0_4g, 1.5, "Guard slow on 4GB sparse file!")
+            t1_4g = time.monotonic()
+            self.assertEqual(_st(r_4g, tr_4g, "s-4g", False), "", "Untouched 4GB sparse file falsely blocked!")
+            self.assertLess(time.monotonic() - t1_4g, 1.5, "Stop slow on 4GB sparse file!")
+            with tr_4g.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps({"type": "user", "uuid": "u2", "message": {"content": "run"}}) + "\n")
+                fh.write(json.dumps({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "t1", "name": "Bash", "input": {"command": "make gen"}}]}}) + "\n")
+                fh.write(json.dumps({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "t1", "content": "ok"}]}}) + "\n")
+            _g(r_4g, tr_4g, "s-4g", "Bash", {"command": "make gen"})
+            os.utime(wb, (wb.stat().st_atime, wb.stat().st_mtime + 5))
+            self.assertIn('"block"', _st(r_4g, tr_4g, "s-4g", False), "Mutated 4GB sparse file escaped Stop!")
 
 
 if __name__ == "__main__":

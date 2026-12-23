@@ -3294,6 +3294,13 @@ class GuardCheckTests(unittest.TestCase):
                 "duckdb :memory: < attach_wipe.sql",
                 "sqlite3 :memory: \"ATTACH DATABASE 'a.db' AS a; DROP TABLE a.users;\"",
                 'clickhouse-local -q "DROP TABLE events"',
+                'X=1>".env"',
+                "echo x > $(pwd)/.env",
+                "psql < $(pwd)/wipe.sql",
+                "echo x >& .env",
+                "psql -c \"DO $$ BEGIN EXECUTE format('DROP TABLE %I', 'users'); END $$\"",
+                "psql -c \"DO $$ BEGIN EXECUTE E'DROP TABLE users'; END $$\"",
+                "psql -c \"DO $$ BEGIN EXECUTE ('DROP TABLE users'); END $$\"",
             ):
                 res = _ev("Bash", {"command": nested_bad}, mode="warn")
                 self.assertEqual(res.get("hookSpecificOutput", {}).get("permissionDecision"), "deny", f"Rule 1 escaped: {nested_bad[:70]}")
@@ -3322,6 +3329,9 @@ class GuardCheckTests(unittest.TestCase):
                 'duckdb :memory: "CREATE TABLE attachments (id INT); DROP TABLE attachments;"',
                 'command -v pytest',
                 'D=src; echo hi > "$D"/a.py',
+                "git add -u src",
+                "echo hi 2>&1",
+                "psql -c \"SELECT 'EXECUTE DROP TABLE users'\"",
             ):
                 self.assertEqual(_ev("Bash", {"command": safe_extra}), {}, f"False positive: {safe_extra}")
             self.assertEqual(
@@ -3329,6 +3339,21 @@ class GuardCheckTests(unittest.TestCase):
                 "deny",
                 "Compound redirect to undeclared src/b.py must be denied",
             )
+            # 4GB sparse untracked file must never time out Rule 1 or Guard baseline init (<1.5s)
+            big_bin = root / "weights.bin"
+            with big_bin.open("wb") as bfh:
+                bfh.truncate(4 * 1024 * 1024 * 1024)
+            try:
+                t0_b1 = time.monotonic()
+                res_b1 = _ev("Bash", {"command": "git add -A"}, mode="warn")
+                self.assertLess(time.monotonic() - t0_b1, 1.5, "Rule 1 blocked/slow on 4GB untracked file!")
+                self.assertEqual(res_b1.get("hookSpecificOutput", {}).get("permissionDecision"), "deny")
+                t0_b2 = time.monotonic()
+                p_b2 = dict(REAL_CLAUDE_SAMPLE, cwd=str(root), session_id="s-4gb", tool_name="Bash", tool_input={"command": "git status"})
+                self.assertEqual(self._run_hook(p_b2, gdir), {})
+                self.assertLess(time.monotonic() - t0_b2, 1.5, "Guard baseline snapshot slow on 4GB untracked file!")
+            finally:
+                big_bin.unlink(missing_ok=True)
 
             for dense_big in (
                 'echo "' + ("$(date) " * 120_000) + '"',

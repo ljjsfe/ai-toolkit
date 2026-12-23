@@ -24,6 +24,7 @@ from pathlib import Path
 
 from _harness_common import (
     EMERGENCY_MAX_TTL_SECONDS,
+    MAX_CONTENT_HASH_BYTES,
     _file_sha256,
     _norm_repo_rel,
     _parse_iso_timestamp,
@@ -511,6 +512,9 @@ def _git_blob_sha1(path: Path) -> str:
     try:
         if not path.is_file():
             return ""
+        st = path.stat()
+        if st.st_size > MAX_CONTENT_HASH_BYTES:
+            return f"stat:{st.st_size}:{st.st_mtime_ns}"
         data = path.read_bytes()
         h = hashlib.sha1()
         h.update(f"blob {len(data)}\x00".encode("ascii"))
@@ -518,6 +522,29 @@ def _git_blob_sha1(path: Path) -> str:
         return h.hexdigest()
     except OSError:
         return ""
+
+
+def _git_blob_sizes(repo_root: Path, oids: list[str]) -> dict[str, int]:
+    """Return `{blob_oid: byte_size}` via batched `git cat-file --batch-check` (zero content read)."""
+    cand = sorted({o for o in oids if re.fullmatch(r"[0-9a-f]{40,64}", o)})
+    if not cand:
+        return {}
+    try:
+        r = subprocess.run(
+            ["git", "cat-file", "--batch-check=%(objectname) %(objectsize)"],
+            input="\n".join(cand) + "\n",
+            cwd=repo_root, capture_output=True, text=True, check=False, timeout=2,
+        )
+        if r.returncode != 0:
+            return {}
+        out: dict[str, int] = {}
+        for ln in r.stdout.splitlines():
+            parts = ln.split()
+            if len(parts) == 2 and parts[1].isdigit():
+                out[parts[0]] = int(parts[1])
+        return out
+    except (OSError, subprocess.SubprocessError):
+        return {}
 
 
 def _git_toplevel_path(repo_root: Path) -> Path:
@@ -582,7 +609,10 @@ def _git_working_tree_oids(repo_root: Path, paths: set[str] | list[str]) -> dict
             elif not p.exists():
                 res[rel] = "__DELETED__"
             elif p.is_file():
-                if "\n" in rel or "\r" in rel:
+                st = p.stat()
+                if st.st_size > MAX_CONTENT_HASH_BYTES:
+                    res[rel] = f"stat:{st.st_size}:{st.st_mtime_ns}"
+                elif "\n" in rel or "\r" in rel:
                     res[rel] = _git_blob_sha1(p) or "__DELETED__"
                 else:
                     regular.append(rel)
@@ -593,8 +623,8 @@ def _git_working_tree_oids(repo_root: Path, paths: set[str] | list[str]) -> dict
     if regular:
         prefix = _git_toplevel_prefix(repo_root)
         git_top = _git_toplevel_path(repo_root) if prefix else repo_root
-        for start in range(0, len(regular), 400):
-            chunk = regular[start : start + 400]
+        for start in range(0, len(regular), 2000):
+            chunk = regular[start : start + 2000]
             git_paths = [f"{prefix}/{rel}" if prefix else rel for rel in chunk]
             try:
                 r = subprocess.run(
@@ -1055,13 +1085,25 @@ def _filter_external_working_tree_files(
             cur_wt_oids = _git_working_tree_oids(repo_root, cands)
             comm_cands = [rel for rel in cands if rel in c_set]
             head_oids = _ls_blob_oids(repo_root, "HEAD", comm_cands, prefix) if comm_cands else {}
+            stat_comm_oids = [
+                head_oids[rel] for rel in comm_cands
+                if rel in head_oids and isinstance(bw.get(rel), str) and bw[rel].startswith("stat:")
+            ]
+            head_sizes = _git_blob_sizes(repo_root, stat_comm_oids) if stat_comm_oids else {}
             exempt0: set[str] = set()
             for rel in cands:
                 wt_oid = cur_wt_oids.get(rel, "__DELETED__")
                 if rel in c_set:
                     head_oid = head_oids.get(rel, "__DELETED__")
-                    head_ok = (rel in bw and head_oid == bw[rel]) or (rel in bi and head_oid == bi[rel])
-                    wt_ok = (rel in bw and wt_oid == bw[rel]) or (wt_oid == head_oid)
+                    bw_v = bw.get(rel)
+                    if isinstance(bw_v, str) and bw_v.startswith("stat:"):
+                        parts_st = bw_v.split(":")
+                        exp_sz = int(parts_st[1]) if len(parts_st) >= 2 and parts_st[1].isdigit() else -1
+                        head_ok = (rel in bi and head_oid == bi[rel]) or (exp_sz >= 0 and head_sizes.get(head_oid) == exp_sz)
+                        wt_ok = wt_oid == bw_v
+                    else:
+                        head_ok = (rel in bw and head_oid == bw[rel]) or (rel in bi and head_oid == bi[rel])
+                        wt_ok = (rel in bw and wt_oid == bw[rel]) or (wt_oid == head_oid)
                     if head_ok and wt_ok:
                         exempt0.add(rel)
                 elif rel in bw and wt_oid == bw[rel]:
