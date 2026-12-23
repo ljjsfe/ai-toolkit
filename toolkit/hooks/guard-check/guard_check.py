@@ -24,8 +24,6 @@ import json
 import os
 import posixpath
 import re
-import shlex
-import subprocess
 import sys
 from pathlib import Path
 
@@ -48,7 +46,6 @@ from _harness_common import (  # noqa: E402
     UNCHECKED_DEC_RE,
     _canonicalize_on_disk,
     _change_declared_files,
-    _change_phase,
     _collect_failed_call_ids,
     _command_of,
     _discover_active_change_dirs,
@@ -112,7 +109,6 @@ from _harness_shell import (  # noqa: E402
     _expand_tokens_with_wordsplit,
     _extract_cmd_substitutions,
     _extract_codex_exec_calls,
-    _extract_docker_exec_inner,
     _extract_git_head_revert_paths_from_tokens,
     _extract_herestring_texts,
     _extract_nested_shell_scripts,
@@ -122,7 +118,7 @@ from _harness_shell import (  # noqa: E402
     _find_roots_before_predicates,
     _find_secret_names,
     _find_targets_only_ephemeral,
-    _fold_large_shell_literals,
+    _fold_large_shell_literals_with_map,
     _git_subcommand,
     _git_subcommand_with_cwd,
     _has_glob_meta,
@@ -138,6 +134,7 @@ from _harness_shell import (  # noqa: E402
     _strip_shell_wrappers as _strip_env_and_sudo,
     _strip_sql_literals_and_comments,
     _strip_subshell_parens,
+    _unfold_literals,
     extract_node_script_info,
     extract_python_ast_info,
     extract_shell_write_targets as _extract_shell_write_targets,
@@ -908,6 +905,8 @@ def _check_git_push_tokens(exp_tokens: list[str], cur_cwd: Path, repo_root: Path
         for t in rest
     )
     is_delete_flag = any(t == "--delete" or _short_opt_has_flag(t, "d") for t in rest)
+    if (is_force_flag or is_delete_flag) and any(t in ("--all", "--branches") for t in rest):
+        return "Blocked: force-pushing, deleting, or mirroring main/master requires explicit human confirmation."
     pos, skip_next = [], False
     for t in rest:
         if skip_next:
@@ -1045,13 +1044,14 @@ def _check_global_cmd(
         return None
 
     marked, heredocs = _parse_heredocs(cmd)
-    marked = _fold_large_shell_literals(marked)
+    marked, folded_map = _fold_large_shell_literals_with_map(marked)
     hd_by_idx = {hd["idx"]: hd for hd in heredocs}
     cleaned_cmd, shell_funcs = _extract_shell_functions(marked)
     cur_cwd = cwd or repo_root
     dir_stack: list[Path] = []
     dirty_cache: list[bool] = []
     home_res = _safe_resolve(Path.home())
+    repo_res = _safe_resolve(repo_root)
     global_vars: dict[str, str] = {"HOME": str(Path.home()), "PWD": str(cur_cwd)}
     loop_vars: dict[str, list[str]] = {}
     array_vars: dict[str, list[str]] = {}
@@ -1084,6 +1084,12 @@ def _check_global_cmd(
             if home_res is not None:
                 try:
                     home_res.relative_to(rp_t)
+                    return True
+                except ValueError:
+                    pass
+            if repo_res is not None and _safe_exists(repo_res / ".git"):
+                try:
+                    repo_res.relative_to(rp_t)
                     return True
                 except ValueError:
                     pass
@@ -1126,7 +1132,7 @@ def _check_global_cmd(
 
     prev_pipe_text: str | None = None
     prev_sep = ""
-    for raw_seg, enters, exits, sep_after in _split_segments_with_scopes(cleaned_cmd):
+    for raw_seg, enters, exits, sep_after in _split_segments_with_scopes(cleaned_cmd, folded=True):
         for _ in range(enters):
             scope_stack.append((cur_cwd, list(dir_stack), dict(global_vars), dict(loop_vars), dict(array_vars)))
         try:
@@ -1138,6 +1144,8 @@ def _check_global_cmd(
             seg_hd_ids = re.findall(r"<<HEREDOC_(\d+)", seg) if "<<HEREDOC_" in seg else []
             seg_clean = re.sub(r"<<HEREDOC_\d+", " ", seg) if seg_hd_ids else seg
             seg_clean, hs_texts = _extract_herestring_texts(seg_clean, global_vars, loop_vars)
+            if folded_map and hs_texts:
+                hs_texts = [_unfold_literals(h, folded_map) for h in hs_texts]
 
             m_for = re.match(r"^\s*for\s+([A-Za-z_][A-Za-z0-9_]*)\s+in\s+(.+)$", seg_clean)
             if m_for:
@@ -1247,7 +1255,7 @@ def _check_global_cmd(
                 for idx_c, tok in enumerate(rest):
                     if (tok == "-c" or (tok.startswith("-") and not tok.startswith("--") and "c" in tok[1:])) and idx_c + 1 < len(rest):
                         has_py_inline_or_mod = True
-                        err = _inspect_python_code(rest[idx_c + 1])
+                        err = _inspect_python_code(_unfold_literals(rest[idx_c + 1], folded_map))
                         if err:
                             return err
                         break
@@ -1267,7 +1275,7 @@ def _check_global_cmd(
                 for idx_e, tok in enumerate(rest):
                     if tok in ("-e", "--eval", "-p", "--print") and idx_e + 1 < len(rest):
                         has_js_inline = True
-                        err = _inspect_node_code(rest[idx_e + 1])
+                        err = _inspect_node_code(_unfold_literals(rest[idx_e + 1], folded_map))
                         if err:
                             return err
                         break
@@ -1307,7 +1315,7 @@ def _check_global_cmd(
 
             # Nested shell scripts (`bash -c`, `eval`, `docker [compose] exec|run`, `find -exec`), forwarding stdin!
             for nested in _extract_nested_shell_scripts(exp_tokens):
-                err = _check_global_cmd(nested, repo_root, cwd=cur_cwd, _depth=_depth + 1, _inherited_stdin=joined_stdin)
+                err = _check_global_cmd(_unfold_literals(nested, folded_map), repo_root, cwd=cur_cwd, _depth=_depth + 1, _inherited_stdin=joined_stdin)
                 if err:
                     return err
 
@@ -1338,10 +1346,13 @@ def _check_global_cmd(
             if prog in _SQL_CLIENT_PROGS:
                 is_mem_sqlite = prog == "sqlite3" and ":memory:" in _non_flag_args(rest)[:1]
                 if not is_mem_sqlite:
-                    # Exclude CLI `--flag` switches so `--host`/`--eval` are never mistaken for SQL `--` comments
+                    # Exclude CLI `--flag` switches and restore folded literals from the lossless side-table
                     sql_parts: list[str] = [
-                        t.partition("=")[2] if t.startswith("--")
-                        else (t[2:] if (t.startswith(("-c", "-e")) and len(t) > 2) else ("" if t.startswith("-") else t))
+                        _unfold_literals(
+                            t.partition("=")[2] if t.startswith("--")
+                            else (t[2:] if (t.startswith(("-c", "-e")) and len(t) > 2) else ("" if t.startswith("-") else t)),
+                            folded_map,
+                        )
                         for t in rest
                     ]
                     for idx_f, tok in enumerate(rest):
@@ -1370,7 +1381,8 @@ def _check_global_cmd(
             if git_err:
                 return git_err
 
-            prev_pipe_text = _eval_pipe_producer(seg_clean, seg_vars, loop_vars, cur_cwd, stdin_texts=stdin_texts) if sep_after == "|" else None
+            raw_pipe_out = _eval_pipe_producer(seg_clean, seg_vars, loop_vars, cur_cwd, stdin_texts=stdin_texts) if sep_after == "|" else None
+            prev_pipe_text = _unfold_literals(raw_pipe_out, folded_map) if raw_pipe_out is not None else None
             prev_sep = sep_after
         finally:
             for _ in range(exits):
@@ -1466,11 +1478,13 @@ def _resolve_change_dir_from_rel(repo_root: Path, rel: str, ci: bool = False) ->
 
 
 def _latest_user_turn_fingerprint(entries: list[dict], fallback: str = "") -> str:
-    for e in reversed(entries):
+    for idx in range(len(entries) - 1, -1, -1):
+        e = entries[idx]
         if not _is_user_prompt(e):
             continue
         parts = [f"{k}={e[k]}" for k in ("uuid", "promptId", "id", "timestamp", "created_at", "step_index") if e.get(k) is not None and str(e.get(k))]
-        return "|".join(parts) if parts else json.dumps(e, sort_keys=True)[:512]
+        base = "|".join(parts) if parts else json.dumps(e, sort_keys=True)[:512]
+        return f"{idx}:{base}"
     return fallback
 
 
@@ -2213,6 +2227,7 @@ def evaluate(payload: dict) -> dict:
 
     cwd_managed = _find_managed_root_for_path(eff_cwd)
     early_base_head: str | None = None
+    early_targets = _extract_edit_targets(tool_name, tool_input, cwd=cwd, repo_root=cwd_repo_root)
     if cwd_managed is not None and session_id:
         early_sess_key = f"sess:{cwd_managed}:{session_id}"
         early_srec = _read_receipt(gdir, early_sess_key)
@@ -2237,8 +2252,40 @@ def evaluate(payload: dict) -> dict:
             if st_oids:
                 early_srec["baseline_stash_oids"] = st_oids
                 s_changed = True
-        if _absorb_inter_turn_human_edits(early_srec, cwd_managed):
+        cur_turn_fp = turn_id
+        if not cur_turn_fp:
+            raw_fp = _latest_user_turn_fingerprint(
+                _load_transcript(transcript_path),
+                fallback=str(payload.get("lastUserInput") or "") if is_agy else "",
+            )
+            if raw_fp:
+                cur_turn_fp = hashlib.sha256(raw_fp.encode("utf-8")).hexdigest()[:12]
+        prev_fp = str(early_srec.get("last_turn_fp") or "")
+        if _absorb_inter_turn_human_edits(
+            early_srec,
+            cwd_managed,
+            cur_turn_fp=cur_turn_fp,
+            prev_turn_write_paths=set(early_srec.get("cur_turn_write_paths") or []),
+            prev_turn_had_write_or_commit=bool(early_srec.get("cur_turn_had_write_or_commit")),
+        ):
             s_changed = True
+        if cur_turn_fp and cur_turn_fp != prev_fp:
+            early_srec["cur_turn_write_paths"] = []
+            early_srec["cur_turn_had_write_or_commit"] = False
+            s_changed = True
+        if early_targets or _is_git_commit_call(tool_name, tool_input):
+            ci_m = _is_case_insensitive_fs(cwd_managed)
+            turn_w = set(early_srec.get("cur_turn_write_paths") or [])
+            for _, raw_t in early_targets:
+                rel_t = _resolve_rel(raw_t, eff_cwd, cwd_managed, case_insensitive=ci_m)
+                if rel_t:
+                    turn_w.add(rel_t)
+            if sorted(turn_w) != (early_srec.get("cur_turn_write_paths") or []):
+                early_srec["cur_turn_write_paths"] = sorted(turn_w)
+                s_changed = True
+            if not early_srec.get("cur_turn_had_write_or_commit"):
+                early_srec["cur_turn_had_write_or_commit"] = True
+                s_changed = True
         early_base_head = str(early_srec.get("baseline_head") or "") or None
         cap_rels = _extract_capture_output_rels(tool_name, tool_input, eff_cwd, cwd_managed)
         if cap_rels:
@@ -2266,7 +2313,7 @@ def evaluate(payload: dict) -> dict:
         if commit_cap_err:
             return _deny(is_agy, commit_cap_err, is_claude=is_claude)
 
-    targets = _extract_edit_targets(tool_name, tool_input, cwd=cwd, repo_root=cwd_repo_root)
+    targets = early_targets
     if not targets:
         return _allow_with_notice()
 

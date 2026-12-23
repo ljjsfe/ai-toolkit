@@ -3136,12 +3136,27 @@ class GuardCheckTests(unittest.TestCase):
                 "find . -name .env | xargs rm",
                 "case x in x) rm -rf ~;; esac",
                 "git push -f origin 'refs/heads/*:refs/heads/*'",
+                "git push --force --all origin",
+                "git push -f --branches",
+                'rm -rf "$(pwd)"',
+                "rm -rf `pwd`",
             ):
                 res = _ev("Bash", {"command": bad_misc}, mode="warn")
                 self.assertEqual(res.get("hookSpecificOutput", {}).get("permissionDecision"), "deny", f"Rule 1 escaped: {bad_misc}")
 
-            # 5) Large double-quoted command substitutions & >512KB `-c` payloads stay <1s and catch Rule 1
+            # 5) Lossless side-table unfolding for >2KB SQL/script literals + large double-quoted command substitutions & >512KB `-c` payloads (<1.5s)
+            long_sql = "SELECT 1; " * 250 + "DROP TABLE users"
+            long_sh = "true; " * 400 + "rm -rf ~"
             for big_bad in (
+                f'psql --command "{long_sql}"',
+                f'psql --command="{long_sql}"',
+                f'mysql --execute="{long_sql}"',
+                f"clickhouse-client --query='{long_sql}'",
+                f'sqlite3 app.db "{long_sql}"',
+                f'echo "{long_sql}" | psql',
+                f'echo "{long_sh}" | sh',
+                f"printf '{long_sh}' | bash",
+                f"bash <<< '{long_sh}'",
                 'echo "' + ("A" * 1_000_000) + ' $(rm -rf ~)"',
                 'bash -c "echo ' + ("A" * 600_000) + '; rm -rf ~"',
                 'python3 -c "x=\'' + ("A" * 600_000) + '\'; open(\'.env\', \'w\').write(\'x\')"',
@@ -3150,6 +3165,12 @@ class GuardCheckTests(unittest.TestCase):
                 res = _ev("Bash", {"command": big_bad}, mode="warn")
                 self.assertLess(time.monotonic() - t0, 1.5, f"Too slow: {big_bad[:60]}")
                 self.assertEqual(res.get("hookSpecificOutput", {}).get("permissionDecision"), "deny", f"Large payload escaped: {big_bad[:60]}")
+
+            # O(N) scaling on many short quotes (200KB finishes well under 2s)
+            many_short_q = "echo " + "'a' \"b\" " * 25_000
+            t0 = time.monotonic()
+            self.assertEqual(_ev("Bash", {"command": many_short_q}), {})
+            self.assertLess(time.monotonic() - t0, 2.0)
 
             t0 = time.monotonic()
             self.assertEqual(_ev("Bash", {"command": 'echo "' + ("A" * 1_000_000) + ' $(date)"'}), {})

@@ -16,7 +16,6 @@ import hashlib
 import json
 import posixpath
 import re
-import subprocess
 import sys
 import tempfile
 import unicodedata
@@ -41,9 +40,7 @@ from _harness_common import (  # noqa: E402
     REDIRECT_RE,
     RUN_TOOL_PREFIXES,
     SHELL_PROGS,
-    UNCHECKED_DEC_RE,
     _change_declared_files,
-    _change_phase,
     _collect_failed_call_ids,
     _command_of,
     _discover_active_change_dirs,
@@ -117,9 +114,10 @@ CLAIM = re.compile(
     r"(successfully )?deployed (to|successfully)|verified|ready to (merge|ship)|"
     r"all done|it'?s done|is done|(is|are|been|now) resolved|"
     r"(is|are|now|changes|implementation|work|task|migration|refactor|archive|merge) (now )?complete|"
-    r"(everything|it|all|this|that) works|all working)\b"
+    r"(everything|it|all|this|that) works|all working|"
+    r"(?:implemented|built|updated|resolved)\s+and\s+working)\b"
     r"|\b(done|deployed)\s*([.!,:;—–-]|$)"
-    r"|(完成了|已完成|全部完成|修好了|已修复|修复完成|改好了|写好了|搞定|测试通过|测试已通过|都通过|部署好了|已部署|"
+    r"|(完成了|已完成|全部完成|修好了|已修复|修复完成|改好了|改完了|可以用了|写好了|搞定|测试通过|测试已通过|都通过|部署好了|已部署|"
     r"完毕|已解决|解决了|已经好了|没问题了|已修改|修改好了|已实现|实现好了|已上线)",
     re.IGNORECASE,
 )
@@ -188,7 +186,7 @@ MASKED_TEST_PASS_RE = re.compile(
     r"^PASS(?:\s|$)|\bPASSED\b|\bPassed!\s*-|test result:\s*ok\b|All checks passed|\bAll\s+tests\s+passed\b|"
     r"\b100%\s+tests\s+passed\b|Success:\s*no issues|Tests:\s+\d+\s+passed|"
     r"\bbuilt in \d|\bCompiled successfully\b|\bSuccessfully compiled\b|"
-    r"\bBUILD SUCCESS(?:FUL)?\b|\b(?:TEST|BUILD)\s+SUCCEEDED\b|"
+    r"\bBUILD SUCCESS(?:FUL)?\b|\b(?:TEST|BUILD|Test|Build)\s+(?:SUCCEEDED|Succeeded)\b|"
     r"\bApply\s+complete!|\bNo\s+changes\.|"
     r"\bFinished\s+`?(?:dev|release|test|bench)\b|\bDone in \d|\bRoute \((?:app|pages)\)(?=\s|$))"
 )
@@ -208,7 +206,7 @@ _DEDICATED_VERIFY_PROGS = frozenset({
     "pytest", "py.test", "jest", "vitest", "mocha", "ava", "tap", "uvu", "karma",
     "jasmine", "qunit", "playwright", "cypress", "maestro", "rspec", "minitest",
     "phpunit", "ctest", "bats", "k6", "locust", "tox", "nox", "coverage", "nyc", "c8",
-    "gotestsum",
+    "gotestsum", "act",
     "behave", "cucumber", "newman", "hurl", "venom", "stryker", "mutmut", "storybook",
     "tsc", "vue-tsc", "svelte-check", "mypy", "pyright", "basedpyright", "flake8",
     "pylint", "pyflakes", "bandit", "vulture", "shellcheck", "hadolint", "stylelint",
@@ -222,8 +220,8 @@ _DEDICATED_VERIFY_PROGS = frozenset({
     "gcc", "g++", "clang", "clang++", "rustc", "javac",
 })
 _SUBCMD_VERIFY_PROGS: dict[str, frozenset[str]] = {
-    "go": frozenset({"test", "vet", "build", "run", "generate"}),
-    "cargo": frozenset({"test", "nextest", "check", "build", "clippy", "bench", "doc", "run", "miri", "audit"}),
+    "go": frozenset({"test", "vet", "build", "generate"}),
+    "cargo": frozenset({"test", "nextest", "check", "build", "clippy", "bench", "doc", "run", "miri", "audit", "llvm-cov"}),
     "dotnet": frozenset({"test", "build", "run", "vstest", "msbuild"}),
     "swift": frozenset({"test", "build", "run"}),
     "flutter": frozenset({"test", "analyze", "build", "drive"}),
@@ -238,6 +236,8 @@ _SUBCMD_VERIFY_PROGS: dict[str, frozenset[str]] = {
     "tofu": frozenset({"validate", "plan", "test", "apply"}),
     "helm": frozenset({"lint", "template", "test"}),
     "hatch": frozenset({"test", "build"}),
+    "rails": frozenset({"test", "spec"}),
+    "dune": frozenset({"test", "runtest", "build"}),
 }
 _LIVE_PROBE_PROGS = frozenset({
     "curl", "http", "xh", "wget", "grpcurl", "websocat",
@@ -264,12 +264,22 @@ _NON_VERIFY_MULTI_TARGETS: dict[str, frozenset[str]] = {
     "poe": frozenset({"clean", "help", "format", "fmt", "install", "deps", "setup", "init"}),
     "rake": frozenset({"clean", "clobber", "install", "setup", "db:create", "db:drop"}),
 }
+_VERIFY_TASK_NAME_RE = re.compile(
+    r"(?:^|[:_/-])(?:test|tests|spec|specs|check|checks|lint|typecheck|types|tsc|build|compile|"
+    r"verify|validate|audit|e2e|unit|integration|smoke|vet|clippy|bench|ci|qa|coverage|cov|"
+    r"fmt-check|format-check)(?:$|[:_/-])",
+    re.I,
+)
 _NON_VERIFY_SUBCMDS: dict[str, frozenset[str]] = {
     "playwright": frozenset({"install", "install-deps", "uninstall", "codegen", "show-report", "open", "cr", "ff", "wk", "pdf", "screenshot", "show-trace", "clear-cache"}),
     "cypress": frozenset({"install", "cache", "info", "version", "open"}),
     "storybook": frozenset({"init", "dev", "upgrade", "automigrate", "info", "doctor"}),
+    "vitest": frozenset({"list", "bench"}),
+    "coverage": frozenset({"erase", "html", "xml", "lcov", "json", "annotate", "combine", "debug"}),
+    "pre-commit": frozenset({"install", "install-hooks", "uninstall", "autoupdate", "clean", "gc", "init-templatedir", "sample-config", "migrate-config"}),
+    "turbo": frozenset({"login", "logout", "link", "unlink", "prune", "telemetry", "daemon", "bin", "gen"}),
 }
-_TRANSPARENT_PIPE_CONSUMERS = frozenset({"tee", "cat", "tail"})
+_TRANSPARENT_PIPE_CONSUMERS = frozenset({"tee", "cat", "tail", "xcbeautify"})
 _UNMASKED_HARD_FAILURE_RE = re.compile(
     r"(?m)(?:^FAILED(?:\s|\(|:|$)|^FAIL(?:\s|:|$)|\b[1-9]\d*\s+failed\b|\b[1-9]\d*\s+failing\b|"
     r"^\s*#\s*fail\s+[1-9]\d*\b|^\s*not ok\s+\d+\b|\b(?:TEST|BUILD)\s+FAILED\b|\berror TS\d+\b)"
@@ -296,7 +306,7 @@ _PKG_MGR_VALUE_FLAGS = frozenset({
 })
 _RUNNER_VALUE_FLAGS = frozenset({
     "-p", "--package", "--extra", "--with", "--python", "--directory", "--project",
-    "--group", "--env-file", "-C", "--cwd", "--from",
+    "--group", "--env-file", "-C", "--cwd", "--from", "-n", "--name", "-e", "--env",
 })
 _SYSTEM_BIN_PREFIXES = ("/bin/", "/usr/bin/", "/sbin/", "/usr/sbin/", "/opt/homebrew/bin/", "/usr/local/bin/")
 
@@ -438,6 +448,38 @@ def _unwrap_transparent_runners(toks: list[str]) -> list[str]:
                 idx += 2 if u[idx] in _RUNNER_VALUE_FLAGS else 1
             if idx < len(u):
                 u = u[idx:]
+                continue
+        if p0 == "dotenv":
+            idx = 1
+            while idx < len(u) and (u[idx] == "--" or u[idx].startswith("-")):
+                if u[idx] == "--":
+                    idx += 1
+                    break
+                idx += 2 if u[idx] in _RUNNER_VALUE_FLAGS else 1
+            if idx < len(u):
+                u = u[idx:]
+                continue
+        if p0 == "cross-env":
+            idx = 1
+            while idx < len(u) and (re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", u[idx]) or u[idx].startswith("-")):
+                idx += 1
+            if idx < len(u):
+                u = u[idx:]
+                continue
+        if p0 == "nix" and u[1] in ("develop", "shell", "run"):
+            for idx_c in range(2, len(u) - 1):
+                if u[idx_c] in ("-c", "--command"):
+                    u = u[idx_c + 1 :]
+                    break
+            else:
+                break
+            continue
+        if p0 == "ssh":
+            idx = 1
+            while idx < len(u) and u[idx].startswith("-"):
+                idx += 2 if u[idx] in ("-i", "-p", "-l", "-o", "-F", "-J", "-L", "-R", "-D", "-W") else 1
+            if idx + 1 < len(u):
+                u = u[idx + 1 :]
                 continue
         if p0 == "yarn" and u[1] == "dlx" and len(u) >= 3:
             u = u[2:]
@@ -600,9 +642,12 @@ def _dual_mode_formatter_is_check_only(prog: str, rest: list[str]) -> bool:
         return not any(t in ("-a", "-A", "--autocorrect", "--autocorrect-all") for t in rest)
     if prog == "sqlfluff":
         return "lint" in rest
-    if prog in ("next", "vite", "webpack", "esbuild", "rollup", "turbo", "nx", "lerna"):
+    if prog in ("next", "vite"):
         first_pos = next((t for t in rest if not t.startswith("-")), "")
-        return first_pos not in ("dev", "start", "init", "create", "telemetry", "info")
+        return first_pos in ("build", "lint", "typegen")
+    if prog in ("webpack", "esbuild", "rollup", "turbo", "nx", "lerna"):
+        first_pos = next((t for t in rest if not t.startswith("-")), "")
+        return first_pos not in ("dev", "start", "init", "create", "telemetry", "info", "login", "logout", "link", "unlink", "prune")
     return True
 
 
@@ -640,6 +685,7 @@ def _is_verification_segment(
     non_verif_flags = {
         "--version", "--help", "--collect-only", "--co", "--list-tests",
         "--exit-zero", "--fixtures", "--markers", "--fixtures-per-test", "--setup-plan",
+        "--clearCache", "--listTests", "--showConfig", "--print-config", "--listenvs",
     }
     if prog not in _HOST_FLAG_PROGS:
         non_verif_flags.add("-h")
@@ -670,7 +716,7 @@ def _is_verification_segment(
                 return False
             if prog in _NON_VERIFY_MULTI_TARGETS:
                 targets_m = [t for t in _non_flag_args(rest) if "=" not in t]
-                if targets_m and all(t.lower() in _NON_VERIFY_MULTI_TARGETS[prog] for t in targets_m):
+                if targets_m and not any(_VERIFY_TASK_NAME_RE.search(t) for t in targets_m):
                     return False
         if prog in _NON_VERIFY_SUBCMDS:
             pos_sub = _non_flag_args(rest)
@@ -682,6 +728,9 @@ def _is_verification_segment(
     if prog in _SUBCMD_VERIFY_PROGS:
         pos = _non_flag_args(rest)
         return bool(pos and pos[0] in _SUBCMD_VERIFY_PROGS[prog])
+    if prog == "mise":
+        pos_m = _non_flag_args(rest)
+        return len(pos_m) >= 2 and pos_m[0] == "run" and bool(_VERIFY_TASK_NAME_RE.search(pos_m[1]))
     if prog in ("npm", "pnpm", "yarn", "bun"):
         pos_pkg: list[str] = []
         i = 0
@@ -692,6 +741,8 @@ def _is_verification_segment(
             if not rest[i].startswith("-"):
                 pos_pkg.append(rest[i])
             i += 1
+        if len(pos_pkg) >= 3 and pos_pkg[0] == "workspace":
+            pos_pkg = pos_pkg[2:]
         if not pos_pkg or pos_pkg[0] in _JS_PKG_NON_VERIF_SUBS:
             return False
         if pos_pkg[0] in ("test", "t", "tst", "build", "lint", "typecheck", "check", "verify", "e2e", "audit", "compile"):
@@ -700,10 +751,20 @@ def _is_verification_segment(
             if len(pos_pkg) < 2:
                 return False
             sn = pos_pkg[1].lower()
-            return sn not in _JS_PKG_NON_VERIF_SUBS and sn not in _JS_SCRIPT_NON_VERIF_NAMES and not sn.endswith(_JS_SCRIPT_NON_VERIF_SUFFIXES)
+            return (
+                sn not in _JS_PKG_NON_VERIF_SUBS
+                and sn not in _JS_SCRIPT_NON_VERIF_NAMES
+                and not sn.endswith(_JS_SCRIPT_NON_VERIF_SUFFIXES)
+                and bool(_VERIFY_TASK_NAME_RE.search(sn))
+            )
         if prog in ("yarn", "pnpm", "bun"):
             sn = pos_pkg[0].lower()
-            return sn not in _JS_SCRIPT_NON_VERIF_NAMES and sn not in ("dlx", "exec") and not sn.endswith(_JS_SCRIPT_NON_VERIF_SUFFIXES)
+            return (
+                sn not in _JS_SCRIPT_NON_VERIF_NAMES
+                and sn not in ("dlx", "exec", "workspace", "workspaces")
+                and not sn.endswith(_JS_SCRIPT_NON_VERIF_SUFFIXES)
+                and bool(_VERIFY_TASK_NAME_RE.search(sn))
+            )
         return False
     if prog == "cmake":
         return "--build" in rest
@@ -714,10 +775,14 @@ def _is_verification_segment(
         pos = _non_flag_args(rest)
         return bool(pos and (pos[0] == "diff" or (pos[0] == "apply" and any(t.startswith("--dry-run") for t in rest))))
 
-    # Category 3: Live endpoint / database probes (reject scratch `sqlite3 :memory:`)
+    # Category 3: Live endpoint / database probes (reject scratch `sqlite3 :memory:` and schema-only `.tables`/`.schema`)
     if prog in _LIVE_PROBE_PROGS:
-        if prog == "sqlite3" and ":memory:" in _non_flag_args(rest)[:1]:
-            return False
+        if prog == "sqlite3":
+            pos_sq = _non_flag_args(rest)
+            if ":memory:" in pos_sq[:1]:
+                return False
+            if len(pos_sq) >= 2 and pos_sq[1].strip().lower() in (".tables", ".schema", ".databases", ".help", ".dump"):
+                return False
         return True
 
     # Category 4: Interpreters (`python -m <mod>`, project test scripts, non-stub inline scripts)
@@ -1081,14 +1146,16 @@ def _verification_run_accepted(
     if not _pipe_consumers_are_transparent(v_sep, trailing):
         return False
 
-    # Trailing `echo`/`printf` printing real `$?`: check ONLY last non-empty line
+    # Trailing `echo`/`printf` printing real `$?` or `PIPESTATUS`: check ONLY last non-empty line
     for entry in trailing:
         t_clean = str(entry["seg_clean"]).strip()
-        if re.match(r"^\s*(?:echo|printf)\b", t_clean) and ("$?" in t_clean or "${?}" in t_clean):
+        if re.match(r"^\s*(?:echo|printf)\b", t_clean) and (
+            "$?" in t_clean or "${?}" in t_clean or "PIPESTATUS" in t_clean or "pipestatus" in t_clean
+        ):
             non_empty = [ln.strip() for ln in norm_out.splitlines() if ln.strip()]
             if not non_empty:
                 return False
-            m_rc = re.match(r"^(?:[A-Za-z_][A-Za-z0-9 _-]*\s*[=:]\s*)?(\d+)$", non_empty[-1])
+            m_rc = re.match(r"^(?:[A-Za-z_][A-Za-z0-9 _-]*\s*[=:]?\s*)?(\d+)$", non_empty[-1])
             return bool(m_rc and int(m_rc.group(1)) == 0)
 
     eff_out = _strip_echoed_literals(norm_out, trailing)
@@ -1993,12 +2060,19 @@ def _git_reconcile_block_reason(
     same_turn_created_proposals: set[str] | None = None,
     require_living_audit: bool = True,
     turn_ran_any_tool: bool = True,
+    cur_turn_fp: str = "",
 ) -> tuple[str | None, bool, dict[str, str]]:
     """Stop-time ground-truth git reconciliation against guard_check's session baseline."""
     srec = _read_guard_session_receipt(repo_root, session_id)
     if srec is None or not isinstance(srec.get("baseline_dirty"), list) or _emergency_active(repo_root, agent_emergencies):
         return None, False, {}
-    if not turn_ran_any_tool and _absorb_inter_turn_human_edits(srec, repo_root):
+    if not turn_ran_any_tool and _absorb_inter_turn_human_edits(
+        srec,
+        repo_root,
+        cur_turn_fp=cur_turn_fp,
+        prev_turn_write_paths=set(srec.get("cur_turn_write_paths") or []),
+        prev_turn_had_write_or_commit=bool(srec.get("cur_turn_had_write_or_commit")),
+    ):
         _write_guard_session_receipt(repo_root, session_id, srec)
     baseline = {str(x) for x in srec["baseline_dirty"] if isinstance(x, str)}
     baseline_head = str(srec.get("baseline_head") or "").strip()
@@ -2230,10 +2304,14 @@ def _persist_reconciled_git_state(
             srec.get("last_stop_head") != stop_head
             or srec.get("last_stop_dirty_hashes") != stop_dirty
             or srec.get("stop_completed") is not True
+            or srec.get("cur_turn_write_paths")
+            or srec.get("cur_turn_had_write_or_commit")
         ):
             srec["last_stop_head"] = stop_head
             srec["last_stop_dirty_hashes"] = stop_dirty
             srec["stop_completed"] = True
+            srec["cur_turn_write_paths"] = []
+            srec["cur_turn_had_write_or_commit"] = False
             changed = True
     if changed:
         srec["reconciled_living_hashes"] = rec_liv
@@ -2657,6 +2735,14 @@ def active_harness_block_reason(
     claiming = claims_success(text)
     turn_had_sync_edits = last_sync_edit >= 0
 
+    cur_turn_fp = ""
+    start_idx = int(st["start"])
+    if 0 <= start_idx < len(entries):
+        ue = entries[start_idx]
+        u_parts = [f"{k}={ue[k]}" for k in ("uuid", "promptId", "id", "timestamp", "created_at", "step_index") if ue.get(k) is not None and str(ue.get(k))]
+        u_base = "|".join(u_parts) if u_parts else json.dumps(ue, sort_keys=True)[:512]
+        cur_turn_fp = hashlib.sha256(f"{start_idx}:{u_base}".encode("utf-8")).hexdigest()[:12]
+
     git_block: str | None = None
     added_dirty_prod = False
     verified_archive_digests: dict[str, str] = {}
@@ -2669,6 +2755,7 @@ def active_harness_block_reason(
             same_turn_created_proposals=same_turn_created_proposals,
             require_living_audit=claiming,
             turn_ran_any_tool=bool(st["had_any_tool"]),
+            cur_turn_fp=cur_turn_fp,
         )
 
     is_pure_merge_or_archive = (last_merge_write >= 0 or last_archive_mv >= 0) and not turn_had_sync_edits

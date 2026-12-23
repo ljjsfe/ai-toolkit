@@ -3212,6 +3212,16 @@ class ClaimCheckTests(unittest.TestCase):
             ("docker compose exec api echo hi", "hi\n"),
             ("poe clean", ""),
             ("uvx ruff format .", ""),
+            ("make deploy", "ok\n"),
+            ("npm run db:migrate", "ok\n"),
+            ("yarn workspace web add lodash", "ok\n"),
+            ("jest --clearCache", "cleared\n"),
+            ("vitest list", "test_a\n"),
+            ("pre-commit install", "ok\n"),
+            ("coverage erase", ""),
+            ("turbo login", "ok\n"),
+            ("vite", "ready\n"),
+            ("sqlite3 app.db .tables", "users\n"),
         ):
             self.assertTrue(_stop_after(fake_cmd, out), f"False allow on {fake_cmd}")
 
@@ -3219,6 +3229,7 @@ class ClaimCheckTests(unittest.TestCase):
             ("pytest -q && echo PASS || echo FAIL", "3 passed in 0.04s\nPASS\n"),
             ("pytest -q | tail -20", "3 passed in 0.04s\n"),
             ("pytest -q | tee test.log", "3 passed in 0.04s\n"),
+            ("pytest 2>&1 | tail -5; echo \"exit ${PIPESTATUS[0]}\"", "3 passed\nexit 0\n"),
             ("docker compose exec api pytest -q", "5 passed in 0.2s\n"),
             ("gotestsum ./...", "DONE 12 tests in 0.3s\n"),
             ("flutter analyze; echo 'exit=0'", "exit=0\n"),
@@ -3229,8 +3240,20 @@ class ClaimCheckTests(unittest.TestCase):
             ("pipx run pytest -q", "3 passed\n"),
             ("hatch test", "3 passed\n"),
             ("poe test", "3 passed\n"),
+            ("conda run -n myenv pytest -q", "3 passed\n"),
+            ("mise run test", "3 passed\n"),
+            ("dotenv -- npm test", "3 passed\n"),
+            ("cross-env CI=1 npm test", "3 passed\n"),
+            ("nix develop -c pytest -q", "3 passed\n"),
+            ("rails test", "3 runs, 0 failures\n"),
+            ("dune test", ""),
+            ("cargo llvm-cov", "ok\n"),
+            ("xcodebuild test | xcbeautify", "Test Succeeded\n"),
         ):
             self.assertFalse(_stop_after(real_cmd, out), f"False block on {real_cmd}")
+
+        self.assertTrue(claims_success("改完了，可以用了。"))
+        self.assertTrue(claims_success("Implemented and working."))
 
         # 2) Guard/Stop parity on gitignored cleanup + cloned-repo git push + merge conflict + git revert + inter-turn human edits + 0-edit sync watermark
         guard_hook = Path(__file__).resolve().parent.parent / "guard-check" / "guard_check.py"
@@ -3381,6 +3404,72 @@ class ClaimCheckTests(unittest.TestCase):
             t0 = time.monotonic()
             self.assertEqual(_stop(big_edits, "s-1k"), "")
             self.assertLess(time.monotonic() - t0, 2.5)
+
+            # 2h) Patch-id history rewrites on diverged same-file `src/big.py` (rebase, cherry-pick, diverged squash, older revert) & interrupted-turn human edit/commit -> ALLOWED
+            (root / "src" / "big.py").write_text("".join(f"l{i}={i}\n" for i in range(60)), encoding="utf-8")
+            subprocess.run(["git", "add", "src/big.py"], cwd=root, check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-m", "add big"], cwd=root, check=True, capture_output=True)
+            (root / "src" / "big.py").write_text((root / "src" / "big.py").read_text().replace("l5=5\n", "l5=500\n"), encoding="utf-8")
+            subprocess.run(["git", "commit", "-am", "big c1"], cwd=root, check=True, capture_output=True)
+            (root / "src" / "big.py").write_text((root / "src" / "big.py").read_text().replace("l50=50\n", "l50=5\n"), encoding="utf-8")
+            subprocess.run(["git", "commit", "-am", "big c2"], cwd=root, check=True, capture_output=True)
+            big_base = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, text=True).strip()
+
+            # Older-commit revert after newer commit touched same file
+            _guard_read("s-revold")
+            subprocess.run(["git", "revert", "--no-edit", "HEAD~1"], cwd=root, check=True, capture_output=True)
+            self.assertEqual(_stop(ok_turn, "s-revold"), "")
+            subprocess.run(["git", "reset", "--hard", big_base], cwd=root, check=True, capture_output=True)
+
+            # Diverged branch editing different lines of big.py -> clean rebase, cherry-pick, and squash + branch -D
+            subprocess.run(["git", "checkout", "-b", "div-br", "HEAD~2"], cwd=root, check=True, capture_output=True)
+            (root / "src" / "big.py").write_text((root / "src" / "big.py").read_text().replace("l25=25\n", "l25=250\n"), encoding="utf-8")
+            subprocess.run(["git", "commit", "-am", "div change"], cwd=root, check=True, capture_output=True)
+            subprocess.run(["git", "checkout", "main"], cwd=root, check=True, capture_output=True)
+
+            _guard_read("s-chp")
+            subprocess.run(["git", "cherry-pick", "div-br"], cwd=root, check=True, capture_output=True)
+            self.assertEqual(_stop(ok_turn, "s-chp"), "")
+            subprocess.run(["git", "reset", "--hard", big_base], cwd=root, check=True, capture_output=True)
+
+            _guard_read("s-sqdiv")
+            subprocess.run(["git", "merge", "--squash", "div-br"], cwd=root, check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-m", "sq div"], cwd=root, check=True, capture_output=True)
+            subprocess.run(["git", "branch", "-D", "div-br"], cwd=root, check=True, capture_output=True)
+            self.assertEqual(_stop(ok_turn, "s-sqdiv"), "")
+            subprocess.run(["git", "reset", "--hard", big_base], cwd=root, check=True, capture_output=True)
+
+            # Interrupted turn (no Stop fired!) -> human edits & commits undeclared src/b.py -> next turn Read + Stop ALLOWED
+            tp_int = Path(tmp) / "tr-int.jsonl"
+            tp_int.write_text(json.dumps(user("turn1 look")) + "\n", encoding="utf-8")
+            env_int = {**os.environ, "TOOLKIT_GUARD_DIR": str(gdir), "TOOLKIT_GUARD_MODE": "enforce"}
+            subprocess.run(
+                [sys.executable, str(guard_hook)],
+                input=json.dumps({"tool_name": "Read", "tool_input": {"file_path": str(root / "src/a.py")}, "cwd": str(root), "session_id": "s-int", "transcript_path": str(tp_int)}),
+                text=True, capture_output=True, env=env_int, check=True,
+            )
+            # No Stop! Human edits and commits undeclared src/b.py
+            (root / "src" / "b.py").write_text("b.py=human-after-interrupt\n", encoding="utf-8")
+            subprocess.run(["git", "commit", "-am", "human after interrupt"], cwd=root, check=True, capture_output=True)
+            tp_int.write_text(
+                json.dumps(user("turn1 look")) + "\n"
+                + json.dumps(user("[Request interrupted by user]")) + "\n"
+                + json.dumps(user("turn2 go on")) + "\n",
+                encoding="utf-8",
+            )
+            subprocess.run(
+                [sys.executable, str(guard_hook)],
+                input=json.dumps({"tool_name": "Read", "tool_input": {"file_path": str(root / "src/a.py")}, "cwd": str(root), "session_id": "s-int", "transcript_path": str(tp_int)}),
+                text=True, capture_output=True, env=env_int, check=True,
+            )
+            int_turn2 = [
+                user("turn1 look"),
+                user("[Request interrupted by user]"),
+                user("turn2 go on"),
+                asst(tool("Read", {"file_path": str(root / "src/a.py")})), tool_result(),
+                asst(text("Here is the state.")),
+            ]
+            self.assertEqual(_stop(int_turn2, "s-int"), "")
 
 
 if __name__ == "__main__":

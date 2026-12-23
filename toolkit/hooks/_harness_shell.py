@@ -72,65 +72,44 @@ _WRAPPER_SPEC: dict[str, tuple[bool, frozenset[str], bool]] = {
     "xargs": (True, frozenset({"-n", "-I", "-L", "-P", "-d", "-s", "-E", "-a", "--max-args", "--replace", "--max-procs"}), False),
     "npx": (True, frozenset({"-p", "--package"}), False),
 }
-_INLINE_CODE_TRIGGERS = frozenset({"-c", "-lc", "-ec", "-xc", "-e", "-E", "-p", "--eval", "--print", "eval"})
+_FOLD_DELIM_RE = re.compile(r"""['"#\\]""")
+_FOLD_PLACEHOLDER_RE = re.compile(r"__FOLD_(\d+)__")
+_BARE_LONG_ALNUM_RE = re.compile(r"(?<![A-Za-z0-9_./-])[A-Za-z0-9_]{4096,}(?![A-Za-z0-9_./-])")
 
 
-# ---- Single-pass O(N) literal folder & SQL sanitizer ---------------------------------------
+# ---- Single-pass O(N) lossless literal folder & SQL sanitizer ------------------------------
 
-def _fold_inner_code_literals(inner_s: str, outer_quote: str, max_lit: int = 2048) -> str:
-    """Fold >256B comment lines, >2KB opposite-quote literals, and >2KB bare alnum runs inside `-c`/`-e`/`eval` payloads."""
-    s = re.sub(r"(?m)^[ \t]*#[^\n]{256,}$", "", inner_s)
-    opp = "'" if outer_quote == '"' else '"'
-    if opp in s and len(s) > max_lit:
-        parts: list[str] = []
-        i, n = 0, len(s)
-        while i < n:
-            pos = s.find(opp, i)
-            if pos == -1:
-                parts.append(s[i:])
-                break
-            parts.append(s[i:pos])
-            if opp == "'":
-                end = s.find("'", pos + 1)
-            else:
-                j, end = pos + 1, -1
-                while j < n:
-                    dq = s.find('"', j)
-                    if dq == -1:
-                        break
-                    bs = s.find("\\", j, dq)
-                    if bs == -1:
-                        end = dq
-                        break
-                    j = bs + 2
-            if end == -1:
-                parts.append(s[pos:] if (n - pos) <= max_lit else f"{opp}__LONG_UNCLOSED__{opp}")
-                break
-            if end - pos - 1 > max_lit:
-                parts.append(f"{opp}__LONG_LITERAL__{opp}")
-            else:
-                parts.append(s[pos : end + 1])
-            i = end + 1
-        s = "".join(parts)
-    if len(s) > max_lit:
-        s = re.sub(r"[A-Za-z0-9_]{2048,}", "__LONG_TOKEN__", s)
-    return s
+def _unfold_literals(text: str, folded_map: dict[str, str] | None) -> str:
+    """Restore `__FOLD_N__` placeholders back to their original literal contents from the side-table."""
+    if not text or not folded_map or "__FOLD_" not in text:
+        return text
+    return _FOLD_PLACEHOLDER_RE.sub(lambda m: folded_map.get(m.group(0), m.group(0)), text)
 
 
-def _fold_dquote_preserving_substs(inner_s: str, max_lit: int = 2048) -> str:
-    """Fold plain-text spans >max_lit inside a double-quoted string while preserving all `$(...)` and `` `...` ``."""
+def _fold_dquote_preserving_substs(
+    inner_s: str, max_lit: int = 2048, folded_map: dict[str, str] | None = None
+) -> str:
+    """Fold plain-text spans >max_lit inside a double-quoted string into `folded_map` while preserving `$(...)` and `` `...` ``."""
     out: list[str] = []
     i, n = 0, len(inner_s)
+
+    def _store(span: str) -> str:
+        if len(span) <= max_lit:
+            return span
+        if folded_map is not None:
+            key = f"__FOLD_{len(folded_map)}__"
+            folded_map[key] = span[:2_097_152]
+            return key
+        return "__LONG_LITERAL__"
+
     while i < n:
         p_dp = inner_s.find("$(", i)
         p_bt = inner_s.find("`", i)
         if p_dp == -1 and p_bt == -1:
-            tail = inner_s[i:]
-            out.append("__LONG_LITERAL__" if len(tail) > max_lit else tail)
+            out.append(_store(inner_s[i:]))
             break
         nxt = p_dp if (p_bt == -1 or (p_dp != -1 and p_dp < p_bt)) else p_bt
-        span = inner_s[i:nxt]
-        out.append("__LONG_LITERAL__" if len(span) > max_lit else span)
+        out.append(_store(inner_s[i:nxt]))
         if nxt == p_dp:
             j, depth, q = nxt + 2, 1, None
             while j < n and depth > 0:
@@ -152,7 +131,11 @@ def _fold_dquote_preserving_substs(inner_s: str, max_lit: int = 2048) -> str:
                     depth -= 1
                 j += 1
             sub_chunk = inner_s[nxt:j]
-            out.append(_fold_large_shell_literals(sub_chunk, max_lit=max_lit) if len(sub_chunk) > max_lit else sub_chunk)
+            if len(sub_chunk) > max_lit:
+                sub_f, _ = _fold_large_shell_literals_with_map(sub_chunk, max_lit=max_lit, _out_map=folded_map)
+                out.append(sub_f)
+            else:
+                out.append(sub_chunk)
             i = j
         else:
             j = nxt + 1
@@ -165,31 +148,39 @@ def _fold_dquote_preserving_substs(inner_s: str, max_lit: int = 2048) -> str:
                     break
                 j += 1
             sub_chunk = inner_s[nxt:j]
-            out.append(_fold_large_shell_literals(sub_chunk, max_lit=max_lit) if len(sub_chunk) > max_lit else sub_chunk)
+            if len(sub_chunk) > max_lit:
+                sub_f, _ = _fold_large_shell_literals_with_map(sub_chunk, max_lit=max_lit, _out_map=folded_map)
+                out.append(sub_f)
+            else:
+                out.append(sub_chunk)
             i = j
     return "".join(out)
 
 
-def _fold_large_shell_literals(cmd: str, max_lit: int = 2048) -> str:
-    """Fold huge comments, large data string literals, and long unclosed quotes in O(N) C-speed scans.
+def _fold_large_shell_literals_with_map(
+    cmd: str, max_lit: int = 2048, *, _out_map: dict[str, str] | None = None
+) -> tuple[str, dict[str, str]]:
+    """Fold >2KB quoted literals into lossless `__FOLD_N__` placeholders in true O(N) time.
 
-    Guarantees sub-50ms latency on multi-MB commands or unclosed quotes without needing a weakened
-    fast-path that skips Rule 1 checks. Inline code arguments (`-c`/`-e`/`eval`) up to 64 KB stay intact.
+    Returns `(folded_cmd, folded_map)`. Shell tokenization/segmentation runs in <50ms on small
+    placeholders while semantic consumers (SQL, pipes, here-strings, inline interpreters) restore
+    exact originals from `folded_map` without fragile CLI-flag trigger lists.
     """
+    folded_map: dict[str, str] = _out_map if _out_map is not None else {}
     if len(cmd) <= max_lit:
-        return cmd
+        return cmd, folded_map
     out: list[str] = []
     i, n = 0, len(cmd)
     while i < n:
         ch = cmd[i]
-        # Fast-forward unquoted normal text to the next interesting delimiter
+        # True O(N) C-speed jump to the next quote/comment/escape delimiter
         if ch not in ("'", '"', "#", "\\"):
-            next_i = n
-            for d in ("'", '"', "#", "\\"):
-                pos = cmd.find(d, i)
-                if pos != -1 and pos < next_i:
-                    next_i = pos
-            out.append(cmd[i:next_i])
+            m_d = _FOLD_DELIM_RE.search(cmd, i)
+            next_i = m_d.start() if m_d is not None else n
+            seg_raw = cmd[i:next_i]
+            if len(seg_raw) >= 4096:
+                seg_raw = _BARE_LONG_ALNUM_RE.sub("__LONG_TOKEN__", seg_raw)
+            out.append(seg_raw)
             i = next_i
             continue
         if ch == "\\":
@@ -214,11 +205,6 @@ def _fold_large_shell_literals(cmd: str, max_lit: int = 2048) -> str:
             out.append("#")
             i += 1
             continue
-        # Quoted string literal (`'...'` or `"..."`)
-        tail_ctx = "".join(out[-3:])[-40:].rstrip()
-        last_tok = tail_ctx.split()[-1] if tail_ctx.split() else ""
-        is_code_ctx = last_tok in _INLINE_CODE_TRIGGERS or (last_tok.startswith("-") and not last_tok.startswith("--") and ("c" in last_tok[1:] or "e" in last_tok[1:]))
-        cap = 65_536 if is_code_ctx else max_lit
         if ch == "'":
             end = cmd.find("'", i + 1)
             if end == -1:
@@ -227,11 +213,10 @@ def _fold_large_shell_literals(cmd: str, max_lit: int = 2048) -> str:
                     break
                 out.append(cmd[i:])
                 break
-            if end - i - 1 > cap:
-                if is_code_ctx:
-                    out.append("'" + _fold_inner_code_literals(cmd[i + 1 : end], "'", max_lit=max_lit) + "'")
-                else:
-                    out.append("'__LONG_LITERAL__'")
+            if end - i - 1 > max_lit:
+                key = f"__FOLD_{len(folded_map)}__"
+                folded_map[key] = cmd[i + 1 : min(end, i + 1 + 2_097_152)]
+                out.append(f"'{key}'")
             else:
                 out.append(cmd[i : end + 1])
             i = end + 1
@@ -255,18 +240,23 @@ def _fold_large_shell_literals(cmd: str, max_lit: int = 2048) -> str:
             out.append(cmd[i:])
             break
         inner_len = found_end - i - 1
-        if inner_len > cap:
+        if inner_len > max_lit:
             inner_s = cmd[i + 1 : found_end]
-            if is_code_ctx:
-                out.append('"' + _fold_inner_code_literals(inner_s, '"', max_lit=max_lit) + '"')
-            elif "$(" not in inner_s and "`" not in inner_s:
-                out.append('"__LONG_LITERAL__"')
+            if "$(" not in inner_s and "`" not in inner_s:
+                key = f"__FOLD_{len(folded_map)}__"
+                raw_val = inner_s[:2_097_152].replace('\\"', '"').replace("\\\\", "\\")
+                folded_map[key] = raw_val
+                out.append(f'"{key}"')
             else:
-                out.append('"' + _fold_dquote_preserving_substs(inner_s, max_lit=max_lit) + '"')
+                out.append('"' + _fold_dquote_preserving_substs(inner_s, max_lit=max_lit, folded_map=folded_map) + '"')
         else:
             out.append(cmd[i : found_end + 1])
         i = found_end + 1
-    return "".join(out)
+    return "".join(out), folded_map
+
+
+def _fold_large_shell_literals(cmd: str, max_lit: int = 2048) -> str:
+    return _fold_large_shell_literals_with_map(cmd, max_lit=max_lit)[0]
 
 
 def _strip_sql_literals_and_comments(sql: str) -> str:
@@ -931,9 +921,10 @@ def _parse_heredocs(cmd: str) -> tuple[str, list[dict[str, str]]]:
     return "".join(out_lines), heredocs
 
 
-def _split_segments_with_scopes(cmd: str) -> list[tuple[str, int, int, str]]:
+def _split_segments_with_scopes(cmd: str, *, folded: bool = False) -> list[tuple[str, int, int, str]]:
     """Split shell command into `(segment, enter_subshells, exit_subshells, sep_after)` preserving subshell scopes."""
-    cmd = _fold_large_shell_literals(cmd)
+    if not folded:
+        cmd = _fold_large_shell_literals(cmd)
     raw_items: list[tuple[str, str]] = []
     cur: list[str] = []
     quote: str | None = None
@@ -1100,7 +1091,13 @@ def _expand_shell_vars_rich(
     loop_vars: dict[str, list[str]] | None = None,
     array_vars: dict[str, list[str]] | None = None,
 ) -> list[str]:
-    """Unified POSIX variable expander supporting `$V`, `${V}`, `${V:?msg}`, `${V:-def}`, `${V:+alt}`, `${ARR[n]}`, and `for` vars."""
+    """Unified POSIX variable expander supporting `$V`, `${V}`, `${V:?msg}`, `${V:-def}`, `${V:+alt}`, `${ARR[n]}`, `$(pwd)`, and `for` vars."""
+    if "$" not in raw and "`" not in raw:
+        return [raw]
+    if "PWD" in shell_vars and ("$(pwd" in raw or "`pwd`" in raw or "$( pwd" in raw):
+        raw = re.sub(r"\$\(\s*pwd\s*\)|`\s*pwd\s*`", lambda _: shell_vars["PWD"], raw)
+        if "$" not in raw:
+            return [raw]
     lv = loop_vars or {}
     arrs = array_vars or {}
     m_exact = re.fullmatch(r"\$\{?([A-Za-z_][A-Za-z0-9_]*)(?:[:?+-][^}]*)?\}?", raw)
@@ -2845,7 +2842,8 @@ def extract_shell_write_targets(
     out: list[tuple[str, str]] = []
     marked, heredocs = _parse_heredocs(cmd)
     hd_by_idx = {hd["idx"]: hd for hd in heredocs}
-    cleaned_cmd, shell_funcs = _extract_shell_functions(_fold_large_shell_literals(marked))
+    marked_folded, folded_map = _fold_large_shell_literals_with_map(marked)
+    cleaned_cmd, shell_funcs = _extract_shell_functions(marked_folded)
     cur_cwd = cwd
     cwd_unknown = False
     dir_stack: list[tuple[Path | None, bool]] = []
@@ -2934,7 +2932,7 @@ def extract_shell_write_targets(
 
     prev_pipe_text: str | None = None
     prev_sep = ""
-    for seg, enters, exits, sep_after in _split_segments_with_scopes(cleaned_cmd):
+    for seg, enters, exits, sep_after in _split_segments_with_scopes(cleaned_cmd, folded=True):
         for _ in range(enters):
             scope_stack.append((cur_cwd, cwd_unknown, list(dir_stack), dict(shell_vars), dict(loop_vars), dict(array_vars)))
         has_env_cwd = False
@@ -2976,6 +2974,8 @@ def extract_shell_write_targets(
             seg_hd_ids = re.findall(r"<<HEREDOC_(\d+)", seg) if "<<HEREDOC_" in seg else []
             seg_clean_hd = re.sub(r"<<HEREDOC_\d+", " ", seg) if seg_hd_ids else seg
             seg_clean_hd, hs_texts = _extract_herestring_texts(seg_clean_hd, shell_vars, loop_vars)
+            if folded_map and hs_texts:
+                hs_texts = [_unfold_literals(h, folded_map) for h in hs_texts]
 
             for sub_cmd in _extract_cmd_substitutions(seg_clean_hd):
                 out.extend(extract_shell_write_targets(sub_cmd, cwd=cur_cwd, repo_root=repo_root, _depth=_depth + 1, _scratch_scripts=scratch_scripts))
@@ -3127,7 +3127,7 @@ def extract_shell_write_targets(
 
             # 5. Nested shell scripts (`bash -c`, `eval`, `docker [compose] exec|run`, `find -exec`)
             for nested in _extract_nested_shell_scripts(tokens):
-                out.extend(extract_shell_write_targets(nested, cwd=seg_cwd, repo_root=repo_root, _depth=_depth + 1, _scratch_scripts=scratch_scripts))
+                out.extend(extract_shell_write_targets(_unfold_literals(nested, folded_map), cwd=seg_cwd, repo_root=repo_root, _depth=_depth + 1, _scratch_scripts=scratch_scripts))
 
             # 6. Command-specific write targets
             if tokens:
@@ -3149,7 +3149,7 @@ def extract_shell_write_targets(
                         if tok in ("-e", "--eval", "-p", "--print") and idx_e + 1 < len(rest):
                             code_str = rest[idx_e + 1]
                             break
-                out.extend(_extract_inline_script_targets(code_str, cwd=seg_cwd, repo_root=repo_root, is_python=prog.startswith("python"), _depth=_depth))
+                out.extend(_extract_inline_script_targets(_unfold_literals(code_str, folded_map), cwd=seg_cwd, repo_root=repo_root, is_python=prog.startswith("python"), _depth=_depth))
             elif INTERPRETER_PROGS_RE.match(prog) or prog in SHELL_PROGS or prog in ("source", "."):
                 script_arg: str | None = None
                 idx_s = 0
@@ -3197,7 +3197,8 @@ def extract_shell_write_targets(
                     "is_meta": False,
                     "had_false": prog == "false",
                 })
-            prev_pipe_text = _eval_pipe_producer(seg_clean_hd, seg_env_vars, loop_vars, seg_cwd, stdin_texts=all_stdin_for_pipe) if sep_after == "|" else None
+            raw_pipe_out = _eval_pipe_producer(seg_clean_hd, seg_env_vars, loop_vars, seg_cwd, stdin_texts=all_stdin_for_pipe) if sep_after == "|" else None
+            prev_pipe_text = _unfold_literals(raw_pipe_out, folded_map) if raw_pipe_out is not None else None
             prev_sep = sep_after
         finally:
             if has_env_cwd:
