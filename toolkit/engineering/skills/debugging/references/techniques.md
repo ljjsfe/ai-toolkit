@@ -226,6 +226,6 @@ blind whack-a-mole patching:
 4. **Compact entry format & anti-poisoning expiry.** Record only `origin: <path>::<stage>`,
    `cue` / `lesson` / `evidence`, optional `disproved:` (what hypothesis the data killed), and
    `status: patched | redesigned`. Promote recurring invariants to table-driven tests or linters
-   first; retire stale entries automatically whenever their `<path>::<stage>` anchor is deleted,
+   first; retire stale entries whenever their `<path>::<stage>` anchor is deleted,
    refactored away, or marked `status: redesigned` so obsolete patch lore never poisons future
    sessions.

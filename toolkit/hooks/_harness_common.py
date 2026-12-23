@@ -159,7 +159,7 @@ HEREDOC_INTERPRETER_RE = re.compile(
     r"^\s*(?:(?:[A-Za-z_][A-Za-z0-9_]*=\S*\s+)*)(?:(?:sudo|env|command|nohup|time|nice|exec|doas|stdbuf)\s+)*"
     r"(?:python(?:\d+(?:\.\d+)*)?|node|bash|sh|zsh|perl|ruby|php|osascript)\b"
 )
-_HEREDOC_OPENER_RE = re.compile(r"(?<!<)<<(-?)\s*(?!<)(['\"]?)([A-Za-z0-9_-]+)\2")
+_HEREDOC_OPENER_RE = re.compile(r"""(?<!<)<<(-?)\s*(?!<)(?:(['"])([A-Za-z0-9_.-]+)\2|((?:\\?[A-Za-z0-9_.-])+))""")
 REDIRECT_RE = re.compile(r"""(?<![>=-])(?:&>>?|(?:[012])?(?:>>?|>\|\s*))\s*(?!&)(?:"([^"]+)"|'([^']+)'|([^\s|&;<>'"\)]+))""")
 INPUT_REDIRECT_RE = re.compile(r"""(?<![<])<\s*(?![<&])(?:"([^"]+)"|'([^']+)'|([^\s|&;<>'"\)]+))""")
 

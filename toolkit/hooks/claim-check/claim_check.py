@@ -266,9 +266,20 @@ _NON_VERIFY_TASK_EXACT = frozenset({
     "dev", "serve", "server", "start", "stop", "restart", "up", "down", "watch", "storybook",
     "shell", "repl", "console", "login", "logout", "link", "unlink", "connect",
     "deploy", "release", "publish", "push", "tag", "bump",
-    "migrate", "migration", "seed", "reset", "prune", "gc", "telemetry", "daemon", "bin",
+    "migrate", "migration", "makemigrations", "seed", "reset", "prune", "gc", "telemetry", "daemon", "bin",
     "report", "graph", "show", "repair", "changed", "diff", "site", "logs", "tail", "open",
-    "gen", "codegen", "noop", "echo", "true", "false", "print", "hello",
+    "gen", "generate", "codegen", "doc", "docs", "runserver", "noop", "echo", "true", "false", "print", "hello",
+})
+_PY_NON_VERIFY_MODS = frozenset({
+    "pip", "pip3", "wheel", "twine", "virtualenv", "setuptools", "flit", "hatchling", "spec_check", "check_indexes",
+})
+_GENERIC_VERIFY_SUBCMDS = frozenset({
+    "test", "tests", "check", "checks", "lint", "typecheck", "verify", "validate", "ci", "e2e", "audit", "vet", "spec", "specs",
+})
+_GENERIC_NON_VERIFY_PROGS = frozenset({
+    "git", "docker", "docker-compose", "podman", "podman-compose", "kubectl",
+    "npm", "pnpm", "yarn", "bun", "pip", "pip3", "uv", "poetry", "pipenv", "rye", "conda", "pipx",
+    "brew", "apt", "apt-get", "yum", "dnf", "pacman", "apk", "cmake", "spec_check.py", "check_indexes.py",
 })
 _NON_VERIFY_TASK_SUFFIXES = (
     ":fix", "-fix", ":format", "-format", ":fmt", "-fmt", ":clean", "-clean",
@@ -639,12 +650,11 @@ def _is_pure_print_script(prog: str, rest: list[str], stdin_code: str | None = N
     if prog.startswith("python"):
         return _is_pure_print_python(code)
     if prog == "node":
-        return bool(
-            re.fullmatch(
-                r"""\s*(?:(?:console\.(?:log|info|warn|error)|process\.(?:stdout|stderr)\.write)\s*\(\s*(?:['"`][^'"`]*['"`]|\d+)\s*\)|process\.exit\s*\(\s*0?\s*\)|(?:const|let|var)\s+\w+\s*=\s*(?:['"`][^'"`]*['"`]|\d+|true|false|null|undefined)|['"`][^'"`]*['"`]|true|false|null|undefined|\d+(?:\s*[+\-*/]\s*\d+)*)?\s*;?\s*""",
-                code,
-            )
+        node_trivial_stmt = re.compile(
+            r"""^\s*(?:(?:console\.(?:log|info|warn|error)|process\.(?:stdout|stderr)\.write)\s*\(\s*(?:['"`][^'"`]*['"`]|\d+|\w+)\s*\)|process\.exit\s*\(\s*0?\s*\)|(?:const|let|var)\s+\w+\s*=\s*(?:['"`][^'"`]*['"`]|\d+|true|false|null|undefined)|['"`][^'"`]*['"`]|true|false|null|undefined|\d+(?:\s*[+\-*/]\s*\d+)*)\s*$"""
         )
+        stmts = [s for s in re.split(r"[;\n]+", code) if s.strip()]
+        return not stmts or all(bool(node_trivial_stmt.match(s)) for s in stmts)
     if prog in ("ruby", "perl", "php"):
         return bool(re.fullmatch(r"""\s*(?:(?:puts|print|printf|echo)\s*\(?\s*['"][^'"]*['"]\s*\)?\s*;?\s*)+""", code))
     return False
@@ -739,153 +749,111 @@ def _is_non_verify_task_name(prog: str, task: str) -> bool:
     )
 
 
-def _subcmd_positional_args(prog: str, rest: list[str]) -> list[str]:
-    """Extract positional subcommand/args while skipping runner-specific global value flags and cargo +toolchain."""
-    vflags: frozenset[str]
-    if prog == "go":
-        vflags = frozenset({"-C"})
-    elif prog == "cargo":
-        vflags = frozenset({"-C", "-Z", "--config", "--color", "--target-dir", "--manifest-path"})
-    elif prog in ("terraform", "tofu"):
-        vflags = frozenset({"-chdir"})
-    elif prog == "composer":
-        vflags = frozenset({"-d", "--working-dir"})
-    elif prog == "swift":
-        vflags = frozenset({"--package-path", "--scratch-path", "--build-path"})
-    elif prog == "meson":
-        vflags = frozenset({"-C"})
-    else:
-        vflags = frozenset()
+_RUNNER_VFLAGS: dict[str, frozenset[str]] = {
+    "go": frozenset({"-C"}),
+    "cargo": frozenset({"-C", "-Z", "--config", "--color", "--target-dir", "--manifest-path"}),
+    "terraform": frozenset({"-chdir"}),
+    "tofu": frozenset({"-chdir"}),
+    "composer": frozenset({"-d", "--working-dir"}),
+    "swift": frozenset({"--package-path", "--scratch-path", "--build-path"}),
+    "meson": frozenset({"-C"}),
+    "make": frozenset({"-f", "--file", "--makefile", "-C", "--directory", "-I", "--include-dir", "-o", "--old-file", "--assume-old", "-W", "--what-if", "--new-file", "--assume-new", "-E", "--eval"}),
+    "gmake": frozenset({"-f", "--file", "--makefile", "-C", "--directory", "-I", "--include-dir", "-o", "--old-file", "--assume-old", "-W", "--what-if", "--new-file", "--assume-new", "-E", "--eval"}),
+    "gradle": frozenset({"-b", "--build-file", "-c", "--settings-file", "-D", "-P", "-I", "--init-script", "-p", "--project-dir", "-g", "--gradle-user-home", "--max-workers", "--console", "--warning-mode"}),
+    "gradlew": frozenset({"-b", "--build-file", "-c", "--settings-file", "-D", "-P", "-I", "--init-script", "-p", "--project-dir", "-g", "--gradle-user-home", "--max-workers", "--console", "--warning-mode"}),
+    "mvn": frozenset({"-f", "--file", "-pl", "--projects", "-P", "--activate-profiles", "-s", "--settings", "-gs", "--global-settings", "-T", "--threads", "-l", "--log-file", "-rf", "--resume-from", "-t", "--toolchains"}),
+    "mvnw": frozenset({"-f", "--file", "-pl", "--projects", "-P", "--activate-profiles", "-s", "--settings", "-gs", "--global-settings", "-T", "--threads", "-l", "--log-file", "-rf", "--resume-from", "-t", "--toolchains"}),
+    "sbt": frozenset({"-mem", "-java-home", "-sbt-version", "-sbt-dir", "-ivy", "-jvm-debug"}),
+    "nx": frozenset({"-p", "--projects", "--exclude", "--base", "--head", "--configuration", "-c", "--runner", "--parallel"}),
+    "turbo": frozenset({"--filter", "-F", "--cwd", "--concurrency", "--output-logs", "--cache-dir", "--framework-inference", "--token", "--team"}),
+    "lerna": frozenset({"--scope", "--ignore", "--since", "--concurrency"}),
+    "just": frozenset({"-f", "--justfile", "-d", "--working-directory"}),
+    "task": frozenset({"-t", "--taskfile", "-d", "--dir"}),
+    "poe": frozenset({"--root", "--directory"}),
+}
+
+
+def _pos_args_skipping(
+    rest: list[str],
+    vflags: frozenset[str],
+    *,
+    opt_num_flags: frozenset[str] = frozenset(),
+    skip_kv: bool = False,
+    stop_at_dd: bool = False,
+    cargo_plus: bool = False,
+) -> list[str]:
     pos: list[str] = []
     i = 0
     while i < len(rest):
         tok = rest[i]
         if tok == "--":
-            pos.extend(rest[i + 1 :])
+            if not stop_at_dd:
+                pos.extend(rest[i + 1 :])
             break
-        if prog == "cargo" and not pos and tok.startswith("+"):
+        if cargo_plus and not pos and tok.startswith("+"):
             i += 1
             continue
         if tok in vflags:
             i += 2
             continue
-        if not tok.startswith("-"):
+        if tok in opt_num_flags:
+            i += 2 if (i + 1 < len(rest) and re.fullmatch(r"\d+(?:\.\d+)?", rest[i + 1])) else 1
+            continue
+        if not tok.startswith("-") and (not skip_kv or "=" not in tok):
             pos.append(tok)
         i += 1
     return pos
 
 
+def _subcmd_positional_args(prog: str, rest: list[str]) -> list[str]:
+    """Extract positional subcommand/args while skipping runner-specific global value flags and cargo +toolchain."""
+    return _pos_args_skipping(rest, _RUNNER_VFLAGS.get(prog, frozenset()), cargo_plus=(prog == "cargo"))
+
+
 def _build_runner_accepts(prog: str, rest: list[str], cwd_s: str, repo_s: str) -> bool:
     """Evaluate generic build/task runners by excluding known maintenance/dry-run invocations."""
-    if any(t in ("-n", "--dry-run", "--just-print", "--recon") for t in rest):
+    if any(t in ("-n", "--dry-run", "--dry", "--just-print", "--recon") for t in rest):
         return False
     if prog in ("just", "task", "tox") and any(t in ("-l", "--list") for t in rest):
         return False
+    vflags = _RUNNER_VFLAGS.get(prog, frozenset())
     if prog in ("make", "gmake"):
-        vflags = frozenset({
-            "-f", "--file", "--makefile", "-C", "--directory", "-I", "--include-dir",
-            "-o", "--old-file", "--assume-old", "-W", "--what-if", "--new-file", "--assume-new", "-E", "--eval",
-        })
-        opt_num = frozenset({"-j", "--jobs", "-l", "--load-average"})
-        targets: list[str] = []
-        i = 0
-        while i < len(rest):
-            t = rest[i]
-            if t in vflags:
-                i += 2
-                continue
-            if t in opt_num:
-                i += 2 if (i + 1 < len(rest) and re.fullmatch(r"\d+(?:\.\d+)?", rest[i + 1])) else 1
-                continue
-            if not t.startswith("-") and "=" not in t:
-                targets.append(t)
-            i += 1
+        if any(t in ("-q", "--question") for t in rest):
+            return False
+        targets = _pos_args_skipping(rest, vflags, opt_num_flags=frozenset({"-j", "--jobs", "-l", "--load-average"}), skip_kv=True)
         return not targets or any(not _is_non_verify_task_name(prog, tgt) for tgt in targets)
     if prog in ("gradle", "gradlew"):
         if "-m" in rest:
             return False
-        vflags = frozenset({
-            "-b", "--build-file", "-c", "--settings-file", "-D", "-P", "-I", "--init-script",
-            "-p", "--project-dir", "-g", "--gradle-user-home", "--max-workers", "--console", "--warning-mode",
-        })
-        targets, excluded = [], set()
-        i = 0
-        while i < len(rest):
-            t = rest[i]
-            if t in ("-x", "--exclude-task"):
-                if i + 1 < len(rest):
-                    excluded.add(rest[i + 1].lstrip(":").split(":")[-1].lower())
-                i += 2
-                continue
-            if t.startswith("--exclude-task="):
-                excluded.add(t.split("=", 1)[1].lstrip(":").split(":")[-1].lower())
-                i += 1
-                continue
-            if t in vflags:
-                i += 2
-                continue
-            if not t.startswith("-"):
-                targets.append(t)
-            i += 1
+        excluded: set[str] = set()
+        for idx_g, tok_g in enumerate(rest):
+            if tok_g in ("-x", "--exclude-task") and idx_g + 1 < len(rest):
+                excluded.add(rest[idx_g + 1].lstrip(":").split(":")[-1].lower())
+            elif tok_g.startswith("--exclude-task="):
+                excluded.add(tok_g.split("=", 1)[1].lstrip(":").split(":")[-1].lower())
+        targets = _pos_args_skipping(rest, vflags | frozenset({"-x", "--exclude-task"}))
         if excluded and targets:
             targets = [t for t in targets if t.lstrip(":").split(":")[-1].lower() not in excluded]
             if not targets:
                 return False
         return not targets or any(not _is_non_verify_task_name(prog, tgt) for tgt in targets)
     if prog in ("mvn", "mvnw"):
-        vflags = frozenset({
-            "-f", "--file", "-pl", "--projects", "-P", "--activate-profiles", "-s", "--settings",
-            "-gs", "--global-settings", "-T", "--threads", "-l", "--log-file", "-rf", "--resume-from", "-t", "--toolchains",
-        })
-        targets = []
-        i = 0
-        while i < len(rest):
-            t = rest[i]
-            if t in vflags:
-                i += 2
-                continue
-            if not t.startswith("-"):
-                targets.append(t)
-            i += 1
-        skip_tests = any(t in ("-DskipTests", "-DskipTests=true", "-Dmaven.test.skip=true") for t in rest)
+        targets = _pos_args_skipping(rest, vflags)
+        skip_tests = any(t in ("-DskipTests", "-DskipTests=true", "-Dmaven.test.skip", "-Dmaven.test.skip=true") for t in rest)
         if skip_tests and targets and all(t.lower() in ("clean", "test", "surefire:test", "failsafe:integration-test") for t in targets):
             return False
         return not targets or any(not _is_non_verify_task_name(prog, tgt) for tgt in targets)
     if prog == "sbt":
-        targets = []
-        i = 0
-        while i < len(rest):
-            t = rest[i]
-            if t in ("-mem", "-java-home", "-sbt-version", "-sbt-dir", "-ivy", "-jvm-debug"):
-                i += 2
-                continue
-            if not t.startswith("-"):
-                for sub_c in t.split(";"):
-                    w = sub_c.strip().split()
-                    if w:
-                        targets.append(w[0])
-            i += 1
+        targets = [w[0] for raw_t in _pos_args_skipping(rest, vflags) for sub_c in raw_t.split(";") for w in [sub_c.strip().split()] if w]
         return not targets or any(not _is_non_verify_task_name(prog, tgt) for tgt in targets)
     if prog == "nx":
-        vflags = frozenset({"-p", "--projects", "--exclude", "--base", "--head", "--configuration", "-c", "--runner", "--parallel"})
-        pos, explicit_targets = [], []
-        i = 0
-        while i < len(rest):
-            t = rest[i]
-            if t in ("-t", "--target", "--targets") and i + 1 < len(rest):
-                explicit_targets.extend(x for x in rest[i + 1].split(",") if x)
-                i += 2
-                continue
-            if t.startswith(("--target=", "--targets=")):
-                explicit_targets.extend(x for x in t.split("=", 1)[1].split(",") if x)
-                i += 1
-                continue
-            if t in vflags:
-                i += 2
-                continue
-            if not t.startswith("-"):
-                pos.append(t)
-            i += 1
+        explicit_targets: list[str] = []
+        for idx_n, tok_n in enumerate(rest):
+            if tok_n in ("-t", "--target", "--targets") and idx_n + 1 < len(rest):
+                explicit_targets.extend(x for x in rest[idx_n + 1].split(",") if x)
+            elif tok_n.startswith(("--target=", "--targets=")):
+                explicit_targets.extend(x for x in tok_n.split("=", 1)[1].split(",") if x)
+        pos = _pos_args_skipping(rest, vflags | frozenset({"-t", "--target", "--targets"}))
         if not pos and not explicit_targets:
             return False
         if pos and pos[0].lower() in ("run-many", "affected"):
@@ -896,66 +864,27 @@ def _build_runner_accepts(prog: str, rest: list[str], cwd_s: str, repo_s: str) -
             return len(pos) >= 2 and not _is_non_verify_task_name(prog, pos[1])
         return bool(pos) and pos[0].lower() not in ("g", "generate", "add") and not _is_non_verify_task_name(prog, pos[0])
     if prog == "turbo":
-        vflags = frozenset({"--filter", "-F", "--cwd", "--concurrency", "--output-logs", "--cache-dir", "--framework-inference", "--token", "--team"})
-        pos = []
-        i = 0
-        while i < len(rest):
-            t = rest[i]
-            if t in vflags:
-                i += 2
-                continue
-            if not t.startswith("-"):
-                pos.append(t)
-            i += 1
-        if not pos:
-            return False
-        if pos[0].lower() == "run":
+        pos = _pos_args_skipping(rest, vflags)
+        if pos and pos[0].lower() == "run":
             pos = pos[1:]
         return bool(pos) and any(not _is_non_verify_task_name(prog, tgt) for tgt in pos)
     if prog == "lerna":
-        vflags = frozenset({"--scope", "--ignore", "--since", "--concurrency"})
-        pos = []
-        i = 0
-        while i < len(rest):
-            t = rest[i]
-            if t == "--":
-                break
-            if t in vflags:
-                i += 2
-                continue
-            if not t.startswith("-"):
-                pos.append(t)
-            i += 1
+        pos = _pos_args_skipping(rest, vflags, stop_at_dd=True)
         if not pos:
             return False
         if pos[0].lower() == "run":
             return len(pos) >= 2 and not _is_non_verify_task_name(prog, pos[1])
         if pos[0].lower() == "exec":
-            try:
-                dd = rest.index("--")
-                sub_toks = rest[dd + 1 :]
-            except ValueError:
-                sub_toks = pos[1:]
+            sub_toks = rest[rest.index("--") + 1 :] if "--" in rest else pos[1:]
             return bool(sub_toks) and _is_verification_segment(" ".join(sub_toks), tokens=sub_toks, cwd_s=cwd_s, repo_s=repo_s)
         return not _is_non_verify_task_name(prog, pos[0])
     if prog in ("just", "task", "poe"):
-        vflags = frozenset({"-f", "--justfile", "-d", "--working-directory", "-t", "--taskfile", "--root", "--directory"})
-        pos = []
-        i = 0
-        while i < len(rest):
-            t = rest[i]
-            if t in vflags:
-                i += 2
-                continue
-            if not t.startswith("-") and "=" not in t:
-                pos.append(t)
-            i += 1
+        pos = _pos_args_skipping(rest, vflags, skip_kv=True)
         if not pos:
             return True
         if prog == "just" and pos[0].lower() == "clean" and len(pos) >= 2 and "/" not in pos[1] and "." not in pos[1]:
             return not _is_non_verify_task_name(prog, pos[1])
         return not _is_non_verify_task_name(prog, pos[0])
-    # rake, ant: multi-target runners
     targets = [t for t in _non_flag_args(rest) if "=" not in t]
     return not targets or any(not _is_non_verify_task_name(prog, tgt) for tgt in targets)
 
@@ -1091,15 +1020,14 @@ def _is_verification_segment(
             i += 1
         if len(pos_pkg) >= 3 and pos_pkg[0] == "workspace":
             pos_pkg = pos_pkg[2:]
-        if not pos_pkg or pos_pkg[0] in _JS_PKG_NON_VERIF_SUBS:
+        if not pos_pkg or (pos_pkg[0] in _JS_PKG_NON_VERIF_SUBS and not (pos_pkg[0] == "ci" and prog != "npm")):
             return False
         if pos_pkg[0] in ("test", "t", "tst", "build", "lint", "typecheck", "check", "verify", "e2e", "audit", "compile"):
             return True
         if pos_pkg[0] == "run":
             if len(pos_pkg) < 2:
                 return False
-            sn = pos_pkg[1].lower()
-            return sn not in _JS_PKG_NON_VERIF_SUBS and not _is_non_verify_task_name(prog, sn)
+            return not _is_non_verify_task_name(prog, pos_pkg[1].lower())
         if prog in ("yarn", "pnpm", "bun"):
             sn = pos_pkg[0].lower()
             if sn in _DEDICATED_VERIFY_PROGS or sn in _SUBCMD_VERIFY_PROGS:
@@ -1138,9 +1066,12 @@ def _is_verification_segment(
             t = rest[idx]
             if t == "-m" and idx + 1 < len(rest):
                 mod_name = rest[idx + 1].split(".", 1)[0]
-                if mod_name not in _PY_VERIFY_MODULES:
+                if mod_name in _PY_VERIFY_MODULES:
+                    return _dual_mode_formatter_is_check_only(mod_name, rest[idx + 2 :])
+                if mod_name in _PY_STDLIB_MODS or mod_name in _PY_NON_VERIFY_MODS:
                     return False
-                return _dual_mode_formatter_is_check_only(mod_name, rest[idx + 2 :])
+                mod_pos = _non_flag_args(rest[idx + 2 :])
+                return not (mod_pos and _is_non_verify_task_name("python", mod_pos[0]))
             if t == "-c" or (t.startswith("-") and not t.startswith("--") and "c" in t[1:]):
                 return not _is_pure_print_script(prog, rest)
             if t == "-":
@@ -1166,6 +1097,17 @@ def _is_verification_segment(
     # Category 5: Project-local executable scripts (`./verify.sh`, `scripts/test.sh`), NEVER system utilities (`/usr/bin/seq`)
     if raw_head.startswith(("./", "../")) or ("/" in raw_head and not raw_head.startswith(_SYSTEM_BIN_PREFIXES)):
         return Path(raw_head).name not in ("spec_check.py", "check_indexes.py")
+
+    # Category 6: Unknown/ecosystem CLIs invoked with an explicit verification subcommand (`ng test`, `dbt test`, `astro check`, `nix flake check`, `ty check`)
+    if (
+        prog not in _NON_VERIFY_SHELL_UTILS
+        and prog not in _GENERIC_NON_VERIFY_PROGS
+        and not any(t in ("-n", "--dry-run", "--dry") for t in rest)
+    ):
+        pos_u = [p.lower() for p in _non_flag_args(rest)]
+        if pos_u and not _is_non_verify_task_name(prog, pos_u[0]):
+            if any(p in _GENERIC_VERIFY_SUBCMDS for p in pos_u[:2]):
+                return True
 
     return False
 
@@ -1398,9 +1340,9 @@ def _verification_run_accepted(
         if after[i]["sep_after"] == "&" or re.match(r"^!\s+", s_raw) or re.search(r"(?<![>&])&\s*$", unq_s):
             return False
 
-    # Recursively unwrap nested `bash -c` / `sh -c` / `eval`
+    # Recursively unwrap nested `bash -c` / `sh -c` / `eval` (including wrapped `uv run bash -c ...` / `poetry run sh -c ...`)
     for i in verif_indices:
-        s_toks = [str(t) for t in (after[i].get("tokens") or [])]
+        s_toks = _unwrap_transparent_runners([str(t) for t in (after[i].get("tokens") or [])])
         nested_scripts = _extract_nested_shell_scripts(s_toks)
         if nested_scripts:
             if not all(_verification_run_accepted(ns, out_s, has_out, _depth=_depth + 1, cwd_s=cwd_s, repo_s=repo_s) for ns in nested_scripts):
@@ -3119,7 +3061,8 @@ def active_harness_block_reason(
 
     raw_turn_fp = _latest_user_turn_fingerprint(entries, raw_path=transcript_path)
     cur_turn_fp = hashlib.sha256(raw_turn_fp.encode("utf-8")).hexdigest()[:12] if raw_turn_fp else ""
-    if not cur_turn_fp and entries and repo_root is not None and session_id:
+    tp_nonempty = bool(entries) or bool(transcript_path is not None and transcript_path.is_file() and transcript_path.stat().st_size > 0)
+    if not cur_turn_fp and tp_nonempty and repo_root is not None and session_id:
         srec_fp = _read_guard_session_receipt(repo_root, session_id)
         if isinstance(srec_fp, dict) and srec_fp.get("last_turn_fp"):
             cur_turn_fp = str(srec_fp["last_turn_fp"])
@@ -3296,7 +3239,8 @@ def main() -> int:
 
         entries = _entries(path)
         unverified, sb, ran_verify = _eval_verification_state(entries, final, cwd=cwd)
-        if not unverified and not ran_verify and entries and not any(_is_user_prompt(e) for e in entries):
+        tp_has_bytes = bool(entries) or (path.is_file() and path.stat().st_size > 0)
+        if not unverified and not ran_verify and tp_has_bytes and not any(_is_user_prompt(e) for e in entries):
             if _has_overflowed_turn_unverified_edit(cwd_root, sid):
                 unverified = True
                 if claims_success(_last_turn_text(entries, final)):

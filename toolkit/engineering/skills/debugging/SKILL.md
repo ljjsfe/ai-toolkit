@@ -96,9 +96,9 @@ unique prefix such as `[DBG-7f3a]`.
 ## Fix and prove
 
 - **Adjacent-variant check before non-trivial patching** (skip only for the one-line fast path):
-  test 2–3 natural adjacent variants against your proposed fix before writing code. If a natural
-  variant still breaks, you are patching a symptom — stop on strike 1 and switch to
-  `design-discussion` to compare three distinct mechanisms.
+  predict how 2–3 natural adjacent variants behave under your proposed fix before writing code,
+  then confirm them after. If a natural variant would still break, you are patching a symptom —
+  stop on strike 1 and switch to `design-discussion` to compare three distinct mechanisms.
 - Scan for and fix every sibling site repeating the exact same root-cause mistake as part of the
   minimal fix (skip and report only divergent sites).
 - When a fix rests on multiple guards, prove each guard is load-bearing by temporarily removing

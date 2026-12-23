@@ -78,7 +78,7 @@ _BARE_LONG_ALNUM_RE = re.compile(r"(?<![A-Za-z0-9_./-])[A-Za-z0-9_]{4096,}(?![A-
 _DQ_SPECIAL_RE = re.compile(r'(?:\\.)+|["`]|\$\(', re.DOTALL)
 _DQ_INNER_RE = re.compile(r'(?:\\.)+|\$\(|\$\{[^}]*\}|\$[A-Za-z_][A-Za-z0-9_]*|`', re.DOTALL)
 _DQ_UNESC_RE = re.compile(r'\\(["\\$`])')
-_SUB_HEREDOC_RE = re.compile(r"""<<(-?)\s*(?:(['"])([A-Za-z_][A-Za-z0-9_.-]*)\2|\\?([A-Za-z_][A-Za-z0-9_.-]*))""")
+_SUB_HEREDOC_RE = re.compile(r"""<<(-?)\s*(?:(['"])([A-Za-z0-9_.-]+)\2|((?:\\?[A-Za-z0-9_.-])+))""")
 _SQL_DOLLAR_TAG_RE = re.compile(r"\$(?:[A-Za-z_][A-Za-z0-9_]*)?\$")
 
 
@@ -176,7 +176,7 @@ def _skip_cmd_subst(text: str, start: int, _depth: int = 0) -> int:
         if ch == "<" and j + 1 < n and text[j + 1] == "<" and not (j + 2 < n and text[j + 2] == "<"):
             m_hd = _SUB_HEREDOC_RE.match(text, j)
             if m_hd:
-                delim = m_hd.group(3) or m_hd.group(4) or ""
+                delim = m_hd.group(3) or (m_hd.group(4).replace("\\", "") if m_hd.group(4) else "")
                 if delim and not delim.startswith("HEREDOC_"):
                     pending_heredocs.append((delim, m_hd.group(1) == "-"))
                     j = m_hd.end()
@@ -308,6 +308,13 @@ def _fold_dquote_preserving_substs(
     return joined
 
 
+@lru_cache(maxsize=64)
+def _fold_large_shell_literals_cached(cmd: str, max_lit: int) -> tuple[str, tuple[tuple[str, str], ...]]:
+    fmap: dict[str, str] = {}
+    folded, _ = _fold_large_shell_literals_impl(cmd, max_lit, fmap)
+    return folded, tuple(fmap.items())
+
+
 def _fold_large_shell_literals_with_map(
     cmd: str, max_lit: int = 2048, *, _out_map: dict[str, str] | None = None
 ) -> tuple[str, dict[str, str]]:
@@ -317,9 +324,21 @@ def _fold_large_shell_literals_with_map(
     placeholders while semantic consumers (SQL, pipes, here-strings, inline interpreters) restore
     exact originals from `folded_map` without fragile CLI-flag trigger lists.
     """
-    folded_map: dict[str, str] = _out_map if _out_map is not None else {}
     if len(cmd) <= max_lit:
-        return cmd, folded_map
+        return cmd, (_out_map if _out_map is not None else {})
+    if (_out_map is None or not _out_map) and len(cmd) <= 2_500_000:
+        folded, items = _fold_large_shell_literals_cached(cmd, max_lit)
+        if _out_map is not None:
+            _out_map.update(items)
+            return folded, _out_map
+        return folded, dict(items)
+    folded_map: dict[str, str] = _out_map if _out_map is not None else {}
+    return _fold_large_shell_literals_impl(cmd, max_lit, folded_map)
+
+
+def _fold_large_shell_literals_impl(
+    cmd: str, max_lit: int, folded_map: dict[str, str]
+) -> tuple[str, dict[str, str]]:
     out: list[str] = []
     i, n = 0, len(cmd)
     while i < n:
@@ -1138,6 +1157,14 @@ def _decode_ansi_c_quotes(seg: str) -> str:
                             chars.append(chr(int(m_hx.group(0), 16)))
                             j += 2 + len(m_hx.group(0))
                             continue
+                    if nxt in ("u", "U"):
+                        m_u = re.match(r"[0-9A-Fa-f]{1,4}" if nxt == "u" else r"[0-9A-Fa-f]{1,8}", seg[j + 2 :])
+                        if m_u:
+                            cp = int(m_u.group(0), 16)
+                            if 0 <= cp <= 0x10FFFF:
+                                chars.append(chr(cp))
+                                j += 2 + len(m_u.group(0))
+                                continue
                     if nxt in "01234567":
                         m_oct = re.match(r"[0-7]{1,3}", seg[j + 1 :])
                         if m_oct:
@@ -1151,7 +1178,12 @@ def _decode_ansi_c_quotes(seg: str) -> str:
                 chars.append(c)
                 j += 1
             if closed:
-                out.append(shlex.quote("".join(chars)))
+                decoded = "".join(chars)
+                if "'" not in decoded:
+                    out.append(f"'{decoded}'")
+                else:
+                    esc = decoded.replace("\\", "\\\\").replace('"', '\\"').replace("$", "\\$").replace("`", "\\`")
+                    out.append(f'"{esc}"')
                 i = j
                 continue
         out.append(ch)
@@ -1207,7 +1239,11 @@ def _parse_heredocs(cmd: str) -> tuple[str, list[dict[str, str]]]:
         pending: list[tuple[int, int, str, str, str]] = []
         for m in _HEREDOC_OPENER_RE.finditer(ln_scan[: len(scan_unq)]):
             if m.start() < len(scan_unq) and scan_unq[m.start()] == "<":
-                pending.append((m.start(), m.end(), m.group(1), m.group(2), m.group(3)))
+                raw_d = m.group(4) or ""
+                qch = m.group(2) or ("\\" if "\\" in raw_d else "")
+                delim = m.group(3) or raw_d.replace("\\", "")
+                if delim:
+                    pending.append((m.start(), m.end(), m.group(1), qch, delim))
         if not pending:
             out_lines.append(ln)
             i += 1
@@ -1901,6 +1937,39 @@ def _extract_docker_exec_inner(tokens: list[str]) -> str | None:
     return " ".join(shlex.quote(x) for x in rest[i:])
 
 
+def _extract_kubectl_exec_inner(tokens: list[str]) -> str | None:
+    if not tokens or Path(tokens[0]).name != "kubectl":
+        return None
+    rest = tokens[1:]
+    global_vflags = frozenset({
+        "-n", "--namespace", "--context", "--kubeconfig", "--cluster", "--user",
+        "-s", "--server", "--token", "--as", "--as-group", "--certificate-authority",
+    })
+    exec_vflags = frozenset({"-c", "--container", "-f", "--filename", "--pod-running-timeout"})
+    i = 0
+    while i < len(rest) and rest[i].startswith("-"):
+        i += 2 if rest[i] in global_vflags else 1
+    if i >= len(rest) or rest[i] != "exec":
+        return None
+    i += 1
+    while i < len(rest):
+        if rest[i] == "--":
+            return " ".join(shlex.quote(x) for x in rest[i + 1 :]) if i + 1 < len(rest) else None
+        if rest[i].startswith("-"):
+            i += 2 if rest[i] in exec_vflags else 1
+            continue
+        break
+    i += 1  # skip pod/resource name
+    while i < len(rest) and rest[i].startswith("-"):
+        if rest[i] == "--":
+            i += 1
+            break
+        i += 2 if rest[i] in exec_vflags else 1
+    if i >= len(rest):
+        return None
+    return " ".join(shlex.quote(x) for x in rest[i:])
+
+
 def _extract_nested_shell_scripts(
     tokens: list[str],
     *,
@@ -1926,6 +1995,10 @@ def _extract_nested_shell_scripts(
         inner_dk = _extract_docker_exec_inner(tokens)
         if inner_dk:
             scripts.append(inner_dk)
+    elif prog == "kubectl":
+        inner_k = _extract_kubectl_exec_inner(tokens)
+        if inner_k:
+            scripts.append(inner_k)
     elif include_ssh and prog == "ssh":
         idx = 0
         while idx < len(rest) and rest[idx].startswith("-"):
@@ -3381,9 +3454,9 @@ def extract_shell_write_targets(
                     prev_pipe_text, prev_sep = None, sep_after
                     continue
 
-            seg_clean_hd, hs_texts = _extract_herestring_texts(seg_clean_hd, shell_vars, loop_vars)
             if "$'" in seg_clean_hd:
                 seg_clean_hd = _decode_ansi_c_quotes(seg_clean_hd)
+            seg_clean_hd, hs_texts = _extract_herestring_texts(seg_clean_hd, shell_vars, loop_vars)
             if folded_map and hs_texts:
                 hs_texts = [_unfold_literals(h, folded_map) for h in hs_texts]
 

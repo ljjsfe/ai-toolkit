@@ -3497,6 +3497,16 @@ class ClaimCheckTests(unittest.TestCase):
             ("make -j 8", "ok\n"),
             ("npm run jest", "1 passed\n"),
             ("npm run eslint", ""),
+            ("npm run ci", "12 passed\n"),
+            ("yarn ci", "12 passed\n"),
+            ("ng test", "1 passed\n"),
+            ("dbt test", "Pass=1\n"),
+            ("npx astro check", "0 errors\n"),
+            ("nix flake check", ""),
+            ("ty check", "All checks passed\n"),
+            ("python3 -m django test", "OK\n"),
+            ("python3 -m tests.smoke", "OK\n"),
+            ("uv run bash -c 'pytest -q'", "1 passed\n"),
             ("hatch run test", "3 passed\n"),
             ("pdm run test", "3 passed\n"),
             ("cargo +nightly test", "test result: ok.\n"),
@@ -3532,6 +3542,17 @@ class ClaimCheckTests(unittest.TestCase):
             ("eslint -v", "v9.0.0\n"),
             ("./gradlew test -x test", "BUILD SUCCESSFUL\n"),
             ("mvn test -DskipTests", "BUILD SUCCESS\n"),
+            ("mvn test -Dmaven.test.skip", "BUILD SUCCESS\n"),
+            ("make -q test", ""),
+            ("make generate", "ok\n"),
+            ("make docs", "ok\n"),
+            ("npm run generate", "ok\n"),
+            ("turbo run test --dry", "ok\n"),
+            ('node -e "let a=1; process.exit(0)"', ""),
+            ("python3 -m django runserver", ""),
+            ("dbt docs generate", ""),
+            ("uv run bash -c 'pytest -q >/dev/null 2>&1 || true'", ""),
+            ("poetry run sh -c 'pytest | grep collecting'", "collecting 1 item\n"),
             ('python3 -c "assert True"', ""),
             ('python3 -c "raise SystemExit(0)"', ""),
             ("make -j 8 clean", "ok\n"),
@@ -3719,6 +3740,47 @@ class ClaimCheckTests(unittest.TestCase):
                 text=True, capture_output=True, env=env, check=True,
             )
             self.assertIn('"block"', p_4m.stdout, ">4MB single-turn overflow bypassed Stop verification!")
+
+            # (i) Verbatim pre-session user dirty edits committed by agent MUST ALLOW (even on later read-only turns),
+            #     while agent-altered pre-session dirty edits MUST BLOCK
+            r, tr = _mk_repo("pre_dirty")
+            (r / "src" / "c.py").write_text("c = 1\n", encoding="utf-8")
+            subprocess.run(["git", "add", "src/c.py"], cwd=r, check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-qm", "add c"], cwd=r, check=True, capture_output=True)
+            (r / "src" / "b.py").write_text("USER_B\n", encoding="utf-8")
+            (r / "src" / "c.py").write_text("USER_C\n", encoding="utf-8")
+            tr.write_text(json.dumps({"type": "user", "uuid": "u1", "message": {"content": "commit my changes"}}) + "\n", encoding="utf-8")
+            _g(r, tr, "s-pd", "Bash", {"command": "git status"})
+            subprocess.run(["git", "add", "src/b.py", "src/c.py"], cwd=r, check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-qm", "wip"], cwd=r, check=True, capture_output=True)
+            self.assertEqual(_st(r, tr, "s-pd", False), "", "Verbatim commit of pre-session user edits was falsely blocked!")
+            with tr.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps({"type": "user", "uuid": "u2", "message": {"content": "next"}}) + "\n")
+            _g(r, tr, "s-pd", "Bash", {"command": "ls"})
+            self.assertEqual(_st(r, tr, "s-pd", False), "", "Later read-only turn after verbatim pre-session commit falsely blocked!")
+            # Agent tampers with a pre-session dirty file before committing -> MUST BLOCK
+            r2, tr2 = _mk_repo("pre_dirty_tamper")
+            (r2 / "src" / "b.py").write_text("USER_B\n", encoding="utf-8")
+            tr2.write_text(json.dumps({"type": "user", "uuid": "u1", "message": {"content": "commit"}}) + "\n", encoding="utf-8")
+            _g(r2, tr2, "s-pdt", "Bash", {"command": "git status"})
+            (r2 / "src" / "b.py").write_text("AGENT_TAMPERED\n", encoding="utf-8")
+            subprocess.run(["git", "add", "src/b.py"], cwd=r2, check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-qm", "tamper"], cwd=r2, check=True, capture_output=True)
+            self.assertIn('"block"', _st(r2, tr2, "s-pdt", False), "Agent-altered pre-session dirty file escaped!")
+
+            # (j) Single transcript line >4MB (making _entries return []) must still block same-turn [DEC-01] self-approval
+            r, tr = _mk_repo("single_line_4m")
+            ch2 = r / "specs" / "changes" / "c-new"
+            ch2.mkdir(parents=True)
+            prop2 = ch2 / "proposal.md"
+            prop_txt = "# New\n\n## Why\n" + ("x" * 60) + "\n\n## What changes\n- a\n\n## Decisions needing sign-off\n- [ ] [DEC-01] ok\n"
+            tr.write_text(json.dumps({"type": "user", "uuid": "u1", "message": {"content": "propose"}}) + "\n", encoding="utf-8")
+            self.assertEqual(_g(r, tr, "s-sl4", "Write", {"file_path": str(prop2), "content": prop_txt}), {})
+            prop2.write_text(prop_txt, encoding="utf-8")
+            with tr.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "big", "content": "Z" * 4_600_000}]}}) + "\n")
+            res_sl4 = _g(r, tr, "s-sl4", "Edit", {"file_path": str(prop2), "old_string": "- [ ] [DEC-01]", "new_string": "- [x] [DEC-01]"})
+            self.assertEqual(res_sl4.get("hookSpecificOutput", {}).get("permissionDecision"), "deny", f">4MB single line bypassed self-approval lock: {res_sl4}")
 
 
 if __name__ == "__main__":

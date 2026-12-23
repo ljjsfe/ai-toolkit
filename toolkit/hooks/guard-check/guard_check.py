@@ -93,6 +93,7 @@ from _harness_git import (  # noqa: E402
     _git_all_refs,
     _git_current_branch,
     _git_dirty_files,
+    _git_dirty_hashes,
     _git_file_exists_in_head,
     _git_has_stash,
     _git_head_sha,
@@ -106,6 +107,7 @@ from _harness_shell import (  # noqa: E402
     _DOCKER_GLOBAL_VALUE_FLAGS,
     _apply_xargs_stdin,
     _consume_var_assignments,
+    _decode_ansi_c_quotes,
     _eval_pipe_producer,
     _expand_shell_vars_rich as _expand_shell_vars,
     _expand_tokens_with_wordsplit,
@@ -167,7 +169,7 @@ _SYSTEM_CRITICAL_ROOTS = frozenset({
     "/private/etc", "/private/var",
 })
 _SQL_CLIENT_PROGS = frozenset({
-    "psql", "mysql", "mariadb", "sqlite3", "mongosh", "mongo", "clickhouse-client", "clickhouse", "cockroach",
+    "psql", "mysql", "mariadb", "sqlite3", "duckdb", "mongosh", "mongo", "clickhouse-client", "clickhouse", "cockroach",
 })
 _SQL_QUERY_VALUE_FLAGS = frozenset({"-c", "--command", "-e", "--execute", "-q", "--query", "--eval"})
 _SQL_NON_QUERY_VALUE_FLAGS = frozenset({
@@ -1178,6 +1180,8 @@ def _check_global_cmd(
                 continue
             seg_hd_ids = re.findall(r"<<HEREDOC_(\d+)", seg) if "<<HEREDOC_" in seg else []
             seg_clean = re.sub(r"<<HEREDOC_\d+", " ", seg) if seg_hd_ids else seg
+            if "$'" in seg_clean:
+                seg_clean = _decode_ansi_c_quotes(seg_clean)
             seg_clean, hs_texts = _extract_herestring_texts(seg_clean, global_vars, loop_vars)
             if folded_map and hs_texts:
                 hs_texts = [_unfold_literals(h, folded_map) for h in hs_texts]
@@ -1411,9 +1415,9 @@ def _check_global_cmd(
             # Destructive DB operations (allow `sqlite3 :memory:`)
             if prog == "dropdb" or (prog == "mysqladmin" and "drop" in _non_flag_args(rest)):
                 return f"Blocked: `{prog}` permanently destroys a database; ask the user for explicit confirmation first."
-            if prog in _SQL_CLIENT_PROGS and (prog != "clickhouse" or (rest and rest[0] == "client")):
-                sql_rest = rest[1:] if prog == "clickhouse" else rest
-                is_mem_sqlite = prog == "sqlite3" and ":memory:" in _non_flag_args(sql_rest)[:1]
+            if prog in _SQL_CLIENT_PROGS and (prog != "clickhouse" or "client" in rest):
+                sql_rest = rest[rest.index("client") + 1 :] if prog == "clickhouse" else rest
+                is_mem_sqlite = prog in ("sqlite3", "duckdb") and ":memory:" in _non_flag_args(sql_rest)[:1]
                 if not is_mem_sqlite:
                     # Parse SQL CLI flags accurately so queries starting with `-- comment` are NEVER dropped as CLI flags
                     sql_parts: list[str] = []
@@ -1485,12 +1489,24 @@ def _check_global_cmd(
     return None
 
 
-def _check_global_guardrails(tool_name: str, tool_input: object, repo_root: Path, cwd: Path | None = None) -> str | None:
+def _check_global_guardrails(
+    tool_name: str,
+    tool_input: object,
+    repo_root: Path,
+    cwd: Path | None = None,
+    *,
+    precomputed_targets: list[tuple[str, str]] | None = None,
+) -> str | None:
     for cmd, cmd_cwd in _extract_shell_commands_with_cwd(tool_name, tool_input, base_cwd=cwd):
         err = _check_global_cmd(cmd, repo_root, cwd=cmd_cwd)
         if err:
             return err
-    for _, target in _extract_edit_targets(tool_name, tool_input, cwd=cwd, repo_root=repo_root):
+    targets_to_check = (
+        precomputed_targets
+        if precomputed_targets is not None
+        else _extract_edit_targets(tool_name, tool_input, cwd=cwd, repo_root=repo_root)
+    )
+    for _, target in targets_to_check:
         if _is_secret_path(target):
             return f"Blocked: modifying secret/key file `{target}` directly is forbidden."
         if target != "<inline-script-write>":
@@ -1642,6 +1658,7 @@ def _sync_session_receipt(gdir: Path, repo_root: Path, session_id: str, cur_turn
         d0 = _git_dirty_files(repo_root)
         if d0 is not None:
             srec["baseline_dirty"] = sorted(d0)
+            srec["baseline_dirty_hashes"] = _git_dirty_hashes(repo_root, d0)
             s_changed = True
     if "baseline_head" not in srec:
         h0 = _git_head_sha(repo_root)
@@ -2082,8 +2099,8 @@ def _evaluate_for_root(
         )
         if fp:
             turn_id = hashlib.sha256(fp.encode("utf-8")).hexdigest()[:12]
-        elif entries:
-            # Single turn >4MB pushed its user prompt out of the tail window -> keep the active turn fingerprint
+        elif entries or (tp_path is not None and _safe_is_file(tp_path) and tp_path.stat().st_size > 0):
+            # Single turn/line >4MB pushed its user prompt out of the tail window -> keep the active turn fingerprint
             turn_id = str(_read_receipt(gdir, f"sess:{repo_root}:{session_id}").get("last_turn_fp") or "")
     turn_key = f"turn:{repo_root}:{session_id}:{turn_id}" if (session_id and turn_id) else ""
     sess_key, srec_init = _sync_session_receipt(gdir, repo_root, session_id, turn_id) if session_id else ("", {})
@@ -2456,7 +2473,7 @@ def evaluate(payload: dict) -> dict:
             )
             if raw_fp:
                 resolved_turn_fp = hashlib.sha256(raw_fp.encode("utf-8")).hexdigest()[:12]
-            elif ev_entries:
+            elif ev_entries or (tp_path_ev is not None and _safe_is_file(tp_path_ev) and tp_path_ev.stat().st_size > 0):
                 resolved_turn_fp = str(_read_receipt(gdir, f"sess:{cwd_managed}:{session_id}").get("last_turn_fp") or "")
         _, early_srec = _sync_session_receipt(gdir, cwd_managed, session_id, resolved_turn_fp)
         early_base_head = str(early_srec.get("baseline_head") or "") or None
@@ -2478,7 +2495,9 @@ def evaluate(payload: dict) -> dict:
                 return {"hookSpecificOutput": {"hookEventName": "PreToolUse", "additionalContext": lag_msg}}
         return _allow(is_agy)
 
-    global_err = _check_global_guardrails(tool_name, tool_input, cwd_repo_root, cwd=cwd)
+    global_err = _check_global_guardrails(
+        tool_name, tool_input, cwd_repo_root, cwd=cwd, precomputed_targets=early_targets
+    )
     if global_err:
         return _deny(is_agy, global_err, hard=True, is_claude=is_claude)
 

@@ -939,9 +939,21 @@ def _filter_external_working_tree_files(
     srec: dict,
     session_created_shas: set[str],
 ) -> set[str]:
-    """Exclude dirty working-tree files matching a pre-session stash, active merge/rebase/cherry-pick/squash, or inter-turn human edits."""
+    """Exclude dirty/committed files matching verbatim pre-session dirty edits, stashes, active merges, or inter-turn human edits."""
     if not newly_dirty:
         return newly_dirty
+    # 0. Verbatim pre-session dirty edits (e.g. user asked agent to commit their own pre-existing edits)
+    base_dirty_h = srec.get("baseline_dirty_hashes")
+    if isinstance(base_dirty_h, dict) and base_dirty_h:
+        kept0: set[str] = set()
+        for rel in newly_dirty:
+            cur_h = _file_sha256(repo_root / rel) or "__DELETED__"
+            if base_dirty_h.get(rel) == cur_h:
+                continue
+            kept0.add(rel)
+        newly_dirty = kept0
+        if not newly_dirty:
+            return newly_dirty
     # 1. Inter-turn external human edits recorded between Stop and next turn start
     ext_human = srec.get("external_human_hashes")
     if isinstance(ext_human, dict) and ext_human:
