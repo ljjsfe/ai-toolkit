@@ -1057,6 +1057,13 @@ def change_capacity_status(
             except ValueError:
                 max_deltas_invalid = str(raw_max)
 
+    base = _git_baseline_capacity(change, baseline_ref) if baseline_ref else None
+    base_in = bool(base and base.get("in_baseline"))
+    base_reqs = int(base["reqs"]) if base_in else 0
+    base_caps = int(base["caps"]) if base_in else 0
+    base_req_ids: set[str] = set(base["req_ids"]) if base_in else set()
+    base_cap_names: set[str] = set(base["cap_names"]) if base_in else set()
+
     created_invalid: str | None = None
     age_days: int | None = None
     raw_created = meta.get("created")
@@ -1067,9 +1074,9 @@ def change_capacity_status(
             created_invalid = str(raw_created)
         else:
             age_days = max(0, (ref_today - cdate).days)
-    else:
-        # Fallback to git first-added date of proposal.md (or change dir) so omitting `created:` cannot evade the 14d ratchet.
-        git_added = _git_output(change, ["log", "--diff-filter=A", "--follow", "--format=%cs", "-1", "--", "proposal.md"])
+    elif base_in:
+        # Fallback to git first-added date ONLY when this active change path exists in baseline_ref (no `--follow` across archive/; Carbon P1-1).
+        git_added = _git_output(change, ["log", "--diff-filter=A", "--format=%cs", "-1", "--", "proposal.md"])
         if not (git_added and git_added.strip()):
             git_added = _git_output(change, ["log", "--diff-filter=A", "--format=%cs", "-1", "--", "."])
         if git_added and git_added.strip():
@@ -1091,13 +1098,6 @@ def change_capacity_status(
         for _, to in d.renamed:
             cur_req_ids.update(REQ_ID_RE.findall(to))
     declared_files = len({p for _, _, p in _extract_file_ops(change)})
-
-    base = _git_baseline_capacity(change, baseline_ref) if baseline_ref else None
-    base_in = bool(base and base.get("in_baseline"))
-    base_reqs = int(base["reqs"]) if base_in else 0
-    base_caps = int(base["caps"]) if base_in else 0
-    base_req_ids: set[str] = set(base["req_ids"]) if base_in else set()
-    base_cap_names: set[str] = set(base["cap_names"]) if base_in else set()
 
     over_reqs_soft = reqs > MAX_DELTAS
     over_reqs_hard = reqs > max_deltas_limit
@@ -1386,22 +1386,39 @@ def _delete_merge_receipt(change: Path, living_path: Path) -> None:
         pass
 
 
+def _receipt_matches_known_base(cur_text: str, receipt: dict[str, object]) -> bool:
+    """True when `cur_text` equals any pre-merge baseline recorded in `receipt` (e.g. after `git restore` post-resync; Opus P1-2 & P1-5)."""
+    cur_sha = _sha256_text(cur_text)
+    known = receipt.get("known_base_shas")
+    if isinstance(known, list) and cur_sha in known:
+        return True
+    r_orig_exists = bool(receipt.get("base_exists"))
+    r_orig_text = receipt.get("base_text") if isinstance(receipt.get("base_text"), str) else None
+    return bool(r_orig_exists and r_orig_text is not None and cur_sha == _sha256_text(r_orig_text))
+
+
 def _reconstruct_base_from_receipt(
     living_path: Path, cur_text: str, receipt: dict[str, object]
 ) -> tuple[bool, bool, str | None, list[str]]:
     """Verify whether `cur_text` can safely rewind using `receipt` WITHOUT clobbering any human edits.
 
     Returns (can_resync, base_exists, base_text_or_None, orphaned_req_names_unused).
-    - Exact match (`sha256(cur_text) == receipt['merged_sha256']`): safe full rewind to original `base_text`.
+    - Exact match against current or prior merge output SHA of THIS change: safe rewind to true pre-change base (Carbon P2-3a).
     - Non-exact match: ONLY safe if human did NOT modify any requirement touched by the prior merge;
       in that case reconstruct a hybrid base from `cur_text` (preserving human's `## Purpose` and
       human's unrelated added/edited requirements!) by reverting ONLY the prior merge's own blocks.
     """
+    cur_sha = _sha256_text(cur_text)
     merged_sha = str(receipt.get("merged_sha256") or "")
     base_exists = bool(receipt.get("base_exists"))
     base_text = receipt.get("base_text") if isinstance(receipt.get("base_text"), str) else None
-    if merged_sha and _sha256_text(cur_text) == merged_sha:
+    if merged_sha and cur_sha == merged_sha:
         return True, base_exists, base_text, []
+    known_merged = receipt.get("known_merged_shas")
+    if isinstance(known_merged, list) and cur_sha in known_merged:
+        orig_ex = bool(receipt.get("orig_base_exists", base_exists))
+        orig_txt = receipt.get("orig_base_text") if isinstance(receipt.get("orig_base_text"), str) else (base_text if orig_ex else None)
+        return True, orig_ex, orig_txt, []
 
     merged_text = receipt.get("merged_text")
     if not isinstance(merged_text, str):
@@ -1666,9 +1683,7 @@ def validate_change(change: Path, require_signoff: bool = False,
                 resync_base_exists = True
                 if receipt is not None:
                     cur_txt = living_path.read_text(encoding="utf-8", errors="replace")
-                    r_orig_exists = bool(receipt.get("base_exists"))
-                    r_orig_text = receipt.get("base_text") if isinstance(receipt.get("base_text"), str) else None
-                    if r_orig_exists and r_orig_text is not None and _sha256_text(cur_txt) == _sha256_text(r_orig_text):
+                    if _receipt_matches_known_base(cur_txt, receipt):
                         receipt = None
                     else:
                         can_resync, base_ex, base_txt, _ = _reconstruct_base_from_receipt(living_path, cur_txt, receipt)
@@ -1946,10 +1961,8 @@ def _plan_capability_with_base(
     if change is not None and base_exists and base_text is not None:
         receipt = _read_merge_receipt(change, living_path)
         if receipt is not None:
-            r_orig_exists = bool(receipt.get("base_exists"))
-            r_orig_text = receipt.get("base_text") if isinstance(receipt.get("base_text"), str) else None
-            # Opus P1-5: Living spec reverted back to pre-merge base (`git restore` / `stash`) -> treat as clean first merge
-            if r_orig_exists and r_orig_text is not None and _sha256_text(base_text) == _sha256_text(r_orig_text):
+            # Opus P1-2 & P1-5: Living spec reverted back to any recorded pre-merge base (`git restore` / `stash`) -> clean first merge
+            if _receipt_matches_known_base(base_text, receipt):
                 receipt = None
             else:
                 can_resync, r_base_exists, r_base_text, _ = _reconstruct_base_from_receipt(living_path, base_text, receipt)
@@ -2203,6 +2216,30 @@ def merge_change(change: Path, specs_root: Path, write: bool, retire: set[str], 
                         except OSError:
                             pass
                 else:
+                    prev_rec = _read_merge_receipt(change, living)
+                    known_base_shas: set[str] = set()
+                    known_merged_shas: set[str] = set()
+                    orig_base_exists = base_ex
+                    orig_base_text = base_txt
+                    if prev_rec is not None:
+                        if isinstance(prev_rec.get("known_base_shas"), list):
+                            known_base_shas.update(str(x) for x in prev_rec["known_base_shas"] if isinstance(x, str))
+                        if prev_rec.get("base_exists") and isinstance(prev_rec.get("base_text"), str):
+                            known_base_shas.add(_sha256_text(prev_rec["base_text"]))
+                        if isinstance(prev_rec.get("known_merged_shas"), list):
+                            known_merged_shas.update(str(x) for x in prev_rec["known_merged_shas"] if isinstance(x, str))
+                        if isinstance(prev_rec.get("merged_sha256"), str) and prev_rec["merged_sha256"]:
+                            known_merged_shas.add(prev_rec["merged_sha256"])
+                        if "orig_base_exists" in prev_rec:
+                            orig_base_exists = bool(prev_rec["orig_base_exists"])
+                            orig_base_text = prev_rec.get("orig_base_text") if isinstance(prev_rec.get("orig_base_text"), str) else None
+                        else:
+                            orig_base_exists = bool(prev_rec.get("base_exists"))
+                            orig_base_text = prev_rec.get("base_text") if isinstance(prev_rec.get("base_text"), str) else None
+                    if base_ex and base_txt is not None:
+                        known_base_shas.add(_sha256_text(base_txt))
+                    new_merged_sha = _sha256_text(text)
+                    known_merged_shas.add(new_merged_sha)
                     try:
                         ch_ino = change.stat().st_ino
                     except OSError:
@@ -2215,8 +2252,12 @@ def merge_change(change: Path, specs_root: Path, write: bool, retire: set[str], 
                         "capability": delta.capability,
                         "base_exists": base_ex,
                         "base_text": base_txt,
+                        "orig_base_exists": orig_base_exists,
+                        "orig_base_text": orig_base_text,
+                        "known_base_shas": sorted(known_base_shas),
+                        "known_merged_shas": sorted(known_merged_shas),
                         "merged_text": text,
-                        "merged_sha256": _sha256_text(text),
+                        "merged_sha256": new_merged_sha,
                         "added_names": [b.name for b in delta.added],
                         "modified_names": [b.name for b in delta.modified],
                         "removed_names": [b.name for b in delta.removed],
@@ -2299,9 +2340,34 @@ def _git_output(cwd: Path, args: list[str]) -> str | None:
     return res.stdout if res.returncode == 0 else None
 
 
+def _change_content_digest(ch: Path) -> str:
+    """Deterministic digest of a change's tracked spec/task/proposal files (deduplicates inherited worktree copies; Opus P2)."""
+    h = hashlib.sha256()
+    files: list[tuple[str, Path]] = []
+    for name in ("proposal.md", "design.md", "tasks.md", ".openspec.yaml"):
+        fp = ch / name
+        if fp.is_file():
+            files.append((name, fp))
+    sp_dir = ch / "specs"
+    if sp_dir.is_dir():
+        for sp in sorted(sp_dir.rglob("spec.md")):
+            if sp.is_file():
+                files.append((sp.relative_to(ch).as_posix(), sp))
+    for rel_p, fp in sorted(files):
+        try:
+            h.update(rel_p.encode("utf-8"))
+            h.update(b"\x00")
+            h.update(fp.read_bytes())
+            h.update(b"\x00")
+        except OSError:
+            continue
+    return h.hexdigest()
+
+
 def _discover_active_changes(changes_root: Path, include_worktrees: bool = True) -> list[tuple[str, Path]]:
     found: list[tuple[str, Path]] = []
     seen_dirs: set[Path] = set()
+    primary_digests: dict[str, str] = {}
 
     def scan(root_dir: Path, prefix: str = "") -> None:
         if not root_dir.is_dir():
@@ -2317,7 +2383,12 @@ def _discover_active_changes(changes_root: Path, include_worktrees: bool = True)
                 meta = _parse_simple_yaml(meta_file)
                 if str(meta.get("phase", "")).lower() in ("draft", "parked"):
                     continue
+            # Opus P2: A sibling worktree carrying an untouched inherited copy of the SAME change slug is not a self-conflict
+            if prefix and entry.name in primary_digests and _change_content_digest(entry) == primary_digests[entry.name]:
+                continue
             seen_dirs.add(res)
+            if not prefix:
+                primary_digests[entry.name] = _change_content_digest(entry)
             label = f"{prefix}{entry.name}" if prefix else entry.name
             found.append((label, entry))
 
@@ -2416,8 +2487,8 @@ def _auto_detect_git_base(probe: Path, change: Path | None = None) -> tuple[Path
             rel_prop = (change / "proposal.md").resolve().relative_to(g_root).as_posix()
         except (ValueError, OSError, RuntimeError):
             rel_prop = ""
-        if rel_prop:
-            first_sha = _git_output(g_root, ["log", "--diff-filter=A", "--follow", "--format=%H", "-1", "--", rel_prop])
+        if rel_prop and _git_file_exists_in_head(g_root, rel_prop):
+            first_sha = _git_output(g_root, ["log", "--diff-filter=A", "--format=%H", "-1", "--", rel_prop])
             if first_sha and first_sha.strip():
                 sha = first_sha.strip().splitlines()[-1]
                 parent = _git_output(g_root, ["rev-parse", "--verify", f"{sha}~1"])
@@ -2608,14 +2679,29 @@ def drift_report(change: Path, specs_root: Path | None = None, git_base: str | N
             for dln in ch_diff.splitlines():
                 if dln.startswith(("+", "-")) and not dln.startswith(("+++", "---")):
                     focus_req_ids.update(REQ_ID_RE.findall(dln))
-        # Match recently touched code paths to capabilities by stem/segment overlap
+        # Match recently touched code paths to capabilities while excluding generic path stop-words (Carbon P2-2)
+        _drift_stopwords = frozenset({
+            "src", "app", "api", "lib", "libs", "pkg", "pkgs", "packages", "service", "services",
+            "web", "core", "internal", "common", "shared", "utils", "util", "helpers", "helper",
+            "models", "model", "views", "view", "routes", "route", "controllers", "controller",
+            "components", "component", "cap", "spec", "specs", "test", "tests", "index", "main", "init",
+        })
         code_tokens = {
             seg.lower() for fp in focus_non_spec
-            for seg in re.split(r"[/._-]+", fp) if len(seg) >= 3
+            for seg in re.split(r"[/._-]+", fp)
+            if len(seg) >= 3 and not seg.isdigit() and seg.lower() not in _drift_stopwords
         }
-        for cap_name in req_to_cap.values():
-            cap_toks = {seg.lower() for seg in re.split(r"[/._-]+", cap_name) if len(seg) >= 3}
-            if cap_toks & code_tokens:
+        norm_focus_strs = [re.sub(r"[-]+", "_", fp.lower()) for fp in focus_non_spec]
+        for cap_name in set(req_to_cap.values()):
+            cap_norm = re.sub(r"[-]+", "_", cap_name.lower())
+            if any(re.search(rf"(?:^|[/_.-]){re.escape(cap_norm)}(?:$|[/_.-])", s) for s in norm_focus_strs):
+                focus_caps.add(cap_name)
+                continue
+            cap_toks = {
+                seg.lower() for seg in re.split(r"[/._-]+", cap_name)
+                if len(seg) >= 3 and not seg.isdigit() and seg.lower() not in _drift_stopwords
+            }
+            if cap_toks and (cap_toks & code_tokens):
                 focus_caps.add(cap_name)
         effective_declared = declared | (extra_declared or set())
         if not declared:
@@ -2903,6 +2989,12 @@ def repo_status(root: Path, include_worktrees: bool = True, today: date | None =
                 worktree, slug = label.split(":", 1)
             else:
                 worktree, slug = None, label
+            handoff_file = ch / "handoff.md"
+            has_handoff = handoff_file.is_file()
+            try:
+                handoff_rel = handoff_file.resolve().relative_to(repo_root.resolve()).as_posix() if has_handoff else None
+            except (ValueError, OSError, RuntimeError):
+                handoff_rel = str(handoff_file) if has_handoff else None
             active_changes.append({
                 "slug": slug,
                 "worktree": worktree,
@@ -2920,6 +3012,8 @@ def repo_status(root: Path, include_worktrees: bool = True, today: date | None =
                 "age_days": cap_info["age_days"],
                 "ready_to_archive": ready_to_archive,
                 "split_hint": cap_info["split_hint"],
+                "has_handoff": has_handoff,
+                "handoff_path": handoff_rel,
             })
     overlaps = check_overlap_roots(changes_roots, include_worktrees=include_worktrees)
 
@@ -3034,10 +3128,11 @@ def main(argv: list[str] | None = None) -> int:
                     hint_s = f" ({ch['split_hint']})" if ch["split_hint"] else ""
                     fpm = ch.get("file_plan_mode")
                     fp_tag = " [NO-FILE-PLAN:1-file-cap]" if fpm == "degraded_single_file" else (" [NO-FILE-PLAN:UNBOUNDED]" if fpm == "disabled_legacy" else "")
+                    ho_tag = f" [HANDOFF:{ch['handoff_path']}]" if ch.get("has_handoff") else ""
                     print(
                         f"  - {wt}{ch['slug']} [{ch['phase']}] reqs={ch['reqs']} caps={ch['caps']} "
                         f"files={ch['declared_files']}{fp_tag} tasks={ch['tasks_done']}/{ch['tasks_total']} "
-                        f"open_dec={ch['open_decisions']} valid={ch['validate_ok']}{age_s}{ready_s}{hint_s}"
+                        f"open_dec={ch['open_decisions']} valid={ch['validate_ok']}{age_s}{ready_s}{ho_tag}{hint_s}"
                     )
         return 0
     files: list[Path] = []

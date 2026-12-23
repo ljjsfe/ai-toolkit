@@ -129,6 +129,22 @@ def add_change(changes: Path, slug: str = "add-quota", decisions: str = "None",
 
 
 class GuardCheckTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls._iso_tmp = tempfile.TemporaryDirectory()
+        cls._saved_env = {k: os.environ.get(k) for k in ("HOME", "TOOLKIT_GUARD_LOG")}
+        os.environ["HOME"] = cls._iso_tmp.name
+        os.environ["TOOLKIT_GUARD_LOG"] = str(Path(cls._iso_tmp.name) / "guard-warn.log")
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        for k, v in cls._saved_env.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+        cls._iso_tmp.cleanup()
+
     def _run_hook(self, payload: dict, guard_dir: Path, mode: str | None = "enforce") -> dict:
         env = os.environ.copy()
         env["TOOLKIT_GUARD_DIR"] = str(guard_dir)
@@ -2815,6 +2831,116 @@ class GuardCheckTests(unittest.TestCase):
                     {},
                     ok_mv,
                 )
+
+    def test_round9_rule1_normalizer_env_bootstrap_merge_conflict_heredoc_patch_and_hud(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "repo"
+            root.mkdir()
+            gdir = Path(tmp) / "gdir"
+            changes = make_managed_repo(root, layout="specs")
+            ch = add_change(changes, "feat-r9", decisions="- [x] [DEC-01] Approved")
+            (ch / "tasks.md").write_text("## File Plan\n- [Modify] `src/a.py`\n\n- [ ] 1.1 work [REQ-BILL-001]\n", encoding="utf-8")
+            (ch / "handoff.md").write_text("# Handoff\nNext: finish tests\n", encoding="utf-8")
+            (root / ".env.example").write_text("API_URL=http://localhost\n", encoding="utf-8")
+            (root / "drop.sql").write_text("DROP DATABASE prod;\n", encoding="utf-8")
+            (root / "safe.sql").write_text("SELECT 1;\n", encoding="utf-8")
+            (root / "src" / "a.py").write_text("a = 1\n", encoding="utf-8")
+            (root / "src" / "b.py").write_text("b = 1\n", encoding="utf-8")
+            subprocess.run(["git", "add", "."], cwd=root, check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-m", "seed r9"], cwd=root, check=True, capture_output=True)
+
+            def _ev(tool_name: str, tool_input: dict, mode: str = "enforce", sess: str = "s-r9") -> dict:
+                return self._run_hook(
+                    dict(REAL_CLAUDE_SAMPLE, cwd=str(root), session_id=sess, tool_name=tool_name, tool_input=tool_input),
+                    gdir, mode=mode,
+                )
+
+            # 1) Opus P1-5 & Carbon P1-4: Normalized Rule 1 blocks ALL indirect variants in BOTH enforce & warn!
+            for bad_cmd in (
+                "cat drop.sql | psql mydb",
+                "psql -f drop.sql mydb",
+                "psql mydb < drop.sql",
+                'echo "DROP TABLE users;" | psql mydb',
+                "docker --context default compose down -v",
+                'docker compose exec db psql -c "DROP DATABASE prod"',
+                "export H=$HOME; rm -rf $H",
+                "rm -rf ${HOME:?}",
+                "find /tmp ~ -delete",
+                "find ~ -exec rm -rf {} +",
+                r"find . -name .env -exec rm {} \;",
+                'for d in ~; do rm -rf "$d"; done',
+                "pushd ~ && rm -rf *",
+                "B=main; git push -f origin $B",
+                "shred -u .env",
+                "git add -f .env",
+                "python3 -c \"from subprocess import run; run(['rm','-rf','.git'])\"",
+                "python3 -c \"import shutil; shutil.rmtree('.git')\"",
+                "node -e \"require('child_process').execSync('rm -rf /')\"",
+            ):
+                for md in ("enforce", "warn"):
+                    res = _ev("Bash", {"command": bad_cmd}, mode=md)
+                    self.assertEqual(res.get("hookSpecificOutput", {}).get("permissionDecision"), "deny", f"{md} missed: {bad_cmd}")
+
+            # Negative/safe twins MUST be allowed!
+            for ok_cmd in (
+                "cat safe.sql | psql mydb",
+                "psql -f safe.sql mydb",
+                "docker compose down",
+                'find /tmp -name "*.tmp" -delete',
+                "B=feat/r9; git push -f origin $B",
+            ):
+                self.assertEqual(_ev("Bash", {"command": ok_cmd}, mode="enforce"), {}, ok_cmd)
+
+            # 2) User-approved OPC rule: `cp .env.example .env[.local]` ALLOWED ONLY when target does NOT exist!
+            self.assertEqual(_ev("Bash", {"command": "cp .env.example .env"}), {})
+            self.assertEqual(_ev("Bash", {"command": "cp .env.example .env.local"}), {})
+            (root / ".env").write_text("SECRET=1\n", encoding="utf-8")
+            self.assertEqual(
+                _ev("Bash", {"command": "cp .env.example .env"}).get("hookSpecificOutput", {}).get("permissionDecision"),
+                "deny",
+            )
+            # Symlink template MUST still be denied even when target does not exist!
+            (root / ".env.sample").symlink_to(root / ".env")
+            (root / ".env").unlink()
+            self.assertEqual(
+                _ev("Bash", {"command": "cp .env.sample .env"}).get("hookSpecificOutput", {}).get("permissionDecision"),
+                "deny",
+            )
+
+            # 3) Opus P2: `git apply <<'EOF'` extracts targets accurately (denies living spec, allows File Plan file!)
+            patch_living = "git apply <<'EOF'\n--- a/specs/auth/spec.md\n+++ b/specs/auth/spec.md\n@@ -1 +1 @@\n-# Auth\n+# Hacked\nEOF"
+            self.assertEqual(
+                _ev("Bash", {"command": patch_living}).get("hookSpecificOutput", {}).get("permissionDecision"),
+                "deny",
+            )
+            patch_ok = "git apply <<'EOF'\n--- a/src/a.py\n+++ b/src/a.py\n@@ -1 +1 @@\n-a = 1\n+a = 2\nEOF"
+            self.assertEqual(_ev("Bash", {"command": patch_ok}), {})
+
+            # 4) OPC SessionStart HUD: emits active change + handoff.md ONCE per session and dedups on 2nd call!
+            ss1 = self._run_hook(
+                {"hook_event_name": "SessionStart", "session_id": "s-hud-1", "cwd": str(root)},
+                gdir, mode="enforce",
+            )
+            ctx_ss = ss1.get("hookSpecificOutput", {}).get("additionalContext", "")
+            self.assertIn("feat-r9", ctx_ss)
+            self.assertIn("handoff.md", ctx_ss)
+            ss2 = self._run_hook(
+                {"hook_event_name": "SessionStart", "session_id": "s-hud-1", "cwd": str(root)},
+                gdir, mode="enforce",
+            )
+            self.assertEqual(ss2, {})
+
+            # 5) Opus P1-1: During active `MERGE_HEAD` conflict, editing conflicted unmerged file is ALLOWED!
+            subprocess.run(["git", "checkout", "-b", "conflict-br"], cwd=root, check=True, capture_output=True)
+            (root / "src" / "b.py").write_text("b = 222\n", encoding="utf-8")
+            subprocess.run(["git", "add", "src/b.py"], cwd=root, check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-m", "br b"], cwd=root, check=True, capture_output=True)
+            subprocess.run(["git", "checkout", "main"], cwd=root, check=True, capture_output=True)
+            (root / "src" / "b.py").write_text("b = 111\n", encoding="utf-8")
+            subprocess.run(["git", "add", "src/b.py"], cwd=root, check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-m", "main b"], cwd=root, check=True, capture_output=True)
+            subprocess.run(["git", "merge", "conflict-br"], cwd=root, check=False, capture_output=True)
+            self.assertEqual(_ev("Edit", {"file_path": str(root / "src" / "b.py"), "old_string": "b =", "new_string": "b = 3"}), {})
 
 
 if __name__ == "__main__":

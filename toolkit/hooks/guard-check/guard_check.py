@@ -21,10 +21,7 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 import ast
-import errno
-import glob
 import hashlib
-import importlib.util
 import json
 import os
 import posixpath
@@ -33,106 +30,156 @@ import shlex
 import subprocess
 import sys
 import time
-import unicodedata
 from pathlib import Path
 
-EDIT_TOOLS = frozenset({
-    "Edit", "MultiEdit", "Write", "NotebookEdit",
-    "edit_file", "write_file",
-    "write_to_file", "replace_file_content", "multi_replace_file_content",
-    "apply_patch",
-})
-EXEC_TOOLS = frozenset({
-    "Bash", "run_command", "exec_command", "shell", "shell_command", "unified_exec",
-})
-MCP_APPLY_EDITS_RE = re.compile(r"(?:^|[_-])(?:fast_)?apply_edits$")
-MCP_RUN_CHECKS_RE = re.compile(r"(?:^|[_-])(?:fast_)?run_checks$")
-PATCH_FILE_RE = re.compile(r"^\*\*\*\s+(?:(Add|Update|Delete)\s+File|(Move)\s+to):\s+(.+?)\s*$", re.M)
-UNCHECKED_DEC_RE = re.compile(r"^\s*(?:[-*+]|\d{1,9}[.)])\s*\[[^xX\]]\]\s*.*\[DEC-[A-Z0-9-]+\]", re.M)
-CHECKED_DEC_RE = re.compile(r"^\s*(?:[-*+]|\d{1,9}[.)])\s*\[[xX]\]\s*.*\[DEC-[A-Z0-9-]+\]", re.M)
-UNCHECKED_BOX_RE = re.compile(r"^\s*(?:[-*+]|\d{1,9}[.)])\s*\[[^xX\]]\]\s*(.*)$")
+_HOOK_DIR = Path(__file__).resolve().parent
+for _mod_dir in (str(_HOOK_DIR), str(_HOOK_DIR.parent)):
+    if _mod_dir not in sys.path:
+        sys.path.insert(0, _mod_dir)
+import _harness_common as _hc  # noqa: E402
+from _harness_common import (  # noqa: E402
+    BACKUP_SUFFIXES,
+    CAPTURE_ONLY_PROGS,
+    CAPTURE_SUFFIXES,
+    CAPTURE_TXT_BASENAME_RE,
+    CHECKED_DEC_RE,
+    COMPANION_CONFIG_BASENAMES,
+    CONFIG_TXT_BASENAMES,
+    CONTENT_WRITERS_RE,
+    DOC_SUFFIXES,
+    EDIT_TOOLS,
+    EMERGENCY_MAX_TTL_SECONDS,
+    EPHEMERAL_ARTIFACT_BASENAME_RE,
+    EPHEMERAL_CLEANUP_DIRS,
+    EPHEMERAL_GLOB_SUFFIXES,
+    EXEC_TOOLS,
+    FAILED_OUTPUT_RE,
+    FILE_OP_PREFIX_RE,
+    FILE_OP_SUFFIX_RE,
+    HEREDOC_INTERPRETER_RE,
+    HOOK_DENY_OUTPUT_RE,
+    INJECTED_BLOCK_RE,
+    INJECTED_PREFIXES,
+    INPUT_REDIRECT_RE,
+    INTERPRETER_PROGS_RE,
+    LIVING_SPEC_PATH_RE,
+    MCP_APPLY_EDITS_RE,
+    MCP_RUN_CHECKS_RE,
+    NON_PROD_PREFIXES,
+    PATCH_FILE_RE,
+    RECEIPT_TTL_SECONDS,
+    REDIRECT_RE,
+    ROOT_BUILD_ARTIFACT_DIRS,
+    SAFE_ENV_BASENAME_RE,
+    SCRATCH_TARGET_RE,
+    SECRET_BASENAME_RE,
+    SHELL_PROGS,
+    STRUCTURAL_BOUNDARY_RE,
+    TEST_DIR_SEG_RE,
+    TEST_FILE_RE,
+    TRANSCRIPT_TAIL_BYTES,
+    UNCHECKED_BOX_RE,
+    UNCHECKED_DEC_RE,
+    _DOCKER_GLOBAL_VALUE_FLAGS,
+    _EXTENSIONLESS_FILES,
+    _HEREDOC_OPENER_RE,
+    _canonicalize_on_disk,
+    _change_declared_files,
+    _change_phase,
+    _clean_file_plan_path,
+    _collect_failed_call_ids,
+    _collect_js_vars,
+    _command_of,
+    _consume_var_assignments,
+    _discover_active_change_dirs,
+    _effective_capture_prog,
+    _emergency_active,
+    _entry_is_failed,
+    _eval_js_str_expr,
+    _eval_py_path_expr,
+    _eval_py_path_exprs,
+    _expand_braces,
+    _expand_shell_glob,
+    _expand_shell_vars_rich as _expand_shell_vars,
+    _expand_tilde,
+    _extract_balanced_arg,
+    _extract_balanced_call_arg,
+    _extract_cmd_substitutions,
+    _extract_codex_exec_calls,
+    _extract_codex_user_text,
+    _extract_git_head_revert_paths_from_tokens,
+    _extract_js_string_field,
+    _extract_nested_shell_scripts,
+    _file_plan_matches,
+    _find_managed_root_for_path,
+    _find_repo_root,
+    _find_roots_before_predicates,
+    _find_targets_only_ephemeral,
+    _git_current_branch,
+    _git_dirty_files,
+    _git_file_exists_in_head,
+    _git_has_stash,
+    _git_head_sha,
+    _git_in_progress_op,
+    _git_stash_oids,
+    _git_subcommand,
+    _git_subcommand_with_cwd,
+    _git_toplevel_prefix,
+    _git_unmerged_files,
+    _has_glob_meta,
+    _has_root_proposal,
+    _is_antigravity,
+    _is_case_insensitive_fs,
+    _is_claude_code,
+    _is_ephemeral_or_ignored_path,
+    _is_managed_repo_dir,
+    _is_mcp_apply_edits,
+    _is_mcp_run_checks,
+    _is_output_capture_redirect,
+    _is_production_source,
+    _is_py_write_mode,
+    _is_safe_env_template,
+    _is_secret_path,
+    _is_structural_boundary,
+    _is_truthy_flag,
+    _is_user_prompt,
+    _load_spec_check,
+    _non_flag_args,
+    _norm_repo_rel,
+    _not_scratch_target as _not_scratch,
+    _parse_args,
+    _parse_heredocs,
+    _parse_iso_timestamp,
+    _proposal_unchecked_decisions,
+    _read_receipt,
+    _receipt_dir,
+    _receipt_path,
+    _resolve_agy_transcript,
+    _resolve_codex_transcript,
+    _safe_exists,
+    _safe_is_dir,
+    _safe_is_file,
+    _safe_read_text,
+    _safe_resolve,
+    _shlex_tokens,
+    _split_segments,
+    _split_segments_with_scopes,
+    _strip_markdown_fences,
+    _strip_quoted_text,
+    _strip_quotes,
+    _strip_shell_wrappers as _strip_env_and_sudo,
+    _strip_subshell_parens,
+    _targets_from_patch_file,
+    _tool_cwd,
+    _unwrap_json_scalar,
+    _walk_dir_files,
+    _write_receipt,
+    extract_python_ast_info,
+    guard_warn_log_path,
+    read_guard_mode,
+)
 
-INJECTED_PREFIXES = (
-    "<task-notification", "<system-reminder", "<local-command", "<command-",
-    "<SYSTEM_MESSAGE>", "<environment_context", "<permissions", "<collaboration_mode",
-    "<hook_prompt", "<INSTRUCTIONS>", "# AGENTS.md instructions",
-    "Caveat:", "[Request interrupted",
-)
-INJECTED_BLOCK_RE = re.compile(
-    r"<(?:INSTRUCTIONS|environment_context|hook_prompt\b[^>]*|ADDITIONAL_METADATA|USER_SETTINGS_CHANGE|SYSTEM_MESSAGE)>.*?"
-    r"</(?:INSTRUCTIONS|environment_context|hook_prompt|ADDITIONAL_METADATA|USER_SETTINGS_CHANGE|SYSTEM_MESSAGE)>",
-    re.S,
-)
-HOOK_DENY_OUTPUT_RE = re.compile(r'"permissionDecision"\s*:\s*"deny"|"decision"\s*:\s*"deny"', re.I)
-FAILED_OUTPUT_RE = re.compile(
-    r"(?:^|\n)\s*(?:Exit code|Command exited with code|Process exited with code|VERIFY FAIL \(exit)\s*:?\s*[1-9]\d*|"
-    r'"exit_code"\s*:\s*[1-9]\d*|exec_command failed:|'
-    r'"permissionDecision"\s*:\s*"deny"|"decision"\s*:\s*"deny"|'
-    r"apply_patch verification failed|Failed to (?:read file|find expected lines)",
-    re.I,
-)
 PROTECTED_BRANCH_TARGETS = frozenset({"main", "master", "refs/heads/main", "refs/heads/master"})
-
-SECRET_BASENAME_RE = re.compile(
-    r"^(?:\.env(?:\..+)?|id_rsa(?:\.pub)?|id_ed25519(?:\.pub)?|.*\.pem|.*\.key|.*\.p12|.*\.pfx)$",
-    re.I,
-)
-SAFE_ENV_BASENAME_RE = re.compile(r"^\.env\.(?:example|sample|template|dist|schema)$", re.I)
-
-NON_PROD_PREFIXES = (
-    "specs/", "openspec/", "changes/", "docs/", ".harness/", "tests/", "test/", "__tests__/",
-    "build/", "dist/", "out/", "target/", ".cache/", "coverage/",
-)
-TEST_DIR_SEG_RE = re.compile(
-    r"(?:^|/)(?:tests?|__tests__|androidTest|unitTests?|integrationTests?|e2e)/",
-    re.I,
-)
-COMPANION_CONFIG_BASENAMES = frozenset({
-    "pyproject.toml", "package.json", "package-lock.json", "pnpm-lock.yaml", "yarn.lock",
-    "bun.lock", "bun.lockb", "poetry.lock", "uv.lock", "cargo.toml", "cargo.lock",
-    "go.mod", "go.sum", "gemfile", "gemfile.lock", "requirements.txt", "requirements-dev.txt",
-    "setup.cfg", "setup.py", "tsconfig.json", "makefile", ".gitignore", ".editorconfig",
-    ".prettierrc", ".eslintrc", "ruff.toml", "pytest.ini", "tox.ini", "license", "changelog",
-    "credits.md", "readme", "conftest.py",
-    ".env.example", ".env.sample", ".env.template",
-})
-DOC_SUFFIXES = (".md", ".mdx", ".rst", ".adoc", ".diff", ".patch", ".log", ".out", ".err", ".csv", ".tsv", ".stamp")
-BACKUP_SUFFIXES = (".bak", ".orig", ".tmp")
-CAPTURE_SUFFIXES = (".log", ".out", ".err")
-CAPTURE_ONLY_PROGS = frozenset({
-    "pytest", "py.test", "unittest", "jest", "vitest", "mocha", "playwright", "cypress", "maestro",
-    "cargo", "go", "npm", "pnpm", "yarn", "bun", "tsx", "make", "mvn", "gradle", "rspec", "phpunit",
-    "mypy", "pyright", "tsc", "eslint", "ruff", "flake8", "pylint", "coverage",
-    "git", "diff", "ls", "find", "rg", "grep", "ps", "env", "time", "wc", "du", "df",
-})
-EPHEMERAL_CLEANUP_DIRS = frozenset({
-    ".pytest_cache", "__pycache__", ".mypy_cache", ".ruff_cache", ".tox", ".nox",
-    ".venv", "venv", "node_modules", ".cache",
-    ".next", ".nuxt", ".svelte-kit", ".parcel-cache", ".turbo",
-    "htmlcov", ".eggs",
-})
-ROOT_BUILD_ARTIFACT_DIRS = frozenset({"dist", "build", "out", "target", "coverage"})
-EPHEMERAL_GLOB_SUFFIXES = (".log", ".out", ".err", ".tmp", ".bak", ".orig", ".pyc", ".pyo", ".swp")
-EPHEMERAL_ARTIFACT_BASENAME_RE = re.compile(
-    r"^(?:\.coverage(?:\..+)?|coverage\.xml|cobertura\.xml|junit[^/]*\.xml|test-results[^/]*\.xml|report\.xml|\.ds_store|thumbs\.db)$",
-    re.I,
-)
-CAPTURE_TXT_BASENAME_RE = re.compile(
-    r"^(?:results|test[-_]?results|pytest[-_]?out|test[-_]?out|out|output|stdout|stderr|benchmark|profile)[^/]*\.txt$",
-    re.I,
-)
-CONFIG_TXT_BASENAMES = frozenset({
-    "cmakelists.txt", "robots.txt", "humans.txt", "security.txt", "llms.txt",
-})
-SCRATCH_TARGET_RE = re.compile(r"^(?:/dev/|/tmp/|/private/tmp/|/var/folders/|\$TMPDIR(?:/|$)|\$\{TMPDIR\}(?:/|$))")
-CONTENT_WRITERS_RE = re.compile(r"^\s*(?:echo|printf|cat|tee)\b")
-TEST_FILE_RE = re.compile(
-    r"(?:^|/)(?:test_[^/]+|[^/]+_test\.[^/]+|[^/]+\.(?:test|spec)\.[^/]+|[A-Za-z0-9_]+(?:Test|Tests|IT|Spec)\.[^/]+)$",
-)
-STRUCTURAL_BOUNDARY_RE = re.compile(
-    r"(?:^|/)migrations/|\.sql$|(?:^|/)schema\.[^/]+$|\.tf(?:\.json|vars)?$|(?:^|/)Dockerfile[^/]*$|(?:^|/)\.github/workflows/",
-    re.I,
-)
 CHANGE_PROPOSAL_RE = re.compile(r"(?:^|/)(?:openspec/|specs/)?changes/(?!archive(?:/|$))([^/]+)/proposal\.md$")
 CHANGE_ANY_ARTIFACT_RE = re.compile(r"(?:^|/)(?:openspec/|specs/)?changes/(?!archive(?:/|$))([^/]+)(?:/|$)")
 ARCHIVE_ANY_PATH_RE = re.compile(r"(?:^|/)(?:openspec/|specs/)?changes/archive(?:/|$)")
@@ -143,7 +190,6 @@ CHANGE_NON_LOCKING_ARTIFACT_RE = re.compile(
 CHANGE_META_RE = re.compile(r"(?:^|/)(?:openspec/|specs/)?changes/(?!archive(?:/|$))([^/]+)/\.openspec\.yaml$")
 CHANGE_DELTA_SPEC_RE = re.compile(r"^(?:openspec/|specs/)?changes/(?!archive(?:/|$))([^/]+)/specs/(.+)/spec\.md$")
 CHANGE_DELTA_SPECS_DIR_RE = re.compile(r"^(?:openspec/|specs/)?changes/(?!archive(?:/|$))([^/]+)/specs(?:/(.+))?$")
-LIVING_SPEC_PATH_RE = re.compile(r"^(?:openspec/)?specs/(?!changes(?:/|$)).+/spec\.md$")
 LIVING_SPEC_DIR_RE = re.compile(r"^(?:openspec/)?specs(?:/(?!changes(?:/|$)).+)?$")
 EMERGENCY_FILE_RE = re.compile(r"(?:^|/)\.harness/emergency(?:/|$)")
 _CI_RE_CACHE: dict[re.Pattern[str], re.Pattern[str]] = {}
@@ -167,611 +213,31 @@ def _rx_match(pat: re.Pattern[str], text: str, ci: bool = False) -> re.Match[str
         cpat = re.compile(pat.pattern, pat.flags | re.I)
         _CI_RE_CACHE[pat] = cpat
     return cpat.match(text)
+
+
 FORBIDDEN_META_KEY_LINE_RE = re.compile(r"^\s*(?:legacy_unscoped|max_deltas)\s*:", re.I)
 FORBIDDEN_META_SHELL_RE = re.compile(r"\b(?:legacy_unscoped|max_deltas)\b", re.I)
 REQ_HDR_RE = re.compile(r"^\s*###\s+Requirement\s*:", re.M)
 
-_FP_PATH_CHARS = r"\w./@()+\[\]$-"
-FILE_OP_PREFIX_RE = re.compile(
-    rf"(?:\*\*|`)?\[(Create|Modify|Delete)\](?:\*\*|`)?\s*(?::|—|–|-|\|)?\s*`?([{_FP_PATH_CHARS}]+)`?",
-    re.I,
-)
-FILE_OP_SUFFIX_RE = re.compile(
-    rf"`?([{_FP_PATH_CHARS}]+)`?\s*(?::|—|–|-|\|)?\s*(?:\*\*|`)?\[(Create|Modify|Delete)\](?:\*\*|`)?",
-    re.I,
-)
-_EXTENSIONLESS_FILES = frozenset({
-    "dockerfile", "makefile", "gemfile", "rakefile", "procfile",
-    "justfile", "brewfile", "vagrantfile", "caddyfile", "containerfile",
-    "license", "readme", "changelog",
-})
-
-INTERPRETER_PROGS_RE = re.compile(r"^(?:python(?:\d+(?:\.\d+)*)?|node|perl|ruby|php|osascript)$")
-SHELL_PROGS = frozenset({"bash", "sh", "zsh", "dash", "ksh"})
-HEREDOC_INTERPRETER_RE = re.compile(
-    r"^\s*(?:(?:[A-Za-z_][A-Za-z0-9_]*=\S*\s+)*)(?:(?:sudo|env|command|nohup|time|nice)\s+)*"
-    r"(?:python(?:\d+(?:\.\d+)*)?|node|bash|sh|zsh|perl|ruby|php|osascript)\b"
-)
-_HEREDOC_OPENER_RE = re.compile(r"(?<!<)<<(-?)\s*(?!<)(['\"]?)([A-Za-z0-9_-]+)\2")
-REDIRECT_RE = re.compile(r"""(?<![>=-])(?:&>>?|(?:[012])?(?:>>?|>\|\s*))\s*(?!&)(?:"([^"]+)"|'([^']+)'|([^\s|&;<>'"\)]+))""")
-INPUT_REDIRECT_RE = re.compile(r"""(?<![<])<\s*(?![<&])(?:"([^"]+)"|'([^']+)'|([^\s|&;<>'"\)]+))""")
-
-# Strict inline-script write detection (invoked ONLY on interpreter -c/-e/heredoc/scratch-script segments)
+# Non-Python inline-script fallback (Python always uses exact stdlib `ast.parse` via `_harness_common`)
 SCRIPT_WRITE_RE = re.compile(
-    r"""\bopen\s*\([^)]*['"](?:[wax]\+?b?|r\+b?|rb\+)['"]|\.(?:write_text|write_bytes|unlink|touch)\s*\(|"""
     r"""\b(?:writeFileSync|writeFile|appendFileSync|appendFile|unlinkSync|rmSync|renameSync|copyFileSync|cpSync)\s*\(|"""
-    r"""\b(?:os\.(?:remove|unlink|replace|rename)|shutil\.(?:rmtree|copyfile|copy2?|move|copytree)|fs\.(?:write|rm|unlink|rename|copyFile|cp))\s*\(|"""
-    r"""\bchild_process\b|\b(?:execSync|spawnSync|execFileSync)\s*\("""
+    r"""\bfs\.(?:write|rm|unlink|rename|copyFile|cp)\s*\(|\bchild_process\b|\b(?:execSync|spawnSync|execFileSync)\s*\("""
 )
 SCRIPT_LITERAL_WRITE_PATTERNS = (
-    re.compile(r"""\bopen\s*\(\s*['"]([^'"]+)['"]\s*,\s*['"](?:[wax]\+?b?|r\+b?|rb\+)['"]"""),
-    re.compile(r"""\bPath\s*\(\s*['"]([^'"]+)['"]\s*\)\s*\.\s*(?:write_text|write_bytes|unlink|touch)\s*\("""),
     re.compile(r"""\b(?:writeFileSync|writeFile|appendFileSync|appendFile|unlinkSync|rmSync)\s*\(\s*['"]([^'"]+)['"]"""),
-    re.compile(r"""\b(?:os\.(?:remove|unlink)|shutil\.rmtree|fs\.(?:writeFileSync|writeFile|rmSync|rm|unlinkSync|unlink))\s*\(\s*['"]([^'"]+)['"]"""),
+    re.compile(r"""\bfs\.(?:writeFileSync|writeFile|rmSync|rm|unlinkSync|unlink)\s*\(\s*['"]([^'"]+)['"]"""),
 )
 SCRIPT_TWO_ARG_DEST_PATTERNS = (
-    re.compile(r"""\b(?:os\.(?:replace|rename)|shutil\.(?:copyfile|copy2?|move|copytree)|fs\.(?:renameSync|rename|copyFileSync|copyFile|cpSync|cp))\s*\(\s*['"]([^'"]+)['"]\s*,\s*['"]([^'"]+)['"]"""),
+    re.compile(r"""\bfs\.(?:renameSync|rename|copyFileSync|copyFile|cpSync|cp)\s*\(\s*['"]([^'"]+)['"]\s*,\s*['"]([^'"]+)['"]"""),
 )
 DYNAMIC_SCRIPT_WRITE_RE = re.compile(
-    r"""\bopen\s*\(\s*(?!['"])[^,)]+,\s*['"](?:[wax]\+?b?|r\+b?|rb\+)['"]|"""
-    r"""\b(?:writeFileSync|writeFile|appendFileSync|appendFile|unlinkSync|rmSync|os\.(?:remove|unlink)|fs\.(?:rm|unlink))\s*\(\s*(?!['"])|"""
-    r"""\b(?:os\.(?:replace|rename)|shutil\.(?:copyfile|copy2?|move|copytree)|fs\.(?:renameSync|rename|copyFileSync|copyFile|cpSync|cp))\s*\([^)]*,\s*(?!['"])|"""
-    r"""\bPath\s*\(\s*(?!['"])[^)]+\)\s*\.\s*(?:write_text|write_bytes|unlink|touch)\s*\("""
+    r"""\b(?:writeFileSync|writeFile|appendFileSync|appendFile|unlinkSync|rmSync|fs\.(?:rm|unlink))\s*\(\s*(?!['"])|"""
+    r"""\bfs\.(?:renameSync|rename|copyFileSync|copyFile|cpSync|cp)\s*\([^)]*,\s*(?!['"])"""
 )
 
-RECEIPT_TTL_SECONDS = 24 * 3600
-EMERGENCY_MAX_TTL_SECONDS = 24 * 3600 + 60
-TRANSCRIPT_TAIL_BYTES = 4 * 1024 * 1024  # 4 MB tail window keeps 485 MB logs <30ms & <15 MB RSS
 
-
-# ---- shell parsing helpers -----------------------------------------------------------------
-
-def _parse_heredocs(cmd: str) -> tuple[str, list[dict[str, str]]]:
-    """Single-pass O(N) heredoc parser (immune to catastrophic backtracking on thousands of unclosed heredocs)."""
-    if "<<" not in cmd:
-        return cmd, []
-    lines = cmd.splitlines(keepends=True)
-    out_lines: list[str] = []
-    heredocs: list[dict[str, str]] = []
-    i = 0
-    n = len(lines)
-    while i < n:
-        ln = lines[i]
-        unq = _strip_quoted_text(ln)
-        # Ignore comments after unquoted '#'
-        cpos = -1
-        for ci, ch in enumerate(unq):
-            if ch == "#" and (ci == 0 or unq[ci - 1].isspace()):
-                cpos = ci
-                break
-        scan_unq = unq[:cpos] if cpos >= 0 else unq
-        pending: list[tuple[int, int, str, str, str]] = []
-        for m in _HEREDOC_OPENER_RE.finditer(ln[:len(scan_unq)]):
-            if m.start() < len(scan_unq) and scan_unq[m.start()] == "<":
-                pending.append((m.start(), m.end(), m.group(1), m.group(2), m.group(3)))
-        if not pending:
-            out_lines.append(ln)
-            i += 1
-            continue
-        # Replace heredoc markers on the opener line while keeping trailing redirects/args intact
-        rebuilt = ln
-        idx_map: list[tuple[int, str, str, str]] = []
-        for start_p, end_p, dash, qch, delim in reversed(pending):
-            hd_idx = len(heredocs) + len(pending) - 1 - len(idx_map)
-            rebuilt = rebuilt[:start_p] + f" <<HEREDOC_{hd_idx} " + rebuilt[end_p:]
-            idx_map.append((hd_idx, dash, qch, delim))
-        idx_map.reverse()
-        out_lines.append(rebuilt)
-        i += 1
-        opener_clean = ln.rstrip("\r\n")
-        for hd_idx, dash, qch, delim in idx_map:
-            body_chunks: list[str] = []
-            while i < n:
-                cand = lines[i].rstrip("\r\n")
-                chk = cand.lstrip("\t") if dash == "-" else cand
-                if chk.strip() == delim and (chk == delim or chk.strip(" \t") == delim):
-                    i += 1
-                    break
-                body_chunks.append(lines[i])
-                i += 1
-            heredocs.append({
-                "idx": str(hd_idx),
-                "opener": opener_clean,
-                "quote": qch,
-                "delim": delim,
-                "body": "".join(body_chunks),
-            })
-    return "".join(out_lines), heredocs
-
-
-def _split_segments_with_scopes(cmd: str) -> list[tuple[str, int, int, str]]:
-    """Split shell command into (segment, enter_subshells, exit_subshells, sep_after) preserving subshell scopes."""
-    raw_items: list[tuple[str, str]] = []
-    cur: list[str] = []
-    quote: str | None = None
-    i = 0
-    while i < len(cmd):
-        ch = cmd[i]
-        if quote:
-            cur.append(ch)
-            if ch == quote:
-                quote = None
-            elif ch == "\\" and quote == '"' and i + 1 < len(cmd):
-                cur.append(cmd[i + 1])
-                i += 1
-        elif ch == "#" and (not cur or cur[-1].isspace()):
-            while i < len(cmd) and cmd[i] != "\n":
-                i += 1
-            continue
-        elif ch in ("'", '"'):
-            quote = ch
-            cur.append(ch)
-        elif ch == "\\" and i + 1 < len(cmd):
-            cur += [ch, cmd[i + 1]]
-            i += 1
-        elif ch == "|" and i > 0 and cmd[i - 1] == ">" and not cmd.startswith("||", i):
-            cur.append(ch)
-        elif ch in ";|\n" or cmd.startswith("&&", i):
-            if cmd.startswith(("&&", "||"), i):
-                sep = cmd[i : i + 2]
-                i += 1
-            else:
-                sep = ch
-            raw_items.append(("".join(cur), sep))
-            cur = []
-        elif ch == "&":
-            prev_ch = cmd[i - 1] if i > 0 else ""
-            next_ch = cmd[i + 1] if i + 1 < len(cmd) else ""
-            if prev_ch in (">", "<") or next_ch == ">":
-                cur.append(ch)
-            else:
-                raw_items.append(("".join(cur), "&"))
-                cur = []
-        else:
-            cur.append(ch)
-        i += 1
-    raw_items.append(("".join(cur), ""))
-
-    out: list[tuple[str, int, int, str]] = []
-    for raw_s, sep in raw_items:
-        s = raw_s.strip()
-        if not s:
-            continue
-        enters = 0
-        exits = 0
-        # Count unbalanced leading '(' and trailing ')' in unquoted text
-        while s.startswith("("):
-            enters += 1
-            s = s[1:].strip()
-        while s.startswith("{") and (len(s) == 1 or s[1].isspace()):
-            s = s[1:].strip()
-        uq = _strip_quoted_text(s)
-        open_c = uq.count("(")
-        close_c = uq.count(")")
-        while close_c > open_c and s.endswith(")"):
-            exits += 1
-            s = s[:-1].strip()
-            close_c -= 1
-        while s.endswith("}") and (len(s) == 1 or s[-2].isspace() or s[-2] == ";"):
-            s = s[:-1].strip()
-        if s or enters or exits:
-            out.append((s, enters, exits, sep))
-    return out
-
-
-def _split_segments(cmd: str) -> list[str]:
-    """Split a shell command on unquoted ;, |, ||, && and newlines (respecting quotes/escapes)."""
-    return [seg for seg, _, _, _ in _split_segments_with_scopes(cmd) if seg]
-
-
-def _strip_quoted_text(seg: str) -> str:
-    """Replace quoted string contents with spaces 1:1 (preserving exact length) so operators inside quotes are ignored."""
-    out: list[str] = []
-    quote: str | None = None
-    i = 0
-    while i < len(seg):
-        ch = seg[i]
-        if quote:
-            if ch == quote:
-                quote = None
-                out.append(" ")
-            elif ch == "\\" and quote == '"' and i + 1 < len(seg):
-                out.append("  ")
-                i += 1
-            else:
-                out.append(" ")
-        elif ch in ("'", '"'):
-            quote = ch
-            out.append(" ")
-        elif ch == "\\" and i + 1 < len(seg):
-            out.append("  ")
-            i += 1
-        else:
-            out.append(ch)
-        i += 1
-    return "".join(out)
-
-
-def _strip_quotes(tok: str) -> str:
-    if len(tok) >= 2 and tok[0] == tok[-1] and tok[0] in ("'", '"'):
-        return tok[1:-1]
-    return tok
-
-
-def _shlex_tokens(seg: str) -> list[str]:
-    try:
-        return shlex.split(seg)
-    except ValueError:
-        return [_strip_quotes(t) for t in seg.split()]
-
-
-def _strip_subshell_parens(seg: str) -> str:
-    s = seg.strip()
-    while len(s) >= 2 and s[0] in ("(", "{") and s[-1] in (")", "}"):
-        s = s[1:-1].strip()
-    while s.startswith(("(", "{")):
-        s = s[1:].strip()
-    while s.endswith((")", "}")) and s.count(")") > s.count("("):
-        s = s[:-1].strip()
-    return s
-
-
-def _strip_env_and_sudo(tokens: list[str]) -> list[str]:
-    i = 0
-    while i < len(tokens):
-        tok = tokens[i]
-        if tok in ("if", "then", "elif", "else", "do", "while", "until", "!", "done", "fi"):
-            i += 1
-            continue
-        if re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", tok):
-            i += 1
-            continue
-        base = Path(tok).name
-        if base in ("sudo", "env", "command", "nohup", "time", "nice", "timeout", "gtimeout", "xargs", "npx"):
-            i += 1
-            if base in ("sudo", "env", "nice", "timeout", "gtimeout", "xargs"):
-                while i < len(tokens) and tokens[i].startswith("-"):
-                    opt = tokens[i]
-                    i += 1
-                    if opt in ("-u", "-g", "-C", "-n", "-I", "-L", "-P", "-d", "-s", "-k", "--signal", "--kill-after") and i < len(tokens):
-                        i += 1
-                if base in ("timeout", "gtimeout") and i < len(tokens) and re.match(r"^\d+(?:\.\d+)?[smhd]?$", tokens[i]):
-                    i += 1
-            continue
-        break
-    return tokens[i:]
-
-
-def _find_targets_only_ephemeral(rest: list[str]) -> bool:
-    """True when `find` filters strictly to cache/bytecode names (`__pycache__`, `*.pyc`, `.DS_Store`, `.coverage*`)."""
-    roots: list[str] = []
-    for t in rest:
-        if t.startswith("-") or t in ("!", "(", ")"):
-            break
-        roots.append(t)
-    for r in roots:
-        low_r = r.lower().replace("\\", "/")
-        if any(s in f"/{low_r}/" for s in ("/specs/", "/openspec/", "/changes/", "/.harness/")):
-            return False
-    names: list[str] = []
-    i = 0
-    while i < len(rest):
-        if rest[i] in ("-name", "-iname") and i + 1 < len(rest):
-            names.append(rest[i + 1])
-            i += 2
-            continue
-        i += 1
-    if not names:
-        return False
-    for nm in names:
-        low = nm.strip().lower()
-        if low in EPHEMERAL_CLEANUP_DIRS or low in (".ds_store", "thumbs.db", ".coverage", ".coverage.*"):
-            continue
-        if low.endswith((".pyc", ".pyo", ".egg-info")):
-            continue
-        if EPHEMERAL_ARTIFACT_BASENAME_RE.match(low):
-            continue
-        return False
-    return True
-
-
-def _extract_nested_shell_scripts(tokens: list[str]) -> list[str]:
-    """Extract inner commands from `sh|bash|zsh -c/-lc <script>`, `eval <script>`, and `find ... -exec <cmd> {}`."""
-    if not tokens:
-        return []
-    prog = Path(tokens[0]).name
-    rest = tokens[1:]
-    scripts: list[str] = []
-    if prog in ("bash", "sh", "zsh", "dash", "ksh"):
-        for idx, t in enumerate(rest):
-            if t.startswith("-") and not t.startswith("--") and "c" in t[1:] and idx + 1 < len(rest):
-                scripts.append(rest[idx + 1])
-                break
-    elif prog == "eval" and rest:
-        scripts.append(" ".join(rest))
-    elif prog == "find":
-        if _find_targets_only_ephemeral(rest):
-            return []
-        i = 0
-        while i < len(rest):
-            if rest[i] in ("-exec", "-execdir"):
-                end = i + 1
-                while end < len(rest) and rest[end] not in (";", "+"):
-                    end += 1
-                inner = rest[i + 1 : end]
-                if inner:
-                    scripts.append(" ".join(shlex.quote(x) for x in inner))
-                i = end + 1
-            else:
-                i += 1
-    return scripts
-
-
-def _non_flag_args(tokens: list[str]) -> list[str]:
-    out: list[str] = []
-    after_dd = False
-    for tok in tokens:
-        if not after_dd and tok == "--":
-            after_dd = True
-            continue
-        if not after_dd and tok.startswith("-") and tok != "-":
-            continue
-        out.append(tok)
-    return out
-
-
-def _git_subcommand_with_cwd(tokens: list[str], cwd: Path | None = None) -> tuple[str, list[str], Path | None] | None:
-    if not tokens or Path(tokens[0]).name != "git":
-        return None
-    cur_cwd = cwd
-    i = 1
-    while i < len(tokens):
-        tok = tokens[i]
-        if tok == "-C" and i + 1 < len(tokens):
-            d = os.path.expanduser(tokens[i + 1])
-            p = Path(d)
-            cur_cwd = p if p.is_absolute() else ((cur_cwd / p) if cur_cwd is not None else p)
-            i += 2
-            continue
-        if tok.startswith("-C") and len(tok) > 2:
-            d = os.path.expanduser(tok[2:])
-            p = Path(d)
-            cur_cwd = p if p.is_absolute() else ((cur_cwd / p) if cur_cwd is not None else p)
-            i += 1
-            continue
-        if tok in ("-c", "--git-dir", "--work-tree", "--namespace", "--super-prefix"):
-            i += 2
-            continue
-        if tok.startswith("-"):
-            i += 1
-            continue
-        return tok, tokens[i + 1 :], cur_cwd
-    return None
-
-
-def _git_subcommand(tokens: list[str]) -> tuple[str, list[str]] | None:
-    res = _git_subcommand_with_cwd(tokens)
-    return (res[0], res[1]) if res else None
-
-
-def _expand_tilde(target: str) -> str:
-    if target == "~" or target.startswith("~/"):
-        return os.path.expanduser(target)
-    return target
-
-
-def _not_scratch(target: str, cwd: Path | None = None, repo_root: Path | None = None) -> bool:
-    if not target:
-        return False
-    expanded = _expand_tilde(target)
-    if not expanded.startswith("$"):
-        p = Path(expanded)
-        if not p.is_absolute() and cwd is not None:
-            p = cwd / p
-        rp = _safe_resolve(p)
-        if repo_root is not None and rp is not None:
-            rr = _safe_resolve(repo_root)
-            if rr is not None:
-                try:
-                    rp.relative_to(rr)
-                    return True
-                except ValueError:
-                    pass
-        if rp is not None and _find_managed_root_for_path(rp) is not None:
-            return True
-    return not SCRATCH_TARGET_RE.match(expanded)
-
-
-def _effective_capture_prog(tokens: list[str]) -> str:
-    """Resolve effective command name for output capture (handles `python3 -m pytest`, `uv run pytest`, `poetry run`, etc.)."""
-    if not tokens:
-        return ""
-    toks = list(tokens)
-    while len(toks) >= 2:
-        p0 = Path(toks[0]).name
-        if p0 in ("uv", "poetry", "pipenv", "pdm", "hatch", "rye") and toks[1] == "run":
-            toks = toks[2:]
-            continue
-        if p0 in ("bundle", "pnpm", "yarn") and toks[1] == "exec":
-            toks = toks[2:]
-            continue
-        if p0 == "npx":
-            toks = toks[1:]
-            continue
-        break
-    if not toks:
-        return ""
-    prog = Path(toks[0]).name
-    if re.match(r"^python(?:\d+(?:\.\d+)*)?$", prog):
-        idx = 1
-        while idx < len(toks):
-            t = toks[idx]
-            if t == "-m" and idx + 1 < len(toks):
-                return toks[idx + 1].split(".", 1)[0]
-            if t in ("-W", "-X"):
-                idx += 2
-                continue
-            if t.startswith("-"):
-                idx += 1
-                continue
-            break
-    return prog
-
-
-def _is_output_capture_redirect(seg: str, tokens: list[str], target: str) -> bool:
-    """True when redirecting stdout of a test/diagnostic command to a log/capture/non-config .txt file."""
-    low = target.lower()
-    if low.endswith(CAPTURE_SUFFIXES) and not CONTENT_WRITERS_RE.match(seg):
-        return True
-    if low.endswith(".txt") and not CONTENT_WRITERS_RE.match(seg):
-        base = Path(low).name
-        if base in CONFIG_TXT_BASENAMES or base.startswith(("requirements", "constraints")):
-            return False
-        norm_t = _norm_repo_rel(low)
-        if any(s in f"/{norm_t}" for s in ("/specs/", "/openspec/", "/changes/", "/.harness/")):
-            return False
-        if _effective_capture_prog(tokens) in CAPTURE_ONLY_PROGS:
-            return True
-    return False
-
-
-def _is_ephemeral_or_ignored_path(abs_p: Path, repo_root: Path | None) -> bool:
-    """True for repo-relative cache/root-build/artifact paths or gitignored paths (never secret, structural, or git-tracked source)."""
-    if _is_secret_path(str(abs_p)):
-        return False
-    rel_str = str(abs_p).replace("\\", "/")
-    if repo_root is not None:
-        rr = _safe_resolve(repo_root)
-        ap = _safe_resolve(abs_p)
-        if rr is not None and ap is not None:
-            try:
-                rel_str = ap.relative_to(rr).as_posix()
-            except ValueError:
-                rel_str = abs_p.name
-        else:
-            try:
-                rel_str = abs_p.relative_to(repo_root).as_posix()
-            except ValueError:
-                rel_str = abs_p.name
-    norm_rel = _norm_repo_rel(rel_str)
-    if STRUCTURAL_BOUNDARY_RE.search(norm_rel):
-        return False
-    parts = [p for p in norm_rel.split("/") if p]
-    if any(p.lower() in ("specs", "openspec", "changes", ".harness") for p in parts):
-        return False
-    mod = _load_spec_check()
-    if mod is not None and hasattr(mod, "is_ephemeral_artifact"):
-        try:
-            if mod.is_ephemeral_artifact(norm_rel, repo_root=repo_root):
-                return True
-        except TypeError:
-            if mod.is_ephemeral_artifact(norm_rel):
-                return True
-    if any(p in EPHEMERAL_CLEANUP_DIRS or p.endswith(".egg-info") for p in parts):
-        return True
-    is_root_build = bool(
-        (parts and parts[0] in ROOT_BUILD_ARTIFACT_DIRS)
-        or (len(parts) >= 3 and parts[0] in ("packages", "apps", "services") and parts[2] in ROOT_BUILD_ARTIFACT_DIRS)
-    )
-    if is_root_build:
-        tracked = False
-        if repo_root is not None and _safe_exists(repo_root / ".git"):
-            try:
-                rt = subprocess.run(
-                    ["git", "ls-files", "--", norm_rel],
-                    cwd=repo_root, capture_output=True, text=True, check=False, timeout=2,
-                )
-                tracked = bool(rt.returncode == 0 and rt.stdout.strip())
-            except (OSError, subprocess.SubprocessError):
-                tracked = False
-        if not tracked:
-            return True
-    base = parts[-1] if parts else abs_p.name
-    if EPHEMERAL_ARTIFACT_BASENAME_RE.match(base) or CAPTURE_TXT_BASENAME_RE.match(base) or base.lower().endswith((".pyc", ".pyo")):
-        return True
-    if repo_root is not None and _safe_exists(repo_root / ".git"):
-        try:
-            r = subprocess.run(
-                ["git", "check-ignore", "-q", "--", str(abs_p)],
-                cwd=repo_root, capture_output=True, check=False, timeout=2,
-            )
-            if r.returncode == 0:
-                return True
-        except (OSError, subprocess.SubprocessError):
-            pass
-    return False
-
-
-def _extract_cmd_substitutions(seg: str) -> list[str]:
-    """Extract inner commands from unquoted `$(...)` command substitutions."""
-    out: list[str] = []
-    i, n = 0, len(seg)
-    quote: str | None = None
-    while i < n:
-        ch = seg[i]
-        if quote == "'":
-            if ch == "'":
-                quote = None
-            i += 1
-            continue
-        if quote == '"':
-            if ch == "\\" and i + 1 < n:
-                i += 2
-                continue
-            if ch == '"':
-                quote = None
-                i += 1
-                continue
-        elif ch in ("'", '"'):
-            quote = ch
-            i += 1
-            continue
-        elif ch == "\\" and i + 1 < n:
-            i += 2
-            continue
-        if ch == "$" and i + 1 < n and seg[i + 1] == "(":
-            depth = 1
-            j = i + 2
-            iq: str | None = None
-            while j < n and depth > 0:
-                c = seg[j]
-                if iq:
-                    if c == "\\" and iq == '"' and j + 1 < n:
-                        j += 2
-                        continue
-                    if c == iq:
-                        iq = None
-                elif c in ("'", '"'):
-                    iq = c
-                elif c == "(":
-                    depth += 1
-                elif c == ")":
-                    depth -= 1
-                j += 1
-            if depth == 0:
-                inner = seg[i + 2 : j - 1].strip()
-                if inner and not inner.startswith("mktemp"):
-                    out.append(inner)
-                i = j
-                continue
-        if ch == "`":
-            j = i + 1
-            while j < n:
-                if seg[j] == "\\" and j + 1 < n:
-                    j += 2
-                    continue
-                if seg[j] == "`":
-                    break
-                j += 1
-            if j < n and seg[j] == "`":
-                inner = seg[i + 1 : j].strip()
-                if inner and not inner.startswith("mktemp"):
-                    out.append(inner)
-                i = j + 1
-                continue
-        i += 1
-    return out
-
+# ---- shell & inline-script target helpers (shared parsers live in _harness_common) ---------
 
 def _is_interpreter_inline_segment(tokens: list[str]) -> bool:
     """True only when the command invokes an interpreter (python/node/perl/ruby/php) with -c/-e/-E/-r/-."""
@@ -788,336 +254,20 @@ def _is_interpreter_inline_segment(tokens: list[str]) -> bool:
     return False
 
 
-def _eval_py_path_exprs(
-    node: ast.AST, env: dict[str, str | None], loop_lists: dict[str, list[str]] | None = None
-) -> list[str] | None:
-    """Statically evaluate simple Python string / Path / os.path.join / `/` expressions (supporting loop vars)."""
-    ll = loop_lists or {}
-    if isinstance(node, ast.Constant) and isinstance(node.value, str):
-        return [node.value]
-    if isinstance(node, ast.Name):
-        if node.id in ll:
-            return list(ll[node.id])
-        v = env.get(node.id)
-        return [v] if v is not None else None
-    if isinstance(node, ast.BinOp):
-        lefts = _eval_py_path_exprs(node.left, env, ll)
-        rights = _eval_py_path_exprs(node.right, env, ll)
-        if not lefts or not rights or len(lefts) * len(rights) > 128:
-            return None
-        if isinstance(node.op, ast.Add):
-            return [l + r for l in lefts for r in rights]
-        if isinstance(node.op, ast.Div):
-            return [posixpath.join(l.replace("\\", "/"), r.replace("\\", "/")) for l in lefts for r in rights]
-    if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name) and node.value.id == "sys" and node.attr == "executable":
-        return ["python3"]
-    if isinstance(node, ast.Call):
-        fn = node.func
-        fname = fn.id if isinstance(fn, ast.Name) else (fn.attr if isinstance(fn, ast.Attribute) else "")
-        if fname in ("Path", "PurePath", "PurePosixPath", "PosixPath", "str") or (fname == "join" and isinstance(fn, ast.Attribute)):
-            part_lists = [_eval_py_path_exprs(a, env, ll) for a in node.args]
-            if not part_lists or any(pl is None for pl in part_lists):
-                return None
-            acc = [""]
-            for pl in part_lists:
-                assert pl is not None
-                if len(acc) * len(pl) > 128:
-                    return None
-                acc = [
-                    posixpath.join(a, p.replace("\\", "/")) if a else p.replace("\\", "/")
-                    for a in acc for p in pl
-                ]
-            return acc
-        if fname in ("gettempdir", "mkdtemp", "mktemp"):
-            return ["/tmp"]
-        if fname == "expanduser" and isinstance(fn, ast.Attribute):
-            bases = _eval_py_path_exprs(fn.value, env, ll)
-            return [_expand_tilde(b) for b in bases] if bases else None
-    return None
-
-
-def _eval_py_path_expr(node: ast.AST, env: dict[str, str | None]) -> str | None:
-    vals = _eval_py_path_exprs(node, env)
-    return vals[0] if vals and len(vals) == 1 else None
-
-
-def _is_py_write_mode(mode_str: str | None) -> bool:
-    if not mode_str:
-        return False
-    return any(ch in mode_str for ch in ("w", "a", "x", "+"))
-
-
 def _extract_python_ast_targets(
     code: str, cwd: Path | None = None, repo_root: Path | None = None
 ) -> list[tuple[str, str]] | None:
-    """AST-based static write-target extractor for Python scripts (handles variables, loops, r+, shutil/os dst, /tmp)."""
-    try:
-        tree = ast.parse(code)
-    except SyntaxError:
-        return None
-    env: dict[str, str | None] = {}
-    loop_lists: dict[str, list[str]] = {}
-    module_aliases: dict[str, str] = {}
-    imported_fs_ops: dict[str, str] = {}
-    cwd_dynamic = False
-    out: list[tuple[str, str]] = []
-
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Import):
-            for alias in node.names:
-                local_n = alias.asname or alias.name.split(".", 1)[0]
-                module_aliases[local_n] = alias.name.split(".", 1)[0]
-        elif isinstance(node, ast.ImportFrom) and node.module in ("os", "shutil", "io", "codecs", "subprocess", "fileinput"):
-            for alias in node.names:
-                local_n = alias.asname or alias.name
-                imported_fs_ops[local_n] = f"{node.module}.{alias.name}"
-
-    def _emit_py(mode: str, raw_p: str | None, src_for_dir: str | None = None) -> None:
-        if raw_p is None:
-            out.append((mode, "<inline-script-write>"))
-            return
-        p_exp = _expand_tilde(raw_p)
-        if cwd_dynamic and not Path(p_exp).is_absolute() and not SCRATCH_TARGET_RE.match(p_exp):
-            out.append((mode, "<inline-script-write>"))
-            return
-        abs_p = Path(p_exp) if Path(p_exp).is_absolute() else ((cwd / p_exp) if cwd is not None else Path(p_exp))
-        if src_for_dir and (p_exp.endswith("/") or _safe_is_dir(abs_p)):
-            dest_p = abs_p / Path(src_for_dir).name
-            if _not_scratch(str(dest_p), cwd=cwd, repo_root=repo_root):
-                out.append((mode, str(dest_p)))
-            return
-        if _not_scratch(str(abs_p), cwd=cwd, repo_root=repo_root):
-            out.append((mode, str(abs_p) if cwd is not None else p_exp))
-
-    def _check_call(call: ast.Call) -> None:
-        nonlocal cwd_dynamic
-        fn = call.func
-        attr = fn.attr if isinstance(fn, ast.Attribute) else ""
-        name = fn.id if isinstance(fn, ast.Name) else ""
-        raw_mod = fn.value.id if isinstance(fn, ast.Attribute) and isinstance(fn.value, ast.Name) else ""
-        mod_name = module_aliases.get(raw_mod, raw_mod)
-
-        if name in imported_fs_ops:
-            imp_mod, imp_fn = imported_fs_ops[name].split(".", 1)
-            mod_name = imp_mod
-            attr = imp_fn
-
-        # Builtin open(), io.open(), codecs.open()
-        if name == "open" or (mod_name in ("io", "codecs") and attr == "open"):
-            mode_val: str | None = "r"
-            file_arg: ast.AST | None = call.args[0] if call.args else None
-            if len(call.args) >= 2:
-                mode_val = _eval_py_path_expr(call.args[1], env)
-            for kw in call.keywords:
-                if kw.arg == "mode":
-                    mode_val = _eval_py_path_expr(kw.value, env)
-                elif kw.arg in ("file", "filename"):
-                    file_arg = kw.value
-            if mode_val is None or _is_py_write_mode(mode_val):
-                if file_arg is not None:
-                    vals = _eval_py_path_exprs(file_arg, env, loop_lists)
-                    if vals:
-                        for lv in vals:
-                            _emit_py("update", lv)
-                    else:
-                        _emit_py("update", None)
-                else:
-                    _emit_py("update", None)
-            return
-
-        # os.open(path, flags): treat as write whenever O_WRONLY/O_RDWR/O_CREAT/O_TRUNC/O_APPEND or unknown flags
-        if mod_name == "os" and attr == "open":
-            is_ro = False
-            if len(call.args) >= 2:
-                f_node = call.args[1]
-                if isinstance(f_node, ast.Attribute) and f_node.attr == "O_RDONLY":
-                    is_ro = True
-            if not is_ro:
-                vals = _eval_py_path_exprs(call.args[0], env, loop_lists) if call.args else None
-                if vals:
-                    for lv in vals:
-                        _emit_py("update", lv)
-                else:
-                    _emit_py("update", None)
-            return
-
-        # Path.open(...) / p.open('w') / (Path(...) / 'x').open(mode='w') — Opus P0-2 fix!
-        if attr == "open" and isinstance(fn, ast.Attribute):
-            mode_val = "r"
-            if call.args:
-                mode_val = _eval_py_path_expr(call.args[0], env)
-            for kw in call.keywords:
-                if kw.arg == "mode":
-                    mode_val = _eval_py_path_expr(kw.value, env)
-            if mode_val is None or _is_py_write_mode(mode_val):
-                vals = _eval_py_path_exprs(fn.value, env, loop_lists)
-                if vals:
-                    for lv in vals:
-                        _emit_py("update", lv)
-                else:
-                    _emit_py("update", None)
-            return
-
-        if mod_name == "os" and attr == "chdir":
-            cwd_dynamic = True
-            return
-
-        if mod_name == "fileinput" and attr in ("input", "FileInput"):
-            inplace = any(
-                kw.arg == "inplace" and isinstance(kw.value, ast.Constant) and bool(kw.value.value)
-                for kw in call.keywords
-            )
-            if inplace:
-                if call.args:
-                    vals = _eval_py_path_exprs(call.args[0], env, loop_lists)
-                    if vals:
-                        for lv in vals:
-                            _emit_py("update", lv)
-                    else:
-                        _emit_py("update", None)
-                else:
-                    _emit_py("update", None)
-            return
-
-        if name in ("exec", "eval", "compile", "__import__"):
-            _emit_py("update", None)
-            return
-
-        if name == "getattr" and len(call.args) >= 2:
-            attr_s = _eval_py_path_expr(call.args[1], env)
-            if attr_s is None or attr_s in ("write_text", "write_bytes", "open", "unlink", "remove", "replace", "rename", "copy", "copy2", "move", "rmtree", "system", "run", "Popen"):
-                _emit_py("update", None)
-            return
-
-        if attr in ("write_text", "write_bytes", "unlink", "touch", "rmdir") and isinstance(fn, ast.Attribute):
-            mode_op = "delete" if attr in ("unlink", "rmdir") else "update"
-            vals = _eval_py_path_exprs(fn.value, env, loop_lists)
-            if vals:
-                for lv in vals:
-                    _emit_py(mode_op, lv)
-            else:
-                _emit_py(mode_op, None)
-            return
-
-        if attr in ("remove", "unlink", "rmtree") and mod_name in ("os", "shutil", ""):
-            if call.args:
-                vals = _eval_py_path_exprs(call.args[0], env, loop_lists)
-                if vals:
-                    for lv in vals:
-                        _emit_py("delete", lv)
-                else:
-                    _emit_py("delete", None)
-            else:
-                _emit_py("delete", None)
-            return
-
-        if attr in ("rename", "replace", "move", "copy", "copy2", "copyfile", "copytree"):
-            if mod_name in ("os", "shutil") and len(call.args) >= 2:
-                src_v = _eval_py_path_expr(call.args[0], env)
-                dst_v = _eval_py_path_expr(call.args[1], env)
-                if attr in ("rename", "replace", "move") and src_v:
-                    _emit_py("delete", src_v)
-                _emit_py("update", dst_v, src_for_dir=src_v)
-            elif mod_name in ("os", "shutil"):
-                _emit_py("update", None)
-            elif attr in ("rename", "replace") and len(call.args) == 1 and isinstance(fn, ast.Attribute):
-                # Path.replace(target) / Path.rename(target) — ignore str.replace(old, new) which takes >=2 args
-                src_v = _eval_py_path_expr(fn.value, env)
-                dst_v = _eval_py_path_expr(call.args[0], env)
-                if src_v is not None:
-                    _emit_py("delete", src_v)
-                    _emit_py("update", dst_v, src_for_dir=src_v)
-            return
-
-        if (mod_name == "os" and attr == "system") or (mod_name == "subprocess" and attr in ("run", "Popen", "call", "check_call", "check_output")):
-            sub_cwd = cwd
-            for kw in call.keywords:
-                if kw.arg == "cwd":
-                    cv = _eval_py_path_expr(kw.value, env)
-                    if cv is None:
-                        _emit_py("update", None)
-                        return
-                    cp = Path(_expand_tilde(cv))
-                    sub_cwd = cp if (cp.is_absolute() or cwd is None) else (cwd / cp)
-            if call.args:
-                cmd_val = _eval_py_path_expr(call.args[0], env)
-                if cmd_val:
-                    out.extend(_extract_shell_write_targets(cmd_val, cwd=sub_cwd, repo_root=repo_root, _depth=1))
-                elif isinstance(call.args[0], (ast.List, ast.Tuple)):
-                    parts = [_eval_py_path_expr(el, env) for el in call.args[0].elts]
-                    if parts and all(isinstance(x, str) for x in parts):
-                        joined_cmd = " ".join(shlex.quote(x) for x in parts if x is not None)
-                        out.extend(_extract_shell_write_targets(joined_cmd, cwd=sub_cwd, repo_root=repo_root, _depth=1))
-                    else:
-                        _emit_py("update", None)
-                else:
-                    _emit_py("update", None)
-            return
-
-    def _walk_stmts(stmts: list[ast.stmt]) -> None:
-        for st in stmts:
-            if isinstance(st, ast.Assign):
-                for sub in ast.walk(st.value):
-                    if isinstance(sub, ast.Call):
-                        _check_call(sub)
-                val = _eval_py_path_expr(st.value, env)
-                for tgt in st.targets:
-                    if isinstance(tgt, ast.Name):
-                        env[tgt.id] = val
-                        loop_lists.pop(tgt.id, None)
-            elif isinstance(st, ast.AnnAssign) and isinstance(st.target, ast.Name) and st.value is not None:
-                for sub in ast.walk(st.value):
-                    if isinstance(sub, ast.Call):
-                        _check_call(sub)
-                env[st.target.id] = _eval_py_path_expr(st.value, env)
-                loop_lists.pop(st.target.id, None)
-            elif isinstance(st, ast.For):
-                if isinstance(st.target, ast.Name) and isinstance(st.iter, (ast.List, ast.Tuple)):
-                    vals = [_eval_py_path_expr(el, env) for el in st.iter.elts]
-                    if vals and all(isinstance(x, str) for x in vals):
-                        loop_lists[st.target.id] = [x for x in vals if x is not None]
-                        env[st.target.id] = None
-                    else:
-                        loop_lists.pop(st.target.id, None)
-                        env[st.target.id] = None
-                elif isinstance(st.target, ast.Name):
-                    loop_lists.pop(st.target.id, None)
-                    env[st.target.id] = None
-                _walk_stmts(st.body)
-                _walk_stmts(st.orelse)
-            elif isinstance(st, ast.With):
-                for item in st.items:
-                    for sub in ast.walk(item.context_expr):
-                        if isinstance(sub, ast.Call):
-                            _check_call(sub)
-                _walk_stmts(st.body)
-            elif isinstance(st, ast.If):
-                for sub in ast.walk(st.test):
-                    if isinstance(sub, ast.Call):
-                        _check_call(sub)
-                _walk_stmts(st.body)
-                _walk_stmts(st.orelse)
-            elif isinstance(st, ast.Try):
-                _walk_stmts(st.body)
-                for h in st.handlers:
-                    _walk_stmts(h.body)
-                _walk_stmts(st.orelse)
-                _walk_stmts(st.finalbody)
-            elif isinstance(st, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                _walk_stmts(st.body)
-            else:
-                for sub in ast.walk(st):
-                    if isinstance(sub, ast.Call):
-                        _check_call(sub)
-
-    _walk_stmts(tree.body)
-    return out
+    res = extract_python_ast_info(
+        code, cwd=cwd, repo_root=repo_root,
+        shell_extractor=lambda c, scwd: _extract_shell_write_targets(c, cwd=scwd, repo_root=repo_root, _depth=1),
+    )
+    return res[0] if res is not None else None
 
 
 def _extract_inline_script_targets(
     text: str, cwd: Path | None = None, repo_root: Path | None = None, is_python: bool = False
 ) -> list[tuple[str, str]]:
-    """Extract write targets from an interpreter inline script or heredoc body (AST for Python, per-call regex otherwise)."""
+    """Extract write targets from an interpreter inline script or heredoc body (exact AST for Python, compact JS fallback)."""
     if is_python:
         ast_res = _extract_python_ast_targets(text, cwd=cwd, repo_root=repo_root)
         if ast_res is not None:
@@ -1146,7 +296,6 @@ def _extract_inline_script_targets(
                 abs_p = Path(p_exp) if Path(p_exp).is_absolute() else ((cwd / p_exp) if cwd is not None else Path(p_exp))
                 if _not_scratch(str(abs_p), cwd=cwd, repo_root=repo_root):
                     out.append(("update", str(abs_p) if cwd is not None else p_exp))
-    # Per-call check: any write call NOT covered by a literal match (e.g. `p.write_text(...)` after `/tmp/log`) is dynamic!
     for mw in SCRIPT_WRITE_RE.finditer(text):
         if not any(s <= mw.start() < e or mw.start() <= s < mw.end() for s, e in matched_spans):
             out.append(("update", "<inline-script-write>"))
@@ -1156,175 +305,18 @@ def _extract_inline_script_targets(
     return out
 
 
-def _targets_from_patch_file(path_str: str, cwd: Path | None) -> list[str]:
-    p = Path(path_str)
-    if not p.is_absolute() and cwd is not None:
-        p = cwd / p
-    try:
-        if not p.is_file() or p.stat().st_size > 2_000_000:
-            return []
-        text = p.read_text(encoding="utf-8", errors="replace")
-    except OSError:
-        return []
-    targets: list[str] = []
-    last_minus = ""
-    for ln in text.splitlines():
-        if ln.startswith("--- "):
-            raw_m = ln[4:].strip().split("\t", 1)[0].strip()
-            if raw_m.startswith(("a/", "b/")):
-                raw_m = raw_m[2:]
-            last_minus = raw_m if raw_m != "/dev/null" else ""
-            continue
-        if ln.startswith("+++ "):
-            raw = ln[4:].strip().split("\t", 1)[0].strip()
-            if raw == "/dev/null":
-                if last_minus:
-                    targets.append(last_minus)
-            else:
-                if raw.startswith(("a/", "b/")):
-                    raw = raw[2:]
-                if raw:
-                    targets.append(raw)
-            last_minus = ""
-    return targets
-
-
-def _expand_braces(pattern: str, limit: int = 128) -> list[str] | None:
-    """Expand simple shell brace expressions `src/{a,b}.py` (returns None if expansion exceeds limit)."""
-    m = re.search(r"\{([^{}]+,[^{}]+)\}", pattern)
-    if not m:
-        return [pattern]
-    results = [pattern]
-    while True:
-        next_res: list[str] = []
-        expanded_any = False
-        for item in results:
-            mb = re.search(r"\{([^{}]+,[^{}]+)\}", item)
-            if not mb:
-                next_res.append(item)
-                continue
-            expanded_any = True
-            prefix = item[: mb.start()]
-            suffix = item[mb.end() :]
-            for opt in mb.group(1).split(","):
-                next_res.append(prefix + opt + suffix)
-                if len(next_res) > limit:
-                    return None
-        results = next_res
-        if not expanded_any:
-            return results
-
-
-def _has_glob_meta(s: str) -> bool:
-    return any(ch in s for ch in ("*", "?", "["))
-
-
-_POSIX_CHAR_CLASSES = {
-    "[:alpha:]": "A-Za-z",
-    "[:lower:]": "a-z",
-    "[:upper:]": "A-Z",
-    "[:digit:]": "0-9",
-    "[:alnum:]": "A-Za-z0-9",
-    "[:xdigit:]": "0-9A-Fa-f",
-    "[:word:]": "A-Za-z0-9_",
-    "[:ascii:]": "\x00-\x7f",
-    "[:graph:]": "!-~",
-    "[:print:]": " -~",
-    "[:punct:]": "!-/:-@\\[-`{-~",
-}
-
-
-def _expand_shell_glob(pat: str, eff_cwd: Path | None, limit: int = 200) -> list[str] | None:
-    """Expand shell glob (including POSIX character classes like `[[:alpha:]]`) against disk (returns None if unexpandable or >limit)."""
-    p_exp = _expand_tilde(pat)
-    if "[:" in p_exp:
-        for k, v in _POSIX_CHAR_CLASSES.items():
-            if k in p_exp:
-                p_exp = p_exp.replace(k, v)
-        if re.search(r"\[:[a-z]+:\]", p_exp):
-            return None
-    full_pat = p_exp if os.path.isabs(p_exp) else (os.path.join(str(eff_cwd), p_exp) if eff_cwd is not None else p_exp)
-    try:
-        matches = sorted(glob.glob(full_pat, recursive=True))
-    except OSError:
-        return None
-    if len(matches) > limit:
-        return None
-    return matches
-
-
-def _walk_dir_files(dir_path: Path, limit: int = 200) -> list[Path] | None:
-    """Walk all files under `dir_path` (returns None if count exceeds limit or unreadable)."""
-    files: list[Path] = []
-    try:
-        for root_s, _dirs, fnames in os.walk(dir_path):
-            for fn in sorted(fnames):
-                files.append(Path(root_s) / fn)
-                if len(files) > limit:
-                    return None
-    except OSError:
-        return None
-    return files
-
-
-def _expand_shell_vars(raw: str, shell_vars: dict[str, str], loop_vars: dict[str, list[str]]) -> list[str]:
-    """Expand known shell/loop variables inside a token; leave unknown vars with `$` intact."""
-    m_exact = re.fullmatch(r"\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?", raw)
-    if m_exact and m_exact.group(1) in loop_vars:
-        return list(loop_vars[m_exact.group(1)])
-
-    def _sub(m: re.Match[str]) -> str:
-        v = m.group(1) or m.group(2)
-        if v in shell_vars:
-            return shell_vars[v]
-        if v == "TMPDIR":
-            return os.environ.get("TMPDIR", "/tmp")
-        return m.group(0)
-
-    expanded = re.sub(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}|\$([A-Za-z_][A-Za-z0-9_]*)", _sub, raw)
-    return [expanded]
-
-
-_BRACKET_ROUTE_DIR_SEG_RE = re.compile(
-    r"^\[(?:\[)?(?:\.\.\.)?[A-Za-z_][A-Za-z0-9_]*(?:=[A-Za-z_][A-Za-z0-9_]*)?\]?\]$"
-)
-_BRACKET_ROUTE_LEAF_RE = re.compile(
-    r"^\[(?:\[)?(?:\.\.\.)?[A-Za-z_][A-Za-z0-9_]*(?:=[A-Za-z_][A-Za-z0-9_]*)?\]?\]\."
-    r"(?:tsx|ts|jsx|js|mjs|cjs|svelte|vue|astro|mdx)$",
-    re.I,
-)
-
-
 def _is_literal_bracket_route(raw_p: str, base_cwd: Path | None) -> bool:
-    """True ONLY for real Next.js/SvelteKit dynamic routes — NEVER shell `[...]` globs like `.en[v]` or `src/[ab].py`."""
+    """Zero-regex disk-truth check: True when a `[...]` path exists literally (or inside a literal `[...]` dir) with 0 glob matches."""
     if "*" in raw_p or "?" in raw_p or "[" not in raw_p:
         return False
     p = Path(_expand_tilde(raw_p))
     if not p.is_absolute() and base_cwd is not None:
         p = base_cwd / p
-    # 1) Exact literal path exists on disk via lstat (no glob expansion!)
     if _safe_exists(p):
         return True
-    # 2) Non-existent new route: every segment containing `[` must be a pure framework route segment
-    #    (never partial filename globs like `.[e]nv`, `[p]roposal.md`, `[D]ockerfile`, `[ab].py`, `[a-z].py`)
-    #    AND must NOT expand to any existing file via shell globbing.
-    parts = [seg for seg in raw_p.replace("\\", "/").split("/") if seg]
-    if not parts:
-        return False
-    saw_bracket = False
-    for idx, seg in enumerate(parts):
-        if "[" not in seg and "]" not in seg:
-            continue
-        saw_bracket = True
-        is_last = idx == len(parts) - 1
-        if is_last:
-            if not _BRACKET_ROUTE_LEAF_RE.match(seg):
-                return False
-        elif not _BRACKET_ROUTE_DIR_SEG_RE.match(seg):
-            return False
-    if not saw_bracket:
-        return False
-    return not _expand_shell_glob(raw_p, base_cwd)
+    if _safe_is_dir(p.parent) and "[" in p.parent.as_posix() and not _expand_shell_glob(raw_p, base_cwd):
+        return True
+    return False
 
 
 def _extract_shell_write_targets(
@@ -1502,6 +494,20 @@ def _extract_shell_write_targets(
                             expanded_srcs.append(bi)
                     else:
                         expanded_srcs.append(bi)
+
+        # User-approved OPC onboarding rule: allow `cp .env.example .env[.local]` ONLY when target does NOT exist yet!
+        if (
+            prog_name == "cp"
+            and not is_recursive
+            and not is_symlink
+            and not dest_is_dir_hint
+            and len(expanded_srcs) == 1
+            and _is_safe_env_template(expanded_srcs[0])
+            and Path(dest_abs).name.lower() in (".env", ".env.local")
+            and not _safe_exists(dest_abs)
+            and not _resolve_with_cwd(expanded_srcs[0], base_cwd).is_symlink()
+        ):
+            return
 
         if _is_standard_archive_mv(prog_name, expanded_srcs, dest_abs, base_cwd):
             # Standard archive move (`mv changes/<slug> changes/archive/YYYY-MM-DD-<slug>`):
@@ -1775,7 +781,7 @@ def _extract_shell_write_targets(
                 for t in _non_flag_args(rest):
                     if t != "-" and not t.lower().endswith(CAPTURE_SUFFIXES):
                         _emit("update", t, cur_cwd)
-            elif prog in ("rm", "unlink", "truncate"):
+            elif prog in ("rm", "unlink", "truncate", "shred"):
                 is_rec = prog == "rm" and any(
                     t in ("-r", "-R", "--recursive") or (t.startswith("-") and not t.startswith("--") and ("r" in t[1:] or "R" in t[1:]))
                     for t in rest
@@ -2045,6 +1051,28 @@ def _extract_shell_write_targets(
                         patch_targets: list[str] = []
                         for p_in in (*_non_flag_args(sub_args), *input_redirs):
                             patch_targets.extend(_targets_from_patch_file(p_in, git_cwd))
+                        # Opus P2: Extract targets from heredoc patches (`git apply <<'EOF'`) instead of blind reject
+                        for hd_id in seg_hd_ids:
+                            hd = hd_by_idx.get(hd_id)
+                            if hd:
+                                last_m = ""
+                                for ln_h in hd["body"].splitlines():
+                                    if ln_h.startswith("--- "):
+                                        rm_h = ln_h[4:].strip().split("\t", 1)[0].strip()
+                                        if rm_h.startswith(("a/", "b/")):
+                                            rm_h = rm_h[2:]
+                                        last_m = rm_h if rm_h != "/dev/null" else ""
+                                    elif ln_h.startswith("+++ "):
+                                        rp_h = ln_h[4:].strip().split("\t", 1)[0].strip()
+                                        if rp_h == "/dev/null":
+                                            if last_m:
+                                                patch_targets.append(last_m)
+                                        else:
+                                            if rp_h.startswith(("a/", "b/")):
+                                                rp_h = rp_h[2:]
+                                            if rp_h:
+                                                patch_targets.append(rp_h)
+                                        last_m = ""
                         if patch_targets:
                             for t in patch_targets:
                                 _emit("update", t, git_cwd)
@@ -2152,12 +1180,35 @@ def _extract_shell_write_targets(
 
 
 def _is_force_push_to_protected(cmd: str, repo_root: Path, cwd: Path | None = None) -> bool:
-    """Return True when `git push` force-pushes, deletes, or mirrors main/master (including combined -fu / HEAD / -C)."""
+    """Return True when `git push` force-pushes, deletes, or mirrors main/master (expands shell vars like `B=main`)."""
     marked, _ = _parse_heredocs(cmd)
+    shell_vars: dict[str, str] = {"HOME": str(Path.home())}
+    loop_vars: dict[str, list[str]] = {}
     for raw_seg in _split_segments(marked):
         seg = _strip_subshell_parens(raw_seg)
-        tokens = _strip_env_and_sudo(_shlex_tokens(seg))
-        sub = _git_subcommand_with_cwd(tokens, cwd or repo_root)
+        if not seg:
+            continue
+        m_for = re.match(r"^\s*for\s+([A-Za-z_][A-Za-z0-9_]*)\s+in\s+(.+)$", seg)
+        if m_for:
+            loop_vars[m_for.group(1)] = [
+                ev for it in _shlex_tokens(m_for.group(2)) for ev in _expand_shell_vars(it, shell_vars, loop_vars)
+            ]
+            continue
+        raw_toks = _shlex_tokens(seg)
+        if _consume_var_assignments(raw_toks, shell_vars):
+            continue
+        local_vars = dict(shell_vars)
+        for rt in raw_toks:
+            if not re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", rt):
+                break
+            k, _, v = rt.partition("=")
+            if "$(" not in v and "`" not in v:
+                local_vars[k] = _expand_tilde(_expand_shell_vars(v, local_vars, loop_vars)[0])
+        tokens = _strip_env_and_sudo(raw_toks)
+        expanded_toks: list[str] = []
+        for t in tokens:
+            expanded_toks.extend(_expand_shell_vars(t, local_vars, loop_vars))
+        sub = _git_subcommand_with_cwd(expanded_toks, cwd or repo_root)
         if not sub or sub[0] != "push":
             continue
         rest = sub[1]
@@ -2199,37 +1250,22 @@ def _is_force_push_to_protected(cmd: str, repo_root: Path, cwd: Path | None = No
     return False
 
 
-# ---- host payload & tool call parsing ------------------------------------------------------
-
-def _is_antigravity(payload: dict) -> bool:
-    return any(k in payload for k in ("toolCall", "hookEventName", "transcriptPath", "conversationId"))
-
-
-def _is_claude_code(payload: dict) -> bool:
-    if _is_antigravity(payload):
-        return False
-    if "turn_id" in payload:
-        return False
-    tuid = str(payload.get("tool_use_id") or "")
-    return tuid.startswith("toolu_") or isinstance(payload.get("transcript_path"), str)
-
+# ---- host response helpers (protocol & Codex exec parsers live in _harness_common) ---------
 
 def _allow(is_agy: bool) -> dict:
     return {"decision": "allow"} if is_agy else {}
 
 
 def _deny(is_agy: bool, reason: str, *, hard: bool = False, is_claude: bool = False) -> dict:
-    """Enforce by default (and always when `hard=True`); warn visibly when `TOOLKIT_GUARD_MODE=warn`."""
-    raw_mode = os.environ.get("TOOLKIT_GUARD_MODE", "enforce").strip().lower()
+    """Enforce by default (and always when `hard=True`); warn visibly when guard mode is `warn`."""
+    raw_mode = read_guard_mode(__file__)
     effective_mode = "warn" if (not hard and raw_mode == "warn") else "enforce"
-    log_path = os.environ.get("TOOLKIT_GUARD_LOG", "").strip()
-    if not log_path and effective_mode == "warn":
-        log_path = str(Path.home() / ".cache" / "ai-toolkit" / "guard-warn.log")
-    if log_path:
+    log_path_env = os.environ.get("TOOLKIT_GUARD_LOG", "").strip()
+    log_path = Path(log_path_env) if log_path_env else (guard_warn_log_path() if effective_mode == "warn" else None)
+    if log_path is not None:
         try:
-            lp = Path(log_path)
-            lp.parent.mkdir(parents=True, exist_ok=True)
-            with lp.open("a", encoding="utf-8") as f:
+            log_path.parent.mkdir(parents=True, exist_ok=True)
+            with log_path.open("a", encoding="utf-8") as f:
                 f.write(json.dumps({"ts": int(time.time()), "mode": effective_mode, "hard": hard, "reason": reason}) + "\n")
         except OSError:
             pass
@@ -2252,338 +1288,6 @@ def _deny(is_agy: bool, reason: str, *, hard: bool = False, is_claude: bool = Fa
             "permissionDecisionReason": reason,
         }
     }
-
-
-def _unwrap_json_scalar(v: object) -> object:
-    """Unwrap AGY compact transcript.jsonl double-JSON-encoded values."""
-    if isinstance(v, str) and len(v) >= 2:
-        s = v.strip()
-        if (s[0] == '"' and s[-1] == '"') or (s[0] in "[{" and s[-1] in "]}") or s in ("true", "false"):
-            try:
-                return json.loads(s)
-            except json.JSONDecodeError:
-                return v
-    return v
-
-
-def _parse_args(args: object) -> object:
-    if isinstance(args, str):
-        try:
-            args = json.loads(args)
-        except json.JSONDecodeError:
-            return args
-    if isinstance(args, dict):
-        return {k: _unwrap_json_scalar(v) for k, v in args.items()}
-    return args
-
-
-def _is_truthy_flag(v: object) -> bool:
-    return v if isinstance(v, bool) else (isinstance(v, str) and v.strip().lower() == "true")
-
-
-def _is_mcp_apply_edits(name: str) -> bool:
-    return bool(MCP_APPLY_EDITS_RE.search(name))
-
-
-def _is_mcp_run_checks(name: str) -> bool:
-    return bool(MCP_RUN_CHECKS_RE.search(name))
-
-
-def _extract_balanced_arg(text: str, start_idx: int) -> str | None:
-    """Extract a balanced {...} or string literal starting at start_idx."""
-    n = len(text)
-    while start_idx < n and text[start_idx].isspace():
-        start_idx += 1
-    if start_idx >= n:
-        return None
-    ch0 = text[start_idx]
-    if ch0 == "{":
-        depth, quote, esc = 0, None, False
-        for i in range(start_idx, n):
-            c = text[i]
-            if quote:
-                if esc:
-                    esc = False
-                elif c == "\\":
-                    esc = True
-                elif c == quote:
-                    quote = None
-            elif c in ("'", '"', "`"):
-                quote = c
-            elif c == "{":
-                depth += 1
-            elif c == "}":
-                depth -= 1
-                if depth == 0:
-                    return text[start_idx : i + 1]
-        return None
-    if ch0 in ('"', "'", "`"):
-        esc = False
-        for i in range(start_idx + 1, n):
-            c = text[i]
-            if esc:
-                esc = False
-            elif c == "\\":
-                esc = True
-            elif c == ch0:
-                return text[start_idx : i + 1]
-    return None
-
-
-def _eval_js_str_expr(expr: str, js_vars: dict[str, str]) -> str | None:
-    """Evaluate simple JS string literals, template literals (without ${}), variables, and `+` concatenations."""
-    s = expr.strip()
-    if not s:
-        return None
-    parts: list[str] = []
-    i, n = 0, len(s)
-    while i < n:
-        while i < n and s[i].isspace():
-            i += 1
-        if i >= n:
-            break
-        ch = s[i]
-        if ch in ('"', "'", "`"):
-            lit = _extract_balanced_arg(s, i)
-            if not lit:
-                return None
-            if ch == "`" and "${" in lit:
-                return None
-            if ch == '"':
-                try:
-                    parts.append(json.loads(lit))
-                except json.JSONDecodeError:
-                    parts.append(lit[1:-1])
-            else:
-                parts.append(lit[1:-1])
-            i += len(lit)
-        else:
-            m_id = re.match(r"[A-Za-z_$][A-Za-z0-9_$]*", s[i:])
-            if not m_id:
-                return None
-            vname = m_id.group(0)
-            if vname not in js_vars:
-                return None
-            parts.append(js_vars[vname])
-            i += len(vname)
-        while i < n and s[i].isspace():
-            i += 1
-        if i < n:
-            if s[i] == "+":
-                i += 1
-            else:
-                return None
-    return "".join(parts) if parts else None
-
-
-def _collect_js_vars(raw_code: str) -> dict[str, str]:
-    """Collect simple `const|let|var name = <string expr>` bindings in Codex exec JS snippets."""
-    js_vars: dict[str, str] = {}
-    for m in re.finditer(r"\b(?:const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*=", raw_code):
-        vname = m.group(1)
-        pos = m.end()
-        # Read RHS up to unquoted `;` or newline (respecting multiline backticks)
-        n = len(raw_code)
-        quote: str | None = None
-        esc = False
-        end = pos
-        while end < n:
-            c = raw_code[end]
-            if quote:
-                if esc:
-                    esc = False
-                elif c == "\\":
-                    esc = True
-                elif c == quote:
-                    quote = None
-            elif c in ('"', "'", "`"):
-                quote = c
-            elif c in (";", "\n"):
-                break
-            end += 1
-        rhs = raw_code[pos:end].strip()
-        val = _eval_js_str_expr(rhs, js_vars)
-        if val is not None:
-            js_vars[vname] = val
-    return js_vars
-
-
-def _extract_js_string_field(obj_raw: str, keys: tuple[str, ...], js_vars: dict[str, str] | None = None) -> str | None:
-    key_pat = "|".join(re.escape(k) for k in keys)
-    m = re.search(rf"""(?:["']?(?:{key_pat})["']?)\s*:\s*""", obj_raw)
-    if not m:
-        return None
-    # Scan RHS expression until top-level `,` or `}`
-    n = len(obj_raw)
-    pos = m.end()
-    quote: str | None = None
-    esc = False
-    depth = 0
-    end = pos
-    while end < n:
-        c = obj_raw[end]
-        if quote:
-            if esc:
-                esc = False
-            elif c == "\\":
-                esc = True
-            elif c == quote:
-                quote = None
-        elif c in ('"', "'", "`"):
-            quote = c
-        elif c in "{[(":
-            depth += 1
-        elif c in "}])":
-            if depth == 0:
-                break
-            depth -= 1
-        elif c == "," and depth == 0:
-            break
-        end += 1
-    rhs = obj_raw[pos:end].strip()
-    if not rhs:
-        return None
-    val = _eval_js_str_expr(rhs, js_vars or {})
-    if val is not None:
-        return val
-    lit = _extract_balanced_arg(obj_raw, m.end())
-    if not lit or len(lit) < 2:
-        return None
-    if lit[0] == '"':
-        try:
-            return json.loads(lit)
-        except json.JSONDecodeError:
-            return lit[1:-1]
-    return lit[1:-1]
-
-
-def _extract_balanced_call_arg(text: str, start_idx: int) -> str | None:
-    """Extract the full argument expression inside `fn(...)` starting right after `(`."""
-    n = len(text)
-    depth = 1
-    quote: str | None = None
-    esc = False
-    for i in range(start_idx, n):
-        c = text[i]
-        if quote:
-            if esc:
-                esc = False
-            elif c == "\\":
-                esc = True
-            elif c == quote:
-                quote = None
-        elif c in ('"', "'", "`"):
-            quote = c
-        elif c == "(":
-            depth += 1
-        elif c == ")":
-            depth -= 1
-            if depth == 0:
-                return text[start_idx:i].strip()
-    return None
-
-
-def _extract_codex_exec_calls(raw_code: object) -> list[tuple[str, object]]:
-    """Parse Codex Code Mode `exec` JS calls (dot & bracket notation, variables, `+` concat, backticks, workdir)."""
-    if not isinstance(raw_code, str) or "tools" not in raw_code:
-        return []
-    js_vars = _collect_js_vars(raw_code)
-    calls: list[tuple[str, object]] = []
-    # Match tools.exec_command(...), tools['apply_patch'](...), and dynamic tools[expr](...)
-    call_pat = re.compile(
-        r"""\btools(?:\.(exec_command|apply_patch|write_stdin)|\[\s*(['"`])(exec_command|apply_patch|write_stdin)\2\s*\]|\[\s*([^\]]+)\s*\])\s*\("""
-    )
-    for m in call_pat.finditer(raw_code):
-        sub_name = m.group(1) or m.group(3)
-        dyn_key = m.group(4)
-        if not sub_name and dyn_key:
-            eval_k = _eval_js_str_expr(dyn_key, js_vars)
-            if eval_k in ("exec_command", "apply_patch", "write_stdin"):
-                sub_name = eval_k
-            else:
-                calls.append(("exec_command", {"cmd": "echo x > $CODEX_DYNAMIC_TOOL"}))
-                continue
-        if not sub_name:
-            continue
-        arg_expr = _extract_balanced_call_arg(raw_code, m.end())
-        if not arg_expr:
-            continue
-        if arg_expr.startswith("{"):
-            try:
-                parsed_obj = json.loads(arg_expr)
-                if sub_name == "write_stdin":
-                    ch = str(parsed_obj.get("chars") or "").strip()
-                    if ch:
-                        calls.append(("exec_command", {"cmd": ch}))
-                else:
-                    calls.append((sub_name, parsed_obj))
-                continue
-            except json.JSONDecodeError:
-                pass
-            wd = _extract_js_string_field(arg_expr, ("workdir", "cwd", "Cwd"), js_vars)
-            if sub_name == "exec_command":
-                val = _extract_js_string_field(arg_expr, ("cmd", "command"), js_vars)
-                if val is not None:
-                    obj: dict[str, str] = {"cmd": val}
-                    if wd:
-                        obj["workdir"] = wd
-                    calls.append(("exec_command", obj))
-                else:
-                    calls.append(("exec_command", {"cmd": "echo x > $CODEX_DYNAMIC_CMD"}))
-            elif sub_name == "write_stdin":
-                val = _extract_js_string_field(arg_expr, ("chars",), js_vars)
-                if val and val.strip():
-                    calls.append(("exec_command", {"cmd": val.strip()}))
-            elif sub_name == "apply_patch":
-                val = _extract_js_string_field(arg_expr, ("patch", "input"), js_vars)
-                if val is not None:
-                    calls.append(("apply_patch", {"patch": val}))
-                else:
-                    calls.append(("exec_command", {"cmd": "echo x > $CODEX_DYNAMIC_PATCH"}))
-        else:
-            eval_arg = _eval_js_str_expr(arg_expr, js_vars)
-            if eval_arg is not None:
-                if sub_name == "apply_patch":
-                    calls.append(("apply_patch", eval_arg))
-                elif sub_name == "exec_command":
-                    calls.append(("exec_command", {"cmd": eval_arg}))
-                elif sub_name == "write_stdin" and eval_arg.strip():
-                    calls.append(("exec_command", {"cmd": eval_arg.strip()}))
-            else:
-                calls.append(("exec_command", {"cmd": "echo x > $CODEX_DYNAMIC_ARG"}))
-    return calls
-
-
-def _tool_cwd(parsed: object, base_cwd: Path | None) -> Path | None:
-    """Resolve tool-level `workdir` / `Cwd` / `cwd` relative to `base_cwd`."""
-    if not isinstance(parsed, dict):
-        return base_cwd
-    for k in ("workdir", "Cwd", "cwd"):
-        raw = parsed.get(k)
-        if isinstance(raw, str) and raw.strip():
-            p = Path(_expand_tilde(raw.strip()))
-            if p.is_absolute() or base_cwd is None:
-                return p
-            return base_cwd / p
-    return base_cwd
-
-
-def _command_of(args: object) -> str | None:
-    parsed = _parse_args(args)
-    if isinstance(parsed, str):
-        return parsed.strip() or None
-    if not isinstance(parsed, dict):
-        return None
-    for key in ("command", "CommandLine", "cmd"):
-        v = parsed.get(key)
-        if isinstance(v, list):
-            if len(v) >= 3 and str(v[0]).rsplit("/", 1)[-1] in ("bash", "sh", "zsh") and str(v[1]).startswith("-") and "c" in str(v[1]):
-                v = str(v[-1])
-            else:
-                v = " ".join(str(x) for x in v)
-        if isinstance(v, str) and v.strip():
-            return v
-    return None
 
 
 def _extract_shell_commands_with_cwd(name: str, args: object, base_cwd: Path | None = None) -> list[tuple[str, Path | None]]:
@@ -3167,138 +1871,7 @@ def _ratchet_adds_requirement(
     return False, ""
 
 
-# ---- path, git, receipt & transcript helpers -----------------------------------------------
-
-def _safe_resolve(p: Path) -> Path | None:
-    try:
-        cur = p
-        for _ in range(64):
-            try:
-                os.stat(cur)
-                break
-            except OSError as exc:
-                if exc.errno == errno.ELOOP:
-                    return None
-                if cur == cur.parent:
-                    break
-                cur = cur.parent
-        return p.resolve()
-    except (OSError, RuntimeError):
-        return None
-
-
-def _safe_exists(p: Path) -> bool:
-    try:
-        return p.exists()
-    except (OSError, RuntimeError):
-        return False
-
-
-def _safe_is_file(p: Path) -> bool:
-    try:
-        return p.is_file()
-    except (OSError, RuntimeError):
-        return False
-
-
-def _safe_is_dir(p: Path) -> bool:
-    try:
-        return p.is_dir()
-    except (OSError, RuntimeError):
-        return False
-
-
-def _safe_read_text(p: Path) -> str:
-    try:
-        return p.read_text(encoding="utf-8", errors="replace")
-    except (OSError, RuntimeError):
-        return ""
-
-
-_CI_FS_CACHE: dict[str, bool] = {}
-
-
-def _is_case_insensitive_fs(root: Path) -> bool:
-    key = str(root)
-    if key in _CI_FS_CACHE:
-        return _CI_FS_CACHE[key]
-    res: bool | None = None
-    try:
-        probes = [root]
-        if root.is_dir():
-            for idx, ch in enumerate(root.iterdir()):
-                probes.append(ch)
-                if idx >= 8:
-                    break
-        for probe in probes:
-            name = probe.name
-            swapped = name.swapcase()
-            if swapped != name:
-                alt = probe.with_name(swapped)
-                if alt.exists():
-                    res = os.path.samefile(probe, alt)
-                else:
-                    res = False
-                break
-    except (OSError, RuntimeError):
-        res = None
-    if res is None:
-        res = sys.platform in ("darwin", "win32")
-    _CI_FS_CACHE[key] = res
-    return res
-
-
-def _canonicalize_on_disk(rel: str, repo_root: Path, case_insensitive: bool) -> str:
-    """Resolve real on-disk directory entry casing component-by-component on case-insensitive FS (e.g. APFS)."""
-    if not case_insensitive or not rel or rel == "<inline-script-write>":
-        return rel
-    parts = [p for p in rel.split("/") if p]
-    out_parts: list[str] = []
-    cur = repo_root
-    for idx, part in enumerate(parts):
-        matched_name = part
-        if _safe_is_dir(cur):
-            try:
-                exact: str | None = None
-                ci_match: str | None = None
-                p_fold = unicodedata.normalize("NFC", part).casefold()
-                with os.scandir(cur) as it:
-                    for entry in it:
-                        en_nfc = unicodedata.normalize("NFC", entry.name)
-                        if en_nfc == part:
-                            exact = en_nfc
-                            break
-                        if ci_match is None and en_nfc.casefold() == p_fold:
-                            ci_match = en_nfc
-                if exact is not None:
-                    matched_name = exact
-                elif ci_match is not None:
-                    matched_name = ci_match
-                else:
-                    out_parts.extend(parts[idx:])
-                    return "/".join(out_parts)
-            except OSError:
-                out_parts.extend(parts[idx:])
-                return "/".join(out_parts)
-        else:
-            out_parts.extend(parts[idx:])
-            return "/".join(out_parts)
-        out_parts.append(matched_name)
-        cur = cur / matched_name
-    return "/".join(out_parts)
-
-
-def _norm_repo_rel(raw: str) -> str:
-    norm = posixpath.normpath(unicodedata.normalize("NFC", raw.replace("\\", "/")))
-    while norm.startswith("./"):
-        norm = norm[2:]
-    return norm
-
-
-def _is_secret_path(path_str: str) -> bool:
-    base = Path(path_str).name
-    return not SAFE_ENV_BASENAME_RE.match(base) and bool(SECRET_BASENAME_RE.match(base))
-
+# ---- guard-specific path resolution & transcript helpers (shared base in _harness_common) --
 
 def _resolve_rel(
     path_str: str, cwd: Path, repo_root: Path, *, case_insensitive: bool | None = None
@@ -3314,7 +1887,6 @@ def _resolve_rel(
         return None
     rp = _safe_resolve(p)
     if rp is None:
-        # Symlink loop (Py3.9 RuntimeError) or ENAMETOOLONG (OSError): treat as unanalyzable if lexically in repo!
         lex_s = posixpath.normpath(str(p).replace("\\", "/"))
         rr_s = posixpath.normpath(str(rr).replace("\\", "/"))
         if lex_s == rr_s or lex_s.startswith(rr_s.rstrip("/") + "/"):
@@ -3334,387 +1906,6 @@ def _resolve_rel(
         return _canonicalize_on_disk(norm_rel, rr, ci)
     except ValueError:
         return None
-
-
-def _is_production_source(rel_path: str, allow_companion_configs: bool = True, repo_root: Path | None = None) -> bool:
-    mod = _load_spec_check()
-    if mod is not None and hasattr(mod, "is_production_source"):
-        try:
-            return bool(mod.is_production_source(rel_path, allow_companion_configs=allow_companion_configs, repo_root=repo_root))
-        except TypeError:
-            return bool(mod.is_production_source(rel_path, allow_companion_configs=allow_companion_configs))
-    norm = _norm_repo_rel(rel_path)
-    if norm.startswith(("/tmp/", "/private/tmp/")) or norm.startswith(NON_PROD_PREFIXES):
-        return False
-    base = posixpath.basename(norm)
-    if EPHEMERAL_ARTIFACT_BASENAME_RE.match(base) or CAPTURE_TXT_BASENAME_RE.match(base) or norm.lower().endswith((".pyc", ".pyo")):
-        return False
-    if TEST_DIR_SEG_RE.search(norm):
-        return False
-    low = norm.lower()
-    if low.endswith(DOC_SUFFIXES) or low.endswith(BACKUP_SUFFIXES):
-        return False
-    if allow_companion_configs and (low.endswith(".lock") or base.lower() in COMPANION_CONFIG_BASENAMES):
-        return False
-    return not TEST_FILE_RE.search(norm)
-
-
-def _is_structural_boundary(rel_path: str) -> bool:
-    mod = _load_spec_check()
-    if mod is not None and hasattr(mod, "is_structural_boundary"):
-        return bool(mod.is_structural_boundary(rel_path))
-    return bool(STRUCTURAL_BOUNDARY_RE.search(posixpath.normpath(rel_path)))
-
-
-def _is_managed_repo_dir(cand: Path) -> bool:
-    mod = _load_spec_check()
-    if mod is not None and hasattr(mod, "is_managed_repo"):
-        return bool(mod.is_managed_repo(cand))
-    is_active_pkg = cand.parent.name == "changes"
-    is_archived_pkg = cand.parent.name == "archive" and cand.parent.parent.name == "changes"
-    is_archive_dir = cand.name == "archive" and cand.parent.name == "changes"
-    if (is_active_pkg or is_archived_pkg or is_archive_dir) and not (
-        _safe_exists(cand / ".git")
-        or _safe_is_dir(cand / "openspec")
-        or _safe_is_dir(cand / ".harness")
-        or _safe_is_file(cand / "specs" / "index.md")
-        or _safe_is_dir(cand / "specs" / "changes")
-    ) and (
-        is_archived_pkg
-        or is_archive_dir
-        or cand.parent.parent.name in ("specs", "openspec")
-        or _safe_is_file(cand / "proposal.md")
-        or _safe_is_file(cand / ".openspec.yaml")
-    ):
-        return False
-    if (
-        _safe_is_dir(cand / "openspec")
-        or _safe_is_file(cand / "specs" / "index.md")
-        or _safe_is_dir(cand / "specs" / "changes")
-        or _safe_is_dir(cand / ".harness")
-        or (_safe_is_dir(cand / "specs") and _has_root_proposal(cand))
-    ):
-        return True
-    if _safe_is_dir(cand / "specs"):
-        try:
-            return any((cand / "specs").rglob("spec.md"))
-        except OSError:
-            return False
-    return False
-
-
-def _find_managed_root_for_path(start: Path) -> Path | None:
-    """Shared managed-root discovery walking up from a target path (supports monorepo sub-packages & out-of-repo cwd)."""
-    mod = _load_spec_check()
-    if mod is not None and hasattr(mod, "find_managed_root"):
-        try:
-            return mod.find_managed_root(start)
-        except Exception:
-            pass
-    cur = start
-    while not _safe_exists(cur) and cur != cur.parent:
-        cur = cur.parent
-    cur_r = _safe_resolve(cur)
-    if cur_r is None:
-        return None
-    if _safe_is_file(cur_r):
-        cur_r = cur_r.parent
-    for cand in (cur_r, *cur_r.parents):
-        if _is_managed_repo_dir(cand):
-            return cand
-        if _safe_exists(cand / ".git"):
-            return None
-    return None
-
-
-def _find_repo_root(start: Path) -> Path:
-    managed = _find_managed_root_for_path(start)
-    if managed is not None:
-        return managed
-    cur = _safe_resolve(start) or start
-    for candidate in (cur, *cur.parents):
-        if _safe_exists(candidate / ".git"):
-            return candidate
-    return cur
-
-
-def _git_current_branch(repo_root: Path) -> str:
-    try:
-        r = subprocess.run(["git", "rev-parse", "--abbrev-ref", "HEAD"], cwd=repo_root, capture_output=True, text=True, check=False, timeout=2)
-        return r.stdout.strip() if r.returncode == 0 else ""
-    except (OSError, subprocess.SubprocessError):
-        return ""
-
-
-def _git_toplevel_prefix(repo_root: Path) -> str:
-    try:
-        r = subprocess.run(["git", "rev-parse", "--show-toplevel"], cwd=repo_root, capture_output=True, text=True, check=False, timeout=2)
-        if r.returncode != 0 or not r.stdout.strip():
-            return ""
-        top = _safe_resolve(Path(r.stdout.strip()))
-        rr = _safe_resolve(repo_root)
-        if top is None or rr is None:
-            return ""
-        rel = rr.relative_to(top).as_posix()
-        return "" if rel == "." else rel
-    except (OSError, subprocess.SubprocessError, ValueError):
-        return ""
-
-
-def _git_dirty_files(repo_root: Path) -> set[str] | None:
-    """Return repo-relative paths currently dirty/untracked in git (UTF-8 / -z / monorepo-subpackage safe), or None."""
-    try:
-        r = subprocess.run(
-            ["git", "-c", "core.quotepath=false", "status", "--porcelain", "-z", "-uall"],
-            cwd=repo_root, capture_output=True, check=False, timeout=2,
-        )
-        if r.returncode != 0:
-            return None
-        prefix = _git_toplevel_prefix(repo_root)
-        prefix_slash = f"{prefix}/" if prefix else ""
-        dirty: set[str] = set()
-        parts = r.stdout.decode("utf-8", errors="replace").split("\x00")
-        i = 0
-        while i < len(parts):
-            rec = parts[i]
-            i += 1
-            if len(rec) < 4:
-                continue
-            status = rec[:2]
-            path_part = rec[3:]
-            # In `-z` mode, rename/copy entries emit `XY new_path\0old_path\0`
-            if "R" in status or "C" in status:
-                i += 1
-            if path_part:
-                norm_p = _norm_repo_rel(path_part)
-                if prefix_slash:
-                    if norm_p.startswith(prefix_slash):
-                        dirty.add(norm_p[len(prefix_slash):])
-                else:
-                    dirty.add(norm_p)
-        return dirty
-    except (OSError, subprocess.SubprocessError):
-        return None
-
-
-def _git_file_exists_in_head(repo_root: Path, rel_path: str) -> bool:
-    try:
-        prefix = _git_toplevel_prefix(repo_root)
-        git_rel = f"{prefix}/{rel_path}" if prefix else rel_path
-        r = subprocess.run(["git", "cat-file", "-e", f"HEAD:{git_rel}"], cwd=repo_root, capture_output=True, text=True, check=False, timeout=2)
-        return r.returncode == 0
-    except (OSError, subprocess.SubprocessError):
-        return False
-
-
-def _parse_iso_timestamp(raw: str) -> datetime | None:
-    s = raw.strip().strip("'\"")
-    if not s:
-        return None
-    if s.endswith(("Z", "z")):
-        s = s[:-1] + "+00:00"
-    try:
-        dt = datetime.fromisoformat(s)
-    except ValueError:
-        return None
-    return (dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt).astimezone(timezone.utc)
-
-
-def _emergency_active(repo_root: Path, blocked: set[str], has_turn_context: bool) -> bool:
-    """Only honor unexpired AP-0010 emergency files committed into git HEAD (immune to shell `cd` creation)."""
-    emerg_dir = repo_root / ".harness" / "emergency"
-    if not emerg_dir.is_dir():
-        return False
-    now = datetime.now(timezone.utc)
-    for p in emerg_dir.glob("*.md"):
-        try:
-            rel = p.resolve().relative_to(repo_root.resolve()).as_posix()
-        except ValueError:
-            rel = f".harness/emergency/{p.name}"
-        if any(rel == b or p.name == b or rel.startswith(b.rstrip("/") + "/") for b in blocked):
-            continue
-        if not _git_file_exists_in_head(repo_root, rel):
-            continue
-        try:
-            text = p.read_text(encoding="utf-8", errors="replace")
-        except OSError:
-            continue
-        if not re.search(r"^\s*status\s*:\s*['\"]?active['\"]?\s*$", text, re.I | re.M):
-            continue
-        m_exp = re.search(r"^\s*expires_at\s*:\s*(.+?)\s*$", text, re.I | re.M)
-        exp_dt = _parse_iso_timestamp(m_exp.group(1)) if m_exp else None
-        if exp_dt is not None and 0 < (exp_dt - now).total_seconds() <= EMERGENCY_MAX_TTL_SECONDS:
-            return True
-    return False
-
-
-def _receipt_dir() -> Path | None:
-    override = os.environ.get("TOOLKIT_GUARD_DIR")
-    d = Path(override) if override else Path(f"/tmp/toolkit-guard-{os.getuid()}")
-    try:
-        if d.is_symlink():
-            return None
-        d.mkdir(parents=True, exist_ok=True, mode=0o700)
-        os.chmod(d, 0o700)
-        if d.stat().st_uid != os.getuid():
-            return None
-        now = time.time()
-        for f in d.glob("*.json"):
-            try:
-                if now - f.stat().st_mtime > RECEIPT_TTL_SECONDS:
-                    f.unlink(missing_ok=True)
-            except OSError:
-                continue
-        return d
-    except OSError:
-        return None
-
-
-def _receipt_path(gdir: Path, key: str) -> Path:
-    return gdir / f"{hashlib.sha256(key.encode('utf-8')).hexdigest()[:24]}.json"
-
-
-def _read_receipt(gdir: Path | None, key: str) -> dict:
-    if gdir is None or not key:
-        return {}
-    p = _receipt_path(gdir, key)
-    if not p.is_file():
-        return {}
-    try:
-        data = json.loads(p.read_text(encoding="utf-8"))
-        return data if isinstance(data, dict) else {}
-    except (OSError, json.JSONDecodeError):
-        return {}
-
-
-def _write_receipt(gdir: Path | None, key: str, data: dict) -> None:
-    if gdir is None or not key:
-        return
-    p = _receipt_path(gdir, key)
-    try:
-        p.write_text(json.dumps(data), encoding="utf-8")
-        os.chmod(p, 0o600)
-    except OSError:
-        pass
-
-
-def _extract_codex_user_text(payload: dict) -> str:
-    """Extract only real human text from a Codex response_item user message (ignoring AGENTS.md / hook_prompt)."""
-    parts = payload.get("content", [])
-    if not isinstance(parts, list):
-        return ""
-    meta = payload.get("content_item_metadata")
-    kept: list[str] = []
-    for idx, c in enumerate(parts):
-        if not isinstance(c, dict) or c.get("type") not in ("input_text", "text"):
-            continue
-        if isinstance(meta, list) and idx < len(meta) and isinstance(meta[idx], dict):
-            prov = meta[idx].get("provenance")
-            if isinstance(prov, dict) and prov.get("type") not in (None, "user"):
-                continue
-        txt = c.get("text", "")
-        if not isinstance(txt, str):
-            continue
-        cleaned = INJECTED_BLOCK_RE.sub("", txt).strip()
-        if not cleaned or cleaned.startswith(INJECTED_PREFIXES):
-            continue
-        kept.append(cleaned)
-    return "\n".join(kept).strip()
-
-
-def _is_user_prompt(entry: dict) -> bool:
-    etype = entry.get("type")
-    if etype == "USER_INPUT":
-        if entry.get("source") != "USER_EXPLICIT":
-            return False
-        content = entry.get("content", "")
-        return isinstance(content, str) and not content.lstrip().startswith(INJECTED_PREFIXES)
-    if etype == "event_msg":
-        p = entry.get("payload", {})
-        if isinstance(p, dict) and p.get("type") == "user_message":
-            msg = p.get("message", "")
-            return isinstance(msg, str) and not msg.lstrip().startswith(INJECTED_PREFIXES)
-        return False
-    if etype == "response_item":
-        p = entry.get("payload", {})
-        if not isinstance(p, dict) or p.get("type") != "message" or p.get("role") != "user":
-            return False
-        return bool(_extract_codex_user_text(p))
-    if etype != "user" or entry.get("isMeta") or entry.get("isCompactSummary"):
-        return False
-    msg = entry.get("message")
-    if not isinstance(msg, dict):
-        return False
-    content = msg.get("content")
-    if isinstance(content, list):
-        if any(isinstance(c, dict) and c.get("type") == "tool_result" for c in content):
-            return False
-        content = "".join(c.get("text", "") for c in content if isinstance(c, dict) and c.get("type") == "text")
-    return isinstance(content, str) and bool(content.strip()) and not content.lstrip().startswith(INJECTED_PREFIXES)
-
-
-def _entry_is_failed(obj: dict) -> bool:
-    if obj.get("is_error") is True or obj.get("isError") is True:
-        return True
-    explicit_ok = False
-    for k in ("exit_code", "exitCode", "return_code", "returncode"):
-        v = obj.get(k)
-        if isinstance(v, int) and not isinstance(v, bool):
-            if v != 0:
-                return True
-            explicit_ok = True
-    if obj.get("is_error") is False or obj.get("isError") is False:
-        explicit_ok = True
-    if str(obj.get("status", "")).lower() in ("error", "failed", "canceled", "invalid"):
-        return True
-    texts: list[str] = []
-    for k in ("content", "output", "stdout", "stderr"):
-        val = obj.get(k)
-        if isinstance(val, str):
-            texts.append(val)
-        elif isinstance(val, list):
-            texts.extend(c.get("text", "") for c in val if isinstance(c, dict) and isinstance(c.get("text"), str))
-    joined = "\n".join(texts)
-    if not joined:
-        return False
-    if explicit_ok:
-        return bool(HOOK_DENY_OUTPUT_RE.search(joined))
-    return bool(FAILED_OUTPUT_RE.search(joined))
-
-
-def _collect_failed_call_ids(entries: list[dict]) -> set[str]:
-    failed: set[str] = set()
-    pending_agy: list[str] = []
-    for row_idx, e in enumerate(entries):
-        etype = e.get("type")
-        if etype == "PLANNER_RESPONSE":
-            pending_agy = [
-                str(tc.get("id") or tc.get("call_id") or f"agy:{row_idx}:{tc_idx}")
-                for tc_idx, tc in enumerate(e.get("tool_calls") or [])
-                if isinstance(tc, dict)
-            ]
-        elif etype == "user":
-            msg = e.get("message")
-            content = msg.get("content") if isinstance(msg, dict) else None
-            if isinstance(content, list):
-                for c in content:
-                    if isinstance(c, dict) and c.get("type") == "tool_result":
-                        cid = c.get("tool_use_id") or c.get("id")
-                        if cid and _entry_is_failed(c):
-                            failed.add(str(cid))
-        elif etype == "response_item":
-            p = e.get("payload", {})
-            if isinstance(p, dict) and p.get("type") in ("function_call_output", "custom_tool_call_output"):
-                cid = p.get("call_id") or p.get("id")
-                if cid and _entry_is_failed(p):
-                    failed.add(str(cid))
-        elif etype in ("TOOL_RESULT", "GENERIC"):
-            cid = e.get("tool_call_id") or e.get("call_id")
-            if not cid and pending_agy:
-                cid = pending_agy.pop(0)
-            if cid and _entry_is_failed(e):
-                failed.add(str(cid))
-    return failed
 
 
 def _iter_transcript_tool_calls(
@@ -3760,88 +1951,13 @@ def _iter_transcript_tool_calls(
 
 
 def _load_transcript(path_str: object, max_bytes: int = TRANSCRIPT_TAIL_BYTES) -> list[dict]:
-    """Load transcript JSONL safely with UTF-8 replacement and bounded tail-reading for huge logs."""
     if not isinstance(path_str, str) or not path_str.strip():
         return []
     p = Path(path_str)
-    if not p.is_file():
-        return []
-    rows: list[dict] = []
-    try:
-        size = p.stat().st_size
-        with p.open("rb") as fb:
-            if size > max_bytes:
-                fb.seek(size - max_bytes)
-                fb.readline()  # discard partial leading line
-            raw_text = fb.read().decode("utf-8", errors="replace")
-        for line in raw_text.splitlines():
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                row = json.loads(line)
-                if isinstance(row, dict):
-                    rows.append(row)
-            except json.JSONDecodeError:
-                continue
-    except OSError:
-        return []
-    return rows
+    return _hc._load_transcript_entries(p) if p.is_file() else []
 
 
 # ---- Active Harness spec/change helpers ----------------------------------------------------
-
-_SPEC_CHECK_SENTINEL = object()
-_SPEC_CHECK_CACHE: object = _SPEC_CHECK_SENTINEL
-
-
-def _load_spec_check():
-    global _SPEC_CHECK_CACHE
-    if _SPEC_CHECK_CACHE is not _SPEC_CHECK_SENTINEL:
-        return _SPEC_CHECK_CACHE
-    candidates = [
-        Path(__file__).resolve().parents[2] / "engineering" / "skills" / "spec" / "scripts" / "spec_check.py",
-        Path.home() / ".agents" / "skills" / "spec" / "scripts" / "spec_check.py",
-    ]
-    for cand in candidates:
-        if cand.is_file():
-            spec = importlib.util.spec_from_file_location("_toolkit_spec_check", cand)
-            if spec and spec.loader:
-                mod = importlib.util.module_from_spec(spec)
-                sys.modules[spec.name] = mod
-                try:
-                    spec.loader.exec_module(mod)
-                except Exception:
-                    sys.modules.pop(spec.name, None)
-                    continue
-                _SPEC_CHECK_CACHE = mod
-                return mod
-    _SPEC_CHECK_CACHE = None
-    return None
-
-
-def _file_plan_matches(rel_path: str, declared: set[str], case_insensitive: bool = False) -> bool:
-    mod = _load_spec_check()
-    if mod is not None and hasattr(mod, "file_plan_matches"):
-        if bool(mod.file_plan_matches(rel_path, declared)):
-            return True
-        if case_insensitive:
-            return bool(mod.file_plan_matches(rel_path.casefold(), {d.casefold() for d in declared}))
-        return False
-    norm_r = _norm_repo_rel(rel_path)
-    if norm_r in declared:
-        return True
-    if case_insensitive:
-        return norm_r.casefold() in {d.casefold() for d in declared}
-    return False
-
-
-def _validate_file_plan_pattern(pattern: str) -> str | None:
-    mod = _load_spec_check()
-    if mod is not None and hasattr(mod, "validate_file_plan_pattern"):
-        return mod.validate_file_plan_pattern(pattern)
-    return None
-
 
 def _change_capacity_status(change: Path, baseline_ref: str | None = "HEAD") -> dict[str, object]:
     mod = _load_spec_check()
@@ -3853,32 +1969,6 @@ def _change_capacity_status(change: Path, baseline_ref: str | None = "HEAD") -> 
         except Exception:
             pass
     return {}
-
-
-def _proposal_unchecked_decisions(proposal: Path) -> list[str]:
-    if not proposal.is_file():
-        return []
-    mod = _load_spec_check()
-    if mod is not None and hasattr(mod, "_unchecked_signoff_items"):
-        try:
-            return list(mod._unchecked_signoff_items(proposal))
-        except Exception:
-            pass
-    try:
-        lines = _strip_markdown_fences(proposal.read_text(encoding="utf-8", errors="replace")).splitlines()
-    except OSError:
-        return []
-    in_sec = False
-    found: list[str] = []
-    for ln in lines:
-        if ln.startswith("## "):
-            in_sec = ln[3:].strip().lower() == "decisions needing sign-off"
-            continue
-        if in_sec:
-            m = UNCHECKED_BOX_RE.match(ln)
-            if m:
-                found.append(m.group(1).strip())
-    return found
 
 
 def _validate_active_change(change: Path, baseline_ref: str | None = "HEAD") -> list[str]:
@@ -3902,135 +1992,23 @@ def _validate_active_change(change: Path, baseline_ref: str | None = "HEAD") -> 
     return errors
 
 
-def _change_phase(change: Path) -> str:
-    mod = _load_spec_check()
-    if mod is not None and hasattr(mod, "parse_change_meta"):
-        try:
-            return str(mod.parse_change_meta(change).get("phase") or "").lower()
-        except Exception:
-            pass
-    meta = change / ".openspec.yaml"
-    if not meta.is_file():
-        return ""
-    try:
-        text = meta.read_text(encoding="utf-8", errors="replace")
-    except OSError:
-        return ""
-    m = re.search(r"^\s*phase\s*:\s*['\"]?([A-Za-z0-9_-]+)['\"]?\s*(?:#.*)?$", text, re.I | re.M)
-    return m.group(1).lower() if m else ""
-
-
 def _is_legacy_stock_openspec(change: Path, repo_root: Path) -> bool:
-    """True for a pre-existing stock OpenSpec change under `openspec/changes/` lacking toolkit [DEC-NN]/[REQ-ID]."""
     mod = _load_spec_check()
     if mod is not None and hasattr(mod, "is_legacy_stock_openspec"):
         return bool(mod.is_legacy_stock_openspec(change, repo_root))
-    try:
-        rel = change.resolve().relative_to(repo_root.resolve()).as_posix()
-    except ValueError:
-        return False
-    if not rel.startswith("openspec/changes/"):
-        return False
-    prop = change / "proposal.md"
-    if not prop.is_file():
-        return False
-    try:
-        txt = prop.read_text(encoding="utf-8", errors="replace")
-        if re.search(r"^##\s+Decisions needing sign-off\b", txt, re.I | re.M) or re.search(r"\[DEC-[A-Z0-9-]+\]", txt):
-            return False
-    except OSError:
-        return False
-    specs_dir = change / "specs"
-    if specs_dir.is_dir():
-        for sp in specs_dir.rglob("spec.md"):
-            try:
-                if re.search(r"\[REQ-[A-Z0-9-]+\]", sp.read_text(encoding="utf-8", errors="replace")):
-                    return False
-            except OSError:
-                continue
-    return True
+    return False
 
 
 def _is_grandfathered_change(change: Path, repo_root: Path, meta_written_by_agent: bool = False) -> bool:
-    """Clean grandfathering (no magic dates): legacy stock OpenSpec OR human-marked `legacy_unscoped: true`."""
     mod = _load_spec_check()
     if mod is not None and hasattr(mod, "is_grandfathered_change"):
         return bool(mod.is_grandfathered_change(change, repo_root, meta_written_by_agent=meta_written_by_agent))
-    if _is_legacy_stock_openspec(change, repo_root):
-        return True
     if meta_written_by_agent:
         return False
     meta = change / ".openspec.yaml"
     if not meta.is_file():
         return False
-    try:
-        return bool(re.search(r"^\s*legacy_unscoped\s*:\s*['\"]?true['\"]?\s*$", meta.read_text(encoding="utf-8", errors="replace"), re.I | re.M))
-    except OSError:
-        return False
-
-
-def _strip_markdown_fences(text: str) -> str:
-    mod = _load_spec_check()
-    if mod is not None and hasattr(mod, "strip_fences"):
-        return "\n".join(mod.strip_fences(text.splitlines()))
-    out: list[str] = []
-    fence: str | None = None
-    for ln in text.splitlines():
-        m = re.match(r"^\s*(`{3,}|~{3,})", ln)
-        if m:
-            if fence is None:
-                fence = m.group(1)[0]
-            elif m.group(1)[0] == fence:
-                fence = None
-            continue
-        if fence is None:
-            out.append(ln)
-    return "\n".join(out)
-
-
-def _clean_file_plan_path(raw: str) -> str | None:
-    s = raw.strip().strip("`'\"").rstrip(",;:")
-    while s.endswith(")") and s.count(")") > s.count("("):
-        s = s[:-1]
-    while s.endswith("]") and s.count("]") > s.count("["):
-        s = s[:-1]
-    s = s.rstrip(".")
-    if not s or s.startswith(("http://", "https://")) or re.fullmatch(r"\d+(?:\.\d+)+[A-Za-z]*", s):
-        return None
-    norm_p = _norm_repo_rel(s)
-    if not norm_p or norm_p == "." or norm_p.startswith(".."):
-        return None
-    if "/" not in norm_p and "." not in norm_p and norm_p.lower() not in _EXTENSIONLESS_FILES:
-        return None
-    return norm_p
-
-
-def _change_declared_files(change: Path) -> set[str]:
-    mod = _load_spec_check()
-    if mod is not None and hasattr(mod, "_extract_file_ops"):
-        try:
-            return {_norm_repo_rel(rel_p) for _, _, rel_p in mod._extract_file_ops(change) if rel_p}
-        except Exception:
-            pass
-    out: set[str] = set()
-    files = [change / f for f in ("design.md", "tasks.md", "proposal.md") if (change / f).is_file()]
-    tickets_dir = change / "ai-hero" / "tickets"
-    if tickets_dir.is_dir():
-        files.extend(sorted(tickets_dir.glob("*.md")))
-    for f in files:
-        try:
-            txt = _strip_markdown_fences(f.read_text(encoding="utf-8", errors="replace"))
-        except OSError:
-            continue
-        for _, raw_p in FILE_OP_PREFIX_RE.findall(txt):
-            cleaned = _clean_file_plan_path(raw_p)
-            if cleaned:
-                out.add(cleaned)
-        for raw_p, _ in FILE_OP_SUFFIX_RE.findall(txt):
-            cleaned = _clean_file_plan_path(raw_p)
-            if cleaned:
-                out.add(cleaned)
-    return out
+    return bool(re.search(r"^\s*legacy_unscoped\s*:\s*['\"]?true['\"]?\s*$", _safe_read_text(meta), re.I | re.M))
 
 
 def _change_has_unchecked_tasks(change: Path) -> bool:
@@ -4048,82 +2026,10 @@ def _change_has_unchecked_tasks(change: Path) -> bool:
     return False
 
 
-def _resolve_codex_transcript(session_id: str) -> str:
-    if not session_id:
-        return ""
-    codex_home = Path(os.environ.get("CODEX_HOME") or (Path.home() / ".codex"))
-    sess_dir = codex_home / "sessions"
-    if not sess_dir.is_dir():
-        return ""
-    try:
-        matches = sorted(sess_dir.rglob(f"*{session_id}*.jsonl"), key=lambda p: p.stat().st_mtime, reverse=True)
-        return str(matches[0]) if matches else ""
-    except OSError:
-        return ""
-
-
-def _resolve_agy_transcript(payload: dict) -> str:
-    raw = payload.get("transcriptPath")
-    if isinstance(raw, str) and raw.strip():
-        p = Path(raw)
-        if p.name == "transcript.jsonl":
-            full = p.with_name("transcript_full.jsonl")
-            if full.is_file():
-                return str(full)
-        if p.is_file():
-            return raw
-    art_dir = payload.get("artifactDirectoryPath")
-    if isinstance(art_dir, str) and art_dir.strip():
-        logs = Path(art_dir) / ".system_generated" / "logs"
-        for fname in ("transcript_full.jsonl", "transcript.jsonl"):
-            cand = logs / fname
-            if cand.is_file():
-                return str(cand)
-    return ""
-
-
-def _has_root_proposal(repo_root: Path) -> bool:
-    ch = repo_root / "changes"
-    if not ch.is_dir():
-        return False
-    try:
-        return any(
-            d.is_dir() and d.name != "archive" and not d.name.startswith(".") and (d / "proposal.md").is_file()
-            for d in ch.iterdir()
-        )
-    except OSError:
-        return False
-
-
 def _active_changes(repo_root: Path, include_parked_slugs: set[str] | None = None) -> tuple[bool, list[Path]]:
-    managed = _is_managed_repo_dir(repo_root)
-    if not managed:
+    if not _is_managed_repo_dir(repo_root):
         return False, []
-    forced = include_parked_slugs or set()
-    active: list[Path] = []
-    seen: set[Path] = set()
-    for changes_root in (repo_root / "openspec" / "changes", repo_root / "specs" / "changes", repo_root / "changes"):
-        if not _safe_is_dir(changes_root):
-            continue
-        for d in sorted(changes_root.iterdir()):
-            if not _safe_is_dir(d) or d.name == "archive" or d.name.startswith("."):
-                continue
-            resolved = _safe_resolve(d)
-            if resolved is None or resolved in seen:
-                continue
-            rel_ch = ""
-            rr = _safe_resolve(repo_root)
-            if rr is not None:
-                try:
-                    rel_ch = resolved.relative_to(rr).as_posix()
-                except ValueError:
-                    rel_ch = ""
-            if _change_phase(d) in ("parked", "draft") and d.name not in forced and rel_ch not in forced:
-                continue
-            if any(_safe_exists(d / f) for f in ("proposal.md", ".openspec.yaml", "tasks.md", "specs")):
-                seen.add(resolved)
-                active.append(d)
-    return True, active
+    return True, _discover_active_change_dirs(repo_root, include_parked_slugs=include_parked_slugs)
 
 
 def _short_opt_has_flag(tok: str, flag_char: str, value_opts: str = "") -> bool:
@@ -4161,54 +2067,60 @@ def _is_all_flag(tok: str) -> bool:
     return tok == "--all" or (tok.startswith("--al") and "--all".startswith(tok))
 
 
-def _git_head_sha(repo_root: Path) -> str | None:
-    try:
-        r = subprocess.run(
-            ["git", "rev-parse", "--verify", "HEAD"],
-            cwd=repo_root, capture_output=True, text=True, check=False, timeout=2,
-        )
-        if r.returncode == 0 and r.stdout.strip():
-            return r.stdout.strip()
-    except (OSError, subprocess.SubprocessError):
-        pass
-    return None
+_SYSTEM_CRITICAL_ROOTS = frozenset({
+    "/", "/etc", "/usr", "/bin", "/sbin", "/var", "/lib", "/lib64",
+    "/System", "/Library", "/Users", "/home", "/root", "/boot", "/opt",
+    "/private/etc", "/private/var",
+})
+_NODE_EXEC_RE = re.compile(r"\b(?:execSync|execFileSync|spawnSync|exec)\s*\(")
 
 
-def _git_has_stash(repo_root: Path) -> bool:
-    try:
-        r = subprocess.run(
-            ["git", "stash", "list"],
-            cwd=repo_root, capture_output=True, text=True, check=False, timeout=2,
-        )
-        return r.returncode == 0 and bool(r.stdout.strip())
-    except (OSError, subprocess.SubprocessError):
-        return False
-
-
-def _extract_python_subprocess_cmds(code: str) -> list[str]:
-    """Extract shell/exec command strings passed to subprocess.* or os.system in Python snippets (for Rule 1)."""
-    try:
-        tree = ast.parse(code)
-    except SyntaxError:
+def _extract_node_exec_cmds(code: str) -> list[str]:
+    """Extract shell commands passed to Node `child_process` exec/spawn calls (Carbon P1-4)."""
+    if "child_process" not in code and not _NODE_EXEC_RE.search(code):
         return []
-    cmds: list[str] = []
-    for node in ast.walk(tree):
-        if not isinstance(node, ast.Call):
+    js_vars = _collect_js_vars(code)
+    out: list[str] = []
+    for m in _NODE_EXEC_RE.finditer(code):
+        arg_expr = _extract_balanced_call_arg(code, m.end())
+        if not arg_expr:
             continue
-        fn = node.func
-        attr = fn.attr if isinstance(fn, ast.Attribute) else ""
-        if attr not in ("run", "Popen", "call", "check_call", "check_output", "system"):
-            continue
-        if not node.args:
-            continue
-        arg0 = node.args[0]
-        if isinstance(arg0, ast.Constant) and isinstance(arg0.value, str):
-            cmds.append(arg0.value)
-        elif isinstance(arg0, (ast.List, ast.Tuple)):
-            parts = [el.value for el in arg0.elts if isinstance(el, ast.Constant) and isinstance(el.value, str)]
-            if len(parts) == len(arg0.elts) and parts:
-                cmds.append(" ".join(shlex.quote(p) for p in parts))
-    return cmds
+        first_arg = arg_expr
+        quote: str | None = None
+        esc, depth = False, 0
+        for i, c in enumerate(arg_expr):
+            if quote:
+                if esc:
+                    esc = False
+                elif c == "\\":
+                    esc = True
+                elif c == quote:
+                    quote = None
+            elif c in ('"', "'", "`"):
+                quote = c
+            elif c in "([{":
+                depth += 1
+            elif c in ")]}":
+                depth = max(0, depth - 1)
+            elif c == "," and depth == 0:
+                first_arg = arg_expr[:i].strip()
+                break
+        val = _eval_js_str_expr(first_arg, js_vars)
+        if val:
+            out.append(val)
+    return out
+
+
+def _read_local_sql_file(raw_p: str, base_cwd: Path) -> str:
+    p = Path(_expand_tilde(raw_p))
+    if not p.is_absolute():
+        p = base_cwd / p
+    try:
+        if _safe_is_file(p) and p.stat().st_size <= 512_000:
+            return p.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        pass
+    return ""
 
 
 def _path_covers_repo_root(raw_p: str, base_cwd: Path, repo_root: Path) -> bool:
@@ -4230,23 +2142,19 @@ def _path_covers_repo_root(raw_p: str, base_cwd: Path, repo_root: Path) -> bool:
         return False
 
 
-_SYSTEM_CRITICAL_ROOTS = frozenset({
-    "/", "/etc", "/usr", "/bin", "/sbin", "/var", "/lib", "/lib64",
-    "/System", "/Library", "/Users", "/home", "/root", "/boot", "/opt",
-    "/private/etc", "/private/var",
-})
-
-
 def _check_global_cmd(cmd: str, repo_root: Path, cwd: Path | None = None, _depth: int = 0) -> str | None:
+    """Normalized Rule 1 checker: expands vars/exports/loops/cwd & unwraps wrappers before checking 4 core invariants."""
     if _depth > 3:
         return None
     marked, heredocs = _parse_heredocs(cmd)
     hd_by_idx = {hd["idx"]: hd for hd in heredocs}
     cur_cwd = cwd or repo_root
+    dir_stack: list[Path] = []
     dirty_cache: list[bool] = []
-    home_str = str(Path.home())
     home_res = _safe_resolve(Path.home())
-    global_vars: dict[str, str] = {"HOME": home_str}
+    global_vars: dict[str, str] = {"HOME": str(Path.home())}
+    loop_vars: dict[str, list[str]] = {}
+    scope_stack: list[tuple[Path, list[Path], dict[str, str], dict[str, list[str]]]] = []
 
     def _has_dirty() -> bool:
         if not dirty_cache:
@@ -4254,209 +2162,282 @@ def _check_global_cmd(cmd: str, repo_root: Path, cwd: Path | None = None, _depth
             dirty_cache.append(bool(d))
         return dirty_cache[0]
 
-    def _expand_gvars(s: str) -> str:
-        def _sub(m: re.Match[str]) -> str:
-            k = m.group(1) or m.group(2) or ""
-            return global_vars.get(k, m.group(0))
-        return _expand_tilde(re.sub(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}|\$([A-Za-z_][A-Za-z0-9_]*)", _sub, s))
+    def _expand_toks(raw_list: list[str]) -> list[str]:
+        out_t: list[str] = []
+        for t in raw_list:
+            for ev in _expand_shell_vars(t, global_vars, loop_vars):
+                out_t.append(_expand_tilde(ev))
+        return out_t
 
     def _is_catastrophic_dir_target(raw_t: str) -> bool:
-        exp_t = _expand_gvars(raw_t)
-        if exp_t in ("*", "**", "./*", "./**"):
-            base_t = "."
-        elif re.match(r"^/+(?:\*+|\.)?$", exp_t):
-            base_t = "/"
-        else:
-            base_t = re.sub(r"/(?:\*+|\.)?$", "", exp_t) or "/"
-        if base_t in _SYSTEM_CRITICAL_ROOTS or ".git" in Path(base_t).parts:
-            return True
-        p_t = Path(base_t)
-        if not p_t.is_absolute():
-            p_t = cur_cwd / p_t
-        rp_t = _safe_resolve(p_t)
-        if rp_t is None:
-            return False
-        rp_s = str(rp_t)
-        if rp_s in _SYSTEM_CRITICAL_ROOTS or ".git" in rp_t.parts:
-            return True
-        if home_res is not None:
-            try:
-                home_res.relative_to(rp_t)
+        for cand in _expand_shell_vars(raw_t, global_vars, loop_vars):
+            exp_t = _expand_tilde(cand)
+            if exp_t in ("*", "**", "./*", "./**"):
+                base_t = "."
+            elif re.match(r"^/+(?:\*+|\.)?$", exp_t):
+                base_t = "/"
+            else:
+                base_t = re.sub(r"/(?:\*+|\.)?$", "", exp_t) or "/"
+            if base_t in _SYSTEM_CRITICAL_ROOTS or ".git" in Path(base_t).parts:
                 return True
-            except ValueError:
-                pass
+            p_t = Path(base_t)
+            if not p_t.is_absolute():
+                p_t = cur_cwd / p_t
+            rp_t = _safe_resolve(p_t)
+            if rp_t is None:
+                continue
+            if str(rp_t) in _SYSTEM_CRITICAL_ROOTS or ".git" in rp_t.parts:
+                return True
+            if home_res is not None:
+                try:
+                    home_res.relative_to(rp_t)
+                    return True
+                except ValueError:
+                    pass
         return False
+
+    def _inspect_python_code(py_code: str) -> str | None:
+        py_info = extract_python_ast_info(py_code, cwd=cur_cwd, repo_root=repo_root)
+        if py_info is None:
+            return None
+        _py_writes, py_sub_cmds, py_dels = py_info
+        for sub_c, sub_cwd in py_sub_cmds:
+            err = _check_global_cmd(sub_c, repo_root, cwd=sub_cwd or cur_cwd, _depth=_depth + 1)
+            if err:
+                return err
+        for del_t in py_dels:
+            if _is_catastrophic_dir_target(del_t):
+                return f"Blocked: catastrophic recursive delete `{del_t}` in Python script requires explicit human confirmation."
+            if _is_secret_path(del_t):
+                return f"Blocked: deleting secret/key file `{del_t}` in Python script is forbidden."
+        return None
 
     prev_piped_seg = ""
     prev_sep = ""
-    for raw_seg, _, _, sep_after in _split_segments_with_scopes(marked):
-        seg = _strip_subshell_parens(raw_seg)
-        if not seg:
-            prev_sep = sep_after
-            continue
-        seg_hd_ids = re.findall(r"<<HEREDOC_(\d+)", seg)
-        seg_clean = re.sub(r"<<HEREDOC_\d+", " ", seg)
-
-        # Track pure variable assignments (`H=$HOME; rm -rf $H` — Opus P2)
-        raw_toks_g = _shlex_tokens(seg_clean)
-        if raw_toks_g and all(re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", t) for t in raw_toks_g):
-            for t in raw_toks_g:
-                k, _, v = t.partition("=")
-                if "$(" not in v and "`" not in v:
-                    global_vars[k] = _expand_gvars(v)
-            prev_piped_seg = seg_clean
-            prev_sep = sep_after
-            continue
-
-        # Carbon P0-2: Recursively inspect `$(...)` and backtick command substitutions
-        for sub_cmd in _extract_cmd_substitutions(seg_clean):
-            err = _check_global_cmd(sub_cmd, repo_root, cwd=cur_cwd, _depth=_depth + 1)
-            if err:
-                return err
-
-        tokens = _strip_env_and_sudo(raw_toks_g)
-        prog = Path(tokens[0]).name if tokens else ""
-        rest = tokens[1:] if tokens else []
-
-        # Track `cd` so `cd src && git add ..` and `cd ~ && rm -rf *` resolve accurately
-        if prog == "cd":
-            pos_cd = _non_flag_args(rest)
-            if not pos_cd:
-                cur_cwd = Path.home()
-            else:
-                exp_cd = _expand_gvars(pos_cd[0])
-                if "$" not in exp_cd:
-                    p_d = Path(exp_cd)
-                    cur_cwd = p_d if p_d.is_absolute() else (cur_cwd / p_d)
-            prev_piped_seg = seg_clean
-            prev_sep = sep_after
-            continue
-
-        # Carbon P0-2: Inspect shell and Python heredoc bodies attached to this segment
-        for hd_id in seg_hd_ids:
-            hd = hd_by_idx.get(hd_id)
-            if not hd:
+    for raw_seg, enters, exits, sep_after in _split_segments_with_scopes(marked):
+        for _ in range(enters):
+            scope_stack.append((cur_cwd, list(dir_stack), dict(global_vars), dict(loop_vars)))
+        try:
+            seg = _strip_subshell_parens(raw_seg)
+            if not seg:
+                prev_sep = sep_after
                 continue
-            if prog in SHELL_PROGS:
-                err = _check_global_cmd(hd["body"], repo_root, cwd=cur_cwd, _depth=_depth + 1)
+            seg_hd_ids = re.findall(r"<<HEREDOC_(\d+)", seg)
+            seg_clean = re.sub(r"<<HEREDOC_\d+", " ", seg)
+
+            m_for = re.match(r"^\s*for\s+([A-Za-z_][A-Za-z0-9_]*)\s+in\s+(.+)$", seg_clean)
+            if m_for:
+                loop_vars[m_for.group(1)] = _expand_toks(_shlex_tokens(m_for.group(2)))
+                prev_piped_seg = seg_clean
+                prev_sep = sep_after
+                continue
+
+            raw_toks_g = _shlex_tokens(seg_clean)
+            if _consume_var_assignments(raw_toks_g, global_vars):
+                prev_piped_seg = seg_clean
+                prev_sep = sep_after
+                continue
+
+            for sub_cmd in _extract_cmd_substitutions(seg_clean):
+                err = _check_global_cmd(sub_cmd, repo_root, cwd=cur_cwd, _depth=_depth + 1)
                 if err:
                     return err
-            elif prog.startswith("python"):
-                for py_sub in _extract_python_subprocess_cmds(hd["body"]):
-                    err = _check_global_cmd(py_sub, repo_root, cwd=cur_cwd, _depth=_depth + 1)
+
+            seg_vars = dict(global_vars)
+            for rt in raw_toks_g:
+                if not re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", rt):
+                    break
+                k, _, v = rt.partition("=")
+                if "$(" not in v and "`" not in v:
+                    seg_vars[k] = _expand_tilde(_expand_shell_vars(v, seg_vars, loop_vars)[0])
+            tokens = _strip_env_and_sudo(raw_toks_g)
+            prog = Path(tokens[0]).name if tokens else ""
+            raw_rest = tokens[1:] if tokens else []
+            rest: list[str] = []
+            for t in raw_rest:
+                for ev in _expand_shell_vars(t, seg_vars, loop_vars):
+                    rest.append(_expand_tilde(ev))
+            exp_tokens = [tokens[0], *rest] if tokens else []
+
+            if prog in ("cd", "pushd"):
+                if prog == "pushd":
+                    dir_stack.append(cur_cwd)
+                pos_cd = _non_flag_args(rest)
+                if not pos_cd:
+                    cur_cwd = Path.home()
+                elif "$" not in pos_cd[0]:
+                    p_d = Path(pos_cd[0])
+                    cur_cwd = p_d if p_d.is_absolute() else (cur_cwd / p_d)
+                prev_piped_seg = seg_clean
+                prev_sep = sep_after
+                continue
+            if prog == "popd":
+                if dir_stack:
+                    cur_cwd = dir_stack.pop()
+                prev_piped_seg = seg_clean
+                prev_sep = sep_after
+                continue
+
+            for hd_id in seg_hd_ids:
+                hd = hd_by_idx.get(hd_id)
+                if not hd:
+                    continue
+                if prog in SHELL_PROGS:
+                    err = _check_global_cmd(hd["body"], repo_root, cwd=cur_cwd, _depth=_depth + 1)
                     if err:
                         return err
-
-        # Carbon P0-2: Inspect Python `-c` subprocess/os.system calls
-        if prog.startswith("python"):
-            for idx_c, tok in enumerate(rest):
-                if (tok == "-c" or (tok.startswith("-") and not tok.startswith("--") and "c" in tok[1:])) and idx_c + 1 < len(rest):
-                    for py_sub in _extract_python_subprocess_cmds(rest[idx_c + 1]):
-                        err = _check_global_cmd(py_sub, repo_root, cwd=cur_cwd, _depth=_depth + 1)
+                elif prog.startswith("python"):
+                    err = _inspect_python_code(hd["body"])
+                    if err:
+                        return err
+                elif prog == "node":
+                    for n_cmd in _extract_node_exec_cmds(hd["body"]):
+                        err = _check_global_cmd(n_cmd, repo_root, cwd=cur_cwd, _depth=_depth + 1)
                         if err:
                             return err
-                    break
 
-        for nested in _extract_nested_shell_scripts(tokens):
-            err = _check_global_cmd(nested, repo_root, cwd=cur_cwd, _depth=_depth + 1)
-            if err:
-                return err
+            if prog.startswith("python"):
+                for idx_c, tok in enumerate(raw_rest):
+                    if (tok == "-c" or (tok.startswith("-") and not tok.startswith("--") and "c" in tok[1:])) and idx_c + 1 < len(raw_rest):
+                        err = _inspect_python_code(raw_rest[idx_c + 1])
+                        if err:
+                            return err
+                        break
+            elif prog == "node":
+                for idx_e, tok in enumerate(raw_rest):
+                    if tok in ("-e", "--eval") and idx_e + 1 < len(raw_rest):
+                        for n_cmd in _extract_node_exec_cmds(raw_rest[idx_e + 1]):
+                            err = _check_global_cmd(n_cmd, repo_root, cwd=cur_cwd, _depth=_depth + 1)
+                            if err:
+                                return err
+                        break
 
-        # Opus P0-2 / P1-7 / P2 / Carbon P2-2: Catastrophic non-Git red lines (always enforced in both enforce and warn modes)
-        if prog == "rm":
-            is_rec = any(
-                t == "--recursive" or (t.startswith("-") and not t.startswith("--") and ("r" in t[1:] or "R" in t[1:]))
-                for t in rest
-            )
-            if is_rec:
+            for nested in _extract_nested_shell_scripts(exp_tokens):
+                err = _check_global_cmd(nested, repo_root, cwd=cur_cwd, _depth=_depth + 1)
+                if err:
+                    return err
+
+            if prog == "rm":
+                is_rec = any(
+                    t == "--recursive" or (t.startswith("-") and not t.startswith("--") and ("r" in t[1:] or "R" in t[1:]))
+                    for t in rest
+                )
+                if is_rec:
+                    for raw_t in _non_flag_args(rest):
+                        if _is_catastrophic_dir_target(raw_t):
+                            return f"Blocked: catastrophic recursive delete `{raw_t}` requires explicit human confirmation."
+            if prog == "shred":
                 for raw_t in _non_flag_args(rest):
-                    if _is_catastrophic_dir_target(raw_t):
-                        return f"Blocked: catastrophic recursive delete `{raw_t}` requires explicit human confirmation."
-        if prog == "find" and "-delete" in rest:
-            f_roots = [t for t in rest if not t.startswith("-") and t not in ("!", "(", ")")]
-            for fr in (f_roots[:1] if f_roots else ["."]):
-                if _is_catastrophic_dir_target(fr):
-                    return f"Blocked: catastrophic `find {fr} -delete` requires explicit human confirmation."
-        if prog == "dropdb" or (prog == "mysqladmin" and "drop" in _non_flag_args(rest)):
-            return f"Blocked: `{prog}` permanently destroys a database; ask the user for explicit confirmation first."
-        if prog in ("psql", "mysql", "mariadb", "sqlite3", "mongosh", "mongo", "clickhouse-client", "cockroach"):
-            piped_sql = prev_piped_seg if prev_sep == "|" else ""
-            in_sql_parts: list[str] = []
-            uq_sql = _strip_quoted_text(seg_clean)
-            for m_in in INPUT_REDIRECT_RE.finditer(seg_clean):
-                if m_in.start() < len(uq_sql) and uq_sql[m_in.start()] == " ":
-                    continue
-                in_raw = _expand_gvars((m_in.group(1) or m_in.group(2) or m_in.group(3) or "").strip("'\""))
-                if in_raw:
-                    in_p = Path(in_raw)
-                    if not in_p.is_absolute():
-                        in_p = cur_cwd / in_p
-                    try:
-                        if _safe_is_file(in_p) and in_p.stat().st_size <= 512_000:
-                            in_sql_parts.append(in_p.read_text(encoding="utf-8", errors="replace"))
-                    except OSError:
-                        pass
-            sql_blob = " ".join(rest) + "\n" + piped_sql + "\n" + "\n".join(in_sql_parts) + "\n" + "\n".join(hd_by_idx[h]["body"] for h in seg_hd_ids if h in hd_by_idx)
-            if re.search(r"\b(?:DROP\s+(?:DATABASE|SCHEMA)|TRUNCATE\s+TABLE)\b|dropDatabase\s*\(", sql_blob, re.I):
-                return f"Blocked: destructive database statement in `{prog}` requires explicit human confirmation."
-        if prog in ("docker", "docker-compose", "podman", "podman-compose"):
-            pos_dk = _non_flag_args(rest)
-            is_compose = prog.endswith("-compose") or (bool(pos_dk) and pos_dk[0] == "compose")
-            if is_compose and "down" in pos_dk:
-                down_idx = next((i for i, t in enumerate(rest) if t == "down"), -1)
-                after_down = rest[down_idx + 1 :] if down_idx >= 0 else []
-                if any(
-                    t in ("-v", "--volumes")
-                    or (t.startswith("--volumes=") and t.split("=", 1)[1].lower() not in ("false", "0", "no"))
-                    or (t.startswith("-") and not t.startswith("--") and "v" in t[1:])
-                    for t in after_down
-                ):
-                    return "Blocked: `docker compose down -v` destroys database/service volumes; ask the user for explicit confirmation first."
-            elif len(pos_dk) >= 2 and pos_dk[0] == "volume" and pos_dk[1] in ("rm", "prune"):
-                return f"Blocked: `{prog} volume {pos_dk[1]}` permanently deletes volumes; ask the user for explicit confirmation first."
-            elif len(pos_dk) >= 2 and pos_dk[0] == "system" and pos_dk[1] == "prune" and any(
-                t == "--volumes" or (t.startswith("--volumes=") and t.split("=", 1)[1].lower() not in ("false", "0", "no"))
-                for t in rest
-            ):
-                return f"Blocked: `{prog} system prune --volumes` permanently deletes volumes; ask the user for explicit confirmation first."
+                    if _is_secret_path(raw_t) or _is_catastrophic_dir_target(raw_t):
+                        return f"Blocked: `shred` on protected target `{raw_t}` is forbidden."
+            if prog == "find" and "-delete" in rest:
+                for fr in _find_roots_before_predicates(rest):
+                    if _is_catastrophic_dir_target(fr):
+                        return f"Blocked: catastrophic `find {fr} -delete` requires explicit human confirmation."
 
-        sub = _git_subcommand_with_cwd(tokens, cur_cwd)
-        prev_piped_seg = seg_clean
-        prev_sep = sep_after
-        if sub:
-            sub_name, sub_args, git_cwd = sub
-            eff_git_cwd = git_cwd or cur_cwd
-            if sub_name in ("add", "stage"):
-                if any(
-                    _is_all_flag(t) or t == "--update" or _short_opt_has_flag(t, "A") or _short_opt_has_flag(t, "u")
-                    for t in sub_args
-                ) or any(_path_covers_repo_root(p, eff_git_cwd, repo_root) for p in _non_flag_args(sub_args)):
-                    return "Blocked: bulk `git add`/`stage` (`-A`, `--all`, `-u`, `--update`, `.`, `..`, `:/`, `*`) is forbidden; stage explicit files for this task only."
-            if sub_name == "commit":
-                if any(_is_all_flag(t) or _short_opt_has_flag(t, "a", value_opts="mFCcuSt") for t in sub_args) or any(
-                    p in (".", "./", ":/", "*") for p in _commit_positional_args(sub_args)
+            if prog == "dropdb" or (prog == "mysqladmin" and "drop" in _non_flag_args(rest)):
+                return f"Blocked: `{prog}` permanently destroys a database; ask the user for explicit confirmation first."
+            if prog in ("psql", "mysql", "mariadb", "sqlite3", "mongosh", "mongo", "clickhouse-client", "cockroach"):
+                sql_parts: list[str] = [" ".join(rest)]
+                for idx_f, tok in enumerate(rest):
+                    if tok in ("-f", "--file") and idx_f + 1 < len(rest):
+                        sql_parts.append(_read_local_sql_file(rest[idx_f + 1], cur_cwd))
+                    elif tok.startswith("--file=") and len(tok) > 7:
+                        sql_parts.append(_read_local_sql_file(tok.split("=", 1)[1], cur_cwd))
+                if prev_sep == "|" and prev_piped_seg:
+                    sql_parts.append(prev_piped_seg)
+                    up_toks = _strip_env_and_sudo(_shlex_tokens(prev_piped_seg))
+                    if up_toks and Path(up_toks[0]).name == "cat":
+                        for cat_f in _non_flag_args(_expand_toks(up_toks[1:])):
+                            sql_parts.append(_read_local_sql_file(cat_f, cur_cwd))
+                uq_sql = _strip_quoted_text(seg_clean)
+                for m_in in INPUT_REDIRECT_RE.finditer(seg_clean):
+                    if m_in.start() < len(uq_sql) and uq_sql[m_in.start()] == " ":
+                        continue
+                    in_raw = (m_in.group(1) or m_in.group(2) or m_in.group(3) or "").strip("'\"")
+                    if in_raw:
+                        sql_parts.append(_read_local_sql_file(_expand_toks([in_raw])[0], cur_cwd))
+                for h_id in seg_hd_ids:
+                    if h_id in hd_by_idx:
+                        sql_parts.append(hd_by_idx[h_id]["body"])
+                if re.search(r"\b(?:DROP\s+(?:DATABASE|SCHEMA|TABLE)|TRUNCATE\s+TABLE)\b|dropDatabase\s*\(", "\n".join(sql_parts), re.I):
+                    return f"Blocked: destructive database statement in `{prog}` requires explicit human confirmation."
+
+            if prog in ("docker", "docker-compose", "podman", "podman-compose"):
+                dk_pos: list[str] = []
+                i_dk = 0
+                while i_dk < len(rest):
+                    t = rest[i_dk]
+                    if t in _DOCKER_GLOBAL_VALUE_FLAGS:
+                        i_dk += 2
+                        continue
+                    if not t.startswith("-"):
+                        dk_pos.append(t)
+                    i_dk += 1
+                is_compose = prog.endswith("-compose") or (bool(dk_pos) and dk_pos[0] == "compose")
+                if is_compose and "down" in dk_pos:
+                    down_idx = next((i for i, t in enumerate(rest) if t == "down"), -1)
+                    after_down = rest[down_idx + 1 :] if down_idx >= 0 else []
+                    if any(
+                        t in ("-v", "--volumes")
+                        or (t.startswith("--volumes=") and t.split("=", 1)[1].lower() not in ("false", "0", "no"))
+                        or (t.startswith("-") and not t.startswith("--") and "v" in t[1:])
+                        for t in after_down
+                    ):
+                        return "Blocked: `docker compose down -v` destroys database/service volumes; ask the user for explicit confirmation first."
+                elif len(dk_pos) >= 2 and dk_pos[0] == "volume" and dk_pos[1] in ("rm", "prune"):
+                    return f"Blocked: `{prog} volume {dk_pos[1]}` permanently deletes volumes; ask the user for explicit confirmation first."
+                elif len(dk_pos) >= 2 and dk_pos[0] == "system" and dk_pos[1] == "prune" and any(
+                    t == "--volumes" or (t.startswith("--volumes=") and t.split("=", 1)[1].lower() not in ("false", "0", "no"))
+                    for t in rest
                 ):
-                    return "Blocked: bulk `git commit -a/--all/.` is forbidden; stage explicit files for this task only."
-            # Opus P1-7: Guard whole-tree discard commands when uncommitted work exists
-            if sub_name == "reset" and "--hard" in sub_args and _has_dirty():
-                return "Blocked: `git reset --hard` would destroy uncommitted work; ask the user for explicit confirmation first."
-            if sub_name == "clean":
-                is_dry = any(t in ("-n", "--dry-run") or _short_opt_has_flag(t, "n") for t in sub_args)
-                is_force = any(t == "--force" or _short_opt_has_flag(t, "f") for t in sub_args)
-                deletes_ignored = any(_short_opt_has_flag(t, "X") or _short_opt_has_flag(t, "x") for t in sub_args)
-                if is_force and not is_dry and (_has_dirty() or deletes_ignored):
-                    return "Blocked: `git clean -f` (especially `-X`/`-x`) would permanently delete untracked/ignored files (such as `.env`); ask the user for explicit confirmation first."
-            if sub_name == "checkout" and not any(t in ("-b", "-B", "--orphan") for t in sub_args):
-                pos_co = sub_args[sub_args.index("--") + 1 :] if "--" in sub_args else _non_flag_args(sub_args)
-                if any(p in (".", "./", ":/") for p in pos_co) and _has_dirty():
-                    return "Blocked: `git checkout .` would discard uncommitted changes across the tree; revert explicit file path(s) only."
-            if sub_name == "restore":
-                staged_only = any(t in ("--staged", "-S") for t in sub_args) and not any(t in ("--worktree", "-W") for t in sub_args)
-                pos_rs = sub_args[sub_args.index("--") + 1 :] if "--" in sub_args else _non_flag_args(sub_args)
-                if not staged_only and any(p in (".", "./", ":/") for p in pos_rs) and _has_dirty():
-                    return "Blocked: `git restore .` would discard uncommitted changes across the tree; restore explicit file path(s) only."
-            if sub_name == "stash" and "clear" in _non_flag_args(sub_args) and _git_has_stash(repo_root):
-                return "Blocked: `git stash clear` permanently drops all stashes; ask the user for explicit confirmation first."
+                    return f"Blocked: `{prog} system prune --volumes` permanently deletes volumes; ask the user for explicit confirmation first."
+
+            sub = _git_subcommand_with_cwd(exp_tokens, cur_cwd)
+            prev_piped_seg = seg_clean
+            prev_sep = sep_after
+            if sub:
+                sub_name, sub_args, git_cwd = sub
+                eff_git_cwd = git_cwd or cur_cwd
+                if sub_name in ("add", "stage"):
+                    pos_add = _non_flag_args(sub_args)
+                    is_force_add = any(t == "--force" or _short_opt_has_flag(t, "f") for t in sub_args)
+                    if is_force_add and any(_is_secret_path(p) for p in pos_add):
+                        return "Blocked: force-staging secret/key file(s) (`git add -f .env`/keys) is forbidden."
+                    if any(
+                        _is_all_flag(t) or t == "--update" or _short_opt_has_flag(t, "A") or _short_opt_has_flag(t, "u")
+                        for t in sub_args
+                    ) or any(_path_covers_repo_root(p, eff_git_cwd, repo_root) for p in pos_add):
+                        return "Blocked: bulk `git add`/`stage` (`-A`, `--all`, `-u`, `--update`, `.`, `..`, `:/`, `*`) is forbidden; stage explicit files for this task only."
+                if sub_name == "commit":
+                    if any(_is_all_flag(t) or _short_opt_has_flag(t, "a", value_opts="mFCcuSt") for t in sub_args) or any(
+                        p in (".", "./", ":/", "*") for p in _commit_positional_args(sub_args)
+                    ):
+                        return "Blocked: bulk `git commit -a/--all/.` is forbidden; stage explicit files for this task only."
+                if sub_name == "reset" and "--hard" in sub_args and _has_dirty():
+                    return "Blocked: `git reset --hard` would destroy uncommitted work; ask the user for explicit confirmation first."
+                if sub_name == "clean":
+                    is_dry = any(t in ("-n", "--dry-run") or _short_opt_has_flag(t, "n") for t in sub_args)
+                    is_force = any(t == "--force" or _short_opt_has_flag(t, "f") for t in sub_args)
+                    deletes_ignored = any(_short_opt_has_flag(t, "X") or _short_opt_has_flag(t, "x") for t in sub_args)
+                    if is_force and not is_dry and (_has_dirty() or deletes_ignored):
+                        return "Blocked: `git clean -f` (especially `-X`/`-x`) would permanently delete untracked/ignored files (such as `.env`); ask the user for explicit confirmation first."
+                if sub_name == "checkout" and not any(t in ("-b", "-B", "--orphan") for t in sub_args):
+                    pos_co = sub_args[sub_args.index("--") + 1 :] if "--" in sub_args else _non_flag_args(sub_args)
+                    if any(p in (".", "./", ":/") for p in pos_co) and _has_dirty():
+                        return "Blocked: `git checkout .` would discard uncommitted changes across the tree; revert explicit file path(s) only."
+                if sub_name == "restore":
+                    staged_only = any(t in ("--staged", "-S") for t in sub_args) and not any(t in ("--worktree", "-W") for t in sub_args)
+                    pos_rs = sub_args[sub_args.index("--") + 1 :] if "--" in sub_args else _non_flag_args(sub_args)
+                    if not staged_only and any(p in (".", "./", ":/") for p in pos_rs) and _has_dirty():
+                        return "Blocked: `git restore .` would discard uncommitted changes across the tree; restore explicit file path(s) only."
+                if sub_name == "stash" and "clear" in _non_flag_args(sub_args) and _git_has_stash(repo_root):
+                    return "Blocked: `git stash clear` permanently drops all stashes; ask the user for explicit confirmation first."
+        finally:
+            for _ in range(exits):
+                if scope_stack:
+                    cur_cwd, dir_stack, global_vars, loop_vars = scope_stack.pop()
+
     if _is_force_push_to_protected(cmd, repo_root, cwd=cwd):
         return "Blocked: force-pushing, deleting, or mirroring main/master requires explicit human confirmation."
     return None
@@ -4517,52 +2498,14 @@ def _extract_git_head_revert_paths(
                     p_d = Path(_expand_tilde(pos_cd[0]))
                     cur_cwd = p_d if p_d.is_absolute() else ((cur_cwd / p_d) if cur_cwd else p_d)
                 continue
-            sub = _git_subcommand_with_cwd(tokens, cur_cwd)
-            if sub and sub[0] == "checkout" and "--" in sub[1]:
-                dd = sub[1].index("--")
-                before_dd = [t for t in sub[1][:dd] if not t.startswith("-")]
-                if not before_dd or before_dd == ["HEAD"]:
-                    for raw_p in sub[1][dd + 1 :]:
-                        if raw_p and "$" not in raw_p and (not _has_glob_meta(raw_p) or _is_literal_bracket_route(raw_p, sub[2] or cur_cwd)):
-                            r = _resolve_rel(raw_p, sub[2] or cur_cwd or Path.cwd(), repo_root, case_insensitive=ci) if repo_root else _norm_repo_rel(raw_p)
-                            if r and r != "<inline-script-write>":
-                                reverted.add(r)
-                    continue
-            if sub and sub[0] == "restore":
-                sub_args = sub[1]
-                staged_only = any(t in ("--staged", "-S") for t in sub_args) and not any(t in ("--worktree", "-W") for t in sub_args)
-                has_non_head_src = False
-                pos_rs: list[str] = []
-                idx_rs = 0
-                after_dd = False
-                while idx_rs < len(sub_args):
-                    tok = sub_args[idx_rs]
-                    if not after_dd and tok == "--":
-                        after_dd = True
-                        idx_rs += 1
-                        continue
-                    if not after_dd and tok in ("-s", "--source") and idx_rs + 1 < len(sub_args):
-                        if sub_args[idx_rs + 1] != "HEAD":
-                            has_non_head_src = True
-                        idx_rs += 2
-                        continue
-                    if not after_dd and tok.startswith("--source="):
-                        if tok.split("=", 1)[1] != "HEAD":
-                            has_non_head_src = True
-                        idx_rs += 1
-                        continue
-                    if not after_dd and tok.startswith("-"):
-                        idx_rs += 1
-                        continue
-                    pos_rs.append(tok)
-                    idx_rs += 1
-                if not staged_only and not has_non_head_src and pos_rs:
-                    for raw_p in pos_rs:
-                        if raw_p and "$" not in raw_p and (not _has_glob_meta(raw_p) or _is_literal_bracket_route(raw_p, sub[2] or cur_cwd)):
-                            r = _resolve_rel(raw_p, sub[2] or cur_cwd or Path.cwd(), repo_root, case_insensitive=ci) if repo_root else _norm_repo_rel(raw_p)
-                            if r and r != "<inline-script-write>":
-                                reverted.add(r)
-                    continue
+            rev_paths, g_cwd = _extract_git_head_revert_paths_from_tokens(tokens, cur_cwd)
+            if rev_paths:
+                for raw_p in rev_paths:
+                    if raw_p and "$" not in raw_p and (not _has_glob_meta(raw_p) or _is_literal_bracket_route(raw_p, g_cwd or cur_cwd)):
+                        r = _resolve_rel(raw_p, g_cwd or cur_cwd or Path.cwd(), repo_root, case_insensitive=ci) if repo_root else _norm_repo_rel(raw_p)
+                        if r and r != "<inline-script-write>":
+                            reverted.add(r)
+                continue
             # Any non-revert mutating segment invalidates `only_reverts`
             if _extract_shell_write_targets(seg, cwd=cur_cwd, repo_root=repo_root):
                 only_reverts = False
@@ -5012,6 +2955,12 @@ def _evaluate_for_root(
     if _has_valid_emergency():
         return _allow(is_agy)
 
+    # Opus P1-1: During an active git merge/rebase/cherry-pick, allow resolving conflicted (unmerged) files
+    if _git_in_progress_op(repo_root) in ("merge", "rebase", "cherry-pick"):
+        unmerged = _git_unmerged_files(repo_root)
+        if unmerged and prod_targets_tier0 and all(r in unmerged for r in prod_targets_tier0):
+            return _allow(is_agy)
+
     # Check if this call is purely reverting already-dirty tracked file(s) back to HEAD (`git checkout --` / `git restore`)
     is_only_revert, cur_reverted = _extract_git_head_revert_paths(tool_name, tool_input, cwd=cwd, repo_root=repo_root)
     if is_only_revert and cur_reverted:
@@ -5076,26 +3025,19 @@ def _evaluate_for_root(
                     if r and r not in captured_outs and _is_production_source(r, allow_companion_configs=True, repo_root=repo_root):
                         turn_edits.add(r)
 
-        # Primary Tier 0 source of truth: git dirty files minus session baseline snapshot & captured outputs
+        # Opus P1-1: PreToolUse Tier 0 counts ONLY agent-edited files (`turn_edits` + `receipt["touched_source_files"]` filtered by dirty),
+        # so concurrent human IDE edits in unrelated files never block the agent's single-file fix! (Stop git reconciliation still catches opaque bypasses.)
         touched: set[str] = set(turn_edits)
         srec_t0 = _read_receipt(gdir, sess_key) if sess_key else {}
         t0_captured_outs = set(srec_t0.get("captured_output_files", [])) | captured_outs
-        if dirty is not None:
-            if sess_key and "baseline_dirty" not in srec_t0:
-                srec_t0["baseline_dirty"] = sorted(dirty - turn_edits)
-                _write_receipt(gdir, sess_key, srec_t0)
-            baseline = set(srec_t0.get("baseline_dirty", []))
-            for rel in dirty - baseline:
-                if rel in t0_captured_outs:
-                    continue
-                if _is_production_source(rel, allow_companion_configs=True, repo_root=repo_root):
-                    touched.add(rel)
+        if dirty is not None and sess_key and "baseline_dirty" not in srec_t0:
+            srec_t0["baseline_dirty"] = sorted(dirty - turn_edits)
+            _write_receipt(gdir, sess_key, srec_t0)
 
         # Allow deleting a captured output file created in this session (e.g., `rm custom_out.txt`)
         if targets and all(m == "delete" for m, _ in targets) and prod_targets_tier0 and all(p in t0_captured_outs for p in prod_targets_tier0):
             return _allow(is_agy)
 
-        # Always merge receipts filtered by current dirty state (covers Codex headless / no-transcript sessions)
         for rk in (k for k in (turn_key, sess_key) if k):
             for r in _read_receipt(gdir, rk).get("touched_source_files", []):
                 if r in t0_captured_outs:
@@ -5320,6 +3262,7 @@ def _compute_core_digest(repo_dir: Path) -> str | None:
         "install.sh",
         "toolkit/rules/core.md",
         "toolkit/engineering/skills/spec/scripts/spec_check.py",
+        "toolkit/hooks/_harness_common.py",
         "toolkit/hooks/guard-check/guard_check.py",
         "toolkit/hooks/claim-check/claim_check.py",
     )
@@ -5437,22 +3380,64 @@ def _check_commit_capacity_guard(tool_name: str, tool_input: object, repo_root: 
     return None
 
 
+def _session_start_hud(gdir: Path, session_id: str, cwd_raw: object) -> str | None:
+    """Emit a 1-line OPC status HUD once per SessionStart when in a spec-managed repo with active change(s) / handoff.md."""
+    if not cwd_raw:
+        return None
+    if session_id:
+        hkey = f"hud:{session_id}"
+        if _read_receipt(gdir, hkey).get("shown"):
+            return None
+    managed = _find_managed_root_for_path(Path(str(cwd_raw)))
+    if managed is None:
+        return None
+    mod = _load_spec_check()
+    if mod is None or not hasattr(mod, "repo_status"):
+        return None
+    try:
+        st = mod.repo_status(managed, include_worktrees=False)
+    except Exception:
+        return None
+    active_list = st.get("active_changes") if isinstance(st, dict) else None
+    if not active_list:
+        return None
+    items: list[str] = []
+    for ch in active_list[:3]:
+        if not isinstance(ch, dict):
+            continue
+        seg = f"{ch.get('slug')} ({ch.get('tasks_done', 0)}/{ch.get('tasks_total', 0)} tasks"
+        if ch.get("open_decisions"):
+            seg += f", {ch['open_decisions']} open DEC"
+        if ch.get("has_handoff") and ch.get("handoff_path"):
+            seg += f", handoff: {ch['handoff_path']}"
+        seg += ")"
+        items.append(seg)
+    if not items:
+        return None
+    if session_id:
+        _write_receipt(gdir, f"hud:{session_id}", {"shown": True})
+    extra = f" (+{len(active_list) - 3} more)" if len(active_list) > 3 else ""
+    return f"[ai-toolkit] Active change(s): {'; '.join(items)}{extra}"
+
+
 def evaluate(payload: dict) -> dict:
     is_agy = _is_antigravity(payload)
     is_claude = _is_claude_code(payload)
     gdir = _receipt_dir()
 
-    # Carbon Design #4: Native SessionStart version-lag notice (AGY injectSteps / Claude additionalContext, <1ms offline)
+    # Carbon Design #4 + Opus/Carbon OPC HUD: SessionStart version-lag + 1-line active change & handoff.md notice
     ev_name = str(payload.get("hookEventName") or payload.get("hook_event_name") or "")
     if ev_name == "SessionStart":
         sid = str(payload.get("conversationId") or payload.get("session_id") or "")
-        lag_msg = _check_version_lag(gdir, sid)
-        if not lag_msg:
+        cwd_ss = payload.get("cwd") or (payload.get("workspacePaths") or [None])[0]
+        parts = [m for m in (_check_version_lag(gdir, sid), _session_start_hud(gdir, sid, cwd_ss)) if m]
+        if not parts:
             return {}
+        msg = "\n".join(parts)
         if is_agy:
-            return {"injectSteps": [{"type": "systemMessage", "content": lag_msg, "metadata": {"user_markdown": lag_msg}}]}
-        print(lag_msg, file=sys.stderr)
-        return {"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": lag_msg}}
+            return {"injectSteps": [{"type": "systemMessage", "content": msg, "metadata": {"user_markdown": msg}}]}
+        print(msg, file=sys.stderr)
+        return {"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": msg}}
 
     if is_agy:
         tc = payload.get("toolCall") if isinstance(payload.get("toolCall"), dict) else {}
@@ -5504,6 +3489,11 @@ def evaluate(payload: dict) -> dict:
                     s_changed = True
             except (OSError, subprocess.SubprocessError):
                 pass
+        if "baseline_stash_oids" not in early_srec:
+            st_oids = _git_stash_oids(cwd_managed)
+            if st_oids:
+                early_srec["baseline_stash_oids"] = st_oids
+                s_changed = True
         early_base_head = str(early_srec.get("baseline_head") or "") or None
         cap_rels = _extract_capture_output_rels(tool_name, tool_input, eff_cwd, cwd_managed)
         if cap_rels:

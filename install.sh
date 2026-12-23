@@ -600,6 +600,7 @@ def _core_digest() -> str:
         "install.sh",
         "toolkit/rules/core.md",
         "toolkit/engineering/skills/spec/scripts/spec_check.py",
+        "toolkit/hooks/_harness_common.py",
         "toolkit/hooks/guard-check/guard_check.py",
         "toolkit/hooks/claim-check/claim_check.py",
     )
@@ -613,7 +614,7 @@ def _core_digest() -> str:
     return h.hexdigest()[:16]
 
 
-def _write_version_manifest(target_name: str, hook_dir: Path) -> None:
+def _write_version_manifest(target_name: str, hook_dir: Path, guard_mode_val: str = "enforce") -> None:
     if not apply:
         return
     payload = {
@@ -621,6 +622,7 @@ def _write_version_manifest(target_name: str, hook_dir: Path) -> None:
         "head_sha": _repo_head_sha(),
         "core_digest": _core_digest(),
         "target": target_name,
+        "guard_mode": guard_mode_val,
         "installed_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
     }
     raw = json.dumps(payload, indent=2, ensure_ascii=False) + "\n"
@@ -688,9 +690,12 @@ def install_claude():
     if apply:
         hook_dst.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy(hook, hook_dst)
+        common_mod = toolkit / "hooks" / "_harness_common.py"
+        if common_mod.is_file():
+            shutil.copy(common_mod, hook_dst.parent / "_harness_common.py")
         if guard.is_file():
             shutil.copy(guard, guard_dst)
-            _write_version_manifest("claude", guard_dst.parent)
+            _write_version_manifest("claude", guard_dst.parent, guard_mode_val=eff_mode)
         if changed or guard_changed:
             backup_file(settings)
             settings.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
@@ -747,9 +752,12 @@ def install_codex():
     if apply:
         hook_dst.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy(hook, hook_dst)
+        common_mod = toolkit / "hooks" / "_harness_common.py"
+        if common_mod.is_file():
+            shutil.copy(common_mod, hook_dst.parent / "_harness_common.py")
         if guard.is_file():
             shutil.copy(guard, guard_dst)
-            _write_version_manifest("codex", guard_dst.parent)
+            _write_version_manifest("codex", guard_dst.parent, guard_mode_val=eff_mode)
         if changed or guard_changed:
             backup_file(hooks_json)
             hooks_json.parent.mkdir(parents=True, exist_ok=True)
@@ -828,9 +836,12 @@ def install_agy():
     if apply:
         hook_dst.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy(hook, hook_dst)
+        common_mod = toolkit / "hooks" / "_harness_common.py"
+        if common_mod.is_file():
+            shutil.copy(common_mod, hook_dst.parent / "_harness_common.py")
         if guard.is_file():
             shutil.copy(guard, guard_dst)
-            _write_version_manifest("agy", guard_dst.parent)
+            _write_version_manifest("agy", guard_dst.parent, guard_mode_val=eff_mode)
         if changed or guard_changed:
             backup_file(hooks_json)
             hooks_json.parent.mkdir(parents=True, exist_ok=True)

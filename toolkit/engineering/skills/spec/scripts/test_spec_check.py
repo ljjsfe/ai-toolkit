@@ -2218,6 +2218,142 @@ class ActiveHarnessKernelTests(unittest.TestCase):
             self.assertNotIn("REQ-AUD-006", proc.stdout)
             self.assertNotIn("src/billing/inv.py", proc.stdout, f"CLI drift failed to exclude sibling File Plan: {proc.stdout}")
 
+    def test_round9_slug_reuse_age_restore_resync_drift_stopwords_worktree_and_hud(self) -> None:
+        import os
+        import shutil
+
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            (repo / "specs" / "auth").mkdir(parents=True)
+            (repo / "src" / "cap_1").mkdir(parents=True)
+            (repo / "src" / "cap_1" / "handler.py").write_text("x = 1\n", encoding="utf-8")
+            (repo / "src" / "app.py").write_text("a = 1\n", encoding="utf-8")
+            living = repo / "specs" / "auth" / "spec.md"
+            living.write_text(
+                "# Auth\n\n## Purpose\nAuth cap.\n\n## Requirements\n\n"
+                "### Requirement: [REQ-A-001] Login\nThe system SHALL login.\n\n"
+                "#### Scenario: ok\n- **WHEN** login\n- **THEN** ok\n",
+                encoding="utf-8",
+            )
+            subprocess.run(["git", "init", "-b", "main"], cwd=repo, check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=repo, check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.name", "T"], cwd=repo, check=True, capture_output=True)
+
+            # 1) Carbon P1-1: Archived >14d change slug reused as brand-new uncommitted change MUST NOT enter [DRAIN-ONLY]
+            old_ch = repo / "specs" / "changes" / "reuse-slug"
+            (old_ch / "specs" / "auth").mkdir(parents=True)
+            (old_ch / "proposal.md").write_text(
+                "# Old\n\n## Why\n" + "O" * 60 + "\n\n## What changes\n- Old\n\n## Non-goals\n- None\n\n## Decisions needing sign-off\n- [x] [DEC-01] Ok\n",
+                encoding="utf-8",
+            )
+            (old_ch / "tasks.md").write_text("- [x] 1.1 old\n", encoding="utf-8")
+            subprocess.run(["git", "add", "."], cwd=repo, check=True, capture_output=True)
+            old_env = dict(os.environ, GIT_AUTHOR_DATE="2020-01-01T00:00:00Z", GIT_COMMITTER_DATE="2020-01-01T00:00:00Z")
+            subprocess.run(["git", "commit", "-m", "old change"], cwd=repo, env=old_env, check=True, capture_output=True)
+            arch_dir = repo / "specs" / "changes" / "archive" / "2020-01-15-reuse-slug"
+            arch_dir.parent.mkdir(parents=True, exist_ok=True)
+            shutil.move(str(old_ch), str(arch_dir))
+            subprocess.run(["git", "add", "-A"], cwd=repo, check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-m", "archive old"], cwd=repo, env=old_env, check=True, capture_output=True)
+
+            # Create brand-new uncommitted change with the SAME slug `reuse-slug`
+            new_ch = repo / "specs" / "changes" / "reuse-slug"
+            (new_ch / "specs" / "auth").mkdir(parents=True)
+            (new_ch / "proposal.md").write_text(
+                "# New\n\n## Why\n" + "N" * 60 + "\n\n## What changes\n- New\n\n## Non-goals\n- None\n\n## Decisions needing sign-off\n- [x] [DEC-01] Ok\n",
+                encoding="utf-8",
+            )
+            (new_ch / "specs" / "auth" / "spec.md").write_text(
+                "# Auth (Delta)\n\n## ADDED Requirements\n\n"
+                "### Requirement: [REQ-A-010] MFA\nThe system SHALL support MFA.\n\n"
+                "#### Scenario: ok\n- **WHEN** mfa\n- **THEN** ok\n",
+                encoding="utf-8",
+            )
+            (new_ch / "tasks.md").write_text("## File Plan\n- [Modify] `src/app.py`\n\n- [x] 1.1 deliver [REQ-A-010]\n", encoding="utf-8")
+            (new_ch / "handoff.md").write_text("# Handoff\nNext: run merge\n", encoding="utf-8")
+            cap_st = spec_check.change_capacity_status(new_ch)
+            self.assertFalse(cap_st.get("drain_only"), f"Uncommitted reused slug falsely entered DRAIN-ONLY: {cap_st}")
+            self.assertIsNone(cap_st.get("age_days"))
+
+            # OPC HUD: repo_status & CLI `status` surface `handoff.md`
+            st = spec_check.repo_status(repo, include_worktrees=False)
+            self.assertEqual(len(st["active_changes"]), 1)
+            self.assertTrue(st["active_changes"][0]["has_handoff"])
+            self.assertTrue(str(st["active_changes"][0]["handoff_path"]).endswith("handoff.md"))
+            p_st = subprocess.run([sys.executable, str(Path(spec_check.__file__)), "status", "--root", str(repo)], text=True, capture_output=True, check=True)
+            self.assertIn("[HANDOFF:", p_st.stdout)
+
+            # 2) Opus P1-2 & Carbon P2-3a: merge -> edit Purpose -> resync -> git restore -> re-merge succeeds without deadlock!
+            (new_ch / "specs" / "brandnew").mkdir(parents=True)
+            (new_ch / "specs" / "brandnew" / "spec.md").write_text(
+                "# BrandNew (Delta)\n\n## Purpose\nInitial purpose v1.\n\n## ADDED Requirements\n\n"
+                "### Requirement: [REQ-BN-001] Create\nThe system SHALL create.\n\n"
+                "#### Scenario: s\n- **WHEN** go\n- **THEN** done\n",
+                encoding="utf-8",
+            )
+            (new_ch / "tasks.md").write_text(
+                "## File Plan\n- [Modify] `src/app.py`\n\n- [x] 1.1 deliver [REQ-A-010]\n- [x] 1.2 deliver [REQ-BN-001]\n",
+                encoding="utf-8",
+            )
+            subprocess.run(["git", "add", "."], cwd=repo, check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-m", "add new reuse-slug"], cwd=repo, check=True, capture_output=True)
+
+            # Merge 1 & commit new living spec
+            spec_check.merge_change(new_ch, repo / "specs", write=True, retire=set())
+            bn_living = repo / "specs" / "brandnew" / "spec.md"
+            self.assertIn("Initial purpose v1.", bn_living.read_text(encoding="utf-8"))
+            subprocess.run(["git", "add", "specs/auth/spec.md", "specs/brandnew/spec.md"], cwd=repo, check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-m", "commit merge 1"], cwd=repo, check=True, capture_output=True)
+
+            # Edit Purpose in delta -> Merge 2 (resync)
+            (new_ch / "specs" / "brandnew" / "spec.md").write_text(
+                (new_ch / "specs" / "brandnew" / "spec.md").read_text(encoding="utf-8").replace("Initial purpose v1.", "Updated purpose v2."),
+                encoding="utf-8",
+            )
+            spec_check.merge_change(new_ch, repo / "specs", write=True, retire=set())
+            self.assertIn("Updated purpose v2.", bn_living.read_text(encoding="utf-8"))
+
+            # Restore living spec to commit merge 1 (`git checkout -- specs/brandnew/spec.md`) -> Merge 3 MUST NOT deadlock!
+            subprocess.run(["git", "checkout", "--", "specs/brandnew/spec.md"], cwd=repo, check=True, capture_output=True)
+            self.assertIn("Initial purpose v1.", bn_living.read_text(encoding="utf-8"))
+            spec_check.merge_change(new_ch, repo / "specs", write=True, retire=set())
+            self.assertIn("Updated purpose v2.", bn_living.read_text(encoding="utf-8"))
+
+            # Human editing ## Purpose is preserved across resync; human editing a merged requirement aborts & preserves!
+            bn_living.write_text(bn_living.read_text(encoding="utf-8").replace("Updated purpose v2.", "HUMAN_DIRECT_EDIT"), encoding="utf-8")
+            spec_check.merge_change(new_ch, repo / "specs", write=True, retire=set())
+            self.assertIn("HUMAN_DIRECT_EDIT", bn_living.read_text(encoding="utf-8"))
+            bn_living.write_text(bn_living.read_text(encoding="utf-8").replace("The system SHALL create.", "HUMAN_REQ_EDIT"), encoding="utf-8")
+            with self.assertRaises(spec_check.MergeError):
+                spec_check.merge_change(new_ch, repo / "specs", write=True, retire=set())
+            self.assertIn("HUMAN_REQ_EDIT", bn_living.read_text(encoding="utf-8"))
+
+            # 3) Carbon P2-2: Stop-words (`src`, `app`, `cap`) do NOT unfold unrelated capabilities; `cap-1..cap-6` stays folded!
+            ch_fold = repo / "specs" / "changes" / "fold-caps"
+            ch_fold.mkdir(parents=True)
+            (ch_fold / "proposal.md").write_text(
+                "# Fold\n\n## Why\n" + "F" * 60 + "\n\n## What changes\n- Fold\n\n## Non-goals\n- None\n\n## Decisions needing sign-off\n- [x] [DEC-01] Ok\n",
+                encoding="utf-8",
+            )
+            t_rows = ["## File Plan", "- [Modify] `src/cap_1/handler.py`", ""]
+            for idx_c in range(1, 7):
+                cap = f"cap-{idx_c}"
+                (ch_fold / "specs" / cap).mkdir(parents=True)
+                blks = [f"# Cap {idx_c} (Delta)\n\n## Purpose\nCap {idx_c}.\n\n## ADDED Requirements\n"]
+                for j in range(1, 6):
+                    rid = f"REQ-C{idx_c}-{j:03d}"
+                    blks.append(f"### Requirement: [{rid}] c{idx_c} {j}\nThe system SHALL do {j}.\n\n#### Scenario: ok\n- **WHEN** ok\n- **THEN** ok\n")
+                    t_rows.append(f"- [ ] {idx_c}.{j} work [{rid}]")
+                (ch_fold / "specs" / cap / "spec.md").write_text("\n".join(blks), encoding="utf-8")
+            (ch_fold / "tasks.md").write_text("\n".join(t_rows) + "\n", encoding="utf-8")
+            subprocess.run(["git", "add", "specs/changes/fold-caps"], cwd=repo, check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-m", "add fold-caps"], cwd=repo, check=True, capture_output=True)
+            (repo / "src" / "cap_1" / "handler.py").write_text("x = 2\n", encoding="utf-8")
+            _, rep_c = spec_check.drift_report(ch_fold, specs_root=repo / "specs", repo_root=repo, auto_git=True, full=False)
+            self.assertIn("BACKLOG_SUMMARY:", rep_c, rep_c)
+            self.assertIn("REQ-C1-001", rep_c)
+            self.assertNotIn("REQ-C6-005", rep_c)
+
 
 if __name__ == "__main__":
     unittest.main()

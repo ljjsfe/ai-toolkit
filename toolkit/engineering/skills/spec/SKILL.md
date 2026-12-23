@@ -131,6 +131,10 @@ or a cleaner mechanism, **pause before letting code drift from the artifacts**:
   the delta under `changes/<slug>/specs/` and merge via `spec_check.py merge --write` (standalone
   typo fixes when no change is active must pass `spec_check.py audit`, plus `check_indexes.py` when
   `index.md` exists).
+- For long-running or multi-session changes (including solo sessions), write a short
+  `changes/<slug>/handoff.md` (current slice, open blockers, next command) before pausing; both
+  `SessionStart` and `spec_check.py status` surface it automatically, and editing it never re-locks
+  an approved change.
 - When editing multiple production files (including across consecutive commits/turns) or touching
   rules/config/contracts/golden cases/registers under an active spec-bearing change, update the
   delta spec, run `spec_check.py drift`, or state `no spec delta` / `未改对外行为` when observable

@@ -383,6 +383,20 @@ class InstallAndUpdateTests(unittest.TestCase):
                 vdata = json.loads(vp.read_text(encoding="utf-8"))
                 self.assertEqual(vdata["source_repo"], str(ROOT.resolve()))
                 self.assertTrue(len(vdata["core_digest"]) == 16)
+                self.assertEqual(vdata.get("guard_mode"), "enforce")
+
+            # Shared `_harness_common.py` deployed alongside hooks across all 3 hosts
+            for hdir in (
+                home / ".claude" / "hooks" / "toolkit",
+                home / ".codex" / "hooks" / "toolkit",
+                home / ".gemini" / "config" / "hooks" / "toolkit",
+            ):
+                self.assertTrue((hdir / "_harness_common.py").is_file(), f"missing _harness_common.py in {hdir}")
+
+            # `--guard-mode warn` persists `guard_mode: "warn"` into version.json across hosts
+            res_w = _run(["./install.sh", "all", "--apply", "--no-external", "--guard-mode", "warn"], home)
+            self.assertEqual(res_w.returncode, 0, res_w.stdout + "\n" + res_w.stderr)
+            self.assertEqual(json.loads((home / ".claude" / "hooks" / "toolkit" / "version.json").read_text(encoding="utf-8")).get("guard_mode"), "warn")
 
             # Claude & AGY register SessionStart idempotently; Codex preserves PreToolUse without adding SessionStart
             cl_s = json.loads((home / ".claude" / "settings.json").read_text(encoding="utf-8"))
