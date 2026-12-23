@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -3208,6 +3210,8 @@ class ClaimCheckTests(unittest.TestCase):
             ("python3 -c 'import json'", ""),
             ("python3 -c 'pass'", ""),
             ("docker compose exec api echo hi", "hi\n"),
+            ("poe clean", ""),
+            ("uvx ruff format .", ""),
         ):
             self.assertTrue(_stop_after(fake_cmd, out), f"False allow on {fake_cmd}")
 
@@ -3221,6 +3225,10 @@ class ClaimCheckTests(unittest.TestCase):
             ("make test", "5 passed\n"),
             ("make clean test", "5 passed\n"),
             ("python3 -c 'import my_local_pkg'", ""),
+            ("uvx ruff check .", ""),
+            ("pipx run pytest -q", "3 passed\n"),
+            ("hatch test", "3 passed\n"),
+            ("poe test", "3 passed\n"),
         ):
             self.assertFalse(_stop_after(real_cmd, out), f"False block on {real_cmd}")
 
@@ -3290,8 +3298,9 @@ class ClaimCheckTests(unittest.TestCase):
 
             ok_turn = [user("check"), asst(tool("Bash", {"command": "pytest -q"})), tool_result(), asst(text("Done."))]
 
-            # 2a) Guard/Stop parity: `pytest -q && rm -rf .ignored_artifacts` is NOT a workspace write when cwd is passed
+            # 2a) Guard/Stop parity: `pytest -q && rm -rf .ignored_artifacts` is NOT a workspace write even AFTER the directory is deleted!
             (root / ".ignored_artifacts").mkdir(exist_ok=True)
+            shutil.rmtree(root / ".ignored_artifacts")
             self.assertFalse(_stop_after("pytest -q && rm -rf .ignored_artifacts", "3 passed\n", cwd=root))
 
             # 2b) Cloned repo (`origin/HEAD` symref): committing undeclared `src/b.py` + `git push origin main` MUST STILL BLOCK!
@@ -3304,13 +3313,20 @@ class ClaimCheckTests(unittest.TestCase):
             subprocess.run(["git", "reset", "--hard", base_head], cwd=root, check=True, capture_output=True)
             subprocess.run(["git", "push", "--force", "origin", "main"], cwd=root, check=True, capture_output=True)
 
-            # 2c) Manual 2-file merge conflict resolution (b.py + c.py) from pre-session branch -> ALLOWED!
+            # 2c) Manual 2-file merge conflict resolution (b.py + c.py) using real Edit/Write tool calls -> ALLOWED (zero Vibe Spec sync FP!)
             _guard_read("s-mconf")
             subprocess.run(["git", "merge", "conflict-br"], cwd=root, check=False, capture_output=True)
             (root / "src" / "b.py").write_text("b.py=resolved-both\n", encoding="utf-8")
             subprocess.run(["git", "add", "src/b.py", "src/c.py"], cwd=root, check=True, capture_output=True)
             subprocess.run(["git", "commit", "--no-edit"], cwd=root, check=True, capture_output=True)
-            self.assertEqual(_stop(ok_turn, "s-mconf"), "")
+            mconf_turn = [
+                user("resolve merge conflict"),
+                asst(tool("Edit", {"file_path": str(root / "src/b.py")})), tool_result(),
+                asst(tool("Write", {"file_path": str(root / "src/c.py")})), tool_result(),
+                asst(tool("Bash", {"command": "pytest -q"})), tool_result(),
+                asst(text("Done.")),
+            ]
+            self.assertEqual(_stop(mconf_turn, "s-mconf"), "")
             subprocess.run(["git", "reset", "--hard", base_head], cwd=root, check=True, capture_output=True)
 
             # 2d) `git revert <pre-session commit>` -> ALLOWED!
@@ -3354,6 +3370,17 @@ class ClaimCheckTests(unittest.TestCase):
             self.assertTrue(out_t2_sync and json.loads(out_t2_sync)["decision"] == "block", f"0-edit sync watermark escaped: {out_t2_sync}")
             self.assertEqual(_stop([user("ship it"), asst(text("All done; no spec delta needed."))], "s-sync"), "")
             self.assertEqual(_stop([user("confirm"), asst(text("All done!"))], "s-sync"), "")
+
+            # 2g) 1,000 Edits in a single turn inside a managed git repo finish well under 2s (cached git check-ignore)
+            _guard_read("s-1k")
+            big_edits = [user("many edits")]
+            for idx_e in range(1000):
+                big_edits.append(asst(tool("Edit", {"file_path": str(root / "src/a.py")})))
+                big_edits.append(tool_result())
+            big_edits.extend([asst(tool("Bash", {"command": "pytest -q"})), tool_result(), asst(text("Done."))])
+            t0 = time.monotonic()
+            self.assertEqual(_stop(big_edits, "s-1k"), "")
+            self.assertLess(time.monotonic() - t0, 2.5)
 
 
 if __name__ == "__main__":

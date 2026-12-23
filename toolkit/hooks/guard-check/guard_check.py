@@ -18,6 +18,7 @@ Fails open on malformed stdin or unexpected errors.
 """
 from __future__ import annotations
 
+import fnmatch
 import hashlib
 import json
 import os
@@ -58,6 +59,7 @@ from _harness_common import (  # noqa: E402
     _is_antigravity,
     _is_case_insensitive_fs,
     _is_claude_code,
+    _is_ephemeral_or_ignored_path,
     _is_managed_repo_dir,
     _is_mcp_apply_edits,
     _is_mcp_run_checks,
@@ -925,7 +927,11 @@ def _check_git_push_tokens(exp_tokens: list[str], cur_cwd: Path, repo_root: Path
         dest = spec.lstrip("+").split(":", 1)[-1]
         if not (is_force_flag or spec.startswith("+") or is_delete_flag or spec.startswith(":")):
             continue
-        if dest in PROTECTED_BRANCH_TARGETS or (dest == "HEAD" and _git_current_branch(git_root) in ("main", "master")):
+        if (
+            dest in PROTECTED_BRANCH_TARGETS
+            or (dest == "HEAD" and _git_current_branch(git_root) in ("main", "master"))
+            or ("*" in dest and any(fnmatch.fnmatch(pb, dest) for pb in PROTECTED_BRANCH_TARGETS))
+        ):
             return "Blocked: force-pushing, deleting, or mirroring main/master requires explicit human confirmation."
     return None
 
@@ -969,13 +975,20 @@ def _check_git_rule1(exp_tokens: list[str], cur_cwd: Path, repo_root: Path, has_
         return None
     sub_name, sub_args, git_cwd = sub
     eff_git_cwd = git_cwd or cur_cwd
+    git_root = _find_repo_root(git_cwd) if git_cwd is not None else repo_root
+
+    def _eff_dirty() -> bool:
+        if git_cwd is not None and _safe_resolve(git_root) != _safe_resolve(repo_root):
+            return bool(_git_dirty_files(git_root))
+        return bool(has_dirty_fn())
+
     if sub_name in ("add", "stage"):
         pos_add = _non_flag_args(sub_args)
         is_force_add = any(t == "--force" or _short_opt_has_flag(t, "f") for t in sub_args)
         if is_force_add and any(_is_secret_path(p) for p in pos_add):
             return "Blocked: force-staging secret/key file(s) (`git add -f .env`/keys) is forbidden."
         if any(_is_all_flag(t) or t == "--update" or _short_opt_has_flag(t, "A") or _short_opt_has_flag(t, "u") for t in sub_args) or any(
-            _path_covers_repo_root(p, eff_git_cwd, repo_root) for p in pos_add
+            _path_covers_repo_root(p, eff_git_cwd, git_root) for p in pos_add
         ):
             return "Blocked: bulk `git add`/`stage` (`-A`, `--all`, `-u`, `--update`, `.`, `..`, `:/`, `*`) is forbidden; stage explicit files for this task only."
     if sub_name == "commit":
@@ -983,37 +996,43 @@ def _check_git_rule1(exp_tokens: list[str], cur_cwd: Path, repo_root: Path, has_
             p in (".", "./", ":/", "*") for p in _commit_positional_args(sub_args)
         ):
             return "Blocked: bulk `git commit -a/--all/.` is forbidden; stage explicit files for this task only."
-    if sub_name == "reset" and "--hard" in sub_args and has_dirty_fn():
+    if sub_name == "reset" and "--hard" in sub_args and _eff_dirty():
         return "Blocked: `git reset --hard` would destroy uncommitted work; ask the user for explicit confirmation first."
     if sub_name == "clean":
         is_dry = any(t in ("-n", "--dry-run") or _short_opt_has_flag(t, "n") for t in sub_args)
         is_force = any(t == "--force" or _short_opt_has_flag(t, "f") for t in sub_args)
         deletes_ignored = any(_short_opt_has_flag(t, "X") or _short_opt_has_flag(t, "x") for t in sub_args)
-        if is_force and not is_dry and (has_dirty_fn() or deletes_ignored):
+        pos_clean = _non_flag_args(sub_args)
+        safe_ephemeral_clean = (
+            not deletes_ignored
+            and bool(pos_clean)
+            and all(_is_ephemeral_or_ignored_path(eff_git_cwd / p, git_root, is_delete=True) for p in pos_clean)
+        )
+        if is_force and not is_dry and not safe_ephemeral_clean and (_eff_dirty() or deletes_ignored):
             return "Blocked: `git clean -f` (especially `-X`/`-x`) would permanently delete untracked/ignored files (such as `.env`); ask the user for explicit confirmation first."
     if sub_name == "checkout" and not any(t in ("-b", "-B", "--orphan") for t in sub_args):
         is_force_co = any(t == "--force" or _short_opt_has_flag(t, "f") for t in sub_args)
         pos_co = sub_args[sub_args.index("--") + 1 :] if "--" in sub_args else _non_flag_args(sub_args)
         if (
             is_force_co
-            or any(p in (".", "./", ":/", "*", ":(top)", ":(top)*", ":(top).") or _path_covers_repo_root(p, eff_git_cwd, repo_root) for p in pos_co)
-        ) and has_dirty_fn():
+            or any(p in (".", "./", ":/", "*", ":(top)", ":(top)*", ":(top).") or _path_covers_repo_root(p, eff_git_cwd, git_root) for p in pos_co)
+        ) and _eff_dirty():
             return "Blocked: `git checkout .`/`-f` would discard uncommitted changes across the tree; revert explicit file path(s) only."
     if sub_name == "switch":
         is_force_sw = any(t in ("--force", "--discard-changes") or _short_opt_has_flag(t, "f") for t in sub_args)
-        if is_force_sw and has_dirty_fn():
+        if is_force_sw and _eff_dirty():
             return "Blocked: `git switch -f`/`--discard-changes` would discard uncommitted changes; ask the user for explicit confirmation first."
     if sub_name == "restore":
         staged_only = any(t in ("--staged", "-S") for t in sub_args) and not any(t in ("--worktree", "-W") for t in sub_args)
         pos_rs = sub_args[sub_args.index("--") + 1 :] if "--" in sub_args else _non_flag_args(sub_args)
         if not staged_only and any(
-            p in (".", "./", ":/", "*", ":(top)", ":(top)*", ":(top).") or _path_covers_repo_root(p, eff_git_cwd, repo_root)
+            p in (".", "./", ":/", "*", ":(top)", ":(top)*", ":(top).") or _path_covers_repo_root(p, eff_git_cwd, git_root)
             for p in pos_rs
-        ) and has_dirty_fn():
+        ) and _eff_dirty():
             return "Blocked: `git restore .`/`*` would discard uncommitted changes across the tree; restore explicit file path(s) only."
     if sub_name == "stash":
         pos_st = _non_flag_args(sub_args)
-        if pos_st and pos_st[0] in ("clear", "drop") and _git_has_stash(repo_root):
+        if pos_st and pos_st[0] in ("clear", "drop") and _git_has_stash(git_root):
             return f"Blocked: `git stash {pos_st[0]}` permanently drops stashed work; ask the user for explicit confirmation first."
     return None
 
@@ -1319,7 +1338,12 @@ def _check_global_cmd(
             if prog in _SQL_CLIENT_PROGS:
                 is_mem_sqlite = prog == "sqlite3" and ":memory:" in _non_flag_args(rest)[:1]
                 if not is_mem_sqlite:
-                    sql_parts: list[str] = [" ".join(rest)]
+                    # Exclude CLI `--flag` switches so `--host`/`--eval` are never mistaken for SQL `--` comments
+                    sql_parts: list[str] = [
+                        t.partition("=")[2] if t.startswith("--")
+                        else (t[2:] if (t.startswith(("-c", "-e")) and len(t) > 2) else ("" if t.startswith("-") else t))
+                        for t in rest
+                    ]
                     for idx_f, tok in enumerate(rest):
                         if tok in ("-f", "--file") and idx_f + 1 < len(rest):
                             sql_parts.append(_read_local_text_file(rest[idx_f + 1], cur_cwd))
@@ -1854,7 +1878,7 @@ def _evaluate_for_root(
                     agent_emergencies.add(r)
         for rk in (k for k in (turn_key, sess_key) if k):
             agent_emergencies.update(_read_receipt(gdir, rk).get("created_emergencies", []))
-        res = _emergency_active(repo_root, agent_emergencies, has_turn_context=bool(entries or turn_key))
+        res = _emergency_active(repo_root, agent_emergencies)
         _emergency_checked.append(res)
         return res
 
@@ -2208,14 +2232,6 @@ def evaluate(payload: dict) -> dict:
             if r0:
                 early_srec["baseline_refs"] = r0
                 s_changed = True
-        if "baseline_reflog_len" not in early_srec:
-            try:
-                rf0 = subprocess.run(["git", "log", "-g", "--format=%H", "HEAD"], cwd=cwd_managed, capture_output=True, text=True, check=False, timeout=2)
-                if rf0.returncode == 0:
-                    early_srec["baseline_reflog_len"] = len([ln for ln in rf0.stdout.splitlines() if ln.strip()])
-                    s_changed = True
-            except (OSError, subprocess.SubprocessError):
-                pass
         if "baseline_stash_oids" not in early_srec:
             st_oids = _git_stash_oids(cwd_managed)
             if st_oids:

@@ -298,7 +298,7 @@ def _git_ls_tree_ref(repo_root: Path, ref: str, rel_dir: str) -> list[str]:
         return []
 
 
-def _emergency_active(repo_root: Path | None, blocked: set[str], has_turn_context: bool = True) -> bool:
+def _emergency_active(repo_root: Path | None, blocked: set[str]) -> bool:
     """Only honor unexpired emergency files committed into git HEAD (immune to shell creation)."""
     if repo_root is None:
         return False
@@ -543,7 +543,7 @@ def _git_committed_files_since(
     *,
     baseline_refs: dict[str, str] | None = None,
     external_commit_shas: list[str] | set[str] | None = None,
-    baseline_reflog_len: int | None = None,
+    exempt_sink: set[str] | None = None,
 ) -> tuple[set[str], set[str]]:
     """Return `(workspace_paths_changed_by_session_commits, session_created_shas)` using Git commit-graph algebra."""
     if not baseline_head:
@@ -606,13 +606,18 @@ def _git_committed_files_since(
                         elif base_oids.get(p) is not None and t_oid is None:
                             matched_ext.add(p)
                             rem.discard(p)
+                if exempt_sink is not None:
+                    exempt_sink.update(matched_ext)
                 out -= matched_ext
 
             # Also exempt conflict-resolved merge files of pre-session branches & cryptographically verified reverts
             if out:
-                out -= _merge_and_revert_exempt_paths(
+                mr_exempt = _merge_and_revert_exempt_paths(
                     repo_root, session_created_shas, pre_shas_set, baseline_head, out, prefix, prefix_slash
                 )
+                if exempt_sink is not None:
+                    exempt_sink.update(mr_exempt)
+                out -= mr_exempt
             return out, session_created_shas
 
         # Legacy receipt fallback (receipts written before `baseline_refs` snapshot existed)

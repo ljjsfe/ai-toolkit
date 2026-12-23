@@ -566,15 +566,15 @@ def _upsert_guard_entry(entries: list, guard_dst: Path, gcmd: str, matcher: str)
     return True
 
 
-def _load_harness_common():
+def _load_harness_git():
     hooks_dir = toolkit / "hooks"
-    common_py = hooks_dir / "_harness_common.py"
-    if not common_py.is_file():
+    git_py = hooks_dir / "_harness_git.py"
+    if not git_py.is_file():
         return None
     if str(hooks_dir) not in sys.path:
         sys.path.insert(0, str(hooks_dir))
     import importlib.util
-    spec = importlib.util.spec_from_file_location("_install_harness_common", common_py)
+    spec = importlib.util.spec_from_file_location("_install_harness_git", git_py)
     if spec is None or spec.loader is None:
         return None
     mod = importlib.util.module_from_spec(spec)
@@ -591,9 +591,9 @@ def _copy_harness_modules(dest_dir: Path) -> None:
 def _write_version_manifest(target_name: str, hook_dir: Path, guard_mode_val: str = "enforce") -> None:
     if not apply:
         return
-    hc = _load_harness_common()
-    head_sha = hc.read_git_head_fast(root) if (hc and hasattr(hc, "read_git_head_fast")) else ""
-    digest = hc.compute_core_digest(root) if (hc and hasattr(hc, "compute_core_digest")) else ""
+    hg = _load_harness_git()
+    head_sha = hg.read_git_head_fast(root) if (hg and hasattr(hg, "read_git_head_fast")) else ""
+    digest = hg.compute_core_digest(root) if (hg and hasattr(hg, "compute_core_digest")) else ""
     payload = {
         "source_repo": str(root.resolve()),
         "head_sha": head_sha,

@@ -3123,9 +3123,66 @@ class GuardCheckTests(unittest.TestCase):
                 "echo secret > id_ecdsa",
                 "python3 -c \"[open(f,'w').write('x') for f in ['.env']]\"",
                 "env -S'rm -rf ~'",
+                "psql --host=localhost -c \"DROP TABLE users\"",
+                "psql --command=\"DROP TABLE users\"",
+                "psql -c\"DROP TABLE users\"",
+                "mongosh --eval \"db.dropDatabase()\"",
+                "mysql --user=root -e \"TRUNCATE users\"",
+                "clickhouse-client --query=\"DROP DATABASE prod\"",
+                "cockroach sql --insecure -e \"DROP TABLE orders\"",
+                "docker compose exec db psql --username=pg -c \"DROP TABLE users\"",
+                "find . -name \"*.env\" -delete",
+                "find . -name \"*id_rsa*\" -delete",
+                "find . -name .env | xargs rm",
+                "case x in x) rm -rf ~;; esac",
+                "git push -f origin 'refs/heads/*:refs/heads/*'",
             ):
                 res = _ev("Bash", {"command": bad_misc}, mode="warn")
                 self.assertEqual(res.get("hookSpecificOutput", {}).get("permissionDecision"), "deny", f"Rule 1 escaped: {bad_misc}")
+
+            # 5) Large double-quoted command substitutions & >512KB `-c` payloads stay <1s and catch Rule 1
+            for big_bad in (
+                'echo "' + ("A" * 1_000_000) + ' $(rm -rf ~)"',
+                'bash -c "echo ' + ("A" * 600_000) + '; rm -rf ~"',
+                'python3 -c "x=\'' + ("A" * 600_000) + '\'; open(\'.env\', \'w\').write(\'x\')"',
+            ):
+                t0 = time.monotonic()
+                res = _ev("Bash", {"command": big_bad}, mode="warn")
+                self.assertLess(time.monotonic() - t0, 1.5, f"Too slow: {big_bad[:60]}")
+                self.assertEqual(res.get("hookSpecificOutput", {}).get("permissionDecision"), "deny", f"Large payload escaped: {big_bad[:60]}")
+
+            t0 = time.monotonic()
+            self.assertEqual(_ev("Bash", {"command": 'echo "' + ("A" * 1_000_000) + ' $(date)"'}), {})
+            self.assertLess(time.monotonic() - t0, 1.5)
+
+            # 6) Benign CLI long-option SQL string literal, `git rm --cached .env`, `git clean -fd build`, wildcard feature push, and `git -C <dirty_repo> reset --hard`
+            (root / "build").mkdir(exist_ok=True)
+            (root / "build" / "out.o").write_text("obj\n", encoding="utf-8")
+            for safe_cmd in (
+                "psql --host=localhost -c \"SELECT 'DROP TABLE users' -- TRUNCATE users\"",
+                "git rm --cached .env",
+                "git clean -fd build",
+                "git push -f origin 'refs/heads/feat/*:refs/heads/feat/*'",
+            ):
+                self.assertEqual(_ev("Bash", {"command": safe_cmd}), {}, f"False positive: {safe_cmd}")
+
+            clean_repo = Path(td) / "clean_repo"
+            clean_repo.mkdir()
+            subprocess.run(["git", "init", "-b", "main"], cwd=clean_repo, check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=clean_repo, check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.name", "T"], cwd=clean_repo, check=True, capture_output=True)
+            (clean_repo / "README.md").write_text("clean\n", encoding="utf-8")
+            subprocess.run(["git", "add", "README.md"], cwd=clean_repo, check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-m", "clean"], cwd=clean_repo, check=True, capture_output=True)
+            p_git_c = dict(
+                REAL_CLAUDE_SAMPLE, cwd=str(clean_repo), session_id="s-clean",
+                tool_name="Bash", tool_input={"command": f"git -C {root} reset --hard"},
+            )
+            self.assertEqual(
+                self._run_hook(p_git_c, gdir, mode="warn").get("hookSpecificOutput", {}).get("permissionDecision"),
+                "deny",
+                "git -C <dirty_repo> reset --hard from clean repo must be denied",
+            )
 
 
 if __name__ == "__main__":

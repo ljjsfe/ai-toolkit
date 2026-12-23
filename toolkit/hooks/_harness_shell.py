@@ -77,6 +77,99 @@ _INLINE_CODE_TRIGGERS = frozenset({"-c", "-lc", "-ec", "-xc", "-e", "-E", "-p", 
 
 # ---- Single-pass O(N) literal folder & SQL sanitizer ---------------------------------------
 
+def _fold_inner_code_literals(inner_s: str, outer_quote: str, max_lit: int = 2048) -> str:
+    """Fold >256B comment lines, >2KB opposite-quote literals, and >2KB bare alnum runs inside `-c`/`-e`/`eval` payloads."""
+    s = re.sub(r"(?m)^[ \t]*#[^\n]{256,}$", "", inner_s)
+    opp = "'" if outer_quote == '"' else '"'
+    if opp in s and len(s) > max_lit:
+        parts: list[str] = []
+        i, n = 0, len(s)
+        while i < n:
+            pos = s.find(opp, i)
+            if pos == -1:
+                parts.append(s[i:])
+                break
+            parts.append(s[i:pos])
+            if opp == "'":
+                end = s.find("'", pos + 1)
+            else:
+                j, end = pos + 1, -1
+                while j < n:
+                    dq = s.find('"', j)
+                    if dq == -1:
+                        break
+                    bs = s.find("\\", j, dq)
+                    if bs == -1:
+                        end = dq
+                        break
+                    j = bs + 2
+            if end == -1:
+                parts.append(s[pos:] if (n - pos) <= max_lit else f"{opp}__LONG_UNCLOSED__{opp}")
+                break
+            if end - pos - 1 > max_lit:
+                parts.append(f"{opp}__LONG_LITERAL__{opp}")
+            else:
+                parts.append(s[pos : end + 1])
+            i = end + 1
+        s = "".join(parts)
+    if len(s) > max_lit:
+        s = re.sub(r"[A-Za-z0-9_]{2048,}", "__LONG_TOKEN__", s)
+    return s
+
+
+def _fold_dquote_preserving_substs(inner_s: str, max_lit: int = 2048) -> str:
+    """Fold plain-text spans >max_lit inside a double-quoted string while preserving all `$(...)` and `` `...` ``."""
+    out: list[str] = []
+    i, n = 0, len(inner_s)
+    while i < n:
+        p_dp = inner_s.find("$(", i)
+        p_bt = inner_s.find("`", i)
+        if p_dp == -1 and p_bt == -1:
+            tail = inner_s[i:]
+            out.append("__LONG_LITERAL__" if len(tail) > max_lit else tail)
+            break
+        nxt = p_dp if (p_bt == -1 or (p_dp != -1 and p_dp < p_bt)) else p_bt
+        span = inner_s[i:nxt]
+        out.append("__LONG_LITERAL__" if len(span) > max_lit else span)
+        if nxt == p_dp:
+            j, depth, q = nxt + 2, 1, None
+            while j < n and depth > 0:
+                c = inner_s[j]
+                if q:
+                    if c == "\\" and q == '"' and j + 1 < n:
+                        j += 2
+                        continue
+                    if c == q:
+                        q = None
+                elif c in ("'", '"'):
+                    q = c
+                elif c == "\\" and j + 1 < n:
+                    j += 2
+                    continue
+                elif c == "(":
+                    depth += 1
+                elif c == ")":
+                    depth -= 1
+                j += 1
+            sub_chunk = inner_s[nxt:j]
+            out.append(_fold_large_shell_literals(sub_chunk, max_lit=max_lit) if len(sub_chunk) > max_lit else sub_chunk)
+            i = j
+        else:
+            j = nxt + 1
+            while j < n:
+                if inner_s[j] == "\\" and j + 1 < n:
+                    j += 2
+                    continue
+                if inner_s[j] == "`":
+                    j += 1
+                    break
+                j += 1
+            sub_chunk = inner_s[nxt:j]
+            out.append(_fold_large_shell_literals(sub_chunk, max_lit=max_lit) if len(sub_chunk) > max_lit else sub_chunk)
+            i = j
+    return "".join(out)
+
+
 def _fold_large_shell_literals(cmd: str, max_lit: int = 2048) -> str:
     """Fold huge comments, large data string literals, and long unclosed quotes in O(N) C-speed scans.
 
@@ -135,9 +228,8 @@ def _fold_large_shell_literals(cmd: str, max_lit: int = 2048) -> str:
                 out.append(cmd[i:])
                 break
             if end - i - 1 > cap:
-                if is_code_ctx and end - i - 1 <= 524_288:
-                    folded_code = re.sub(r"(?m)^[ \t]*#[^\n]{256,}$", "", cmd[i + 1 : end])
-                    out.append("'" + folded_code + "'")
+                if is_code_ctx:
+                    out.append("'" + _fold_inner_code_literals(cmd[i + 1 : end], "'", max_lit=max_lit) + "'")
                 else:
                     out.append("'__LONG_LITERAL__'")
             else:
@@ -165,13 +257,12 @@ def _fold_large_shell_literals(cmd: str, max_lit: int = 2048) -> str:
         inner_len = found_end - i - 1
         if inner_len > cap:
             inner_s = cmd[i + 1 : found_end]
-            if is_code_ctx and inner_len <= 524_288:
-                folded_code = re.sub(r"(?m)^[ \t]*#[^\n]{256,}$", "", inner_s)
-                out.append('"' + folded_code + '"')
+            if is_code_ctx:
+                out.append('"' + _fold_inner_code_literals(inner_s, '"', max_lit=max_lit) + '"')
             elif "$(" not in inner_s and "`" not in inner_s:
                 out.append('"__LONG_LITERAL__"')
             else:
-                out.append(cmd[i : found_end + 1])
+                out.append('"' + _fold_dquote_preserving_substs(inner_s, max_lit=max_lit) + '"')
         else:
             out.append(cmd[i : found_end + 1])
         i = found_end + 1
@@ -869,7 +960,10 @@ def _split_segments_with_scopes(cmd: str) -> list[tuple[str, int, int, str]]:
         elif ch == "|" and i > 0 and cmd[i - 1] == ">" and not cmd.startswith("||", i):
             cur.append(ch)
         elif ch in ";|\n" or cmd.startswith("&&", i):
-            if cmd.startswith(("&&", "||"), i):
+            if cmd.startswith((";;&",), i):
+                sep = ";;&"
+                i += 2
+            elif cmd.startswith(("&&", "||", ";;", ";&"), i):
                 sep = cmd[i : i + 2]
                 i += 1
             else:
@@ -894,6 +988,20 @@ def _split_segments_with_scopes(cmd: str) -> list[tuple[str, int, int, str]]:
         s = raw_s.strip()
         if not s:
             continue
+        m_case = re.match(r"^case\s+\S+\s+in(?:\s+|$)(.*)$", s)
+        if m_case:
+            s = m_case.group(1).strip()
+            if not s:
+                continue
+        if s == "esac":
+            continue
+        m_arm = re.match(r"^(?:\(\s*)?[^\s()'\"`;|&]+\s*\)\s+(.+)$", s)
+        if m_arm and not s.startswith(("(", "$(", "if ", "while ", "until ", "for ")):
+            s = m_arm.group(1).strip()
+        elif s.startswith("("):
+            m_par_arm = re.match(r"^\(\s*[^\s()'\"`;|&]+\s*\)\s+(.+)$", s)
+            if m_par_arm:
+                s = m_par_arm.group(1).strip()
         enters, exits = 0, 0
         while s.startswith("("):
             enters += 1
@@ -1238,6 +1346,12 @@ def _eval_pipe_producer(
                 except OSError:
                     pass
         return "\n".join(chunks) if chunks else None
+    if prog == "find":
+        f_names = [rest[i + 1] for i in range(len(rest) - 1) if rest[i] in ("-name", "-iname")]
+        if f_names:
+            return "\n".join(f_names)
+        roots = _find_roots_before_predicates(rest)
+        return "\n".join(roots) if roots else None
     return None
 
 
@@ -1322,7 +1436,7 @@ def _find_secret_names(rest: list[str]) -> list[str]:
         if rest[i] in ("-name", "-iname", "-path", "-ipath", "-wholename") and i + 1 < len(rest):
             cand = rest[i + 1].strip()
             base = Path(cand.replace("\\", "/")).name
-            stripped = base.rstrip("*?")
+            stripped = base.strip("*?")
             if _is_secret_path(cand) or (stripped and _is_secret_path(stripped)):
                 out.append(cand)
             i += 2
@@ -2286,6 +2400,8 @@ def _extract_git_write_ops(
         return
     sub_name, sub_args, git_cwd = sub
     if sub_name == "rm":
+        if "--cached" in sub_args:
+            return
         for t in _non_flag_args(sub_args):
             emit_fn("delete", t, git_cwd, recurse_delete=True)
     elif sub_name == "mv":
@@ -2751,10 +2867,10 @@ def extract_shell_write_targets(
             out.append((mode, "<inline-script-write>"))
             return
         abs_p = _resolve_with_cwd(raw_p, base_cwd)
-        if mode == "delete" and _is_ephemeral_or_ignored_path(abs_p, repo_root):
+        if mode == "delete" and _is_ephemeral_or_ignored_path(abs_p, repo_root, is_delete=True):
             return
         if recurse_delete and _safe_is_dir(abs_p):
-            if _is_ephemeral_or_ignored_path(abs_p, repo_root):
+            if _is_ephemeral_or_ignored_path(abs_p, repo_root, is_delete=True):
                 return
             children = _walk_dir_files(abs_p)
             if children is None:

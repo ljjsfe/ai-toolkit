@@ -215,7 +215,7 @@ _DEDICATED_VERIFY_PROGS = frozenset({
     "oxlint", "golangci-lint", "staticcheck", "phpstan", "psalm", "ktlint", "detekt",
     "swiftlint", "clang-tidy", "cppcheck", "yamllint", "markdownlint", "actionlint",
     "tflint", "trivy", "semgrep", "gitleaks", "checkov", "xcodebuild",
-    "make", "gmake", "just", "task", "ninja", "buck2", "gradle", "gradlew", "mvn",
+    "make", "gmake", "just", "task", "poe", "ninja", "buck2", "gradle", "gradlew", "mvn",
     "mvnw", "ant", "sbt", "lein", "rebar3", "stack", "cabal", "rake", "tsx", "ts-node",
     "pre-commit", "next", "vite", "webpack", "esbuild", "rollup", "turbo", "nx", "lerna",
     "biome", "eslint", "ruff", "black", "isort", "prettier", "gofmt", "rubocop", "sqlfluff",
@@ -237,6 +237,7 @@ _SUBCMD_VERIFY_PROGS: dict[str, frozenset[str]] = {
     "terraform": frozenset({"validate", "plan", "test", "apply"}),
     "tofu": frozenset({"validate", "plan", "test", "apply"}),
     "helm": frozenset({"lint", "template", "test"}),
+    "hatch": frozenset({"test", "build"}),
 }
 _LIVE_PROBE_PROGS = frozenset({
     "curl", "http", "xh", "wget", "grpcurl", "websocat",
@@ -260,6 +261,7 @@ _NON_VERIFY_MULTI_TARGETS: dict[str, frozenset[str]] = {
     "gmake": frozenset({"clean", "distclean", "clobber", "mrproper", "help", "format", "fmt", "install", "deps", "setup", "init", "env", "clean-all"}),
     "just": frozenset({"clean", "help", "format", "fmt", "install", "deps", "setup", "init"}),
     "task": frozenset({"clean", "help", "format", "fmt", "install", "deps", "setup", "init"}),
+    "poe": frozenset({"clean", "help", "format", "fmt", "install", "deps", "setup", "init"}),
     "rake": frozenset({"clean", "clobber", "install", "setup", "db:create", "db:drop"}),
 }
 _NON_VERIFY_SUBCMDS: dict[str, frozenset[str]] = {
@@ -294,7 +296,7 @@ _PKG_MGR_VALUE_FLAGS = frozenset({
 })
 _RUNNER_VALUE_FLAGS = frozenset({
     "-p", "--package", "--extra", "--with", "--python", "--directory", "--project",
-    "--group", "--env-file", "-C", "--cwd",
+    "--group", "--env-file", "-C", "--cwd", "--from",
 })
 _SYSTEM_BIN_PREFIXES = ("/bin/", "/usr/bin/", "/sbin/", "/usr/sbin/", "/opt/homebrew/bin/", "/usr/local/bin/")
 
@@ -413,7 +415,7 @@ def _unwrap_transparent_runners(toks: list[str]) -> list[str]:
         if len(u) < 2:
             break
         p0 = Path(u[0]).name
-        if p0 in ("uv", "poetry", "pipenv", "pdm", "hatch", "rye", "conda") and u[1] == "run":
+        if p0 in ("uv", "poetry", "pipenv", "pdm", "hatch", "rye", "conda", "pipx") and u[1] == "run":
             idx = 2
             while idx < len(u) and u[idx].startswith("-"):
                 idx += 2 if u[idx] in _RUNNER_VALUE_FLAGS else 1
@@ -430,7 +432,7 @@ def _unwrap_transparent_runners(toks: list[str]) -> list[str]:
             if idx < len(u):
                 u = u[idx:]
                 continue
-        if p0 in ("npx", "pnpx", "bunx"):
+        if p0 in ("npx", "pnpx", "bunx", "uvx"):
             idx = 1
             while idx < len(u) and u[idx].startswith("-"):
                 idx += 2 if u[idx] in _RUNNER_VALUE_FLAGS else 1
@@ -925,13 +927,28 @@ def _strip_echoed_literals(out_s: str, trailing_entries: list[dict[str, object]]
     return "\n".join(lines)
 
 
-def _analyze_cmd_trace(cmd: str, cwd: Path | None = None, repo_root: Path | None = None) -> tuple[list[dict[str, object]], dict[str, dict[str, str]]]:
-    """Run single-source `_harness_common.extract_shell_write_targets` and return per-segment trace + heredoc map."""
+@lru_cache(maxsize=2048)
+def _analyze_cmd_trace_cached(
+    cmd: str, cwd_s: str, repo_s: str
+) -> tuple[tuple[dict[str, object], ...], dict[str, dict[str, str]]]:
     _, heredocs = _parse_heredocs(cmd)
     hd_by_idx = {hd["idx"]: hd for hd in heredocs}
     trace: list[dict[str, object]] = []
-    extract_shell_write_targets(cmd, cwd=cwd, repo_root=repo_root, segment_sink=trace)
-    return trace, hd_by_idx
+    extract_shell_write_targets(
+        cmd,
+        cwd=Path(cwd_s) if cwd_s else None,
+        repo_root=Path(repo_s) if repo_s else None,
+        segment_sink=trace,
+    )
+    return tuple(trace), hd_by_idx
+
+
+def _analyze_cmd_trace(cmd: str, cwd: Path | None = None, repo_root: Path | None = None) -> tuple[list[dict[str, object]], dict[str, dict[str, str]]]:
+    """Run single-source `_harness_shell.extract_shell_write_targets` (cached) and return per-segment trace + heredoc map."""
+    t_tup, hd_by_idx = _analyze_cmd_trace_cached(
+        cmd, str(cwd) if cwd is not None else "", str(repo_root) if repo_root is not None else ""
+    )
+    return list(t_tup), hd_by_idx
 
 
 def _seg_heredoc_body(seg: str, hd_by_idx: dict[str, dict[str, str]]) -> str | None:
@@ -1987,8 +2004,6 @@ def _git_reconcile_block_reason(
     baseline_head = str(srec.get("baseline_head") or "").strip()
     baseline_refs = srec.get("baseline_refs") if isinstance(srec.get("baseline_refs"), dict) else None
     external_commit_shas = srec.get("external_commit_shas") if isinstance(srec.get("external_commit_shas"), list) else None
-    raw_rlen = srec.get("baseline_reflog_len")
-    baseline_reflog_len = raw_rlen if isinstance(raw_rlen, int) else None
     captured_outs = {str(x) for x in (srec.get("captured_output_files") or []) if isinstance(x, str)}
     reconciled_living = srec.get("reconciled_living_hashes") if isinstance(srec.get("reconciled_living_hashes"), dict) else {}
     reconciled_prod = srec.get("reconciled_prod_hashes") if isinstance(srec.get("reconciled_prod_hashes"), dict) else {}
@@ -2009,21 +2024,26 @@ def _git_reconcile_block_reason(
     cur_dirty = _git_dirty_files(repo_root)
     if cur_dirty is None:
         return None, False, {}
+    exempt_git_paths: set[str] = set()
     committed_since, session_created_shas = (
         _git_committed_files_since(
             repo_root, baseline_head,
             baseline_refs=baseline_refs,
             external_commit_shas=external_commit_shas,
-            baseline_reflog_len=baseline_reflog_len,
+            exempt_sink=exempt_git_paths,
         )
         if baseline_head
         else (set(), set())
     )
-    newly_dirty = {
+    raw_newly_dirty = {
         r for r in ((cur_dirty - baseline) | committed_since)
         if r not in captured_outs and not _is_reconcile_noise(r, repo_root=repo_root)
     }
-    newly_dirty = _filter_external_working_tree_files(repo_root, newly_dirty, srec, session_created_shas)
+    newly_dirty = _filter_external_working_tree_files(repo_root, raw_newly_dirty, srec, session_created_shas)
+    exempt_git_paths.update(raw_newly_dirty - newly_dirty)
+    if exempt_git_paths:
+        edited_prod_files.difference_update(exempt_git_paths)
+        edited_signal_files.difference_update(exempt_git_paths)
     if not newly_dirty:
         return None, False, {}
 
@@ -2161,8 +2181,6 @@ def _persist_reconciled_git_state(
     baseline_head = str(srec.get("baseline_head") or "").strip()
     baseline_refs = srec.get("baseline_refs") if isinstance(srec.get("baseline_refs"), dict) else None
     external_commit_shas = srec.get("external_commit_shas") if isinstance(srec.get("external_commit_shas"), list) else None
-    raw_rlen = srec.get("baseline_reflog_len")
-    baseline_reflog_len = raw_rlen if isinstance(raw_rlen, int) else None
     cur_dirty = _git_dirty_files(repo_root)
     if cur_dirty is None:
         return
@@ -2171,7 +2189,6 @@ def _persist_reconciled_git_state(
             repo_root, baseline_head,
             baseline_refs=baseline_refs,
             external_commit_shas=external_commit_shas,
-            baseline_reflog_len=baseline_reflog_len,
         )
         if baseline_head
         else (set(), set())

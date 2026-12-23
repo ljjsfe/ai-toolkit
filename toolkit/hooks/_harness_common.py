@@ -9,13 +9,13 @@ Layer 0 foundation:
   - 3-host protocol & tail-window transcript loading (Claude Code, Codex, Antigravity)
 
 Git ground-truth helpers live in `_harness_git.py`; Shell/AST/JS analysis lives in `_harness_shell.py`.
-Both are lazily re-exported via PEP 562 `__getattr__` for backwards compatibility without circular imports.
 Python 3.9+ stdlib only; no external dependencies.
 """
 from __future__ import annotations
 
 from datetime import datetime, timezone
 import errno
+from functools import lru_cache
 import hashlib
 import importlib.util
 import json
@@ -535,7 +535,42 @@ def _is_structural_boundary(rel_path: str) -> bool:
     return bool(STRUCTURAL_BOUNDARY_RE.search(norm))
 
 
-def _is_ephemeral_or_ignored_path(abs_p: Path, repo_root: Path | None) -> bool:
+def _gitignore_mtime_ns(rr_str: str) -> int:
+    try:
+        return (Path(rr_str) / ".gitignore").stat().st_mtime_ns
+    except OSError:
+        return 0
+
+
+@lru_cache(maxsize=4096)
+def _git_is_tracked_cached(rr_str: str, index_mtime_ns: int, rel: str) -> bool:
+    try:
+        r = subprocess.run(["git", "ls-files", "--error-unmatch", "--", rel], cwd=rr_str, capture_output=True, check=False, timeout=1)
+        return r.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+@lru_cache(maxsize=4096)
+def _git_is_ignored_cached(rr_str: str, gi_mtime_ns: int, rel: str, also_dir: bool) -> bool:
+    args = ["git", "check-ignore", "--", rel]
+    if also_dir and not rel.endswith("/"):
+        args.append(f"{rel}/")
+    try:
+        r = subprocess.run(args, cwd=rr_str, capture_output=True, check=False, timeout=1)
+        return r.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def _git_index_mtime_ns(rr_str: str) -> int:
+    try:
+        return (Path(rr_str) / ".git" / "index").stat().st_mtime_ns
+    except OSError:
+        return 0
+
+
+def _is_ephemeral_or_ignored_path(abs_p: Path, repo_root: Path | None, *, is_delete: bool = False) -> bool:
     """True for cache/root-build/artifact or gitignored paths (NEVER secret, structural, or git-tracked source)."""
     if _is_secret_path(str(abs_p)):
         return False
@@ -594,23 +629,18 @@ def _is_ephemeral_or_ignored_path(abs_p: Path, repo_root: Path | None) -> bool:
         return True
     if low_base.endswith(EPHEMERAL_GLOB_SUFFIXES) or CAPTURE_TXT_BASENAME_RE.match(low_base):
         return True
+    rr_str = str(rr)
+    idx_m = _git_index_mtime_ns(rr_str)
     if parts[0].lower() in ROOT_BUILD_ARTIFACT_DIRS or (
         len(parts) >= 3 and parts[0].lower() in MONOREPO_SUBPKG_ROOTS and parts[2].lower() in ROOT_BUILD_ARTIFACT_DIRS
     ):
-        try:
-            r_ls = subprocess.run(["git", "ls-files", "--error-unmatch", "--", rel], cwd=rr, capture_output=True, check=False, timeout=1)
-            if r_ls.returncode != 0:
-                return True
-        except (OSError, subprocess.SubprocessError):
+        if not _git_is_tracked_cached(rr_str, idx_m, rel):
             return True
-    try:
-        r = subprocess.run(["git", "check-ignore", "-q", "--", rel], cwd=rr, capture_output=True, check=False, timeout=1)
-        if r.returncode == 0:
-            r_tr = subprocess.run(["git", "ls-files", "--error-unmatch", "--", rel], cwd=rr, capture_output=True, check=False, timeout=1)
-            if r_tr.returncode != 0:
-                return True
-    except (OSError, subprocess.SubprocessError):
-        pass
+    gi_m = _gitignore_mtime_ns(rr_str)
+    also_dir = is_delete and not _safe_exists(abs_p)
+    if _git_is_ignored_cached(rr_str, gi_m, rel, also_dir):
+        if not _git_is_tracked_cached(rr_str, idx_m, rel):
+            return True
     return False
 
 
@@ -1117,22 +1147,3 @@ def _load_transcript_entries(path: Path) -> list[dict]:
             continue
     return out
 
-
-# ---- Lazy PEP 562 re-exports from `_harness_git` and `_harness_shell` ----------------------
-
-def __getattr__(name: str):
-    mod_dir = str(Path(__file__).resolve().parent)
-    if mod_dir not in sys.path:
-        sys.path.insert(0, mod_dir)
-    for mod_name in ("_harness_git", "_harness_shell"):
-        mod = sys.modules.get(mod_name)
-        if mod is None:
-            try:
-                mod = __import__(mod_name)
-            except ImportError:
-                continue
-        if hasattr(mod, name):
-            val = getattr(mod, name)
-            globals()[name] = val
-            return val
-    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
