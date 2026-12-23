@@ -1384,15 +1384,27 @@ def _delete_merge_receipt(change: Path, living_path: Path) -> None:
         pass
 
 
-def _receipt_matches_known_base(cur_text: str, receipt: dict[str, object]) -> bool:
-    """True when `cur_text` equals any pre-merge baseline recorded in `receipt` (e.g. after `git restore` post-resync)."""
+def _receipt_matches_known_base(
+    cur_text: str, receipt: dict[str, object], living_path: Path | None = None
+) -> bool:
+    """True when `cur_text` equals any pre-merge baseline recorded in `receipt` or clean pre-merge git `HEAD`."""
     cur_sha = _sha256_text(cur_text)
     known = receipt.get("known_base_shas")
     if isinstance(known, list) and cur_sha in known:
         return True
     r_orig_exists = bool(receipt.get("base_exists"))
     r_orig_text = receipt.get("base_text") if isinstance(receipt.get("base_text"), str) else None
-    return bool(r_orig_exists and r_orig_text is not None and cur_sha == _sha256_text(r_orig_text))
+    if r_orig_exists and r_orig_text is not None and cur_sha == _sha256_text(r_orig_text):
+        return True
+    if living_path is not None:
+        head_txt = _git_show_head_file(living_path)
+        if head_txt is not None and _sha256_text(head_txt) == cur_sha:
+            merged_sha = str(receipt.get("merged_sha256") or "")
+            known_m = receipt.get("known_merged_shas")
+            is_merged_head = (bool(merged_sha) and cur_sha == merged_sha) or (isinstance(known_m, list) and cur_sha in known_m)
+            if not is_merged_head:
+                return True
+    return False
 
 
 def _reconstruct_base_from_receipt(
@@ -1681,7 +1693,7 @@ def validate_change(change: Path, require_signoff: bool = False,
                 resync_base_exists = True
                 if receipt is not None:
                     cur_txt = living_path.read_text(encoding="utf-8", errors="replace")
-                    if _receipt_matches_known_base(cur_txt, receipt):
+                    if _receipt_matches_known_base(cur_txt, receipt, living_path):
                         receipt = None
                     else:
                         can_resync, base_ex, base_txt, _ = _reconstruct_base_from_receipt(living_path, cur_txt, receipt)
@@ -1960,7 +1972,7 @@ def _plan_capability_with_base(
         receipt = _read_merge_receipt(change, living_path)
         if receipt is not None:
             # Living spec reverted back to any recorded pre-merge base (`git restore` / `stash`) -> clean first merge
-            if _receipt_matches_known_base(base_text, receipt):
+            if _receipt_matches_known_base(base_text, receipt, living_path):
                 receipt = None
             else:
                 can_resync, r_base_exists, r_base_text, _ = _reconstruct_base_from_receipt(living_path, base_text, receipt)

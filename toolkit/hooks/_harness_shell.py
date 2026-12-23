@@ -3671,6 +3671,14 @@ def extract_shell_write_targets(
 
             # 1. Output redirections
             for _m, target in redir_matches:
+                if _m.group(0).lstrip().startswith(">&"):
+                    m_fdv = re.fullmatch(r"\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?", target)
+                    if m_fdv:
+                        v_fd = m_fdv.group(1)
+                        if v_fd not in seg_env_vars and v_fd not in loop_vars and v_fd not in array_vars:
+                            continue
+                        if v_fd in seg_env_vars and re.fullmatch(r"\d+|-", seg_env_vars[v_fd].strip()):
+                            continue
                 for exp_t in _expand_shell_vars_rich(target, seg_env_vars, loop_vars, array_vars):
                     if not exp_t:
                         continue

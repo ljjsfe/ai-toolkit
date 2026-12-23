@@ -161,7 +161,7 @@ HEREDOC_INTERPRETER_RE = re.compile(
 )
 _SHELL_WORD_ATOM_PAT = r"""(?:\$'(?:\\.|[^'\\\n])*'|\$\((?:[^()\n]|\([^()\n]*\))*\)|`[^`\n]*`|'[^'\n]*'|"(?:\\.|[^"\\\n])*"|\\[^\n]|[^\s|&;<>()'"\\\n])+"""
 _HEREDOC_OPENER_RE = re.compile(rf"""(?<!<)<<(-?)\s*(?!<)({_SHELL_WORD_ATOM_PAT})""")
-REDIRECT_RE = re.compile(rf"""(?<![>-])(?:&>>?|>&(?![ \t]*(?:\d+|-|\$\{{?[A-Za-z_][A-Za-z0-9_]*\}}?)(?:\s|$|[|&;<>)\x60"']))|(?:[012])?(?:>>?|>\|\s*))\s*(?!&)({_SHELL_WORD_ATOM_PAT})""")
+REDIRECT_RE = re.compile(rf"""(?<![>])(?:&>>?|>&(?![ \t]*(?:\d+|-)(?:\s|$|[|&;<>)\x60"']))|(?:[012])?(?:>>?|>\|\s*))\s*(?!&)({_SHELL_WORD_ATOM_PAT})""")
 INPUT_REDIRECT_RE = re.compile(rf"""(?<![<])<\s*(?![<&])({_SHELL_WORD_ATOM_PAT})""")
 
 RECEIPT_TTL_SECONDS = 24 * 3600

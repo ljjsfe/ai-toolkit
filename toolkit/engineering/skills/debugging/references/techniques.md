@@ -221,8 +221,8 @@ blind whack-a-mole patching:
    change's `changes/<slug>/learnings.md` (or `docs/learnings.md` in repos without `changes/`),
    check existing `origin:` tags (including recent `changes/archive/*/learnings.md`) and reuse any
    matching tag. Reusing the exact tag surfaces prior occurrences immediately: on the third
-   recurrence at the same `origin:`, stop patching and switch to `design-discussion` to compare at
-   least three distinct mechanisms.
+   recurrence at the same `origin:`, stop patching and switch to `design-discussion` to compare
+   three distinct mechanisms.
 4. **Compact entry format & anti-poisoning expiry.** Record only `origin: <path>::<stage>`,
    `cue` / `lesson` / `evidence`, optional `disproved:` (what hypothesis the data killed), and
    `status: patched | redesigned`. Promote recurring invariants to table-driven tests or linters

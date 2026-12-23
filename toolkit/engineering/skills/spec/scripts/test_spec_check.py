@@ -2328,6 +2328,27 @@ class ActiveHarnessKernelTests(unittest.TestCase):
                 spec_check.merge_change(new_ch, repo / "specs", write=True, retire=set())
             self.assertIn("HUMAN_REQ_EDIT", bn_living.read_text(encoding="utf-8"))
 
+            # Merge over an uncommitted human edit on a fresh change, then `git checkout` living spec -> re-merge succeeds!
+            auth_living = repo / "specs" / "auth" / "spec.md"
+            ch_chk = repo / "specs" / "changes" / "checkout-resync"
+            (ch_chk / "specs" / "auth").mkdir(parents=True)
+            (ch_chk / "proposal.md").write_text(
+                "# Checkout Resync\n\n## Why\n" + "C" * 60 + "\n\n## What changes\n- Add\n\n## Non-goals\n- None\n\n## Decisions needing sign-off\n- [x] [DEC-01] Ok\n",
+                encoding="utf-8",
+            )
+            (ch_chk / "specs" / "auth" / "spec.md").write_text(
+                "# Auth (Delta)\n\n## ADDED Requirements\n\n### Requirement: [REQ-A-099] Audit\nThe system SHALL audit.\n\n#### Scenario: ok\n- **WHEN** ok\n- **THEN** ok\n",
+                encoding="utf-8",
+            )
+            (ch_chk / "tasks.md").write_text("## File Plan\n- [Modify] `src/app.py`\n\n- [x] 1.1 deliver [REQ-A-099]\n", encoding="utf-8")
+            auth_living.write_text(auth_living.read_text(encoding="utf-8") + "\n### Requirement: [REQ-HUMAN-01] Manual\nThe system SHALL allow manual.\n\n#### Scenario: m\n- **WHEN** m\n- **THEN** ok\n", encoding="utf-8")
+            spec_check.merge_change(ch_chk, repo / "specs", write=True, retire=set())
+            subprocess.run(["git", "checkout", "--", "specs/auth/spec.md"], cwd=repo, check=True, capture_output=True)
+            spec_check.merge_change(ch_chk, repo / "specs", write=True, retire=set())
+            self.assertIn("[REQ-A-099]", auth_living.read_text(encoding="utf-8"))
+            subprocess.run(["git", "checkout", "--", "specs/auth/spec.md"], cwd=repo, check=True, capture_output=True)
+            shutil.rmtree(ch_chk)
+
             # 3) Carbon P2-2: Stop-words (`src`, `app`, `cap`) do NOT unfold unrelated capabilities; `cap-1..cap-6` stays folded!
             ch_fold = repo / "specs" / "changes" / "fold-caps"
             ch_fold.mkdir(parents=True)

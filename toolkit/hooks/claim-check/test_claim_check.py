@@ -3537,6 +3537,13 @@ class ClaimCheckTests(unittest.TestCase):
             ("false && true || pytest", "1 passed\n"),
             ("remix vite:build", "built in 1s\n"),
             ("python3 manage.py --settings x.dev test", "OK\n"),
+            ("cd app || { echo no; exit 1; }; pytest -q", "5 passed in 0.1s\n"),
+            ("if [ ! -d app ]; then exit 1; fi; pytest -q", "5 passed in 0.1s\n"),
+            ("case x in y) exit 1;; esac; pytest -q", "5 passed in 0.1s\n"),
+            ('OUT=$(pytest -q 2>&1); echo "$OUT"', "5 passed in 0.1s\n"),
+            ('pytest -q; rc=$?; echo "rc=$rc"; exit $rc', "5 passed in 0.1s\nrc=0\n"),
+            ("python3 manage.py makemigrations --check --dry-run", "No changes detected\n"),
+            ("python3 manage.py pytest", "5 passed\n"),
         ):
             seq = [
                 user("verify"),
@@ -3628,6 +3635,8 @@ class ClaimCheckTests(unittest.TestCase):
             ("python3 manage.py loaddata x.json", "Installed 1 object\n"),
             ("python3 manage.py showmigrations", "[X] 0001\n"),
             ("python3 manage.py --settings x.dev runserver", "Starting\n"),
+            ('OUT=$(pytest -q 2>&1); echo ok', "ok\n"),
+            ('OUT=$(pytest -q 2>&1); echo "$OUT"', "FAILED test_a.py\n"),
         ):
             seq = [
                 user("verify"),
@@ -4010,6 +4019,55 @@ class ClaimCheckTests(unittest.TestCase):
                 text=True, capture_output=True, env=env, check=True,
             )
             self.assertIn('"block"', p_rc3.stdout, "Repeated false claim after Stop retry escaped!")
+
+            # (n) Cross-turn & post-retry unverified false-claim blocking in UNMANAGED repos and `--guard-mode warn`
+            r_unm = td / "unmanaged_unver"
+            (r_unm / "src").mkdir(parents=True)
+            (r_unm / "src" / "app.py").write_text("x = 1\n", encoding="utf-8")
+            subprocess.run(["git", "init", "-b", "main"], cwd=r_unm, check=True, capture_output=True)
+            tr_unm = td / "unm.jsonl"
+            tr_unm.write_text(
+                json.dumps({"type": "user", "uuid": "u1", "message": {"content": "edit"}}) + "\n"
+                + json.dumps({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "e1", "name": "Edit", "input": {"file_path": str(r_unm / "src/app.py")}}]}}) + "\n"
+                + json.dumps({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "e1", "content": "ok"}]}}) + "\n"
+                + json.dumps({"type": "assistant", "message": {"content": [{"type": "text", "text": "All tests pass."}]}}) + "\n",
+                encoding="utf-8",
+            )
+            (r_unm / "src" / "app.py").write_text("x = 2\n", encoding="utf-8")
+            p_u1 = subprocess.run([sys.executable, str(HOOK)], input=json.dumps({"session_id": "s-unm", "transcript_path": str(tr_unm), "cwd": str(r_unm), "hook_event_name": "Stop", "stop_hook_active": False}), text=True, capture_output=True, env=env, check=True)
+            self.assertIn('"block"', p_u1.stdout)
+            p_u2 = subprocess.run([sys.executable, str(HOOK)], input=json.dumps({"session_id": "s-unm", "transcript_path": str(tr_unm), "cwd": str(r_unm), "hook_event_name": "Stop", "stop_hook_active": True}), text=True, capture_output=True, env=env, check=True)
+            self.assertEqual(p_u2.stdout.strip(), "")
+            with tr_unm.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps({"type": "user", "uuid": "u2", "message": {"content": "ready?"}}) + "\n")
+                fh.write(json.dumps({"type": "assistant", "message": {"content": [{"type": "text", "text": "Yes, all tests pass."}]}}) + "\n")
+            p_u3 = subprocess.run([sys.executable, str(HOOK)], input=json.dumps({"session_id": "s-unm", "transcript_path": str(tr_unm), "cwd": str(r_unm), "hook_event_name": "Stop", "stop_hook_active": False}), text=True, capture_output=True, env=env, check=True)
+            self.assertIn('"block"', p_u3.stdout, "Unmanaged post-retry false claim escaped!")
+            # Verified turn clears pending unverified state
+            with tr_unm.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps({"type": "user", "uuid": "u3", "message": {"content": "test"}}) + "\n")
+                fh.write(json.dumps({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "r1", "name": "Bash", "input": {"command": "pytest -q"}}]}}) + "\n")
+                fh.write(json.dumps({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "r1", "content": "1 passed"}]}}) + "\n")
+                fh.write(json.dumps({"type": "assistant", "message": {"content": [{"type": "text", "text": "All tests pass."}]}}) + "\n")
+            p_u4 = subprocess.run([sys.executable, str(HOOK)], input=json.dumps({"session_id": "s-unm", "transcript_path": str(tr_unm), "cwd": str(r_unm), "hook_event_name": "Stop", "stop_hook_active": False}), text=True, capture_output=True, env=env, check=True)
+            self.assertEqual(p_u4.stdout.strip(), "")
+            # Warn-mode managed repo with unlisted edit still persists unverified false claim across turns
+            env_warn = {**env, "TOOLKIT_GUARD_MODE": "warn"}
+            r_wm, tr_wm = _mk_repo("warn_unver")
+            tr_wm.write_text(
+                json.dumps({"type": "user", "uuid": "u1", "message": {"content": "edit"}}) + "\n"
+                + json.dumps({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "e1", "name": "Edit", "input": {"file_path": str(r_wm / "src/b.py")}}]}}) + "\n"
+                + json.dumps({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "e1", "content": "ok"}]}}) + "\n"
+                + json.dumps({"type": "assistant", "message": {"content": [{"type": "text", "text": "Updated b."}]}}) + "\n",
+                encoding="utf-8",
+            )
+            (r_wm / "src" / "b.py").write_text("b = 9\n", encoding="utf-8")
+            subprocess.run([sys.executable, str(HOOK)], input=json.dumps({"session_id": "s-wm", "transcript_path": str(tr_wm), "cwd": str(r_wm), "hook_event_name": "Stop", "stop_hook_active": False}), text=True, capture_output=True, env=env_warn, check=True)
+            with tr_wm.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps({"type": "user", "uuid": "u2", "message": {"content": "done?"}}) + "\n")
+                fh.write(json.dumps({"type": "assistant", "message": {"content": [{"type": "text", "text": "All tests pass."}]}}) + "\n")
+            p_wm2 = subprocess.run([sys.executable, str(HOOK)], input=json.dumps({"session_id": "s-wm", "transcript_path": str(tr_wm), "cwd": str(r_wm), "hook_event_name": "Stop", "stop_hook_active": False}), text=True, capture_output=True, env=env_warn, check=True)
+            self.assertIn('"block"', p_wm2.stdout, "Warn-mode cross-turn unverified false claim escaped!")
 
 
 if __name__ == "__main__":

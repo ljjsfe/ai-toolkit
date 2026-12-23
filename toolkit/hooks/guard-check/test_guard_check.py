@@ -3305,6 +3305,9 @@ class GuardCheckTests(unittest.TestCase):
                 "echo x > `git rev-parse --show-toplevel`/.env",
                 "echo x > $(dirname $(pwd)/x)/.env",
                 "psql -c \"DO $$ BEGIN EXECUTE 'DROP ' || 'TABLE users'; END $$\"",
+                "echo pwn->.env",
+                "F=.env; echo pwn >&$F",
+                "F=.env; echo pwn >& $F",
             ):
                 res = _ev("Bash", {"command": nested_bad}, mode="warn")
                 self.assertEqual(res.get("hookSpecificOutput", {}).get("permissionDecision"), "deny", f"Rule 1 escaped: {nested_bad[:70]}")
@@ -3339,6 +3342,9 @@ class GuardCheckTests(unittest.TestCase):
                 "V=`python3 -V 2>&1`; echo $V",
                 "ls >&$FD",
                 "ls >&${FD}",
+                "FD=2; ls >&$FD",
+                'node -e "const f = x => x; console.log(f(1))"',
+                'python3 -c "def f(x) -> int: return x"',
             ):
                 self.assertEqual(_ev("Bash", {"command": safe_extra}), {}, f"False positive: {safe_extra}")
             self.assertEqual(

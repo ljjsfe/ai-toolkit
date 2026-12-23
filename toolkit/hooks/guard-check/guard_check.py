@@ -1676,6 +1676,8 @@ def _sync_session_receipt(gdir: Path, repo_root: Path, session_id: str, cur_turn
             srec["baseline_wt_oids"] = init_wt_oids
             srec["baseline_index_oids"] = _git_index_oids(repo_root, d0)
             s_changed = True
+        elif (repo_root / ".git").exists():
+            log_guard_warning("guard-check", "Warning: `git status` timed out during baseline snapshot; Stop git reconciliation may be incomplete.", mode="warn", hard=False)
     if "baseline_head" not in srec:
         h0 = _git_head_sha(repo_root)
         if h0:

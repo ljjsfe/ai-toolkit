@@ -231,7 +231,7 @@ def _git_dirty_files(repo_root: Path) -> set[str] | None:
     try:
         r = subprocess.run(
             ["git", "-c", "core.quotepath=false", "status", "--porcelain", "-z", "-uall"],
-            cwd=repo_root, capture_output=True, check=False, timeout=2,
+            cwd=repo_root, capture_output=True, check=False, timeout=5,
         )
         if r.returncode != 0:
             return None
