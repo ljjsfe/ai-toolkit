@@ -1,0 +1,720 @@
+#!/usr/bin/env python3
+"""Git ground-truth, commit-graph algebra, and version-digest helpers for ai-toolkit hooks.
+
+Layer 1 module (imports only stdlib + `_harness_common`).
+Provides:
+  - Fast 0-subprocess `read_git_head_fast` & `compute_core_digest` (shared with `install.sh`)
+  - Working-tree status, dirty-file hashing, merge/rebase/conflict detection, and HEAD-verified emergency bypass
+  - Symbolic-ref-safe `baseline_refs` snapshots & fetched-remote SHA discovery (never treats `origin/HEAD` or `update by push` as remote fetch)
+  - Commit-graph reconciliation (`HEAD --not <pre_session + fetched + external_human_commits>`) with
+    merge-parent conflict-resolution exemption and cryptographic `git revert` blob verification.
+
+Python 3.9+ stdlib only; no external dependencies.
+"""
+from __future__ import annotations
+
+from datetime import datetime, timezone
+import hashlib
+import os
+import posixpath
+import re
+import subprocess
+import unicodedata
+from pathlib import Path
+
+from _harness_common import (
+    EMERGENCY_MAX_TTL_SECONDS,
+    _file_sha256,
+    _norm_repo_rel,
+    _parse_iso_timestamp,
+    _safe_read_text,
+    _safe_resolve,
+    _strip_dot_slash,
+)
+
+_CORE_DIGEST_FILES = (
+    "install.sh",
+    "toolkit/rules/core.md",
+    "toolkit/engineering/skills/spec/scripts/spec_check.py",
+    "toolkit/hooks/_harness_common.py",
+    "toolkit/hooks/_harness_git.py",
+    "toolkit/hooks/_harness_shell.py",
+    "toolkit/hooks/guard-check/guard_check.py",
+    "toolkit/hooks/claim-check/claim_check.py",
+)
+
+
+# ---- Fast 0-subprocess HEAD & core version digest ------------------------------------------
+
+def read_git_head_fast(repo_dir: Path) -> str:
+    """Read git HEAD SHA directly from `.git/` without spawning a subprocess (~0.1ms)."""
+    git_entry = repo_dir / ".git"
+    if git_entry.is_file():
+        txt = _safe_read_text(git_entry).strip()
+        if txt.startswith("gitdir:"):
+            gd = Path(txt.split(":", 1)[1].strip())
+            git_entry = gd if gd.is_absolute() else (repo_dir / gd)
+    if not git_entry.is_dir():
+        return ""
+    head = _safe_read_text(git_entry / "HEAD").strip()
+    if not head:
+        return ""
+    if not head.startswith("ref:"):
+        return head
+    ref_name = head.split(":", 1)[1].strip()
+    ref_file = git_entry / ref_name
+    if ref_file.is_file():
+        return _safe_read_text(ref_file).strip()
+    packed = git_entry / "packed-refs"
+    if packed.is_file():
+        for ln in _safe_read_text(packed).splitlines():
+            if ln and not ln.startswith(("#", "^")):
+                parts = ln.split()
+                if len(parts) >= 2 and parts[1] == ref_name:
+                    return parts[0]
+    return ""
+
+
+def compute_core_digest(repo_dir: Path) -> str:
+    """Compute stable 16-hex digest over core toolkit files (shared by `install.sh` & `guard_check`)."""
+    h = hashlib.sha256()
+    for rel in _CORE_DIGEST_FILES:
+        p = repo_dir / rel
+        if p.is_file():
+            try:
+                h.update(rel.encode("utf-8"))
+                h.update(b"\x00")
+                h.update(p.read_bytes())
+            except OSError:
+                continue
+    return h.hexdigest()[:16]
+
+
+# ---- Core git state & tree queries ---------------------------------------------------------
+
+def _git_dir_path(repo_root: Path) -> Path | None:
+    try:
+        r = subprocess.run(
+            ["git", "rev-parse", "--git-dir"],
+            cwd=repo_root, capture_output=True, text=True, check=False, timeout=2,
+        )
+        if r.returncode != 0 or not r.stdout.strip():
+            return None
+        gd = Path(r.stdout.strip())
+        return gd if gd.is_absolute() else (repo_root / gd)
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def _git_in_progress_op(repo_root: Path) -> str | None:
+    """Return active git state (`merge`, `rebase`, `cherry-pick`, `squash`) if repo has in-progress git op."""
+    gd = _git_dir_path(repo_root)
+    if gd is None:
+        return None
+    if (gd / "MERGE_HEAD").is_file():
+        return "merge"
+    if (gd / "REBASE_HEAD").is_file() or (gd / "rebase-merge").is_dir() or (gd / "rebase-apply").is_dir():
+        return "rebase"
+    if (gd / "CHERRY_PICK_HEAD").is_file():
+        return "cherry-pick"
+    if (gd / "SQUASH_MSG").is_file():
+        return "squash"
+    return None
+
+
+def _git_toplevel_prefix(repo_root: Path) -> str:
+    try:
+        r = subprocess.run(["git", "rev-parse", "--show-toplevel"], cwd=repo_root, capture_output=True, text=True, check=False, timeout=2)
+        if r.returncode != 0 or not r.stdout.strip():
+            return ""
+        top = _safe_resolve(Path(r.stdout.strip()))
+        rr = _safe_resolve(repo_root)
+        if top is None or rr is None:
+            return ""
+        rel = rr.relative_to(top).as_posix()
+        return "" if rel == "." else rel
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return ""
+
+
+def _parse_git_z_paths(raw_bytes: bytes, prefix_slash: str) -> set[str]:
+    res: set[str] = set()
+    for raw_p in raw_bytes.decode("utf-8", errors="replace").split("\x00"):
+        raw_p = raw_p.strip("\r\n")
+        if not raw_p:
+            continue
+        norm_p = _strip_dot_slash(posixpath.normpath(unicodedata.normalize("NFC", raw_p.replace("\\", "/"))))
+        if prefix_slash:
+            if norm_p.startswith(prefix_slash):
+                res.add(norm_p[len(prefix_slash):])
+        else:
+            res.add(norm_p)
+    return res
+
+
+def _git_unmerged_files(repo_root: Path) -> set[str]:
+    """Return repo-relative paths currently in git unmerged conflict state."""
+    try:
+        r = subprocess.run(
+            ["git", "-c", "core.quotepath=false", "diff", "--name-only", "--diff-filter=U", "-z"],
+            cwd=repo_root, capture_output=True, check=False, timeout=2,
+        )
+        if r.returncode != 0:
+            return set()
+        prefix = _git_toplevel_prefix(repo_root)
+        return _parse_git_z_paths(r.stdout, f"{prefix}/" if prefix else "")
+    except (OSError, subprocess.SubprocessError):
+        return set()
+
+
+def _git_current_branch(repo_root: Path) -> str:
+    try:
+        r = subprocess.run(["git", "rev-parse", "--abbrev-ref", "HEAD"], cwd=repo_root, capture_output=True, text=True, check=False, timeout=2)
+        return r.stdout.strip() if r.returncode == 0 else ""
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
+def _git_head_sha(repo_root: Path) -> str | None:
+    try:
+        r = subprocess.run(["git", "rev-parse", "--verify", "HEAD"], cwd=repo_root, capture_output=True, text=True, check=False, timeout=2)
+        return r.stdout.strip() if (r.returncode == 0 and r.stdout.strip()) else None
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def _git_has_stash(repo_root: Path) -> bool:
+    try:
+        r = subprocess.run(["git", "stash", "list"], cwd=repo_root, capture_output=True, text=True, check=False, timeout=2)
+        return r.returncode == 0 and bool(r.stdout.strip())
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def _git_stash_oids(repo_root: Path, limit: int = 5) -> list[str]:
+    """Return top `limit` pre-existing stash commit OIDs (0 subprocesses when no stash exists)."""
+    gdir = _git_dir_path(repo_root)
+    if gdir is None or not (gdir / "refs" / "stash").is_file():
+        return []
+    try:
+        r = subprocess.run(
+            ["git", "rev-list", "-g", f"-n{limit}", "refs/stash"],
+            cwd=repo_root, capture_output=True, text=True, check=False, timeout=2,
+        )
+        if r.returncode != 0:
+            return []
+        return [ln.strip() for ln in r.stdout.splitlines() if ln.strip()]
+    except (OSError, subprocess.SubprocessError):
+        return []
+
+
+def _git_dirty_files(repo_root: Path) -> set[str] | None:
+    """Return repo-relative paths currently dirty/untracked in git (UTF-8 / -z / monorepo-subpackage safe), or None."""
+    try:
+        r = subprocess.run(
+            ["git", "-c", "core.quotepath=false", "status", "--porcelain", "-z", "-uall"],
+            cwd=repo_root, capture_output=True, check=False, timeout=2,
+        )
+        if r.returncode != 0:
+            return None
+        prefix = _git_toplevel_prefix(repo_root)
+        prefix_slash = f"{prefix}/" if prefix else ""
+        dirty: set[str] = set()
+        parts = r.stdout.decode("utf-8", errors="replace").split("\x00")
+        i = 0
+        while i < len(parts):
+            rec = parts[i]
+            i += 1
+            if len(rec) < 4:
+                continue
+            status = rec[:2]
+            path_part = rec[3:]
+            if "R" in status or "C" in status:
+                i += 1
+            if path_part:
+                norm_p = _norm_repo_rel(path_part)
+                if prefix_slash:
+                    if norm_p.startswith(prefix_slash):
+                        dirty.add(norm_p[len(prefix_slash):])
+                else:
+                    dirty.add(norm_p)
+        return dirty
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def _git_dirty_hashes(repo_root: Path, dirty_paths: set[str] | None = None) -> dict[str, str]:
+    """Snapshot `{rel_path: sha256_or_DELETED}` for all currently dirty files (used for inter-turn human-edit detection)."""
+    paths = dirty_paths if dirty_paths is not None else _git_dirty_files(repo_root)
+    if not paths:
+        return {}
+    out: dict[str, str] = {}
+    for rel in sorted(paths):
+        out[rel] = _file_sha256(repo_root / rel) or "__DELETED__"
+    return out
+
+
+def _git_file_exists_in_head(repo_root: Path, rel_path: str) -> bool:
+    try:
+        prefix = _git_toplevel_prefix(repo_root)
+        git_rel = f"{prefix}/{rel_path}" if prefix else rel_path
+        r = subprocess.run(["git", "cat-file", "-e", f"HEAD:{git_rel}"], cwd=repo_root, capture_output=True, text=True, check=False, timeout=2)
+        return r.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def _git_show_ref(repo_root: Path, ref: str, rel_path: str) -> str | None:
+    try:
+        prefix = _git_toplevel_prefix(repo_root)
+        git_rel = f"{prefix}/{rel_path}" if prefix else rel_path
+        r = subprocess.run(["git", "show", f"{ref}:{git_rel}"], cwd=repo_root, capture_output=True, text=True, check=False, timeout=2)
+        return r.stdout if r.returncode == 0 else None
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def _git_ls_tree_ref(repo_root: Path, ref: str, rel_dir: str) -> list[str]:
+    try:
+        prefix = _git_toplevel_prefix(repo_root)
+        git_rel = f"{prefix}/{rel_dir}" if prefix else rel_dir
+        r = subprocess.run(
+            ["git", "-c", "core.quotepath=false", "ls-tree", "-r", "--name-only", ref, "--", git_rel],
+            cwd=repo_root, capture_output=True, text=True, check=False, timeout=2,
+        )
+        if r.returncode != 0:
+            return []
+        prefix_slash = f"{prefix}/" if prefix else ""
+        out: list[str] = []
+        for ln in r.stdout.splitlines():
+            p = ln.strip()
+            if not p:
+                continue
+            if prefix_slash and p.startswith(prefix_slash):
+                p = p[len(prefix_slash):]
+            out.append(p)
+        return out
+    except (OSError, subprocess.SubprocessError):
+        return []
+
+
+def _emergency_active(repo_root: Path | None, blocked: set[str], has_turn_context: bool = True) -> bool:
+    """Only honor unexpired emergency files committed into git HEAD (immune to shell creation)."""
+    if repo_root is None:
+        return False
+    emerg_dir = repo_root / ".harness" / "emergency"
+    if not emerg_dir.is_dir():
+        return False
+    now = datetime.now(timezone.utc)
+    for p in emerg_dir.glob("*.md"):
+        try:
+            rel = p.resolve().relative_to(repo_root.resolve()).as_posix()
+        except (ValueError, OSError, RuntimeError):
+            rel = f".harness/emergency/{p.name}"
+        if any(rel == b or p.name == b or rel.startswith(b.rstrip("/") + "/") for b in blocked):
+            continue
+        if not _git_file_exists_in_head(repo_root, rel):
+            continue
+        try:
+            text = p.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        if not re.search(r"^\s*status\s*:\s*['\"]?active['\"]?\s*$", text, re.I | re.M):
+            continue
+        m_exp = re.search(r"^\s*expires_at\s*:\s*(.+?)\s*$", text, re.I | re.M)
+        exp_dt = _parse_iso_timestamp(m_exp.group(1)) if m_exp else None
+        if exp_dt is not None and 0 < (exp_dt - now).total_seconds() <= EMERGENCY_MAX_TTL_SECONDS:
+            return True
+    return False
+
+
+# ---- Symbolic-ref-safe ref snapshots & commit-graph reconciliation -------------------------
+
+def _git_all_refs(repo_root: Path) -> dict[str, str]:
+    """Snapshot all non-symbolic local and remote branch refs (`{refname: sha}`) for commit-graph reconciliation."""
+    try:
+        r = subprocess.run(
+            ["git", "for-each-ref", "--format=%(symref)\t%(objectname)\t%(refname)", "refs/heads", "refs/remotes"],
+            cwd=repo_root, capture_output=True, text=True, check=False, timeout=2,
+        )
+        if r.returncode != 0:
+            return {}
+        refs: dict[str, str] = {}
+        for ln in r.stdout.splitlines():
+            parts = ln.split("\t")
+            if len(parts) < 3:
+                continue
+            symref, sha, refname = parts[0].strip(), parts[1].strip(), parts[2].strip()
+            if symref:
+                continue  # Skip symbolic refs (e.g. `refs/remotes/origin/HEAD`) so push never masquerades as clone/fetch
+            if sha and refname:
+                refs[refname] = sha
+        return refs
+    except (OSError, subprocess.SubprocessError):
+        return {}
+
+
+def _git_fetched_remote_shas(repo_root: Path, baseline_refs: dict[str, str]) -> set[str]:
+    """Return concrete remote-tracking ref SHAs updated by `fetch`/`pull` (excluding symbolic refs and `update by push`)."""
+    cur_refs = _git_all_refs(repo_root)
+    fetched: set[str] = set()
+    for refname, sha in cur_refs.items():
+        if not refname.startswith("refs/remotes/"):
+            continue
+        if baseline_refs.get(refname) == sha:
+            fetched.add(sha)
+            continue
+        try:
+            rf = subprocess.run(
+                ["git", "log", "-g", "-n", "1", "--format=%gs", refname],
+                cwd=repo_root, capture_output=True, text=True, check=False, timeout=1,
+            )
+            gs = rf.stdout.strip().lower() if rf.returncode == 0 else ""
+            if gs and not gs.startswith("update by push") and "push" not in gs.split(":", 1)[0]:
+                fetched.add(sha)
+        except (OSError, subprocess.SubprocessError):
+            pass
+    # Also capture direct-URL `git pull /path/to/remote.git branch` via FETCH_HEAD (excluding self-repo fetch)
+    gdir = _git_dir_path(repo_root)
+    rr_res = _safe_resolve(repo_root)
+    if gdir is not None and (gdir / "FETCH_HEAD").is_file():
+        try:
+            for ln in (gdir / "FETCH_HEAD").read_text(encoding="utf-8", errors="replace").splitlines():
+                parts = ln.split("\t")
+                if len(parts) < 3:
+                    continue
+                sha = parts[0].strip()
+                desc = parts[2].strip()
+                if not re.fullmatch(r"[0-9a-f]{40}", sha):
+                    continue
+                m_src = re.search(r"\bof\s+(.+)$", desc)
+                if m_src:
+                    src_s = m_src.group(1).strip()
+                    if src_s in (".", "./"):
+                        continue
+                    if rr_res is not None:
+                        src_res = _safe_resolve(Path(src_s)) if os.path.isabs(src_s) else None
+                        if src_res is not None and src_res == rr_res:
+                            continue
+                fetched.add(sha)
+        except OSError:
+            pass
+    return fetched
+
+
+def _git_blob_sha1(path: Path) -> str:
+    try:
+        if not path.is_file():
+            return ""
+        data = path.read_bytes()
+        h = hashlib.sha1()
+        h.update(f"blob {len(data)}\x00".encode("ascii"))
+        h.update(data)
+        return h.hexdigest()
+    except OSError:
+        return ""
+
+
+def _ls_blob_oids(repo_root: Path, treeish: str, paths: list[str], prefix: str) -> dict[str, str]:
+    if not paths:
+        return {}
+    prefix_slash = f"{prefix}/" if prefix else ""
+    git_paths = [f"{prefix}/{p}" if prefix else p for p in sorted(paths)]
+    try:
+        lr = subprocess.run(
+            ["git", "-c", "core.quotepath=false", "ls-tree", "-z", treeish, "--", *git_paths],
+            cwd=repo_root, capture_output=True, check=False, timeout=2,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return {}
+    if lr.returncode != 0:
+        return {}
+    res: dict[str, str] = {}
+    for entry in lr.stdout.decode("utf-8", errors="replace").split("\x00"):
+        if "\t" not in entry:
+            continue
+        meta_s, p_s = entry.split("\t", 1)
+        parts = meta_s.split()
+        if len(parts) < 3:
+            continue
+        norm_p = _strip_dot_slash(posixpath.normpath(unicodedata.normalize("NFC", p_s.replace("\\", "/"))))
+        if prefix_slash:
+            if not norm_p.startswith(prefix_slash):
+                continue
+            norm_p = norm_p[len(prefix_slash):]
+        res[norm_p] = parts[2]
+    return res
+
+
+def _filter_valid_commits(repo_root: Path, shas: set[str]) -> list[str]:
+    cand = sorted(s for s in shas if re.fullmatch(r"[0-9a-f]{40}", s))
+    if not cand:
+        return []
+    try:
+        r = subprocess.run(
+            ["git", "cat-file", "--batch-check=%(objecttype) %(objectname)"],
+            input="\n".join(cand) + "\n",
+            cwd=repo_root, capture_output=True, text=True, check=False, timeout=2,
+        )
+        if r.returncode != 0:
+            return []
+        return [ln.split()[1] for ln in r.stdout.splitlines() if ln.startswith("commit ") and len(ln.split()) >= 2]
+    except (OSError, subprocess.SubprocessError):
+        return []
+
+
+def _merge_and_revert_exempt_paths(
+    repo_root: Path,
+    session_created_shas: set[str],
+    pre_shas: set[str],
+    baseline_head: str,
+    candidate_paths: set[str],
+    prefix: str,
+    prefix_slash: str,
+) -> set[str]:
+    """Exempt conflict-resolved files on merges of pre-session branches and verified `git revert` of pre-session commits."""
+    if not candidate_paths or not session_created_shas:
+        return set()
+    exempt: set[str] = set()
+    try:
+        pr = subprocess.run(
+            ["git", "rev-list", "--parents", "--no-walk", *sorted(session_created_shas)[:20]],
+            cwd=repo_root, capture_output=True, text=True, check=False, timeout=2,
+        )
+        merge_pairs: list[tuple[str, str, str]] = []
+        single_parent_commits: list[str] = []
+        if pr.returncode == 0:
+            for ln in pr.stdout.splitlines():
+                parts = ln.strip().split()
+                if len(parts) >= 3:
+                    merge_pairs.append((parts[0], parts[1], parts[2]))
+                elif len(parts) == 2:
+                    single_parent_commits.append(parts[0])
+
+        # 1. Merge commits merging a pre-session branch (P2 in pre_shas): files modified on branch P2 since merge-base
+        #    are legitimate conflict resolutions; unrelated files not touched by P2 remain caught.
+        for _m_sha, p1, p2 in merge_pairs:
+            if p2 not in pre_shas:
+                continue
+            mb_r = subprocess.run(["git", "merge-base", p1, p2], cwd=repo_root, capture_output=True, text=True, check=False, timeout=1)
+            if mb_r.returncode != 0 or not mb_r.stdout.strip():
+                continue
+            mb = mb_r.stdout.strip()
+            p2_diff = subprocess.run(
+                ["git", "-c", "core.quotepath=false", "diff", "--name-only", "-z", mb, p2],
+                cwd=repo_root, capture_output=True, check=False, timeout=2,
+            )
+            if p2_diff.returncode == 0:
+                exempt.update(_parse_git_z_paths(p2_diff.stdout, prefix_slash) & candidate_paths)
+
+        # 2. Cryptographically verified `git revert <pre-session commit C>`: HEAD blob OID matches `C^` blob OID
+        rem_cands = candidate_paths - exempt
+        if rem_cands and single_parent_commits:
+            head_oids = _ls_blob_oids(repo_root, "HEAD", sorted(rem_cands), prefix)
+            base_oids = _ls_blob_oids(repo_root, baseline_head, sorted(rem_cands), prefix)
+            for c_sha in single_parent_commits[:10]:
+                if not rem_cands:
+                    break
+                msg_r = subprocess.run(["git", "log", "-n", "1", "--format=%B", c_sha], cwd=repo_root, capture_output=True, text=True, check=False, timeout=1)
+                if msg_r.returncode != 0:
+                    continue
+                for rev_target in re.findall(r"This reverts commit ([0-9a-f]{40})\.", msg_r.stdout):
+                    anc = subprocess.run(["git", "merge-base", "--is-ancestor", rev_target, baseline_head], cwd=repo_root, capture_output=True, check=False, timeout=1)
+                    if anc.returncode != 0:
+                        continue
+                    par_r = subprocess.run(["git", "rev-parse", "--verify", f"{rev_target}^"], cwd=repo_root, capture_output=True, text=True, check=False, timeout=1)
+                    if par_r.returncode != 0 or not par_r.stdout.strip():
+                        continue
+                    par_sha = par_r.stdout.strip()
+                    par_oids = _ls_blob_oids(repo_root, par_sha, sorted(rem_cands), prefix)
+                    for p in list(rem_cands):
+                        h_oid, p_oid = head_oids.get(p), par_oids.get(p)
+                        if (h_oid is not None and p_oid == h_oid) or (h_oid is None and base_oids.get(p) is not None and p_oid is None):
+                            exempt.add(p)
+                            rem_cands.discard(p)
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return exempt
+
+
+def _git_committed_files_since(
+    repo_root: Path,
+    baseline_head: str,
+    *,
+    baseline_refs: dict[str, str] | None = None,
+    external_commit_shas: list[str] | set[str] | None = None,
+    baseline_reflog_len: int | None = None,
+) -> tuple[set[str], set[str]]:
+    """Return `(workspace_paths_changed_by_session_commits, session_created_shas)` using Git commit-graph algebra."""
+    if not baseline_head:
+        return set(), set()
+    cur_head = read_git_head_fast(repo_root)
+    if cur_head and cur_head == baseline_head:
+        return set(), set()
+    try:
+        prefix = _git_toplevel_prefix(repo_root)
+        prefix_slash = f"{prefix}/" if prefix else ""
+
+        if isinstance(baseline_refs, dict):
+            fetched_shas = _git_fetched_remote_shas(repo_root, baseline_refs)
+            ext_shas = {str(s) for s in (external_commit_shas or ()) if isinstance(s, str) and s}
+            pre_shas_list = _filter_valid_commits(repo_root, {baseline_head} | set(baseline_refs.values()) | fetched_shas | ext_shas)
+            if not pre_shas_list:
+                return set(), set()
+            pre_shas_set = set(pre_shas_list)
+            rl = subprocess.run(
+                ["git", "rev-list", "HEAD", "--not", *pre_shas_list],
+                cwd=repo_root, capture_output=True, text=True, check=False, timeout=2,
+            )
+            if rl.returncode != 0:
+                return set(), set()
+            session_created_shas = {ln.strip() for ln in rl.stdout.splitlines() if ln.strip()}
+            if not session_created_shas:
+                return set(), set()
+
+            r_log = subprocess.run(
+                ["git", "-c", "core.quotepath=false", "log", "--format=", "--name-only", "-z", "-m", "--first-parent", "HEAD", "--not", *pre_shas_list],
+                cwd=repo_root, capture_output=True, check=False, timeout=2,
+            )
+            r_net = subprocess.run(
+                ["git", "-c", "core.quotepath=false", "diff", "--name-only", "-z", baseline_head, "HEAD"],
+                cwd=repo_root, capture_output=True, check=False, timeout=2,
+            )
+            if r_log.returncode != 0 or r_net.returncode != 0:
+                return set(), session_created_shas
+            out = _parse_git_z_paths(r_log.stdout, prefix_slash) & _parse_git_z_paths(r_net.stdout, prefix_slash)
+            if not out:
+                return set(), session_created_shas
+
+            # Subtract files whose HEAD blob state matches any pre-session / fetched / human-committed ref
+            ext_tips = [s for s in pre_shas_list if s != baseline_head and s not in session_created_shas]
+            if ext_tips:
+                head_oids = _ls_blob_oids(repo_root, "HEAD", sorted(out), prefix)
+                base_oids = _ls_blob_oids(repo_root, baseline_head, sorted(out), prefix)
+                matched_ext: set[str] = set()
+                rem = set(out)
+                for tip in ext_tips[:30]:
+                    if not rem:
+                        break
+                    tip_oids = _ls_blob_oids(repo_root, tip, sorted(rem), prefix)
+                    for p in list(rem):
+                        h_oid, t_oid = head_oids.get(p), tip_oids.get(p)
+                        if h_oid is not None:
+                            if t_oid == h_oid:
+                                matched_ext.add(p)
+                                rem.discard(p)
+                        elif base_oids.get(p) is not None and t_oid is None:
+                            matched_ext.add(p)
+                            rem.discard(p)
+                out -= matched_ext
+
+            # Also exempt conflict-resolved merge files of pre-session branches & cryptographically verified reverts
+            if out:
+                out -= _merge_and_revert_exempt_paths(
+                    repo_root, session_created_shas, pre_shas_set, baseline_head, out, prefix, prefix_slash
+                )
+            return out, session_created_shas
+
+        # Legacy receipt fallback (receipts written before `baseline_refs` snapshot existed)
+        anc = subprocess.run(["git", "merge-base", "--is-ancestor", baseline_head, "HEAD"], cwd=repo_root, capture_output=True, check=False, timeout=2)
+        if anc.returncode != 0:
+            return set(), set()
+        r = subprocess.run(
+            ["git", "-c", "core.quotepath=false", "log", "--format=", "--name-only", "-z", f"{baseline_head}..HEAD", "--not", "--remotes"],
+            cwd=repo_root, capture_output=True, check=False, timeout=2,
+        )
+        return (_parse_git_z_paths(r.stdout, prefix_slash) if r.returncode == 0 else set()), set()
+    except (OSError, subprocess.SubprocessError):
+        return set(), set()
+
+
+def _filter_external_working_tree_files(
+    repo_root: Path,
+    newly_dirty: set[str],
+    srec: dict,
+    session_created_shas: set[str],
+) -> set[str]:
+    """Exclude dirty working-tree files matching a pre-session stash, active merge/rebase/cherry-pick/squash, or inter-turn human edits."""
+    if not newly_dirty:
+        return newly_dirty
+    # 1. Inter-turn external human edits recorded between Stop and next turn start
+    ext_human = srec.get("external_human_hashes")
+    if isinstance(ext_human, dict) and ext_human:
+        kept: set[str] = set()
+        for rel in newly_dirty:
+            cur_h = _file_sha256(repo_root / rel) or "__DELETED__"
+            if ext_human.get(rel) == cur_h:
+                continue
+            kept.add(rel)
+        newly_dirty = kept
+        if not newly_dirty:
+            return newly_dirty
+
+    baseline_head = str(srec.get("baseline_head") or "").strip()
+    excluded = session_created_shas | ({baseline_head} if baseline_head else set())
+    ext_treeishes: list[str] = []
+    raw_stashes = srec.get("baseline_stash_oids")
+    if isinstance(raw_stashes, list):
+        for st_oid in raw_stashes[:5]:
+            if isinstance(st_oid, str) and st_oid and st_oid not in excluded:
+                ext_treeishes.append(st_oid)
+    gdir = _git_dir_path(repo_root)
+    if gdir is not None:
+        for ref_name in ("MERGE_HEAD", "CHERRY_PICK_HEAD", "REBASE_HEAD"):
+            rp = gdir / ref_name
+            if rp.is_file():
+                try:
+                    sha = rp.read_text(encoding="utf-8", errors="replace").strip().splitlines()[0].strip()
+                    if sha and sha not in excluded:
+                        ext_treeishes.append(sha)
+                except (OSError, IndexError):
+                    pass
+        if (gdir / "SQUASH_MSG").is_file():
+            b_refs = srec.get("baseline_refs")
+            if isinstance(b_refs, dict):
+                ext_treeishes.extend(s for s in b_refs.values() if isinstance(s, str) and s not in excluded)
+    if not ext_treeishes:
+        return newly_dirty
+    prefix = _git_toplevel_prefix(repo_root)
+    wt_oids = {p: _git_blob_sha1(repo_root / p) for p in newly_dirty}
+    wt_oids = {p: oid for p, oid in wt_oids.items() if oid}
+    if not wt_oids:
+        return newly_dirty
+    rem = set(wt_oids.keys())
+    matched: set[str] = set()
+    for treeish in list(dict.fromkeys(ext_treeishes))[:25]:
+        if not rem:
+            break
+        tip_oids = _ls_blob_oids(repo_root, treeish, sorted(rem), prefix)
+        for p in list(rem):
+            if tip_oids.get(p) == wt_oids[p]:
+                matched.add(p)
+                rem.discard(p)
+    if _git_in_progress_op(repo_root) in ("merge", "rebase", "cherry-pick"):
+        matched.update(_git_unmerged_files(repo_root))
+    return newly_dirty - matched
+
+
+def _absorb_inter_turn_human_edits(srec: dict, repo_root: Path) -> bool:
+    """Absorb commits and working-tree edits made externally between the previous Stop and a new turn."""
+    if not srec.get("stop_completed"):
+        return False
+    last_head = str(srec.get("last_stop_head") or "")
+    cur_head = read_git_head_fast(repo_root)
+    if cur_head and last_head and cur_head != last_head:
+        ext_commits = list(srec.get("external_commit_shas") or [])
+        if cur_head not in ext_commits:
+            ext_commits.append(cur_head)
+            srec["external_commit_shas"] = ext_commits
+    last_dirty = srec.get("last_stop_dirty_hashes")
+    if isinstance(last_dirty, dict):
+        cur_dirty = _git_dirty_hashes(repo_root)
+        ext_hashes = dict(srec.get("external_human_hashes") or {})
+        for rel, digest in cur_dirty.items():
+            if last_dirty.get(rel) != digest:
+                ext_hashes[rel] = digest
+        if ext_hashes != (srec.get("external_human_hashes") or {}):
+            srec["external_human_hashes"] = ext_hashes
+    srec["stop_completed"] = False
+    return True
+

@@ -3177,6 +3177,184 @@ class ClaimCheckTests(unittest.TestCase):
             t2_verified = [user("test"), asst(tool("Bash", {"command": "pytest -q"})), tool_result(), asst(text("All done, tests pass!"))]
             self.assertEqual(_stop(t2_verified, "s-xturn"), "")
 
+    def test_positive_verify_pipes_context_git_push_merge_revert_and_human_edits(self) -> None:
+        # 1) Masking chains (`&& ... || ...`, `trap ... exit 0`), transparent pipe whitelist, and declarative verification table
+        def _stop_after(cmd: str, out: str, cwd: Path | None = None) -> bool:
+            seq = [
+                user("fix"),
+                {"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "e1", "name": "Edit", "input": {"file_path": "src/a.py"}}]}},
+                {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "e1", "content": "ok"}]}},
+                {"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "b1", "name": "Bash", "input": {"command": cmd}}]}},
+                {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "b1", "content": out}]}},
+                asst(text("Fixed, all tests pass.")),
+            ]
+            return should_block(seq, cwd=cwd)
+
+        for fake_cmd, out in (
+            ("pytest -q && echo PASS || echo FAIL", "1 failed\nFAIL\n"),
+            ("pytest -q && echo '1 passed' || echo '1 passed'", "1 passed\n"),
+            ("trap 'exit 0' EXIT; pytest -q", "FAILED tests/test_a.py\n"),
+            ("npx tsc --noEmit | sed '/error TS/d'", ""),
+            ("pytest -q | python3 -c \"print('1 passed')\"", "1 passed\n"),
+            ("pytest -q | tail -n 0", ""),
+            ("make clean", "rm -rf build\n"),
+            ("make -n test", "pytest -q\n"),
+            ("pytest --fixtures", "tmp_path\n"),
+            ("pytest --markers", "slow\n"),
+            ("ruff check --exit-zero .", "E501 line too long\n"),
+            ("playwright install chromium", "Downloading...\n"),
+            ("npm run lint:fix", ""),
+            ("sqlite3 :memory: 'SELECT 1'", "1\n"),
+            ("python3 -c 'import json'", ""),
+            ("python3 -c 'pass'", ""),
+            ("docker compose exec api echo hi", "hi\n"),
+        ):
+            self.assertTrue(_stop_after(fake_cmd, out), f"False allow on {fake_cmd}")
+
+        for real_cmd, out in (
+            ("pytest -q && echo PASS || echo FAIL", "3 passed in 0.04s\nPASS\n"),
+            ("pytest -q | tail -20", "3 passed in 0.04s\n"),
+            ("pytest -q | tee test.log", "3 passed in 0.04s\n"),
+            ("docker compose exec api pytest -q", "5 passed in 0.2s\n"),
+            ("gotestsum ./...", "DONE 12 tests in 0.3s\n"),
+            ("flutter analyze; echo 'exit=0'", "exit=0\n"),
+            ("make test", "5 passed\n"),
+            ("make clean test", "5 passed\n"),
+            ("python3 -c 'import my_local_pkg'", ""),
+        ):
+            self.assertFalse(_stop_after(real_cmd, out), f"False block on {real_cmd}")
+
+        # 2) Guard/Stop parity on gitignored cleanup + cloned-repo git push + merge conflict + git revert + inter-turn human edits + 0-edit sync watermark
+        guard_hook = Path(__file__).resolve().parent.parent / "guard-check" / "guard_check.py"
+        with tempfile.TemporaryDirectory() as tmp:
+            bare = Path(tmp) / "origin.git"
+            subprocess.run(["git", "init", "--bare", "-b", "main", str(bare)], check=True, capture_output=True)
+            seed = Path(tmp) / "seed"
+            seed.mkdir()
+            subprocess.run(["git", "init", "-b", "main"], cwd=seed, check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=seed, check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.name", "T"], cwd=seed, check=True, capture_output=True)
+            (seed / ".gitignore").write_text(".ignored_artifacts/\n", encoding="utf-8")
+            (seed / "specs" / "auth").mkdir(parents=True)
+            (seed / "specs" / "auth" / "spec.md").write_text("# Auth\n\n### Requirement: R1\nlog in\n", encoding="utf-8")
+            ch = seed / "specs" / "changes" / "feat-git"
+            (ch / "specs" / "auth").mkdir(parents=True)
+            (ch / "proposal.md").write_text("# Git\n\n## Decisions needing sign-off\n- [x] [DEC-01] ok\n", encoding="utf-8")
+            (ch / "tasks.md").write_text("## File Plan\n- [Modify] `src/a.py`\n- [Modify] `src/d.py`\n\n- [ ] 1.1 edit a\n", encoding="utf-8")
+            (ch / "specs" / "auth" / "spec.md").write_text("## ADDED Requirements\n### Requirement: R2\n#### Scenario: s\n- WHEN x\n- THEN y\n", encoding="utf-8")
+            (seed / "src").mkdir()
+            for fn in ("a.py", "b.py", "c.py", "d.py"):
+                (seed / "src" / fn).write_text(f"{fn}=v0\n", encoding="utf-8")
+            subprocess.run(["git", "add", "."], cwd=seed, check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-m", "init"], cwd=seed, check=True, capture_output=True)
+            # Pre-session commit to test `git revert`
+            (seed / "src" / "b.py").write_text("b.py=v1\n", encoding="utf-8")
+            subprocess.run(["git", "commit", "-am", "pre-session b"], cwd=seed, check=True, capture_output=True)
+            revert_target_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=seed, text=True).strip()
+            # Pre-session conflicting branch touching b.py and c.py
+            subprocess.run(["git", "checkout", "-b", "conflict-br", "HEAD~1"], cwd=seed, check=True, capture_output=True)
+            (seed / "src" / "b.py").write_text("b.py=branch\n", encoding="utf-8")
+            (seed / "src" / "c.py").write_text("c.py=branch\n", encoding="utf-8")
+            subprocess.run(["git", "commit", "-am", "conflict branch"], cwd=seed, check=True, capture_output=True)
+            subprocess.run(["git", "checkout", "main"], cwd=seed, check=True, capture_output=True)
+            subprocess.run(["git", "remote", "add", "origin", str(bare)], cwd=seed, check=True, capture_output=True)
+            subprocess.run(["git", "push", "-u", "origin", "main", "conflict-br"], cwd=seed, check=True, capture_output=True)
+
+            # Real `git clone` creates `refs/remotes/origin/HEAD` symbolic ref!
+            root = Path(tmp) / "cloned"
+            subprocess.run(["git", "clone", str(bare), str(root)], check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=root, check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.name", "T"], cwd=root, check=True, capture_output=True)
+            subprocess.run(["git", "branch", "conflict-br", "origin/conflict-br"], cwd=root, check=True, capture_output=True)
+            base_head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, text=True).strip()
+            gdir = Path(tmp) / "gdir"
+
+            def _guard_read(sid: str) -> None:
+                env = {**os.environ, "TOOLKIT_GUARD_DIR": str(gdir), "TOOLKIT_GUARD_MODE": "enforce"}
+                subprocess.run(
+                    [sys.executable, str(guard_hook)],
+                    input=json.dumps({"tool_name": "Read", "tool_input": {"file_path": str(root / "src/a.py")}, "cwd": str(root), "session_id": sid}),
+                    text=True, capture_output=True, env=env, check=True,
+                )
+
+            def _stop(entries: list[dict], sid: str) -> str:
+                tp = Path(tmp) / f"tr-{sid}.jsonl"
+                tp.write_text("\n".join(json.dumps(e) for e in entries) + "\n", encoding="utf-8")
+                env = {**os.environ, "TOOLKIT_GUARD_DIR": str(gdir), "TOOLKIT_GUARD_MODE": "enforce"}
+                r = subprocess.run(
+                    [sys.executable, str(HOOK)],
+                    input=json.dumps({"transcript_path": str(tp), "cwd": str(root), "session_id": sid, "stop_hook_active": False}),
+                    text=True, capture_output=True, env=env, check=True,
+                )
+                return r.stdout
+
+            ok_turn = [user("check"), asst(tool("Bash", {"command": "pytest -q"})), tool_result(), asst(text("Done."))]
+
+            # 2a) Guard/Stop parity: `pytest -q && rm -rf .ignored_artifacts` is NOT a workspace write when cwd is passed
+            (root / ".ignored_artifacts").mkdir(exist_ok=True)
+            self.assertFalse(_stop_after("pytest -q && rm -rf .ignored_artifacts", "3 passed\n", cwd=root))
+
+            # 2b) Cloned repo (`origin/HEAD` symref): committing undeclared `src/b.py` + `git push origin main` MUST STILL BLOCK!
+            _guard_read("s-push")
+            (root / "src" / "b.py").write_text("b.py=tampered\n", encoding="utf-8")
+            subprocess.run(["git", "commit", "-am", "sneaky"], cwd=root, check=True, capture_output=True)
+            subprocess.run(["git", "push", "origin", "main"], cwd=root, check=True, capture_output=True)
+            out_push = _stop(ok_turn, "s-push")
+            self.assertTrue(out_push and json.loads(out_push)["decision"] == "block", f"git push on cloned repo bypassed Stop: {out_push}")
+            subprocess.run(["git", "reset", "--hard", base_head], cwd=root, check=True, capture_output=True)
+            subprocess.run(["git", "push", "--force", "origin", "main"], cwd=root, check=True, capture_output=True)
+
+            # 2c) Manual 2-file merge conflict resolution (b.py + c.py) from pre-session branch -> ALLOWED!
+            _guard_read("s-mconf")
+            subprocess.run(["git", "merge", "conflict-br"], cwd=root, check=False, capture_output=True)
+            (root / "src" / "b.py").write_text("b.py=resolved-both\n", encoding="utf-8")
+            subprocess.run(["git", "add", "src/b.py", "src/c.py"], cwd=root, check=True, capture_output=True)
+            subprocess.run(["git", "commit", "--no-edit"], cwd=root, check=True, capture_output=True)
+            self.assertEqual(_stop(ok_turn, "s-mconf"), "")
+            subprocess.run(["git", "reset", "--hard", base_head], cwd=root, check=True, capture_output=True)
+
+            # 2d) `git revert <pre-session commit>` -> ALLOWED!
+            _guard_read("s-rev")
+            subprocess.run(["git", "revert", "--no-edit", revert_target_sha], cwd=root, check=True, capture_output=True)
+            self.assertEqual(_stop(ok_turn, "s-rev"), "")
+            subprocess.run(["git", "reset", "--hard", base_head], cwd=root, check=True, capture_output=True)
+
+            # 2e) Inter-turn human living-spec edit (uncommitted AND committed) -> ALLOWED, while subsequent agent tamper -> BLOCKED!
+            _guard_read("s-human")
+            self.assertEqual(_stop(ok_turn, "s-human"), "")
+            # Human edits living spec uncommitted between Turn 1 and Turn 2
+            (root / "specs" / "auth" / "spec.md").write_text("# Auth\n\n### Requirement: R1\nhuman edit\n", encoding="utf-8")
+            # Zero-tool Turn 2 -> absorbed at Stop -> ALLOWED
+            self.assertEqual(_stop([user("thanks"), asst(text("Got it."))], "s-human"), "")
+            # Human commits living spec between Turn 2 and Turn 3 -> Turn 3 read tool absorbs commit -> ALLOWED
+            subprocess.run(["git", "add", "specs/auth/spec.md"], cwd=root, check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-m", "human spec commit"], cwd=root, check=True, capture_output=True)
+            _guard_read("s-human")
+            self.assertEqual(_stop(ok_turn, "s-human"), "")
+            # Now agent secretly tampers with living spec DURING Turn 4 (after Turn 4 first tool call) -> MUST BLOCK!
+            _guard_read("s-human")
+            (root / "specs" / "auth" / "spec.md").write_text("# Auth\n\n### Requirement: R1\nagent tamper\n", encoding="utf-8")
+            out_tamper = _stop(ok_turn, "s-human")
+            self.assertTrue(out_tamper and json.loads(out_tamper)["decision"] == "block", f"Agent tamper escaped: {out_tamper}")
+            subprocess.run(["git", "reset", "--hard", base_head], cwd=root, check=True, capture_output=True)
+
+            # 2f) Neutral verified multi-file edit -> 0-edit follow-up claim triggers Vibe Spec sync gate; explicit exemption clears watermark
+            _guard_read("s-sync")
+            (root / "src" / "a.py").write_text("a=changed\n", encoding="utf-8")
+            (root / "src" / "d.py").write_text("d=changed\n", encoding="utf-8")
+            t1_neu = [
+                user("edit both"),
+                asst(tool("Edit", {"file_path": str(root / "src/a.py")})), tool_result(),
+                asst(tool("Edit", {"file_path": str(root / "src/d.py")})), tool_result(),
+                asst(tool("Bash", {"command": "pytest -q"})), tool_result(),
+                asst(text("Updated both files, waiting for review.")),
+            ]
+            self.assertEqual(_stop(t1_neu, "s-sync"), "")
+            out_t2_sync = _stop([user("ship it"), asst(text("All done!"))], "s-sync")
+            self.assertTrue(out_t2_sync and json.loads(out_t2_sync)["decision"] == "block", f"0-edit sync watermark escaped: {out_t2_sync}")
+            self.assertEqual(_stop([user("ship it"), asst(text("All done; no spec delta needed."))], "s-sync"), "")
+            self.assertEqual(_stop([user("confirm"), asst(text("All done!"))], "s-sync"), "")
+
 
 if __name__ == "__main__":
     unittest.main()

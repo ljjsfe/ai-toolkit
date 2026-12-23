@@ -39,69 +39,36 @@ from _harness_common import (  # noqa: E402
     EXEC_TOOLS,
     INPUT_REDIRECT_RE,
     LIVING_SPEC_PATH_RE,
-    MAX_SHELL_PARSE_BYTES,
     PATCH_FILE_RE,
     REDIRECT_RE,
     SHELL_PROGS,
     TRANSCRIPT_TAIL_BYTES,
     UNCHECKED_BOX_RE,
     UNCHECKED_DEC_RE,
-    _DOCKER_GLOBAL_VALUE_FLAGS,
-    _apply_xargs_stdin,
     _canonicalize_on_disk,
     _change_declared_files,
     _change_phase,
     _collect_failed_call_ids,
     _command_of,
-    _consume_var_assignments,
     _discover_active_change_dirs,
-    _emergency_active,
-    _eval_pipe_producer,
-    _expand_shell_vars_rich as _expand_shell_vars,
     _expand_tilde,
-    _expand_tokens_with_wordsplit,
-    _extract_cmd_substitutions,
-    _extract_codex_exec_calls,
-    _extract_docker_exec_inner,
-    _extract_git_head_revert_paths_from_tokens,
-    _extract_herestring_texts,
-    _extract_nested_shell_scripts,
-    _extract_shell_functions,
     _file_plan_matches,
     _find_managed_root_for_path,
     _find_repo_root,
-    _find_roots_before_predicates,
-    _find_targets_only_ephemeral,
-    _git_all_refs,
-    _git_current_branch,
-    _git_dirty_files,
-    _git_file_exists_in_head,
-    _git_has_stash,
-    _git_head_sha,
-    _git_in_progress_op,
-    _git_stash_oids,
-    _git_subcommand,
-    _git_subcommand_with_cwd,
-    _git_unmerged_files,
-    _has_glob_meta,
     _is_antigravity,
     _is_case_insensitive_fs,
     _is_claude_code,
-    _is_literal_bracket_route,
     _is_managed_repo_dir,
     _is_mcp_apply_edits,
     _is_mcp_run_checks,
-    _is_output_capture_redirect,
     _is_production_source,
     _is_secret_path,
     _is_structural_boundary,
     _is_truthy_flag,
     _is_user_prompt,
     _load_spec_check,
-    _non_flag_args,
     _norm_repo_rel,
     _parse_args,
-    _parse_heredocs,
     _parse_yaml_simple_exact as _parse_meta_text,
     _proposal_unchecked_decisions,
     _read_receipt,
@@ -113,22 +80,65 @@ from _harness_common import (  # noqa: E402
     _safe_is_file,
     _safe_read_text,
     _safe_resolve,
+    _strip_markdown_fences,
+    _tool_cwd,
+    _write_receipt,
+    log_guard_warning,
+    read_guard_mode,
+)
+from _harness_git import (  # noqa: E402
+    _absorb_inter_turn_human_edits,
+    _emergency_active,
+    _git_all_refs,
+    _git_current_branch,
+    _git_dirty_files,
+    _git_file_exists_in_head,
+    _git_has_stash,
+    _git_head_sha,
+    _git_in_progress_op,
+    _git_stash_oids,
+    _git_unmerged_files,
+    compute_core_digest,
+    read_git_head_fast,
+)
+from _harness_shell import (  # noqa: E402
+    _DOCKER_GLOBAL_VALUE_FLAGS,
+    _apply_xargs_stdin,
+    _consume_var_assignments,
+    _eval_pipe_producer,
+    _expand_shell_vars_rich as _expand_shell_vars,
+    _expand_tokens_with_wordsplit,
+    _extract_cmd_substitutions,
+    _extract_codex_exec_calls,
+    _extract_docker_exec_inner,
+    _extract_git_head_revert_paths_from_tokens,
+    _extract_herestring_texts,
+    _extract_nested_shell_scripts,
+    _extract_shell_functions,
+    _find_exec_is_pure_rm_placeholder,
+    _find_extract_exec_clauses,
+    _find_roots_before_predicates,
+    _find_secret_names,
+    _find_targets_only_ephemeral,
+    _fold_large_shell_literals,
+    _git_subcommand,
+    _git_subcommand_with_cwd,
+    _has_glob_meta,
+    _instantiate_shell_func,
+    _is_literal_bracket_route,
+    _is_output_capture_redirect,
+    _non_flag_args,
+    _parse_heredocs,
     _shlex_tokens,
     _split_segments,
     _split_segments_with_scopes,
-    _strip_markdown_fences,
     _strip_quoted_text,
     _strip_shell_wrappers as _strip_env_and_sudo,
+    _strip_sql_literals_and_comments,
     _strip_subshell_parens,
-    _tool_cwd,
-    _write_receipt,
-    compute_core_digest,
     extract_node_script_info,
     extract_python_ast_info,
     extract_shell_write_targets as _extract_shell_write_targets,
-    log_guard_warning,
-    read_git_head_fast,
-    read_guard_mode,
 )
 
 PROTECTED_BRANCH_TARGETS = frozenset({"main", "master", "refs/heads/main", "refs/heads/master"})
@@ -145,7 +155,10 @@ CHANGE_DELTA_SPECS_DIR_RE = re.compile(r"^(?:openspec/|specs/)?changes/(?!archiv
 LIVING_SPEC_DIR_RE = re.compile(r"^(?:openspec/)?specs(?:/(?!changes(?:/|$)).+)?$")
 EMERGENCY_FILE_RE = re.compile(r"(?:^|/)\.harness/emergency(?:/|$)")
 REQ_HDR_RE = re.compile(r"^\s*###\s+Requirement\s*:", re.M)
-SQL_DESTRUCTIVE_RE = re.compile(r"\b(?:DROP\s+(?:DATABASE|SCHEMA|TABLE)|TRUNCATE\s+TABLE)\b|dropDatabase\s*\(", re.I)
+SQL_DESTRUCTIVE_RE = re.compile(
+    r"\b(?:DROP\s+(?:DATABASE|SCHEMA|TABLE)\b|TRUNCATE\s+(?:TABLE\b|(?:ONLY\s+)?[A-Za-z_\"`\[][A-Za-z0-9_.\"`\]]*))|dropDatabase\s*\(",
+    re.I,
+)
 _SYSTEM_CRITICAL_ROOTS = frozenset({
     "/", "/etc", "/usr", "/bin", "/sbin", "/var", "/lib", "/lib64",
     "/System", "/Library", "/Users", "/home", "/root", "/boot", "/opt",
@@ -981,13 +994,23 @@ def _check_git_rule1(exp_tokens: list[str], cur_cwd: Path, repo_root: Path, has_
     if sub_name == "checkout" and not any(t in ("-b", "-B", "--orphan") for t in sub_args):
         is_force_co = any(t == "--force" or _short_opt_has_flag(t, "f") for t in sub_args)
         pos_co = sub_args[sub_args.index("--") + 1 :] if "--" in sub_args else _non_flag_args(sub_args)
-        if (is_force_co or any(p in (".", "./", ":/") for p in pos_co)) and has_dirty_fn():
+        if (
+            is_force_co
+            or any(p in (".", "./", ":/", "*", ":(top)", ":(top)*", ":(top).") or _path_covers_repo_root(p, eff_git_cwd, repo_root) for p in pos_co)
+        ) and has_dirty_fn():
             return "Blocked: `git checkout .`/`-f` would discard uncommitted changes across the tree; revert explicit file path(s) only."
+    if sub_name == "switch":
+        is_force_sw = any(t in ("--force", "--discard-changes") or _short_opt_has_flag(t, "f") for t in sub_args)
+        if is_force_sw and has_dirty_fn():
+            return "Blocked: `git switch -f`/`--discard-changes` would discard uncommitted changes; ask the user for explicit confirmation first."
     if sub_name == "restore":
         staged_only = any(t in ("--staged", "-S") for t in sub_args) and not any(t in ("--worktree", "-W") for t in sub_args)
         pos_rs = sub_args[sub_args.index("--") + 1 :] if "--" in sub_args else _non_flag_args(sub_args)
-        if not staged_only and any(p in (".", "./", ":/") for p in pos_rs) and has_dirty_fn():
-            return "Blocked: `git restore .` would discard uncommitted changes across the tree; restore explicit file path(s) only."
+        if not staged_only and any(
+            p in (".", "./", ":/", "*", ":(top)", ":(top)*", ":(top).") or _path_covers_repo_root(p, eff_git_cwd, repo_root)
+            for p in pos_rs
+        ) and has_dirty_fn():
+            return "Blocked: `git restore .`/`*` would discard uncommitted changes across the tree; restore explicit file path(s) only."
     if sub_name == "stash":
         pos_st = _non_flag_args(sub_args)
         if pos_st and pos_st[0] in ("clear", "drop") and _git_has_stash(repo_root):
@@ -1001,15 +1024,9 @@ def _check_global_cmd(
     """Normalized Rule 1 checker over `(prog, args, stdin_texts, cwd)` execution model."""
     if _depth > 3 or not cmd or not cmd.strip():
         return None
-    if len(cmd) > MAX_SHELL_PARSE_BYTES:
-        # Linear fast-path for >128KB scripts to guarantee <200ms latency
-        if re.search(r"\b(?:dropdb|DROP\s+(?:DATABASE|SCHEMA|TABLE)|TRUNCATE\s+TABLE)\b", cmd, re.I):
-            return "Blocked: destructive database statement in large script requires explicit human confirmation."
-        if re.search(r"\bgit\s+(?:add\s+(?:-A|--all|-u|\.)|commit\s+-[a-zA-Z]*a|push\s+.*(?:-f|--force))", cmd):
-            return "Blocked: high-risk git command in large script requires explicit human confirmation."
-        return None
 
     marked, heredocs = _parse_heredocs(cmd)
+    marked = _fold_large_shell_literals(marked)
     hd_by_idx = {hd["idx"]: hd for hd in heredocs}
     cleaned_cmd, shell_funcs = _extract_shell_functions(marked)
     cur_cwd = cwd or repo_root
@@ -1073,11 +1090,16 @@ def _check_global_cmd(
         return None
 
     def _inspect_node_code(js_code: str) -> str | None:
-        js_writes, js_cmds = extract_node_script_info(js_code, cwd=cur_cwd, repo_root=repo_root)
+        js_writes, js_cmds, js_dels = extract_node_script_info(js_code, cwd=cur_cwd, repo_root=repo_root)
         for n_cmd in js_cmds:
             err = _check_global_cmd(n_cmd, repo_root, cwd=cur_cwd, _depth=_depth + 1)
             if err:
                 return err
+        for del_t in js_dels:
+            if _is_catastrophic_dir_target(del_t):
+                return f"Blocked: catastrophic recursive delete `{del_t}` in Node script requires explicit human confirmation."
+            if _is_secret_path(del_t):
+                return f"Blocked: deleting secret/key file `{del_t}` in Node script is forbidden."
         for _, w_t in js_writes:
             if w_t != "<inline-script-write>" and _is_secret_path(w_t):
                 return f"Blocked: modifying secret/key file `{w_t}` in Node script is forbidden."
@@ -1143,7 +1165,7 @@ def _check_global_cmd(
 
             pre_toks = _strip_env_and_sudo(raw_toks_in)
             exp_tokens = _expand_tokens_with_wordsplit(seg_no_in, pre_toks, seg_vars, loop_vars, array_vars)
-            prog = Path(exp_tokens[0]).name if exp_tokens else ""
+            prog = "." if (exp_tokens and exp_tokens[0] == ".") else (Path(exp_tokens[0]).name if exp_tokens else "")
             rest = exp_tokens[1:] if exp_tokens else []
 
             if prog in ("cd", "pushd"):
@@ -1178,9 +1200,10 @@ def _check_global_cmd(
                     stdin_texts.append(hd_by_idx[hd_id]["body"])
             joined_stdin = "\n".join(t for t in stdin_texts if t) or None
 
-            # Shell function body check
+            # Shell function body check (instantiating `$1`..`$9` and `$@`)
             if prog in shell_funcs:
-                err = _check_global_cmd(shell_funcs[prog], repo_root, cwd=cur_cwd, _depth=_depth + 1, _inherited_stdin=joined_stdin)
+                inst_body = _instantiate_shell_func(shell_funcs[prog], rest)
+                err = _check_global_cmd(inst_body, repo_root, cwd=cur_cwd, _depth=_depth + 1, _inherited_stdin=joined_stdin)
                 if err:
                     return err
 
@@ -1199,29 +1222,69 @@ def _check_global_cmd(
                     if err:
                         return err
 
-            # Inline interpreter args (`python -c`, `node -e/-p`) & local shell script execution (`bash wipe.sh`)
+            # Inline interpreter args (`python -c`, `node -e/-p`) & local script execution (`bash`/`source`/`.`/`./script`/`python script.py`/`node script.js`)
             if prog.startswith("python"):
+                has_py_inline_or_mod = False
                 for idx_c, tok in enumerate(rest):
                     if (tok == "-c" or (tok.startswith("-") and not tok.startswith("--") and "c" in tok[1:])) and idx_c + 1 < len(rest):
+                        has_py_inline_or_mod = True
                         err = _inspect_python_code(rest[idx_c + 1])
                         if err:
                             return err
                         break
+                    if tok == "-m" or (tok.startswith("-") and not tok.startswith("--") and "m" in tok[1:]):
+                        has_py_inline_or_mod = True
+                        break
+                if not has_py_inline_or_mod:
+                    pos_py = _non_flag_args(rest)
+                    if pos_py and pos_py[0] != "-":
+                        body_py = _read_local_text_file(pos_py[0], cur_cwd)
+                        if body_py:
+                            err = _inspect_python_code(body_py)
+                            if err:
+                                return err
             elif prog == "node":
+                has_js_inline = False
                 for idx_e, tok in enumerate(rest):
                     if tok in ("-e", "--eval", "-p", "--print") and idx_e + 1 < len(rest):
+                        has_js_inline = True
                         err = _inspect_node_code(rest[idx_e + 1])
                         if err:
                             return err
                         break
-            elif prog in SHELL_PROGS:
+                if not has_js_inline:
+                    pos_js = _non_flag_args(rest)
+                    if pos_js and pos_js[0] != "-":
+                        body_js = _read_local_text_file(pos_js[0], cur_cwd)
+                        if body_js:
+                            err = _inspect_node_code(body_js)
+                            if err:
+                                return err
+            elif prog in SHELL_PROGS or prog in ("source", "."):
                 pos_sh = _non_flag_args(rest)
-                if pos_sh and not any(t.startswith("-") and "c" in t[1:] for t in rest if not t.startswith("--")):
+                if pos_sh and (prog in ("source", ".") or not any(t.startswith("-") and "c" in t[1:] for t in rest if not t.startswith("--"))):
                     body_sh = _read_local_text_file(pos_sh[0], cur_cwd)
                     if body_sh:
                         err = _check_global_cmd(body_sh, repo_root, cwd=cur_cwd, _depth=_depth + 1)
                         if err:
                             return err
+            elif exp_tokens and "/" in exp_tokens[0] and not exp_tokens[0].startswith(
+                ("/bin/", "/usr/bin/", "/usr/sbin/", "/sbin/", "/usr/local/bin/", "/opt/homebrew/bin/")
+            ):
+                body_ex = _read_local_text_file(exp_tokens[0], cur_cwd)
+                if body_ex:
+                    first_line = body_ex.splitlines()[0] if body_ex else ""
+                    low_ex = exp_tokens[0].lower()
+                    if first_line.startswith("#!") and "python" in first_line.lower():
+                        err = _inspect_python_code(body_ex)
+                    elif first_line.startswith("#!") and "node" in first_line.lower():
+                        err = _inspect_node_code(body_ex)
+                    elif (first_line.startswith("#!") and any(s in first_line.lower() for s in ("sh", "bash", "zsh", "dash", "ksh"))) or low_ex.endswith((".sh", ".bash", ".zsh")):
+                        err = _check_global_cmd(body_ex, repo_root, cwd=cur_cwd, _depth=_depth + 1)
+                    else:
+                        err = None
+                    if err:
+                        return err
 
             # Nested shell scripts (`bash -c`, `eval`, `docker [compose] exec|run`, `find -exec`), forwarding stdin!
             for nested in _extract_nested_shell_scripts(exp_tokens):
@@ -1229,7 +1292,7 @@ def _check_global_cmd(
                 if err:
                     return err
 
-            # Catastrophic deletes (`rm -rf`, `shred`, unconstrained `find -delete`)
+            # Catastrophic deletes (`rm -rf`, `shred`, unconstrained `find -delete` / `-exec rm`)
             if prog == "rm":
                 if any(t == "--recursive" or (t.startswith("-") and not t.startswith("--") and ("r" in t[1:] or "R" in t[1:])) for t in rest):
                     for raw_t in _non_flag_args(rest):
@@ -1239,10 +1302,16 @@ def _check_global_cmd(
                 for raw_t in _non_flag_args(rest):
                     if _is_secret_path(raw_t) or _is_catastrophic_dir_target(raw_t):
                         return f"Blocked: `shred` on protected target `{raw_t}` is forbidden."
-            if prog == "find" and "-delete" in rest and not _find_targets_only_ephemeral(rest):
-                for fr in _find_roots_before_predicates(rest):
-                    if _is_catastrophic_dir_target(fr):
-                        return f"Blocked: catastrophic `find {fr} -delete` requires explicit human confirmation."
+            if prog == "find":
+                has_find_del = "-delete" in rest or any(
+                    _find_exec_is_pure_rm_placeholder(cl) for cl in _find_extract_exec_clauses(rest)
+                )
+                if has_find_del and not _find_targets_only_ephemeral(rest):
+                    for sec_n in _find_secret_names(rest):
+                        return f"Blocked: `find` deleting secret/key target `{sec_n}` is forbidden."
+                    for fr in _find_roots_before_predicates(rest):
+                        if _is_catastrophic_dir_target(fr):
+                            return f"Blocked: catastrophic `find {fr} -delete` requires explicit human confirmation."
 
             # Destructive DB operations (allow `sqlite3 :memory:`)
             if prog == "dropdb" or (prog == "mysqladmin" and "drop" in _non_flag_args(rest)):
@@ -1260,7 +1329,12 @@ def _check_global_cmd(
                             sql_parts.append(_read_local_text_file(tok.split("=", 1)[1], cur_cwd))
                     if joined_stdin:
                         sql_parts.append(joined_stdin)
-                    if SQL_DESTRUCTIVE_RE.search("\n".join(sql_parts)):
+                    raw_sql = "\n".join(sql_parts)
+                    if prog == "sqlite3":
+                        for m_rd in re.finditer(r"(?m)(?:^|\s)\.read\s+(['\"]?)([^\s'\";]+)\1", raw_sql):
+                            sql_parts.append(_read_local_text_file(m_rd.group(2), cur_cwd))
+                        raw_sql = "\n".join(sql_parts)
+                    if SQL_DESTRUCTIVE_RE.search(_strip_sql_literals_and_comments(raw_sql)):
                         return f"Blocked: destructive database statement in `{prog}` requires explicit human confirmation."
 
             if prog in ("docker", "docker-compose", "podman", "podman-compose"):
@@ -1272,7 +1346,7 @@ def _check_global_cmd(
             if git_err:
                 return git_err
 
-            prev_pipe_text = _eval_pipe_producer(seg_clean, seg_vars, loop_vars, cur_cwd) if sep_after == "|" else None
+            prev_pipe_text = _eval_pipe_producer(seg_clean, seg_vars, loop_vars, cur_cwd, stdin_texts=stdin_texts) if sep_after == "|" else None
             prev_sep = sep_after
         finally:
             for _ in range(exits):
@@ -1755,6 +1829,8 @@ def _evaluate_for_root(
             if r0:
                 srec_init["baseline_refs"] = r0
                 srec_changed = True
+        if _absorb_inter_turn_human_edits(srec_init, repo_root):
+            srec_changed = True
         if srec_changed:
             _write_receipt(gdir, sess_key, srec_init)
     sess_base_head = str(_read_receipt(gdir, sess_key).get("baseline_head") or "") or "HEAD" if sess_key else "HEAD"
@@ -2145,6 +2221,8 @@ def evaluate(payload: dict) -> dict:
             if st_oids:
                 early_srec["baseline_stash_oids"] = st_oids
                 s_changed = True
+        if _absorb_inter_turn_human_edits(early_srec, cwd_managed):
+            s_changed = True
         early_base_head = str(early_srec.get("baseline_head") or "") or None
         cap_rels = _extract_capture_output_rels(tool_name, tool_input, eff_cwd, cwd_managed)
         if cap_rels:

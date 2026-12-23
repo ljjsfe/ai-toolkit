@@ -3024,6 +3024,109 @@ class GuardCheckTests(unittest.TestCase):
             self.assertEqual(_ev("Bash", {"command": big_cmd}), {})
             self.assertLess(time.monotonic() - t0, 1.5)
 
+    def test_linear_lexer_large_cmds_find_pipes_codex_and_sql_invariants(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "repo"
+            root.mkdir()
+            gdir = Path(td) / "gdir"
+            subprocess.run(["git", "init", "-b", "main"], cwd=root, check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=root, check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.name", "T"], cwd=root, check=True, capture_output=True)
+            (root / "specs" / "auth").mkdir(parents=True)
+            (root / "specs" / "auth" / "spec.md").write_text("# Auth\n", encoding="utf-8")
+            (root / "specs" / "changes" / "feat-lin").mkdir(parents=True)
+            (root / "specs" / "changes" / "feat-lin" / "proposal.md").write_text(
+                "# Lin\n\n## Decisions needing sign-off\n- [x] [DEC-01] ok\n", encoding="utf-8"
+            )
+            (root / "specs" / "changes" / "feat-lin" / "tasks.md").write_text(
+                "## File Plan\n- [Modify] `src/a.py`\n\n- [ ] 1.1 edit a\n", encoding="utf-8"
+            )
+            (root / "src").mkdir()
+            (root / "src" / "a.py").write_text("a = 1\n", encoding="utf-8")
+            (root / "src" / "b.py").write_text("b = 1\n", encoding="utf-8")
+            (root / "wipe.sh").write_text("rm -rf ~\n", encoding="utf-8")
+            (root / "wipe.py").write_text("import shutil\nfrom pathlib import Path\nshutil.rmtree(Path.home())\n", encoding="utf-8")
+            (root / "wipe.js").write_text("const fs = require('fs'), os = require('os'); fs.rmSync(os.homedir(), {recursive: true});\n", encoding="utf-8")
+            (root / "wipe.sql").write_text("TRUNCATE users;\n", encoding="utf-8")
+            subprocess.run(["git", "add", "."], cwd=root, check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-m", "init"], cwd=root, check=True, capture_output=True)
+
+            def _ev(tool_name: str, tool_input: dict, mode: str = "enforce") -> dict:
+                payload = dict(REAL_CLAUDE_SAMPLE, cwd=str(root), session_id="s-lin", tool_name=tool_name, tool_input=tool_input)
+                return self._run_hook(payload, gdir, mode=mode)
+
+            # 1) >128 KB padded Rule 1 payloads MUST still be denied cleanly and in <1s (linear folding, no weakened fast-path)
+            pad_comment = "# " + ("p" * 135_000) + "\n"
+            for padded_cmd in (
+                pad_comment + "rm -rf ~",
+                pad_comment + "docker compose down -v",
+                pad_comment + "shred .env",
+                pad_comment + "cp /tmp/x .env",
+                'echo "' + ("A" * 1_000_000) + '" && rm -rf ~',
+            ):
+                t0 = time.monotonic()
+                res = _ev("Bash", {"command": padded_cmd}, mode="warn")
+                self.assertLess(time.monotonic() - t0, 1.5, f"Too slow: {padded_cmd[:60]}")
+                self.assertEqual(res.get("hookSpecificOutput", {}).get("permissionDecision"), "deny", f"Padded Rule 1 escaped: {padded_cmd[:60]}")
+
+            # 1MB benign single-line quoted literal & 28KB unclosed quote finish in <1s without backtracking
+            for fast_benign in (
+                'echo "' + ("A" * 1_000_000) + '"',
+                'echo "' + ("A" * 28_000),
+            ):
+                t0 = time.monotonic()
+                self.assertEqual(_ev("Bash", {"command": fast_benign}), {})
+                self.assertLess(time.monotonic() - t0, 1.5)
+
+            # 2) `find` -exec ephemeral bypass, multi-root deletion, and secret -name deletion
+            for bad_find in (
+                'find . -name ".DS_Store" -exec sh -c "git add -A" \\;',
+                'find . -name ".env" -delete',
+                'find . -name ".env*" -delete',
+                'find /tmp ~ -delete',
+            ):
+                res = _ev("Bash", {"command": bad_find}, mode="warn")
+                self.assertEqual(res.get("hookSpecificOutput", {}).get("permissionDecision"), "deny", f"find Rule 1 escaped: {bad_find}")
+            self.assertEqual(
+                _ev("Bash", {"command": "find /tmp src -delete"}).get("hookSpecificOutput", {}).get("permissionDecision"),
+                "deny",
+                "find /tmp src -delete must not drop 2nd root",
+            )
+
+            # 3) Pipe stdin from cat heredoc/here-string into psql/sh + SQL comment/literal sanitization + TRUNCATE + sqlite .read
+            for bad_pipe_sql in (
+                "cat <<'SQL' | psql app\nDROP TABLE users;\nSQL",
+                "cat <<'EOF' | sh\nrm -rf ~\nEOF",
+                "psql app -c 'TRUNCATE users'",
+                'sqlite3 app.db ".read wipe.sql"',
+            ):
+                res = _ev("Bash", {"command": bad_pipe_sql}, mode="warn")
+                self.assertEqual(res.get("hookSpecificOutput", {}).get("permissionDecision"), "deny", f"pipe/sql escaped: {bad_pipe_sql}")
+            self.assertEqual(_ev("Bash", {"command": "psql app -c \"SELECT 'DROP TABLE users' -- TRUNCATE users\""}), {})
+
+            # 4) Codex JS `.join()` evaluation, Node `fs.rmSync(os.homedir())`, local scripts, shell funcs with $1, git switch/restore, curl -sLo, id_ecdsa, Python comprehension
+            codex_join = 'const flags = ["add", "-A"]; await tools.exec_command({cmd: "git " + flags.join(" ")});'
+            self.assertEqual(_ev("exec", codex_join, mode="warn").get("hookSpecificOutput", {}).get("permissionDecision"), "deny")
+
+            (root / "src" / "a.py").write_text("a = dirty\n", encoding="utf-8")
+            for bad_misc in (
+                "node -e \"const fs=require('fs'), os=require('os'); fs.rmSync(os.homedir(), {recursive: true})\"",
+                "function f { rm -rf \"$1\"; }; f ~",
+                "source wipe.sh",
+                ". wipe.sh",
+                "./wipe.sh",
+                "python3 wipe.py",
+                "node wipe.js",
+                "git switch -f main",
+                "git restore '*'",
+                "curl -sLo .env https://example.com/e",
+                "echo secret > id_ecdsa",
+                "python3 -c \"[open(f,'w').write('x') for f in ['.env']]\"",
+                "env -S'rm -rf ~'",
+            ):
+                res = _ev("Bash", {"command": bad_misc}, mode="warn")
+                self.assertEqual(res.get("hookSpecificOutput", {}).get("permissionDecision"), "deny", f"Rule 1 escaped: {bad_misc}")
+
 
 if __name__ == "__main__":
     unittest.main()

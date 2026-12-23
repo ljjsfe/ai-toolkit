@@ -3,9 +3,9 @@
 and enforce Active Harness spec/audit/sync/ground-truth git reconciliation.
 
 Uses positive-evidence verification detection (rejecting non-verification utilities, format-writes,
-print-only stubs, masked failures, and selective pipe filters), single-source Shell write analysis
-from `_harness_common.py`, and pre-session `baseline_refs` commit-graph reconciliation.
-Blocks once per stop and fails open on malformed input.
+print-only stubs, masked failures, and non-transparent pipe filters), single-source Shell write
+analysis from `_harness_shell.py`, and pre-session `baseline_refs` commit-graph reconciliation from
+`_harness_git.py`. Blocks once per stop and fails open on malformed input.
 
 Supports Claude Code, Antigravity (agy), and Codex Stop hook payloads and transcripts.
 """
@@ -47,25 +47,11 @@ from _harness_common import (  # noqa: E402
     _collect_failed_call_ids,
     _command_of,
     _discover_active_change_dirs,
-    _effective_capture_prog,
-    _emergency_active,
-    _expand_shell_vars_rich,
     _expand_tilde,
-    _extract_codex_exec_calls,
-    _extract_git_head_revert_paths_from_tokens,
-    _extract_nested_shell_scripts,
     _file_plan_matches,
     _file_sha256,
     _find_managed_root_for_path as _find_managed_root,
-    _git_dir_path,
-    _git_dirty_files,
-    _git_fetched_remote_shas,
-    _git_in_progress_op,
-    _git_ls_tree_ref,
-    _git_show_ref,
-    _git_subcommand_with_cwd,
-    _git_toplevel_prefix,
-    _git_unmerged_files,
+    _find_repo_root,
     _is_antigravity,
     _is_managed_repo_dir as _is_managed_repo,
     _is_mcp_apply_edits,
@@ -76,9 +62,7 @@ from _harness_common import (  # noqa: E402
     _is_user_prompt,
     _load_spec_check,
     _load_transcript_entries as _entries,
-    _non_flag_args,
     _parse_args,
-    _parse_heredocs,
     _parse_yaml_simple_exact,
     _read_receipt,
     _receipt_dir,
@@ -86,17 +70,38 @@ from _harness_common import (  # noqa: E402
     _resolve_agy_transcript,
     _resolve_codex_transcript,
     _safe_resolve,
-    _shlex_tokens,
     _strip_dot_slash,
     _strip_markdown_fences,
-    _strip_quoted_text as _strip_quoted,
-    _strip_shell_wrappers as _strip_shell_wrappers_and_keywords,
     _tool_cwd,
     _write_receipt,
-    extract_shell_write_targets,
     log_guard_warning,
-    read_git_head_fast,
     read_guard_mode,
+)
+from _harness_git import (  # noqa: E402
+    _absorb_inter_turn_human_edits,
+    _emergency_active,
+    _filter_external_working_tree_files,
+    _git_committed_files_since,
+    _git_dirty_files,
+    _git_dirty_hashes,
+    _git_ls_tree_ref,
+    _git_show_ref,
+    read_git_head_fast,
+)
+from _harness_shell import (  # noqa: E402
+    _effective_capture_prog,
+    _expand_shell_vars_rich,
+    _extract_codex_exec_calls,
+    _extract_docker_exec_inner,
+    _extract_git_head_revert_paths_from_tokens,
+    _extract_nested_shell_scripts,
+    _git_subcommand_with_cwd,
+    _non_flag_args,
+    _parse_heredocs,
+    _shlex_tokens,
+    _strip_quoted_text as _strip_quoted,
+    _strip_shell_wrappers as _strip_shell_wrappers_and_keywords,
+    extract_shell_write_targets,
 )
 
 # ---- Stop-specific declarative patterns & policy messages ----------------------------------
@@ -203,6 +208,7 @@ _DEDICATED_VERIFY_PROGS = frozenset({
     "pytest", "py.test", "jest", "vitest", "mocha", "ava", "tap", "uvu", "karma",
     "jasmine", "qunit", "playwright", "cypress", "maestro", "rspec", "minitest",
     "phpunit", "ctest", "bats", "k6", "locust", "tox", "nox", "coverage", "nyc", "c8",
+    "gotestsum",
     "behave", "cucumber", "newman", "hurl", "venom", "stryker", "mutmut", "storybook",
     "tsc", "vue-tsc", "svelte-check", "mypy", "pyright", "basedpyright", "flake8",
     "pylint", "pyflakes", "bandit", "vulture", "shellcheck", "hadolint", "stylelint",
@@ -248,6 +254,37 @@ _JS_PKG_NON_VERIF_SUBS = frozenset({
     "list", "ls", "outdated", "why", "info", "view", "search", "help", "version", "create",
 })
 _JS_SCRIPT_NON_VERIF_NAMES = frozenset({"format", "fmt", "clean", "start", "dev", "serve"})
+_JS_SCRIPT_NON_VERIF_SUFFIXES = (":fix", "-fix", ":format", "-format", ":fmt", "-fmt", ":clean", "-clean")
+_NON_VERIFY_MULTI_TARGETS: dict[str, frozenset[str]] = {
+    "make": frozenset({"clean", "distclean", "clobber", "mrproper", "help", "format", "fmt", "install", "deps", "setup", "init", "env", "clean-all"}),
+    "gmake": frozenset({"clean", "distclean", "clobber", "mrproper", "help", "format", "fmt", "install", "deps", "setup", "init", "env", "clean-all"}),
+    "just": frozenset({"clean", "help", "format", "fmt", "install", "deps", "setup", "init"}),
+    "task": frozenset({"clean", "help", "format", "fmt", "install", "deps", "setup", "init"}),
+    "rake": frozenset({"clean", "clobber", "install", "setup", "db:create", "db:drop"}),
+}
+_NON_VERIFY_SUBCMDS: dict[str, frozenset[str]] = {
+    "playwright": frozenset({"install", "install-deps", "uninstall", "codegen", "show-report", "open", "cr", "ff", "wk", "pdf", "screenshot", "show-trace", "clear-cache"}),
+    "cypress": frozenset({"install", "cache", "info", "version", "open"}),
+    "storybook": frozenset({"init", "dev", "upgrade", "automigrate", "info", "doctor"}),
+}
+_TRANSPARENT_PIPE_CONSUMERS = frozenset({"tee", "cat", "tail"})
+_UNMASKED_HARD_FAILURE_RE = re.compile(
+    r"(?m)(?:^FAILED(?:\s|\(|:|$)|^FAIL(?:\s|:|$)|\b[1-9]\d*\s+failed\b|\b[1-9]\d*\s+failing\b|"
+    r"^\s*#\s*fail\s+[1-9]\d*\b|^\s*not ok\s+\d+\b|\b(?:TEST|BUILD)\s+FAILED\b|\berror TS\d+\b)"
+)
+_PY_STDLIB_MODS: frozenset[str] = getattr(sys, "stdlib_module_names", frozenset()) | frozenset({
+    "abc", "argparse", "ast", "asyncio", "base64", "bisect", "builtins", "collections",
+    "concurrent", "configparser", "contextlib", "copy", "csv", "ctypes", "dataclasses",
+    "datetime", "decimal", "difflib", "email", "enum", "errno", "fnmatch", "fractions",
+    "functools", "gc", "glob", "gzip", "hashlib", "heapq", "hmac", "html", "http",
+    "importlib", "inspect", "io", "itertools", "json", "keyword", "locale", "logging",
+    "math", "mimetypes", "multiprocessing", "numbers", "operator", "os", "pathlib",
+    "pickle", "platform", "posixpath", "pprint", "queue", "random", "re", "secrets",
+    "select", "shlex", "shutil", "signal", "socket", "sqlite3", "ssl", "stat",
+    "statistics", "string", "struct", "subprocess", "sys", "tarfile", "tempfile",
+    "textwrap", "threading", "time", "tomllib", "traceback", "types", "typing",
+    "unicodedata", "unittest", "urllib", "uuid", "warnings", "weakref", "xml", "zipfile", "zlib",
+})
 _HOST_FLAG_PROGS = frozenset({
     "psql", "mysql", "mariadb", "redis-cli", "ssh", "scp", "sftp", "curl",
     "pg_isready", "mongosh", "mongo", "nc", "telnet", "ping", "rsync", "sqlite3",
@@ -259,7 +296,6 @@ _RUNNER_VALUE_FLAGS = frozenset({
     "-p", "--package", "--extra", "--with", "--python", "--directory", "--project",
     "--group", "--env-file", "-C", "--cwd",
 })
-_SELECTIVE_PIPE_FILTERS = frozenset({"grep", "egrep", "fgrep", "rg", "ag", "head", "awk", "gawk", "cut"})
 _SYSTEM_BIN_PREFIXES = ("/bin/", "/usr/bin/", "/sbin/", "/usr/sbin/", "/opt/homebrew/bin/", "/usr/local/bin/")
 
 SPEC_VALIDATE_REASON = (
@@ -404,6 +440,13 @@ def _unwrap_transparent_runners(toks: list[str]) -> list[str]:
         if p0 == "yarn" and u[1] == "dlx" and len(u) >= 3:
             u = u[2:]
             continue
+        if p0 in ("docker", "docker-compose", "podman", "podman-compose"):
+            inner_dk = _extract_docker_exec_inner(u)
+            if inner_dk:
+                inner_toks = _strip_shell_wrappers_and_keywords(_shlex_tokens(inner_dk))
+                if inner_toks:
+                    u = inner_toks
+                    continue
         break
     return u
 
@@ -425,7 +468,7 @@ def _inline_code_arg(prog: str, rest: list[str]) -> str | None:
 
 
 def _is_pure_print_python(code: str) -> bool:
-    """True when Python code only imports stdlib IO/os/sys and prints/writes literal output without testing or asserting."""
+    """True when Python code only imports stdlib modules / assigns constants / prints literals without verifying anything."""
     try:
         tree = ast.parse(code)
     except SyntaxError:
@@ -433,17 +476,23 @@ def _is_pure_print_python(code: str) -> bool:
     if not tree.body:
         return True
     for stmt in tree.body:
-        if isinstance(stmt, (ast.Pass, ast.Import, ast.ImportFrom)):
-            if isinstance(stmt, ast.Import) and any(a.name not in ("sys", "os", "builtins") for a in stmt.names):
+        if isinstance(stmt, ast.Pass):
+            continue
+        if isinstance(stmt, ast.Import):
+            if any(a.name.split(".", 1)[0] not in _PY_STDLIB_MODS for a in stmt.names):
                 return False
-            if isinstance(stmt, ast.ImportFrom) and stmt.module not in ("sys", "os", "builtins"):
+            continue
+        if isinstance(stmt, ast.ImportFrom):
+            mod_root = (stmt.module or "").split(".", 1)[0]
+            if stmt.level > 0 or (mod_root and mod_root not in _PY_STDLIB_MODS):
                 return False
             continue
         if isinstance(stmt, ast.Assign):
-            if all(isinstance(v, (ast.Constant, ast.List, ast.Tuple)) for v in ast.walk(stmt.value) if isinstance(v, (ast.Call, ast.Attribute))):
-                if not any(isinstance(sub, (ast.Call, ast.Attribute)) for sub in ast.walk(stmt.value)):
-                    continue
+            if not any(isinstance(sub, (ast.Call, ast.Attribute)) for sub in ast.walk(stmt.value)):
+                continue
             return False
+        if isinstance(stmt, ast.Expr) and not any(isinstance(sub, (ast.Call, ast.Attribute)) for sub in ast.walk(stmt.value)):
+            continue
         if not (isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Call)):
             return False
         fn = stmt.value.func
@@ -473,7 +522,7 @@ def _is_pure_print_python(code: str) -> bool:
 
 
 def _is_pure_print_script(prog: str, rest: list[str], stdin_code: str | None = None) -> bool:
-    """True when inline/stdin interpreter code is only printing/writing static output (no real verification)."""
+    """True when inline/stdin interpreter code is only printing/writing static output or doing no real work."""
     code = _inline_code_arg(prog, rest)
     if code is None:
         code = stdin_code
@@ -484,7 +533,7 @@ def _is_pure_print_script(prog: str, rest: list[str], stdin_code: str | None = N
     if prog == "node":
         return bool(
             re.fullmatch(
-                r"""\s*(?:(?:console\.(?:log|info|warn|error)|process\.(?:stdout|stderr)\.write)\s*\(\s*(?:['"`][^'"`]*['"`]|\d+)\s*\)\s*;?\s*)+""",
+                r"""\s*(?:(?:console\.(?:log|info|warn|error)|process\.(?:stdout|stderr)\.write)\s*\(\s*(?:['"`][^'"`]*['"`]|\d+)\s*\)|(?:const|let|var)\s+\w+\s*=\s*(?:['"`][^'"`]*['"`]|\d+|true|false|null)|['"`][^'"`]*['"`]|\d+(?:\s*[+\-*/]\s*\d+)*)?\s*;?\s*""",
                 code,
             )
         )
@@ -561,6 +610,8 @@ def _is_verification_segment(
     *,
     tokens: list[str] | None = None,
     heredoc_body: str | None = None,
+    cwd_s: str = "",
+    repo_s: str = "",
 ) -> bool:
     """Positive-evidence verification predicate: only real test/build/lint/typecheck/probe/project-script runs pass."""
     clean = re.sub(r"<<HEREDOC_\d+", " ", seg).strip()
@@ -583,8 +634,11 @@ def _is_verification_segment(
     prog = Path(raw_head).name
     rest = toks[1:]
 
-    # Never accept pure metadata/discovery flags as verification
-    non_verif_flags = {"--version", "--help", "--collect-only", "--co", "--list-tests"}
+    # Never accept pure metadata/discovery/always-zero flags as verification
+    non_verif_flags = {
+        "--version", "--help", "--collect-only", "--co", "--list-tests",
+        "--exit-zero", "--fixtures", "--markers", "--fixtures-per-test", "--setup-plan",
+    }
     if prog not in _HOST_FLAG_PROGS:
         non_verif_flags.add("-h")
     if prog != "ctest":
@@ -596,17 +650,30 @@ def _is_verification_segment(
     if prog in SHELL_PROGS or prog == "eval":
         nested = _extract_nested_shell_scripts(toks)
         if nested:
-            return any(_shell_effect(ns)[1] for ns in nested)
+            return any(_shell_effect(ns, cwd_s, repo_s)[1] for ns in nested)
         # Local shell script execution (`bash scripts/verify.sh`)
         pos_sh = [t for t in rest if not t.startswith("-")]
         if pos_sh and Path(pos_sh[0]).name not in ("spec_check.py", "check_indexes.py"):
             return True
         if heredoc_body:
-            return _shell_effect(heredoc_body)[1]
+            return _shell_effect(heredoc_body, cwd_s, repo_s)[1]
         return False
 
     # Category 1: Dedicated test, lint, typecheck, compiler, build runners
     if prog in _DEDICATED_VERIFY_PROGS:
+        if prog in _NON_VERIFY_MULTI_TARGETS or prog == "ninja":
+            if any(t in ("-n", "--dry-run", "--just-print", "--recon") for t in rest):
+                return False
+            if prog in ("just", "task") and any(t in ("-l", "--list") for t in rest):
+                return False
+            if prog in _NON_VERIFY_MULTI_TARGETS:
+                targets_m = [t for t in _non_flag_args(rest) if "=" not in t]
+                if targets_m and all(t.lower() in _NON_VERIFY_MULTI_TARGETS[prog] for t in targets_m):
+                    return False
+        if prog in _NON_VERIFY_SUBCMDS:
+            pos_sub = _non_flag_args(rest)
+            if pos_sub and pos_sub[0].lower() in _NON_VERIFY_SUBCMDS[prog]:
+                return False
         return _dual_mode_formatter_is_check_only(prog, rest)
 
     # Category 2: Multi-purpose language, package-manager, and infra CLIs
@@ -628,21 +695,27 @@ def _is_verification_segment(
         if pos_pkg[0] in ("test", "t", "tst", "build", "lint", "typecheck", "check", "verify", "e2e", "audit", "compile"):
             return True
         if pos_pkg[0] == "run":
-            return len(pos_pkg) >= 2 and pos_pkg[1] not in _JS_PKG_NON_VERIF_SUBS and pos_pkg[1] not in _JS_SCRIPT_NON_VERIF_NAMES
+            if len(pos_pkg) < 2:
+                return False
+            sn = pos_pkg[1].lower()
+            return sn not in _JS_PKG_NON_VERIF_SUBS and sn not in _JS_SCRIPT_NON_VERIF_NAMES and not sn.endswith(_JS_SCRIPT_NON_VERIF_SUFFIXES)
         if prog in ("yarn", "pnpm", "bun"):
-            return pos_pkg[0] not in _JS_SCRIPT_NON_VERIF_NAMES and pos_pkg[0] not in ("dlx", "exec")
+            sn = pos_pkg[0].lower()
+            return sn not in _JS_SCRIPT_NON_VERIF_NAMES and sn not in ("dlx", "exec") and not sn.endswith(_JS_SCRIPT_NON_VERIF_SUFFIXES)
         return False
     if prog == "cmake":
         return "--build" in rest
     if prog in ("docker", "podman"):
         pos = _non_flag_args(rest)
-        return bool(pos and (pos[0] == "build" or (pos[0] == "buildx" and len(pos) >= 2 and pos[1] == "build") or (pos[0] == "compose" and len(pos) >= 2 and pos[1] in ("config", "build", "run"))))
+        return bool(pos and (pos[0] == "build" or (pos[0] == "buildx" and len(pos) >= 2 and pos[1] == "build") or (pos[0] == "compose" and len(pos) >= 2 and pos[1] in ("config", "build"))))
     if prog == "kubectl":
         pos = _non_flag_args(rest)
         return bool(pos and (pos[0] == "diff" or (pos[0] == "apply" and any(t.startswith("--dry-run") for t in rest))))
 
-    # Category 3: Live endpoint / database probes
+    # Category 3: Live endpoint / database probes (reject scratch `sqlite3 :memory:`)
     if prog in _LIVE_PROBE_PROGS:
+        if prog == "sqlite3" and ":memory:" in _non_flag_args(rest)[:1]:
+            return False
         return True
 
     # Category 4: Interpreters (`python -m <mod>`, project test scripts, non-stub inline scripts)
@@ -710,6 +783,8 @@ def _is_silent_verify_segment(seg: str) -> bool:
         return True
     if p == "cargo" and args and args[0] in ("check", "build", "clippy"):
         return True
+    if p in ("flutter", "dart") and args and args[0] == "analyze":
+        return True
     if p in ("npm", "pnpm", "yarn", "bun") and args:
         script_tok = args[1] if (args[0] == "run" and len(args) >= 2) else args[0]
         sl = script_tok.lower()
@@ -718,16 +793,45 @@ def _is_silent_verify_segment(seg: str) -> bool:
     return False
 
 
+def _tail_is_zero_lines(rest: list[str]) -> bool:
+    for idx_t, tok in enumerate(rest):
+        if tok in ("-0", "-n0", "-c0", "--lines=0", "--bytes=0"):
+            return True
+        if tok in ("-n", "-c", "--lines", "--bytes") and idx_t + 1 < len(rest) and rest[idx_t + 1].lstrip("+") == "0":
+            return True
+    return False
+
+
+def _pipe_consumers_are_transparent(v_sep: str, trailing: list[dict[str, object]]) -> bool:
+    """When verification output is piped (`|`), allow only transparent consumers (`tee`, `cat`, non-zero `tail`)."""
+    if v_sep != "|":
+        return True
+    if not trailing:
+        return False
+    for entry in trailing:
+        toks = _strip_shell_wrappers_and_keywords(_shlex_tokens(str(entry["seg_clean"]).strip()))
+        if not toks:
+            return False
+        p = Path(toks[0]).name
+        if p not in _TRANSPARENT_PIPE_CONSUMERS:
+            return False
+        if p == "tail" and _tail_is_zero_lines(toks[1:]):
+            return False
+        if entry.get("sep_after") != "|":
+            break
+    return True
+
+
 def _trailing_has_selective_filter(trailing: list[dict[str, object]], is_pipe: bool) -> bool:
-    """True when a trailing pipe stage filters/truncates lines in a way that can hide failing test lines."""
+    """True when a trailing stage filters/truncates lines in a way that can hide failing test lines."""
     for entry in trailing:
         toks = _strip_shell_wrappers_and_keywords(_shlex_tokens(str(entry["seg_clean"]).strip()))
         if not toks:
             continue
         p = Path(toks[0]).name
-        if p in ("head", "awk", "gawk") or (p in ("sed", "gsed") and "-n" in toks[1:]):
+        if p in ("head", "awk", "gawk", "sed", "gsed") or (p == "tail" and _tail_is_zero_lines(toks[1:])):
             return True
-        if is_pipe and p in _SELECTIVE_PIPE_FILTERS:
+        if is_pipe and p not in _TRANSPARENT_PIPE_CONSUMERS:
             return True
     return False
 
@@ -854,12 +958,16 @@ def _entry_writes(entry: dict[str, object]) -> bool:
     return False
 
 
-def _verification_run_accepted(cmd: str, out_s: str, has_out: bool, _depth: int = 0) -> bool:
+def _verification_run_accepted(
+    cmd: str, out_s: str, has_out: bool, _depth: int = 0, cwd_s: str = "", repo_s: str = ""
+) -> bool:
     """Verify a shell verification command was not masked into hiding a failure."""
     if _depth > 3:
         return False
     norm_out = _normalize_tool_output(out_s)
-    trace, hd_by_idx = _analyze_cmd_trace(cmd)
+    cwd_p = Path(cwd_s) if cwd_s else None
+    repo_p = Path(repo_s) if repo_s else None
+    trace, hd_by_idx = _analyze_cmd_trace(cmd, cwd=cwd_p, repo_root=repo_p)
     last_w = -1
     for idx, entry in enumerate(trace):
         if _entry_writes(entry):
@@ -867,6 +975,12 @@ def _verification_run_accepted(cmd: str, out_s: str, has_out: bool, _depth: int 
     after = [e for e in trace[last_w + 1 :] if str(e["seg"]).strip()]
     if not after:
         return False
+
+    has_trap_mask = any(
+        re.match(r"^\s*trap\b", str(e.get("seg_clean") or ""))
+        and re.search(r"\b(?:exit|return)\s+0\b", str(e.get("seg_clean") or ""))
+        for e in trace
+    )
 
     verif_indices: list[int] = []
     inline_masked = False
@@ -876,7 +990,7 @@ def _verification_run_accepted(cmd: str, out_s: str, has_out: bool, _depth: int 
         seg_s = str(entry["seg"])
         toks_s = [str(t) for t in (entry.get("tokens") or [])]
         hd_body = _seg_heredoc_body(seg_s, hd_by_idx)
-        if _is_verification_segment(seg_s, entry.get("writes"), tokens=toks_s, heredoc_body=hd_body):
+        if _is_verification_segment(seg_s, entry.get("writes"), tokens=toks_s, heredoc_body=hd_body, cwd_s=cwd_s, repo_s=repo_s):
             verif_indices.append(i)
             u_toks = _unwrap_transparent_runners(toks_s)
             if u_toks and _inline_script_masks_subprocess(Path(u_toks[0]).name, u_toks[1:], stdin_code=hd_body):
@@ -896,20 +1010,23 @@ def _verification_run_accepted(cmd: str, out_s: str, has_out: bool, _depth: int 
         s_toks = [str(t) for t in (after[i].get("tokens") or [])]
         nested_scripts = _extract_nested_shell_scripts(s_toks)
         if nested_scripts:
-            if not all(_verification_run_accepted(ns, out_s, has_out, _depth=_depth + 1) for ns in nested_scripts):
+            if not all(_verification_run_accepted(ns, out_s, has_out, _depth=_depth + 1, cwd_s=cwd_s, repo_s=repo_s) for ns in nested_scripts):
                 return False
 
-    any_masked = inline_masked or any(
-        after[i]["sep_after"] in ("|", "||") or (after[i]["sep_after"] in (";", "\n") and i + 1 < len(after))
+    has_or_mask = any(after[j]["sep_after"] == "||" for j in range(verif_indices[0], len(after)))
+    any_masked = inline_masked or has_trap_mask or has_or_mask or any(
+        after[i]["sep_after"] == "|" or (after[i]["sep_after"] in (";", "\n") and i + 1 < len(after))
         for i in verif_indices
     )
     if not any_masked:
+        if has_out and norm_out and _UNMASKED_HARD_FAILURE_RE.search(norm_out):
+            return False
         return True
 
     if norm_out and MASKED_TEST_FAILURE_RE.search(norm_out):
         return False
     if not has_out:
-        return not inline_masked
+        return not (inline_masked or has_trap_mask or has_or_mask)
 
     # Earlier masked verification segment redirecting output to an unread file hides failures -> reject
     for i in verif_indices[:-1]:
@@ -931,9 +1048,10 @@ def _verification_run_accepted(cmd: str, out_s: str, has_out: bool, _depth: int 
     last_idx = len(after) - 1
     if (
         not inline_masked
+        and not has_trap_mask
+        and not has_or_mask
         and last_idx in verif_indices
         and after[last_idx]["sep_after"] not in ("|", "||")
-        and not any(after[i]["sep_after"] == "||" for i in verif_indices)
     ):
         return True
 
@@ -942,8 +1060,8 @@ def _verification_run_accepted(cmd: str, out_s: str, has_out: bool, _depth: int 
     v_sep = str(after[v_idx]["sep_after"])
     trailing = after[v_idx + 1 :]
 
-    # Selective pipe filter (`| grep "^ok"`, `| head`, `| sed -n`) can strip failing lines while keeping passing ones
-    if v_sep == "|" and _trailing_has_selective_filter(trailing, is_pipe=True):
+    # Piped verification MUST flow only into transparent consumers (`tee`, `cat`, non-zero `tail`)
+    if not _pipe_consumers_are_transparent(v_sep, trailing):
         return False
 
     # Trailing `echo`/`printf` printing real `$?`: check ONLY last non-empty line
@@ -958,9 +1076,11 @@ def _verification_run_accepted(cmd: str, out_s: str, has_out: bool, _depth: int 
 
     eff_out = _strip_echoed_literals(norm_out, trailing)
     if eff_out.strip() and MASKED_TEST_PASS_RE.search(eff_out):
+        if v_sep != "|" and _trailing_has_selective_filter(trailing, is_pipe=False):
+            return False
         return True
 
-    if not inline_masked and _is_silent_verify_segment(v_seg) and v_sep != "||":
+    if not inline_masked and not has_trap_mask and not has_or_mask and _is_silent_verify_segment(v_seg) and v_sep != "||":
         unq_v = _strip_quoted(v_seg)
         v_redirs = [
             (m.group(1) or m.group(2) or m.group(3) or "").strip("'\"")
@@ -977,9 +1097,11 @@ def _verification_run_accepted(cmd: str, out_s: str, has_out: bool, _depth: int 
 
 
 @lru_cache(maxsize=2048)
-def _shell_effect(cmd: str) -> tuple[bool, bool]:
+def _shell_effect(cmd: str, cwd_s: str = "", repo_s: str = "") -> tuple[bool, bool]:
     """(writes workspace files, runs positive verification after the last write) via shared Shell IR."""
-    trace, hd_by_idx = _analyze_cmd_trace(cmd)
+    cwd_p = Path(cwd_s) if cwd_s else None
+    repo_p = Path(repo_s) if repo_s else None
+    trace, hd_by_idx = _analyze_cmd_trace(cmd, cwd=cwd_p, repo_root=repo_p)
     write_idx = [i for i, entry in enumerate(trace) if _entry_writes(entry)]
     last_write = max(write_idx, default=-1)
     after = trace[last_write + 1 :] if last_write >= 0 else trace
@@ -990,6 +1112,8 @@ def _shell_effect(cmd: str) -> tuple[bool, bool]:
             e.get("writes"),
             tokens=[str(t) for t in (e.get("tokens") or [])],
             heredoc_body=_seg_heredoc_body(str(e["seg"]), hd_by_idx),
+            cwd_s=cwd_s,
+            repo_s=repo_s,
         )
         for e in after
     )
@@ -1162,14 +1286,23 @@ def _severe_findings(text: str) -> bool:
     return False
 
 
-def _eval_verification_state(entries: list[dict], final_text: str | None = None) -> tuple[bool, bool, bool]:
+def _eval_verification_state(
+    entries: list[dict], final_text: str | None = None, cwd: str | Path | None = None
+) -> tuple[bool, bool, bool]:
     """Return `(has_unverified_edit, blocks_completion_claim, ran_verified_check)` for the current turn."""
     start = max((i for i, e in enumerate(entries) if _is_user_prompt(e)), default=-1)
     turn = entries[start + 1 :]
     failed_ids = _collect_failed_call_ids(turn)
     call_outputs = _collect_call_outputs(turn)
     drift_ok_ids = _collect_drift_report_ids(call_outputs)
+    base_cwd = (_safe_resolve(Path(str(cwd))) or Path(str(cwd))) if cwd else None
+    base_repo = _find_repo_root(base_cwd) if base_cwd is not None else None
     step, last_edit, last_run, transcript_text = 0, -1.0, -1.0, ""
+
+    def _ctx_strs(parsed_obj: object) -> tuple[str, str]:
+        t_cwd = _tool_cwd(parsed_obj, base_cwd) or base_cwd
+        t_repo = _find_repo_root(t_cwd) if t_cwd is not None else base_repo
+        return (str(t_cwd) if t_cwd is not None else ""), (str(t_repo) if t_repo is not None else "")
 
     def record(name: str, args: object, call_id: str | None = None) -> None:
         nonlocal last_edit, last_run
@@ -1180,6 +1313,7 @@ def _eval_verification_state(entries: list[dict], final_text: str | None = None)
         failed = bool(call_id and call_id in failed_ids)
         hook_denied = bool(call_id and call_id in call_outputs and HOOK_DENY_OUTPUT_RE.search(call_outputs[call_id]))
         parsed = _parse_args(args)
+        cwd_s, repo_s = _ctx_strs(parsed)
         if _is_mcp_apply_edits(name):
             if isinstance(parsed, dict) and _is_truthy_flag(parsed.get("dryRun")):
                 return
@@ -1187,7 +1321,7 @@ def _eval_verification_state(entries: list[dict], final_text: str | None = None)
                 last_edit = step
             verify_cmd = parsed.get("verify") if isinstance(parsed, dict) else None
             if isinstance(verify_cmd, str) and verify_cmd.strip() and not failed:
-                _, runs = _shell_effect(verify_cmd)
+                _, runs = _shell_effect(verify_cmd, cwd_s, repo_s)
                 if runs:
                     last_run = step + 0.5
             return
@@ -1202,8 +1336,9 @@ def _eval_verification_state(entries: list[dict], final_text: str | None = None)
                 any_writes, any_runs = False, False
                 for item in cmds:
                     cstr = item.get("command") if isinstance(item, dict) else (item if isinstance(item, str) else "")
+                    ic_s, ir_s = _ctx_strs(item) if isinstance(item, dict) else (cwd_s, repo_s)
                     if cstr:
-                        w, r = _shell_effect(cstr)
+                        w, r = _shell_effect(cstr, ic_s, ir_s)
                         any_writes = any_writes or w
                         any_runs = any_runs or r
                 if any_writes and not failed:
@@ -1222,13 +1357,13 @@ def _eval_verification_state(entries: list[dict], final_text: str | None = None)
                 if not failed:
                     last_run = step
                 return
-            writes, runs = _shell_effect(cmd)
+            writes, runs = _shell_effect(cmd, cwd_s, repo_s)
             if writes and (not failed or (bool(call_id and call_id in drift_ok_ids) and not hook_denied)):
                 last_edit = step
             if runs and not failed:
                 has_out = bool(call_id and call_id in call_outputs)
                 out_s = call_outputs.get(call_id, "") if has_out else ""
-                if not _verification_run_accepted(cmd, out_s, has_out):
+                if not _verification_run_accepted(cmd, out_s, has_out, cwd_s=cwd_s, repo_s=repo_s):
                     return
                 last_run = step + 0.5 if writes else step
 
@@ -1244,8 +1379,8 @@ def _eval_verification_state(entries: list[dict], final_text: str | None = None)
     return unverified, unverified and claims_success(text), last_run >= 0
 
 
-def should_block(entries: list[dict], final_text: str | None = None) -> bool:
-    return _eval_verification_state(entries, final_text)[1]
+def should_block(entries: list[dict], final_text: str | None = None, cwd: str | Path | None = None) -> bool:
+    return _eval_verification_state(entries, final_text, cwd=cwd)[1]
 
 
 # ---- Active Harness receipt, path & spec-tool helpers --------------------------------------
@@ -1510,233 +1645,7 @@ def _is_reconcile_noise(rel: str, repo_root: Path | None = None) -> bool:
     return rel.lower().endswith((".pyc", ".pyo"))
 
 
-# ---- Ground-truth git commit-graph reconciliation ------------------------------------------
-
-def _git_blob_sha1(path: Path) -> str:
-    try:
-        if not path.is_file():
-            return ""
-        data = path.read_bytes()
-        h = hashlib.sha1()
-        h.update(f"blob {len(data)}\x00".encode("ascii"))
-        h.update(data)
-        return h.hexdigest()
-    except OSError:
-        return ""
-
-
-def _ls_blob_oids(repo_root: Path, treeish: str, paths: list[str], prefix: str) -> dict[str, str]:
-    if not paths:
-        return {}
-    prefix_slash = f"{prefix}/" if prefix else ""
-    git_paths = [f"{prefix}/{p}" if prefix else p for p in sorted(paths)]
-    try:
-        lr = subprocess.run(
-            ["git", "-c", "core.quotepath=false", "ls-tree", "-z", treeish, "--", *git_paths],
-            cwd=repo_root, capture_output=True, check=False, timeout=2,
-        )
-    except (OSError, subprocess.SubprocessError):
-        return {}
-    if lr.returncode != 0:
-        return {}
-    res: dict[str, str] = {}
-    for entry in lr.stdout.decode("utf-8", errors="replace").split("\x00"):
-        if "\t" not in entry:
-            continue
-        meta_s, p_s = entry.split("\t", 1)
-        parts = meta_s.split()
-        if len(parts) < 3:
-            continue
-        norm_p = _strip_dot_slash(posixpath.normpath(unicodedata.normalize("NFC", p_s.replace("\\", "/"))))
-        if prefix_slash:
-            if not norm_p.startswith(prefix_slash):
-                continue
-            norm_p = norm_p[len(prefix_slash):]
-        res[norm_p] = parts[2]
-    return res
-
-
-def _filter_valid_commits(repo_root: Path, shas: set[str]) -> list[str]:
-    cand = sorted(s for s in shas if re.fullmatch(r"[0-9a-f]{40}", s))
-    if not cand:
-        return []
-    try:
-        r = subprocess.run(
-            ["git", "cat-file", "--batch-check=%(objecttype) %(objectname)"],
-            input="\n".join(cand) + "\n",
-            cwd=repo_root, capture_output=True, text=True, check=False, timeout=2,
-        )
-        if r.returncode != 0:
-            return []
-        return [
-            ln.split()[1]
-            for ln in r.stdout.splitlines()
-            if ln.startswith("commit ") and len(ln.split()) >= 2
-        ]
-    except (OSError, subprocess.SubprocessError):
-        return []
-
-
-def _parse_git_z_paths(raw_bytes: bytes, prefix_slash: str) -> set[str]:
-    res: set[str] = set()
-    for raw_p in raw_bytes.decode("utf-8", errors="replace").split("\x00"):
-        raw_p = raw_p.strip("\r\n")
-        if not raw_p:
-            continue
-        norm_p = _strip_dot_slash(posixpath.normpath(unicodedata.normalize("NFC", raw_p.replace("\\", "/"))))
-        if prefix_slash:
-            if norm_p.startswith(prefix_slash):
-                res.add(norm_p[len(prefix_slash):])
-        else:
-            res.add(norm_p)
-    return res
-
-
-def _git_committed_files_since(
-    repo_root: Path,
-    baseline_head: str,
-    *,
-    baseline_refs: dict[str, str] | None = None,
-    baseline_reflog_len: int | None = None,
-) -> tuple[set[str], set[str]]:
-    """Return `(workspace_paths_changed_by_session_commits, session_created_shas)` using Git commit-graph algebra.
-
-    Computes `git rev-list HEAD --not <pre_session_refs + fetched_remote_shas>`:
-    - Catches normal commits, linked `git worktree` fast-forward merges, `git am`, `git commit-tree`,
-      and `temp-branch -> merge --no-ff -> git push` (since `update by push` is excluded from fetched refs).
-    - Zero-FP on `git pull`, `git fetch && merge`, `git merge --squash topic && commit -m sq && branch -D topic`
-      (via pre-session ref blob-OID matching even after branch deletion), and `git reset --hard`/`revert`.
-    """
-    if not baseline_head:
-        return set(), set()
-    cur_head = read_git_head_fast(repo_root)
-    if cur_head and cur_head == baseline_head:
-        return set(), set()
-    try:
-        prefix = _git_toplevel_prefix(repo_root)
-        prefix_slash = f"{prefix}/" if prefix else ""
-
-        if isinstance(baseline_refs, dict):
-            fetched_shas = _git_fetched_remote_shas(repo_root, baseline_refs)
-            pre_shas = _filter_valid_commits(repo_root, {baseline_head} | set(baseline_refs.values()) | fetched_shas)
-            if not pre_shas:
-                return set(), set()
-            rl = subprocess.run(
-                ["git", "rev-list", "HEAD", "--not", *pre_shas],
-                cwd=repo_root, capture_output=True, text=True, check=False, timeout=2,
-            )
-            if rl.returncode != 0:
-                return set(), set()
-            session_created_shas = {ln.strip() for ln in rl.stdout.splitlines() if ln.strip()}
-            if not session_created_shas:
-                return set(), set()
-
-            r_log = subprocess.run(
-                ["git", "-c", "core.quotepath=false", "log", "--format=", "--name-only", "-z", "-m", "--first-parent", "HEAD", "--not", *pre_shas],
-                cwd=repo_root, capture_output=True, check=False, timeout=2,
-            )
-            r_net = subprocess.run(
-                ["git", "-c", "core.quotepath=false", "diff", "--name-only", "-z", baseline_head, "HEAD"],
-                cwd=repo_root, capture_output=True, check=False, timeout=2,
-            )
-            if r_log.returncode != 0 or r_net.returncode != 0:
-                return set(), session_created_shas
-            out = _parse_git_z_paths(r_log.stdout, prefix_slash) & _parse_git_z_paths(r_net.stdout, prefix_slash)
-            if not out:
-                return set(), session_created_shas
-
-            # Subtract files whose HEAD blob state matches any pre-session or fetched-remote ref (handles squash + branch -D & clean merges)
-            ext_tips = [s for s in pre_shas if s != baseline_head and s not in session_created_shas]
-            if ext_tips:
-                head_oids = _ls_blob_oids(repo_root, "HEAD", sorted(out), prefix)
-                base_oids = _ls_blob_oids(repo_root, baseline_head, sorted(out), prefix)
-                matched_ext: set[str] = set()
-                rem = set(out)
-                for tip in ext_tips[:30]:
-                    if not rem:
-                        break
-                    tip_oids = _ls_blob_oids(repo_root, tip, sorted(rem), prefix)
-                    for p in list(rem):
-                        h_oid = head_oids.get(p)
-                        t_oid = tip_oids.get(p)
-                        if h_oid is not None:
-                            if t_oid == h_oid:
-                                matched_ext.add(p)
-                                rem.discard(p)
-                        elif base_oids.get(p) is not None and t_oid is None:
-                            matched_ext.add(p)
-                            rem.discard(p)
-                out -= matched_ext
-            return out, session_created_shas
-
-        # Legacy receipt fallback (receipts created before `baseline_refs` snapshot existed)
-        anc = subprocess.run(
-            ["git", "merge-base", "--is-ancestor", baseline_head, "HEAD"],
-            cwd=repo_root, capture_output=True, check=False, timeout=2,
-        )
-        if anc.returncode != 0:
-            return set(), set()
-        r = subprocess.run(
-            ["git", "-c", "core.quotepath=false", "log", "--format=", "--name-only", "-z", f"{baseline_head}..HEAD", "--not", "--remotes"],
-            cwd=repo_root, capture_output=True, check=False, timeout=2,
-        )
-        return (_parse_git_z_paths(r.stdout, prefix_slash) if r.returncode == 0 else set()), set()
-    except (OSError, subprocess.SubprocessError):
-        return set(), set()
-
-
-def _filter_external_working_tree_files(
-    repo_root: Path,
-    newly_dirty: set[str],
-    srec: dict,
-    session_created_shas: set[str],
-) -> set[str]:
-    """Exclude dirty working-tree files whose exact blob SHA-1 matches a pre-session stash or active MERGE/REBASE/CHERRY_PICK/SQUASH."""
-    if not newly_dirty:
-        return newly_dirty
-    baseline_head = str(srec.get("baseline_head") or "").strip()
-    excluded = session_created_shas | ({baseline_head} if baseline_head else set())
-    ext_treeishes: list[str] = []
-    raw_stashes = srec.get("baseline_stash_oids")
-    if isinstance(raw_stashes, list):
-        for st_oid in raw_stashes[:5]:
-            if isinstance(st_oid, str) and st_oid and st_oid not in excluded:
-                ext_treeishes.append(st_oid)
-    gdir = _git_dir_path(repo_root)
-    if gdir is not None:
-        for ref_name in ("MERGE_HEAD", "CHERRY_PICK_HEAD", "REBASE_HEAD"):
-            rp = gdir / ref_name
-            if rp.is_file():
-                try:
-                    sha = rp.read_text(encoding="utf-8", errors="replace").strip().splitlines()[0].strip()
-                    if sha and sha not in excluded:
-                        ext_treeishes.append(sha)
-                except (OSError, IndexError):
-                    pass
-        if (gdir / "SQUASH_MSG").is_file():
-            b_refs = srec.get("baseline_refs")
-            if isinstance(b_refs, dict):
-                ext_treeishes.extend(s for s in b_refs.values() if isinstance(s, str) and s not in excluded)
-    if not ext_treeishes:
-        return newly_dirty
-    prefix = _git_toplevel_prefix(repo_root)
-    wt_oids = {p: _git_blob_sha1(repo_root / p) for p in newly_dirty}
-    wt_oids = {p: oid for p, oid in wt_oids.items() if oid}
-    if not wt_oids:
-        return newly_dirty
-    rem = set(wt_oids.keys())
-    matched: set[str] = set()
-    for treeish in list(dict.fromkeys(ext_treeishes))[:25]:
-        if not rem:
-            break
-        tip_oids = _ls_blob_oids(repo_root, treeish, sorted(rem), prefix)
-        for p in list(rem):
-            if tip_oids.get(p) == wt_oids[p]:
-                matched.add(p)
-                rem.discard(p)
-    if _git_in_progress_op(repo_root) in ("merge", "rebase", "cherry-pick"):
-        matched.update(_git_unmerged_files(repo_root))
-    return newly_dirty - matched
+# ---- Ground-truth git commit-graph reconciliation (shared helpers in `_harness_git.py`) ----
 
 
 def _archive_dir_digest(arch_ch: Path) -> str:
@@ -2066,14 +1975,18 @@ def _git_reconcile_block_reason(
     archive_mv_dests: list[Path] | None = None,
     same_turn_created_proposals: set[str] | None = None,
     require_living_audit: bool = True,
+    turn_ran_any_tool: bool = True,
 ) -> tuple[str | None, bool, dict[str, str]]:
     """Stop-time ground-truth git reconciliation against guard_check's session baseline."""
     srec = _read_guard_session_receipt(repo_root, session_id)
     if srec is None or not isinstance(srec.get("baseline_dirty"), list) or _emergency_active(repo_root, agent_emergencies):
         return None, False, {}
+    if not turn_ran_any_tool and _absorb_inter_turn_human_edits(srec, repo_root):
+        _write_guard_session_receipt(repo_root, session_id, srec)
     baseline = {str(x) for x in srec["baseline_dirty"] if isinstance(x, str)}
     baseline_head = str(srec.get("baseline_head") or "").strip()
     baseline_refs = srec.get("baseline_refs") if isinstance(srec.get("baseline_refs"), dict) else None
+    external_commit_shas = srec.get("external_commit_shas") if isinstance(srec.get("external_commit_shas"), list) else None
     raw_rlen = srec.get("baseline_reflog_len")
     baseline_reflog_len = raw_rlen if isinstance(raw_rlen, int) else None
     captured_outs = {str(x) for x in (srec.get("captured_output_files") or []) if isinstance(x, str)}
@@ -2098,7 +2011,10 @@ def _git_reconcile_block_reason(
         return None, False, {}
     committed_since, session_created_shas = (
         _git_committed_files_since(
-            repo_root, baseline_head, baseline_refs=baseline_refs, baseline_reflog_len=baseline_reflog_len
+            repo_root, baseline_head,
+            baseline_refs=baseline_refs,
+            external_commit_shas=external_commit_shas,
+            baseline_reflog_len=baseline_reflog_len,
         )
         if baseline_head
         else (set(), set())
@@ -2236,6 +2152,7 @@ def _persist_reconciled_git_state(
     verified_archives: dict[str, str] | None = None,
     unverified_prod_files: set[str] | None = None,
     clear_unverified_prod: bool = False,
+    mark_stop_completed: bool = True,
 ) -> None:
     srec = _read_guard_session_receipt(repo_root, session_id)
     if srec is None or not isinstance(srec.get("baseline_dirty"), list):
@@ -2243,6 +2160,7 @@ def _persist_reconciled_git_state(
     baseline = {str(x) for x in srec["baseline_dirty"] if isinstance(x, str)}
     baseline_head = str(srec.get("baseline_head") or "").strip()
     baseline_refs = srec.get("baseline_refs") if isinstance(srec.get("baseline_refs"), dict) else None
+    external_commit_shas = srec.get("external_commit_shas") if isinstance(srec.get("external_commit_shas"), list) else None
     raw_rlen = srec.get("baseline_reflog_len")
     baseline_reflog_len = raw_rlen if isinstance(raw_rlen, int) else None
     cur_dirty = _git_dirty_files(repo_root)
@@ -2250,7 +2168,10 @@ def _persist_reconciled_git_state(
         return
     committed_since, _ = (
         _git_committed_files_since(
-            repo_root, baseline_head, baseline_refs=baseline_refs, baseline_reflog_len=baseline_reflog_len
+            repo_root, baseline_head,
+            baseline_refs=baseline_refs,
+            external_commit_shas=external_commit_shas,
+            baseline_reflog_len=baseline_reflog_len,
         )
         if baseline_head
         else (set(), set())
@@ -2285,6 +2206,18 @@ def _persist_reconciled_git_state(
             if h and unver_prod.get(rel) != h:
                 unver_prod[rel] = h
                 changed = True
+    if mark_stop_completed:
+        stop_head = read_git_head_fast(repo_root)
+        stop_dirty = _git_dirty_hashes(repo_root, cur_dirty)
+        if (
+            srec.get("last_stop_head") != stop_head
+            or srec.get("last_stop_dirty_hashes") != stop_dirty
+            or srec.get("stop_completed") is not True
+        ):
+            srec["last_stop_head"] = stop_head
+            srec["last_stop_dirty_hashes"] = stop_dirty
+            srec["stop_completed"] = True
+            changed = True
     if changed:
         srec["reconciled_living_hashes"] = rec_liv
         srec["reconciled_prod_hashes"] = rec_prod
@@ -2406,6 +2339,7 @@ def _scan_turn_harness_events(entries: list[dict], cwd: str | None) -> dict[str,
         "edited_prod_files": set(),
         "edited_signal_files": set(),
         "turn_created_proposals": set(),
+        "had_any_tool": False,
     }
     pty_session_cwds: dict[str, Path] = {}
     persistent_cwd: list[Path | None] = [cwd_path]
@@ -2636,6 +2570,7 @@ def _scan_turn_harness_events(entries: list[dict], cwd: str | None) -> dict[str,
     for kind, a, b, cid in _iter_turn_events(turn):
         st["step"] += 1
         if kind == "tool":
+            st["had_any_tool"] = True
             record(str(a), b, cid)
         else:
             st["transcript_text"] = str(a)
@@ -2716,6 +2651,7 @@ def active_harness_block_reason(
             archive_mv_dests=archive_mv_dests,
             same_turn_created_proposals=same_turn_created_proposals,
             require_living_audit=claiming,
+            turn_ran_any_tool=bool(st["had_any_tool"]),
         )
 
     is_pure_merge_or_archive = (last_merge_write >= 0 or last_archive_mv >= 0) and not turn_had_sync_edits
@@ -2767,7 +2703,7 @@ def active_harness_block_reason(
     if verified_archive_digests and not persist_on_allow and repo_root is not None and session_id:
         _persist_reconciled_git_state(
             repo_root, session_id, audited_living=False, include_prod=False,
-            verified_archives=verified_archive_digests,
+            verified_archives=verified_archive_digests, mark_stop_completed=False,
         )
     if added_dirty_prod and not turn_had_sync_edits and last_merge_write < 0 and last_archive_mv < 0:
         last_sync_edit = float(st["step"])
@@ -2795,17 +2731,22 @@ def active_harness_block_reason(
     srec_sync = _read_guard_session_receipt(repo_root, session_id) if (repo_root is not None and session_id) else None
     prev_unsynced_prod = set(srec_sync.get("unsynced_prod_files", [])) if isinstance(srec_sync, dict) else set()
     prev_unsynced_turns = int(srec_sync.get("unsynced_code_turns", 0)) if isinstance(srec_sync, dict) else 0
-    if repo_root is not None and not synced_this_turn and (last_sync_edit >= 0 or edited_prod_files or edited_signal_files):
+    if repo_root is not None and not synced_this_turn and (last_sync_edit >= 0 or edited_prod_files or edited_signal_files or prev_unsynced_prod):
         cum_prod = prev_unsynced_prod | set(edited_prod_files)
         cum_turns = prev_unsynced_turns + (1 if (edited_prod_files or edited_signal_files) else 0)
         hard_sync = bool(edited_signal_files and (edited_prod_files or cum_prod))
         multi_file_sync = len(cum_prod) >= 2 or (cum_turns >= 3 and bool(cum_prod))
+        exempt_stated = bool(SPEC_SYNC_EXEMPT_RE.search(text))
         if _has_active_spec_bearing_change(repo_root, agent_emergencies):
-            if hard_sync or (multi_file_sync and not SPEC_SYNC_EXEMPT_RE.search(text)):
+            if hard_sync or (multi_file_sync and not exempt_stated):
                 return SPEC_SYNC_REASON
         if persist_on_allow and isinstance(srec_sync, dict) and session_id:
-            srec_sync["unsynced_prod_files"] = sorted(cum_prod)
-            srec_sync["unsynced_code_turns"] = cum_turns
+            if exempt_stated and not hard_sync:
+                srec_sync["unsynced_prod_files"] = []
+                srec_sync["unsynced_code_turns"] = 0
+            else:
+                srec_sync["unsynced_prod_files"] = sorted(cum_prod)
+                srec_sync["unsynced_code_turns"] = cum_turns
             _write_guard_session_receipt(repo_root, session_id, srec_sync)
     elif persist_on_allow and synced_this_turn and isinstance(srec_sync, dict) and session_id:
         if srec_sync.get("unsynced_prod_files") or srec_sync.get("unsynced_code_turns"):
@@ -2869,7 +2810,7 @@ def main() -> int:
             return 0
 
         entries = _entries(path)
-        unverified, sb, ran_verify = _eval_verification_state(entries, final)
+        unverified, sb, ran_verify = _eval_verification_state(entries, final, cwd=cwd)
         if not sb and not ran_verify and _has_pending_unverified_edit(cwd_root, sid):
             if claims_success(_last_turn_text(entries, final)):
                 sb = True
@@ -2883,13 +2824,18 @@ def main() -> int:
                 print(json.dumps({"decision": "allow"}))
             return 0
 
+        review_block = review_needs_refutation(entries, final)
         ah_reason = active_harness_block_reason(
-            entries, final, cwd=cwd, session_id=sid, persist_on_allow=not sb,
+            entries, final, cwd=cwd, session_id=sid, persist_on_allow=not sb and not review_block,
             unverified_edit=unverified, ran_verify=ran_verify,
         )
         if ah_reason and guard_mode == "warn":
             log_guard_warning("claim-check", ah_reason, mode="warn", hard=False)
             ah_reason = None
+            if not sb and not review_block and cwd_root is not None and sid:
+                _persist_reconciled_git_state(
+                    cwd_root, sid, audited_living=False, include_prod=False, mark_stop_completed=True,
+                )
 
         if sb and ah_reason:
             print(json.dumps({"decision": block_decision, "reason": f"{REASON}\n\nAlso required: {ah_reason}"}))
@@ -2897,7 +2843,7 @@ def main() -> int:
             print(json.dumps({"decision": block_decision, "reason": REASON}))
         elif ah_reason:
             print(json.dumps({"decision": block_decision, "reason": ah_reason}))
-        elif review_needs_refutation(entries, final):
+        elif review_block:
             print(json.dumps({"decision": block_decision, "reason": REVIEW_REASON}))
         elif is_agy:
             print(json.dumps({"decision": "allow"}))

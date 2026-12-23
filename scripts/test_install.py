@@ -385,13 +385,14 @@ class InstallAndUpdateTests(unittest.TestCase):
                 self.assertTrue(len(vdata["core_digest"]) == 16)
                 self.assertEqual(vdata.get("guard_mode"), "enforce")
 
-            # Shared `_harness_common.py` deployed alongside hooks across all 3 hosts
+            # All 3 layered `_harness_*.py` modules deployed alongside hooks across all 3 hosts
             for hdir in (
                 home / ".claude" / "hooks" / "toolkit",
                 home / ".codex" / "hooks" / "toolkit",
                 home / ".gemini" / "config" / "hooks" / "toolkit",
             ):
-                self.assertTrue((hdir / "_harness_common.py").is_file(), f"missing _harness_common.py in {hdir}")
+                for mod_name in ("_harness_common.py", "_harness_git.py", "_harness_shell.py"):
+                    self.assertTrue((hdir / mod_name).is_file(), f"missing {mod_name} in {hdir}")
 
             # `--guard-mode warn` persists `guard_mode: "warn"` into version.json across hosts
             res_w = _run(["./install.sh", "all", "--apply", "--no-external", "--guard-mode", "warn"], home)
@@ -433,6 +434,24 @@ class InstallAndUpdateTests(unittest.TestCase):
             vdata_check = json.loads((home / ".claude" / "hooks" / "toolkit" / "version.json").read_text(encoding="utf-8"))
             self.assertEqual(vdata_check["head_sha"], hc.read_git_head_fast(ROOT))
             self.assertEqual(vdata_check["core_digest"], hc.compute_core_digest(ROOT))
+
+            # Default guard receipt dir is isolated inside $HOME/.cache/ai-toolkit/guard-state when TOOLKIT_GUARD_DIR is unset
+            subprocess.run(["git", "init", "-q"], cwd=proj, check=True)
+            env_no_gdir = {k: v for k, v in os.environ.items() if k != "TOOLKIT_GUARD_DIR"}
+            env_no_gdir["HOME"] = str(home)
+            p_iso_rec = subprocess.run(
+                [sys.executable, str(guard_installed)],
+                input=json.dumps({
+                    "tool_name": "Read",
+                    "tool_input": {"file_path": str(proj / "specs" / "index.md")},
+                    "cwd": str(proj),
+                    "session_id": "s-home-iso",
+                }),
+                text=True, capture_output=True, env=env_no_gdir, check=True,
+            )
+            self.assertEqual(json.loads(p_iso_rec.stdout), {})
+            iso_state_dir = home / ".cache" / "ai-toolkit" / "guard-state"
+            self.assertTrue(iso_state_dir.is_dir() and any(iso_state_dir.glob("*.json")), f"expected HOME-isolated receipts in {iso_state_dir}")
 
 
 if __name__ == "__main__":

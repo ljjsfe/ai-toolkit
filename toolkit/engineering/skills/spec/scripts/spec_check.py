@@ -44,7 +44,6 @@ import unicodedata
 from dataclasses import dataclass, field
 from pathlib import Path
 
-DELTA_KINDS = ("ADDED", "MODIFIED", "REMOVED", "RENAMED")
 DELTA_HEADER_RE = re.compile(r"^##\s+(ADDED|MODIFIED|REMOVED|RENAMED)\s+Requirements\s*$", re.I)
 REQ_RE = re.compile(r"^###\s+Requirement:\s*(.+?)(?:\s+#+)?\s*$")
 SCENARIO_RE = re.compile(r"^####\s+Scenario:\s*(.+?)(?:\s+#+)?\s*$")
@@ -101,7 +100,6 @@ EPHEMERAL_CACHE_DIRS = frozenset({
     ".next", ".nuxt", ".svelte-kit", ".parcel-cache", ".turbo", ".eggs",
 })
 ROOT_BUILD_ARTIFACT_DIRS = frozenset({"dist", "build", "out", "target", "coverage"})
-EPHEMERAL_ARTIFACT_DIRS = EPHEMERAL_CACHE_DIRS
 EPHEMERAL_ARTIFACT_BASENAME_RE = re.compile(
     r"^(?:\.coverage(?:\..+)?|coverage\.xml|cobertura\.xml|junit[^/]*\.xml|test-results[^/]*\.xml|report\.xml|\.ds_store|thumbs\.db)$",
     re.I,
