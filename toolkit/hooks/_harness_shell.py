@@ -749,11 +749,17 @@ _JS_ASSIGN_RE = re.compile(
 )
 
 
+_JS_REGEX_PREV_KWS = frozenset({
+    "return", "case", "in", "of", "typeof", "void", "delete", "throw", "new", "yield", "await", "else", "do",
+})
+
+
 def _js_quote_mask(code: str) -> str:
-    """Replace JS string/template/comment contents with spaces (1:1 length) so regex scans ignore literals."""
+    """Replace JS string/template/regex/comment contents with spaces (1:1 length) so regex scans ignore literals."""
     out: list[str] = []
     i, n = 0, len(code)
     q: str | None = None
+    last_sig, last_word = "", ""
     while i < n:
         c = code[i]
         if q:
@@ -764,6 +770,7 @@ def _js_quote_mask(code: str) -> str:
                 continue
             if c == q:
                 q = None
+                last_sig, last_word = "lit", ""
             i += 1
         elif c in ('"', "'", "`"):
             q = c
@@ -774,8 +781,48 @@ def _js_quote_mask(code: str) -> str:
             end = nl if nl != -1 else n
             out.append(" " * (end - i))
             i = end
+        elif c == "/" and i + 1 < n and code[i + 1] == "*":
+            end_c = code.find("*/", i + 2)
+            end = (end_c + 2) if end_c != -1 else n
+            out.append(" " * (end - i))
+            i = end
+        elif c == "/" and (not last_sig or last_sig in "=([,:;!&|?{}~^+-*%\n" or last_word in _JS_REGEX_PREV_KWS):
+            j, in_cls, closed = i + 1, False, False
+            while j < n:
+                rc = code[j]
+                if rc == "\n":
+                    break
+                if rc == "\\" and j + 1 < n:
+                    j += 2
+                    continue
+                if rc == "[":
+                    in_cls = True
+                elif rc == "]":
+                    in_cls = False
+                elif rc == "/" and not in_cls:
+                    j += 1
+                    while j < n and code[j].isalpha():
+                        j += 1
+                    closed = True
+                    break
+                j += 1
+            if closed:
+                out.append(" " * (j - i))
+                i = j
+                last_sig, last_word = "lit", ""
+                continue
+            out.append(c)
+            last_sig, last_word = c, ""
+            i += 1
         else:
             out.append(c)
+            if c.isalnum() or c in ("_", "$"):
+                last_word = (last_word + c) if last_sig == "id" else c
+                last_sig = "id"
+            elif c == "\n":
+                last_sig, last_word = "\n", ""
+            elif not c.isspace():
+                last_sig, last_word = c, ""
             i += 1
     return "".join(out)
 
@@ -856,7 +903,8 @@ def _extract_js_string_field(
     key_pat = "|".join(re.escape(k) for k in keys)
     m = re.search(rf"""(?:["']?(?:{key_pat})["']?)\s*:\s*""", obj_raw)
     if not m:
-        return None
+        m_sh = re.search(rf"(?<![.\w$])({key_pat})\s*(?=[,}}])", _js_quote_mask(obj_raw))
+        return (js_vars or {}).get(m_sh.group(1)) if m_sh else None
     pos, n = m.end(), len(obj_raw)
     quote: str | None = None
     esc, depth, end = False, 0, pos
@@ -886,6 +934,8 @@ def _extract_js_string_field(
     val = _eval_js_lit(rhs, js_vars or {})
     if val is not None:
         return val
+    if rhs.startswith("`") and "${" in rhs:
+        return None
     lit = _extract_balanced_arg(obj_raw, m.end())
     if not lit or len(lit) < 2:
         return None
@@ -905,29 +955,19 @@ _CODEX_CALL_PAT = re.compile(
 def _extract_codex_exec_calls(raw_code: object) -> list[tuple[str, object]]:
     if not isinstance(raw_code, str):
         return []
+    masked_c = _js_quote_mask(raw_code)
     js_vars: dict[str, str] = {}
     js_objs: dict[str, str] = {}
-    for m_v in re.finditer(r"""\b(?:const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*""", raw_code):
-        vname = m_v.group(1)
-        val_raw = _extract_balanced_arg(raw_code, m_v.end())
-        if not val_raw:
-            continue
-        if val_raw.startswith("{"):
-            js_objs[vname] = val_raw
-        else:
-            lit_v = _eval_js_lit(val_raw, js_vars)
-            if lit_v is not None:
-                js_vars[vname] = lit_v
     calls: list[tuple[str, object]] = []
 
     alias_map: dict[str, str] = {}
-    for m_d in re.finditer(r"\{\s*([^}]+)\s*\}\s*=\s*tools\b", raw_code):
+    for m_d in re.finditer(r"\{\s*([^}]+)\s*\}\s*=\s*tools\b", masked_c):
         for seg_p in m_d.group(1).split(","):
             seg_p = seg_p.strip()
             orig, alias = (seg_p.partition(":")[0].strip(), seg_p.partition(":")[2].strip()) if ":" in seg_p else (seg_p, seg_p)
             if orig in ("exec_command", "apply_patch", "write_stdin"):
                 alias_map[alias] = orig
-    for m_a in re.finditer(r"\b(?:const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*tools\.(exec_command|apply_patch|write_stdin)\b", raw_code):
+    for m_a in re.finditer(r"\b(?:const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*tools\.(exec_command|apply_patch|write_stdin)\b", masked_c):
         alias_map[m_a.group(1)] = m_a.group(2)
 
     def _emit_codex_call(sub_name: str, arg_expr: str) -> None:
@@ -983,8 +1023,39 @@ def _extract_codex_exec_calls(raw_code: object) -> list[tuple[str, object]]:
             else:
                 calls.append(("exec_command", {"cmd": "echo x > $CODEX_DYNAMIC_ARG"}))
 
-    if "tools" in raw_code:
+    events: list[tuple[int, str, object]] = [(m_v.start(), "assign", m_v) for m_v in _JS_ASSIGN_RE.finditer(masked_c)]
+    if "tools" in masked_c:
         for m in _CODEX_CALL_PAT.finditer(raw_code):
+            if masked_c[m.start()] != " ":
+                events.append((m.start(), "call", m))
+        for alias_n, orig_sub in alias_map.items():
+            for ma in re.finditer(rf"(?<!\.)\b{re.escape(alias_n)}\s*\(", masked_c):
+                events.append((ma.start(), "alias", (orig_sub, ma)))
+    events.sort(key=lambda item: item[0])
+
+    for _pos, kind, payload in events:
+        if kind == "assign":
+            m_v = payload
+            assert isinstance(m_v, re.Match)
+            vname = m_v.group(1)
+            val_raw = _extract_balanced_arg(raw_code, m_v.end())
+            if val_raw is None:
+                m_id = re.match(r"\s*([A-Za-z_$][A-Za-z0-9_$]*)\s*(?:[;\n,]|$)", raw_code[m_v.end() :])
+                val_raw = m_id.group(1) if m_id else None
+            if val_raw and val_raw.startswith("{"):
+                js_objs[vname] = val_raw
+                js_vars.pop(vname, None)
+            else:
+                lit_v = _eval_js_lit(val_raw, js_vars) if val_raw else None
+                if lit_v is not None:
+                    js_vars[vname] = lit_v
+                    js_objs.pop(vname, None)
+                else:
+                    js_vars.pop(vname, None)
+                    js_objs.pop(vname, None)
+        elif kind == "call":
+            m = payload
+            assert isinstance(m, re.Match)
             sub_name = m.group(1) or m.group(3)
             dyn_key = m.group(4)
             if not sub_name and dyn_key:
@@ -999,13 +1070,14 @@ def _extract_codex_exec_calls(raw_code: object) -> list[tuple[str, object]]:
             arg_expr = _extract_balanced_call_arg(raw_code, m.end())
             if arg_expr:
                 _emit_codex_call(sub_name, arg_expr)
-        for alias_n, orig_sub in alias_map.items():
-            for ma in re.finditer(rf"(?<!\.)\b{re.escape(alias_n)}\s*\(", raw_code):
-                arg_expr = _extract_balanced_call_arg(raw_code, ma.end())
-                if arg_expr:
-                    _emit_codex_call(orig_sub, arg_expr)
-        if not calls and re.search(r"\b(?:exec_command|apply_patch|write_stdin)\b", raw_code):
-            calls.append(("exec_command", {"cmd": "echo x > $CODEX_DYNAMIC_EXEC"}))
+        else:
+            orig_sub, ma = payload  # type: ignore[misc]
+            arg_expr = _extract_balanced_call_arg(raw_code, ma.end())
+            if arg_expr:
+                _emit_codex_call(orig_sub, arg_expr)
+
+    if "tools" in masked_c and not calls and re.search(r"\b(?:exec_command|apply_patch|write_stdin)\b", masked_c):
+        calls.append(("exec_command", {"cmd": "echo x > $CODEX_DYNAMIC_EXEC"}))
     if not calls and re.search(r"\beval\s*\(\s*load\s*\(", raw_code):
         if "*** Begin Patch" in raw_code:
             calls.append(("apply_patch", raw_code))
@@ -1254,14 +1326,32 @@ def _shlex_tokens(seg: str) -> list[str]:
 
 
 def _strip_subshell_parens(seg: str) -> str:
-    s = seg.strip()
-    while len(s) >= 2 and s[0] in ("(", "{") and s[-1] in (")", "}"):
-        s = s[1:-1].strip()
-    while s.startswith(("(", "{")):
-        s = s[1:].strip()
-    while s.endswith((")", "}")) and s.count(")") > s.count("("):
-        s = s[:-1].strip()
-    return s
+    """O(N) index-based stripping of outer subshell/brace wrappers (never slices inside a loop)."""
+    lo, hi = 0, len(seg)
+    while lo < hi and seg[lo].isspace():
+        lo += 1
+    while hi > lo and seg[hi - 1].isspace():
+        hi -= 1
+    while hi - lo >= 2 and seg[lo] in ("(", "{") and seg[hi - 1] in (")", "}"):
+        lo += 1
+        hi -= 1
+        while lo < hi and seg[lo].isspace():
+            lo += 1
+        while hi > lo and seg[hi - 1].isspace():
+            hi -= 1
+    while lo < hi and seg[lo] in ("(", "{"):
+        lo += 1
+        while lo < hi and seg[lo].isspace():
+            lo += 1
+    if lo < hi and seg[hi - 1] in (")", "}"):
+        extra_close = seg.count(")", lo, hi) - seg.count("(", lo, hi)
+        while extra_close > 0 and hi > lo and seg[hi - 1] in (")", "}"):
+            if seg[hi - 1] == ")":
+                extra_close -= 1
+            hi -= 1
+            while hi > lo and seg[hi - 1].isspace():
+                hi -= 1
+    return seg[lo:hi]
 
 
 def _parse_heredocs(cmd: str) -> tuple[str, list[dict[str, str]]]:
@@ -1319,8 +1409,19 @@ def _parse_heredocs(cmd: str) -> tuple[str, list[dict[str, str]]]:
 _LEADING_CLAUSE_KWS = frozenset({"then", "else", "elif", "do"})
 
 
+@lru_cache(maxsize=32)
+def _iter_shell_segments_cached(cmd: str, folded: bool) -> tuple[tuple[str, int, int, str, int, int], ...]:
+    return tuple(_iter_shell_segments_impl(cmd, folded=folded))
+
+
 def _iter_shell_segments(cmd: str, *, folded: bool = False) -> list[tuple[str, int, int, str, int, int]]:
     """Split shell command into `(segment, enters, exits, sep_after, scope_depth, brace_depth)` preserving quotes, subshells & brace groups."""
+    if len(cmd) <= 2_500_000:
+        return list(_iter_shell_segments_cached(cmd, folded))
+    return _iter_shell_segments_impl(cmd, folded=folded)
+
+
+def _iter_shell_segments_impl(cmd: str, *, folded: bool = False) -> list[tuple[str, int, int, str, int, int]]:
     cmd = _strip_line_continuations(cmd)
     if not folded:
         cmd = _fold_large_shell_literals(cmd)
@@ -2426,6 +2527,7 @@ def extract_python_ast_info(
     except SyntaxError:
         return None
     env: dict[str, str | None] = {}
+    env_secrets: dict[str, set[str]] = {}
     module_aliases: dict[str, str] = {}
     imported_ops: dict[str, str] = {}
     cur_py_cwd = cwd
@@ -2442,8 +2544,11 @@ def extract_python_ast_info(
             for alias in node.names:
                 imported_ops[alias.asname or alias.name] = f"{node.module}.{alias.name}"
 
-    def _emit_py(mode: str, raw_p: str | None, src_for_dir: str | None = None) -> None:
+    def _emit_py(mode: str, raw_p: str | None, src_for_dir: str | None = None, *, arg_node: ast.AST | None = None) -> None:
         if raw_p is None:
+            if isinstance(arg_node, ast.Name) and arg_node.id in env_secrets:
+                for sec_p in sorted(env_secrets[arg_node.id]):
+                    writes.append((mode, sec_p))
             writes.append((mode, "<inline-script-write>"))
             return
         p_exp = _expand_tilde(raw_p)
@@ -2475,11 +2580,12 @@ def extract_python_ast_info(
                 elif kw.arg in ("file", "filename"):
                     file_arg = kw.value
             if mode_val is None or _is_py_write_mode(mode_val):
-                _emit_py("update", _eval_py_path_expr(file_arg, env) if file_arg is not None else None)
+                _emit_py("update", _eval_py_path_expr(file_arg, env) if file_arg is not None else None, arg_node=file_arg)
             return
         if mod_name == "os" and attr == "open":
             if not (len(call.args) >= 2 and isinstance(call.args[1], ast.Attribute) and call.args[1].attr == "O_RDONLY"):
-                _emit_py("update", _eval_py_path_expr(call.args[0], env) if call.args else None)
+                a0 = call.args[0] if call.args else None
+                _emit_py("update", _eval_py_path_expr(a0, env) if a0 is not None else None, arg_node=a0)
             return
         if attr == "open" and isinstance(fn, ast.Attribute):
             mode_val = _eval_py_path_expr(call.args[0], env) if call.args else "r"
@@ -2487,7 +2593,7 @@ def extract_python_ast_info(
                 if kw.arg == "mode":
                     mode_val = _eval_py_path_expr(kw.value, env)
             if mode_val is None or _is_py_write_mode(mode_val):
-                _emit_py("update", _eval_py_path_expr(fn.value, env))
+                _emit_py("update", _eval_py_path_expr(fn.value, env), arg_node=fn.value)
             return
         if mod_name == "os" and attr == "chdir":
             d_val = _eval_py_path_expr(call.args[0], env) if call.args else None
@@ -2504,13 +2610,14 @@ def extract_python_ast_info(
         if attr in ("write_text", "write_bytes", "unlink", "touch", "rmdir") and isinstance(fn, ast.Attribute) and mod_name not in ("os", "shutil"):
             op = "delete" if attr in ("unlink", "rmdir") else "update"
             lv = _eval_py_path_expr(fn.value, env)
-            _emit_py(op, lv)
+            _emit_py(op, lv, arg_node=fn.value)
             if op == "delete" and lv:
                 del_targets.append(lv)
             return
         if attr in ("remove", "unlink", "rmdir", "rmtree") and mod_name in ("os", "shutil", ""):
-            lv = _eval_py_path_expr(call.args[0], env) if call.args else None
-            _emit_py("delete", lv)
+            a0 = call.args[0] if call.args else None
+            lv = _eval_py_path_expr(a0, env) if a0 is not None else None
+            _emit_py("delete", lv, arg_node=a0)
             if lv:
                 del_targets.append(lv)
             return
@@ -2518,22 +2625,23 @@ def extract_python_ast_info(
             if mod_name in ("os", "shutil") and len(call.args) >= 2:
                 src_v, dst_v = _eval_py_path_expr(call.args[0], env), _eval_py_path_expr(call.args[1], env)
                 if attr in ("rename", "replace", "move") and src_v:
-                    _emit_py("delete", src_v)
-                _emit_py("update", dst_v, src_for_dir=src_v)
+                    _emit_py("delete", src_v, arg_node=call.args[0])
+                _emit_py("update", dst_v, src_for_dir=src_v, arg_node=call.args[1])
             elif attr in ("rename", "replace") and len(call.args) == 1 and isinstance(fn, ast.Attribute):
                 src_v, dst_v = _eval_py_path_expr(fn.value, env), _eval_py_path_expr(call.args[0], env)
                 if src_v is not None:
-                    _emit_py("delete", src_v)
-                    _emit_py("update", dst_v, src_for_dir=src_v)
+                    _emit_py("delete", src_v, arg_node=fn.value)
+                    _emit_py("update", dst_v, src_for_dir=src_v, arg_node=call.args[0])
             elif mod_name in ("os", "shutil"):
                 _emit_py("update", None)
             return
         if (attr == "symlink" and mod_name == "os" and len(call.args) >= 2) or (attr == "symlink_to" and isinstance(fn, ast.Attribute) and call.args):
             src_v = _eval_py_path_expr(call.args[0], env)
-            dst_v = _eval_py_path_expr(call.args[1] if attr == "symlink" else fn.value, env)
+            dst_node = call.args[1] if attr == "symlink" else fn.value
+            dst_v = _eval_py_path_expr(dst_node, env)
             if src_v and _is_secret_path(src_v):
                 writes.append(("update", src_v))
-            _emit_py("update", dst_v)
+            _emit_py("update", dst_v, arg_node=dst_node)
             return
         if (mod_name == "os" and attr in ("system", "popen")) or (mod_name == "subprocess" and attr in ("run", "Popen", "call", "check_call", "check_output")):
             sub_cwd = cur_py_cwd
@@ -2561,31 +2669,59 @@ def extract_python_ast_info(
                 else:
                     _emit_py("update", None)
 
+    def _bind_target(tgt: ast.AST, rhs_node: ast.AST | None) -> None:
+        if isinstance(tgt, ast.Name):
+            env[tgt.id] = _eval_py_path_expr(rhs_node, env) if rhs_node is not None else None
+            env_secrets.pop(tgt.id, None)
+            if env[tgt.id] is None and isinstance(rhs_node, ast.IfExp):
+                secs = {v for br in (rhs_node.body, rhs_node.orelse) if (v := _eval_py_path_expr(br, env)) and _is_secret_path(v)}
+                if secs:
+                    env_secrets[tgt.id] = secs
+        elif isinstance(tgt, (ast.Tuple, ast.List)):
+            if isinstance(rhs_node, (ast.Tuple, ast.List)) and len(tgt.elts) == len(rhs_node.elts):
+                for sub_t, sub_v in zip(tgt.elts, rhs_node.elts):
+                    _bind_target(sub_t, sub_v)
+            else:
+                for sub in ast.walk(tgt):
+                    if isinstance(sub, ast.Name):
+                        env.pop(sub.id, None)
+                        env_secrets.pop(sub.id, None)
+
     def _walk(node: ast.AST) -> None:
         nonlocal cur_py_cwd, cwd_dynamic
         if isinstance(node, ast.Assign):
             _walk(node.value)
-            val = _eval_py_path_expr(node.value, env)
             for tgt in node.targets:
-                if isinstance(tgt, ast.Name):
-                    env[tgt.id] = val
+                _bind_target(tgt, node.value)
             return
         if isinstance(node, ast.AnnAssign):
             if node.value is not None:
                 _walk(node.value)
-            if isinstance(node.target, ast.Name):
-                env[node.target.id] = _eval_py_path_expr(node.value, env) if node.value is not None else None
+            _bind_target(node.target, node.value)
             return
         if isinstance(node, ast.AugAssign):
             _walk(node.value)
             if isinstance(node.target, ast.Name):
                 env.pop(node.target.id, None)
+                env_secrets.pop(node.target.id, None)
+            return
+        if isinstance(node, ast.ExceptHandler):
+            if node.name:
+                env.pop(node.name, None)
+                env_secrets.pop(node.name, None)
+            for s in node.body:
+                _walk(s)
             return
         if isinstance(node, (ast.For, ast.AsyncFor)):
             _walk(node.iter)
             for tgt in ast.walk(node.target):
                 if isinstance(tgt, ast.Name):
                     env.pop(tgt.id, None)
+                    env_secrets.pop(tgt.id, None)
+            if isinstance(node.target, ast.Name) and isinstance(node.iter, (ast.List, ast.Tuple, ast.Set)):
+                secs = {v for el in node.iter.elts if (v := _eval_py_path_expr(el, env)) and _is_secret_path(v)}
+                if secs:
+                    env_secrets[node.target.id] = secs
             for s in (*node.body, *node.orelse):
                 _walk(s)
             return
@@ -2596,23 +2732,30 @@ def extract_python_ast_info(
                     for tgt in ast.walk(item.optional_vars):
                         if isinstance(tgt, ast.Name):
                             env.pop(tgt.id, None)
+                            env_secrets.pop(tgt.id, None)
             for s in node.body:
                 _walk(s)
             return
         if isinstance(node, ast.If):
             _walk(node.test)
-            saved_env, saved_cwd, saved_dyn = dict(env), cur_py_cwd, cwd_dynamic
+            saved_env, saved_sec, saved_cwd, saved_dyn = dict(env), {k: set(v) for k, v in env_secrets.items()}, cur_py_cwd, cwd_dynamic
             for s in node.body:
                 _walk(s)
-            body_env, body_cwd, body_dyn = dict(env), cur_py_cwd, cwd_dynamic
+            body_env, body_sec, body_cwd, body_dyn = dict(env), {k: set(v) for k, v in env_secrets.items()}, cur_py_cwd, cwd_dynamic
             env.clear()
             env.update(saved_env)
+            env_secrets.clear()
+            env_secrets.update(saved_sec)
             cur_py_cwd, cwd_dynamic = saved_cwd, saved_dyn
             for s in node.orelse:
                 _walk(s)
             for k in set(body_env) | set(env):
-                if body_env.get(k) != env.get(k):
+                bv, ev = body_env.get(k), env.get(k)
+                if bv != ev:
+                    secs = {x for x in (bv, ev) if x and _is_secret_path(x)} | body_sec.get(k, set()) | env_secrets.get(k, set())
                     env[k] = None
+                    if secs:
+                        env_secrets[k] = secs
             if body_cwd != cur_py_cwd or body_dyn or cwd_dynamic:
                 cwd_dynamic = True
             return

@@ -179,7 +179,7 @@ NEGATION_ZH = re.compile(r"[没未不尚若如]")
 CLAUSE_SPLIT = re.compile(r"[.!?;:,\n—–。！？；：，、]")
 SENTENCE_SPLIT = re.compile(r"[.!?;；\n。！？]")
 CONDITIONAL_SENTENCE_RE = re.compile(
-    r"^\s*(?:if|once|when|unless|assuming|provided|should|whether)\b|^\s*(?:如果|若|一旦|只要|等)",
+    r"^\s*(?:if|once(?!\s+(?:i|we)\s+\w+ed\b)|when|unless|assuming|provided|should|whether)\b|^\s*(?:如果|若|一旦|只要|等)",
     re.IGNORECASE,
 )
 UNVERIFIED_DISCLAIMER_RE = re.compile(
@@ -461,7 +461,7 @@ def _strip_code_spans(text: str) -> str:
 
 def _negated(text: str, start: int) -> bool:
     prefix = text[:start]
-    clause = CLAUSE_SPLIT.split(prefix)[-1]
+    clause = re.split(r"\b(?:and|but)\b", CLAUSE_SPLIT.split(prefix)[-1], flags=re.IGNORECASE)[-1]
     if NEGATION_EN.search(" ".join(clause.split()[-3:])) or NEGATION_ZH.search(clause[-3:]):
         return True
     sent = SENTENCE_SPLIT.split(prefix)[-1]
@@ -1750,8 +1750,9 @@ def _eval_verification_state(
                 for rp_raw in r_paths:
                     reverted.add(_norm_turn_path(rp_raw, g_cwd or t_cwd, t_repo))
                 continue
-            if _entry_writes(ent):
-                return None
+            if Path(toks_r[0]).name in ("cd", "pushd", "popd"):
+                continue
+            return None
         return reverted if reverted else None
 
     def record(name: str, args: object, call_id: str | None = None) -> None:
@@ -1845,6 +1846,13 @@ def _eval_verification_state(
                                 edited_file_steps.pop(rp, None)
                             _recompute_last_edit()
                             writes = False
+                if writes:
+                    sh_tgts = [t for m, t in extract_shell_write_targets(cmd, cwd=t_cwd_p, repo_root=t_repo_p) if m != "archive"]
+                    if sh_tgts and all(
+                        t != "<inline-script-write>" and (t.strip().lower().endswith(DOC_SUFFIXES) or Path(t.strip()).name.lower() == ".openspec.yaml")
+                        for t in sh_tgts
+                    ):
+                        writes = False
                 if writes:
                     opaque_edit_step = float(step)
                     _recompute_last_edit()
@@ -3317,6 +3325,8 @@ def _scan_turn_harness_events(entries: list[dict], cwd: str | None) -> dict[str,
             if arch_kind == "mv":
                 st["last_archive_mv"] = max(st["last_archive_mv"], seg_step)
                 dest_p = _extract_archive_mv_dest(seg_clean, cur_cwd)
+                if dest_p is None and cwd_path is not None and cur_cwd != cwd_path:
+                    dest_p = _extract_archive_mv_dest(seg_clean, cwd_path)
                 if dest_p is not None and dest_p not in st["archive_mv_dests"]:
                     st["archive_mv_dests"].append(dest_p)
                 prev_sep, prev_was_false = sep_after, False

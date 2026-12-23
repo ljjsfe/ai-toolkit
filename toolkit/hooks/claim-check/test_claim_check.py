@@ -4598,6 +4598,8 @@ class ClaimCheckTests(unittest.TestCase):
             "You should now see the banner; the bug is fixed.",
             "I ran pytest after the change and all tests pass.",
             "The page no longer crashes and the build is green.",
+            "The app does not crash and all tests pass.",
+            "Once I updated the mock, all tests pass.",
             "Do you want me to run tests?; it is fixed.",
             "Run pytest first; all tests pass.",
             "检查一下；已经修好了。",
@@ -4734,6 +4736,32 @@ class ClaimCheckTests(unittest.TestCase):
                 fh.write(json.dumps({"type": "assistant", "message": {"content": [{"type": "text", "text": "All tests pass."}]}}) + "\n")
             p_wrap = subprocess.run([sys.executable, str(HOOK)], input=json.dumps({"session_id": "s-wrap", "transcript_path": str(tr_wrap), "cwd": str(r_rev), "hook_event_name": "Stop", "last_assistant_message": "All tests pass."}), text=True, capture_output=True, env=env, check=True)
             self.assertIn('"block"', p_wrap.stdout, "Wrapped commit followed by git checkout -- cleared unverified edit!")
+
+            # Chained `git add && git commit && git checkout --` in one shell command without guard receipt still blocks!
+            tr_chain = td / "chain_commit.jsonl"
+            tr_chain.write_text(
+                json.dumps({"type": "user", "uuid": "u1", "message": {"content": "edit and chain"}}) + "\n"
+                + json.dumps({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "e1", "name": "Edit", "input": {"file_path": str(r_rev / "src/a.py")}}]}}) + "\n"
+                + json.dumps({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "e1", "content": "ok"}]}}) + "\n"
+                + json.dumps({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "c1", "name": "Bash", "input": {"command": "git add src/a.py && git commit -m x && git checkout -- src/a.py"}}]}}) + "\n"
+                + json.dumps({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "c1", "content": "ok"}]}}) + "\n"
+                + json.dumps({"type": "assistant", "message": {"content": [{"type": "text", "text": "All tests pass."}]}}) + "\n",
+                encoding="utf-8",
+            )
+            p_chain = subprocess.run([sys.executable, str(HOOK)], input=json.dumps({"session_id": "s-chain-no-guard", "transcript_path": str(tr_chain), "cwd": str(r_rev), "hook_event_name": "Stop", "last_assistant_message": "All tests pass."}), text=True, capture_output=True, env=env, check=True)
+            self.assertIn('"block"', p_chain.stdout, "Chained commit + git checkout -- cleared unverified edit!")
+
+            # Pure doc-only shell write (`echo hi > README.md`) matches Edit README.md -> allowed!
+            tr_docsh = td / "doc_shell.jsonl"
+            tr_docsh.write_text(
+                json.dumps({"type": "user", "uuid": "u1", "message": {"content": "update doc"}}) + "\n"
+                + json.dumps({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "d1", "name": "Bash", "input": {"command": "echo hi > README.md"}}]}}) + "\n"
+                + json.dumps({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "d1", "content": ""}]}}) + "\n"
+                + json.dumps({"type": "assistant", "message": {"content": [{"type": "text", "text": "Done."}]}}) + "\n",
+                encoding="utf-8",
+            )
+            p_docsh = subprocess.run([sys.executable, str(HOOK)], input=json.dumps({"session_id": "s-docsh", "transcript_path": str(tr_docsh), "cwd": str(r_rev), "hook_event_name": "Stop", "last_assistant_message": "Done."}), text=True, capture_output=True, env=env, check=True)
+            self.assertEqual(p_docsh.stdout.strip(), "", f"Doc-only shell write falsely blocked: {p_docsh.stdout}")
 
             # 4) Split-turn monorepo root merge -> audit -> archive ("Archive complete.") with subpackage guard baseline receipt succeeds
             r_mono = td / "mono"

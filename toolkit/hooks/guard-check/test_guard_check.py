@@ -3508,14 +3508,16 @@ class GuardCheckTests(unittest.TestCase):
                     f"Rule 1 warn-mode escaped: {warn_bad[:80]}",
                 )
 
-            # 200KB nested `{ ` must remain O(N) well under 1.5s
+            # 200KB nested `{ ` and unspaced `{` must remain O(N) well under 1.5s
             import time
             t0_br = time.monotonic()
             _ev("Bash", {"command": ("{ " * 100_000) + "echo hi"}, mode="warn")
+            _ev("Bash", {"command": ("{" * 100_000) + "echo hi"}, mode="warn")
             self.assertLess(time.monotonic() - t0_br, 1.5, "Nested brace lexing regressed to quadratic!")
 
             # Slim v2 regressions: comment/cmdsubst/pre-heredoc continuations, sequential Python/Node DFS,
-            # Codex template literal interpolation, and multi-stage /tmp metadata pipes
+            # JS block comments & regex literals, Codex shorthand/reassignment/template interpolation,
+            # Python tuple unpacking & loop/if secret tracking, and multi-stage /tmp metadata pipes
             for ok_v2 in (
                 "cat <<'EOF' > /tmp/fx.json \\\n&& pytest -q\n{\"a\":1}\nEOF",
                 'echo "$(echo \'a\\\nb\')"',
@@ -3525,6 +3527,7 @@ class GuardCheckTests(unittest.TestCase):
                 'LOG="/tmp/$(git config user.name | tr \' \' -).log"; pytest > "$LOG"',
                 'LOG="/tmp/$(git branch --show-current | tr / - | cut -c1-20).log"; pytest > "$LOG"',
                 'node -e \'const fs = require("fs"); const p = `/tmp/ok.txt`; fs.writeFileSync(p, "x")\'',
+                "node <<'EOF'\n/* Don't fail if cache is cold */\nconst p = '/tmp/audit_ok.json';\nconst ratio = 10 / 2;\nrequire('fs').writeFileSync(p, '{}');\nEOF",
             ):
                 self.assertEqual(_ev("Bash", {"command": ok_v2}), {}, f"Slim v2 false deny: {ok_v2}")
 
@@ -3533,7 +3536,13 @@ class GuardCheckTests(unittest.TestCase):
                 'echo "$(git \\\nadd -A)"',
                 "cat <<'SQL' \\\n| psql mydb\nDROP TABLE users;\nSQL",
                 "python3 -c \"p = '.env'; open(p, 'w').write('x'); p = '/tmp/ok'\"",
+                "python3 -c \"p = '/tmp/ok'; p, _ = ('.env', 1); open(p, 'w').write('LEAK=1')\"",
+                "python3 -c \"for f in ['.env']: open(f, 'w').write('x')\"",
+                "python3 -c \"f = '.env' if True else '/tmp/ok'\nopen(f, 'w').write('x')\"",
+                "python3 -c \"if True:\n f = '.env'\nelse:\n f = '/tmp/ok'\nopen(f, 'w').write('x')\"",
                 "node -e \"const fs = require('fs'); let p = '/tmp/ok'; p = '.env'; fs.writeFileSync(p, 'x')\"",
+                "node <<'EOF'\n/* don't */\nrequire('fs').writeFileSync('.env', 'x')\nEOF",
+                "node <<'EOF'\nconst s = x.replace(/'/g, \"\");\nrequire('fs').writeFileSync('.env', 'x')\nEOF",
             ):
                 self.assertEqual(
                     _ev("Bash", {"command": bad_v2_warn}, mode="warn").get("hookSpecificOutput", {}).get("permissionDecision"),
@@ -3541,7 +3550,18 @@ class GuardCheckTests(unittest.TestCase):
                     f"Slim v2 Rule 1 escaped: {bad_v2_warn}",
                 )
 
-            # Codex exec template literal interpolation & dynamic fail-closed
+            # Codex exec: ES6 `{ cmd }` shorthand (allow), sequential `let` reassignment (deny), template interpolation (deny), & unresolved dynamic (deny)
+            self.assertEqual(
+                _ev("exec", 'const cmd = "pytest -q"; await tools.exec_command({ cmd });', mode="enforce"),
+                {},
+                "Codex ES6 { cmd } shorthand falsely denied",
+            )
+            self.assertEqual(
+                _ev("exec", 'let c = "status"; c = "add -A"; await tools.exec_command({ cmd: `git ${c}` });', mode="warn")
+                .get("hookSpecificOutput", {}).get("permissionDecision"),
+                "deny",
+                "Codex let reassignment Rule 1 escaped",
+            )
             self.assertEqual(
                 _ev("exec", 'const c = "-A"; await tools.exec_command({cmd: `git add ${c}`})', mode="warn")
                 .get("hookSpecificOutput", {}).get("permissionDecision"),
