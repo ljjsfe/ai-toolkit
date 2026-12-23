@@ -46,8 +46,8 @@ that step, read the section before acting.
    theory cannot explain before forming the next.
 5. **Three failed fixes or third recurrence → stop.** Stop after three failed fixes on one bug,
    or on the third recurrence at the same `origin: <path>::<stage>` (check existing `learnings.md`
-   tags first). Report what is known and switch to `design-discussion` to compare at least three
-   distinct mechanisms before writing another patch.
+   tags first). Report what is known and switch to `design-discussion` to compare three distinct
+   mechanisms (the upper end of its 2–3 range) before writing another patch.
 6. **Rerunning, raising a timeout, retrying or skipping the test is never a hypothesis.**
 7. **Do not "fix" intended behaviour.** A fix that reverses a deliberate contract (a test
    asserting it on purpose, a documented limit) is a design change: stop and ask, even in an

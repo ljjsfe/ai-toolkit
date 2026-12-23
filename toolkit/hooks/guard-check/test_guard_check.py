@@ -3301,6 +3301,10 @@ class GuardCheckTests(unittest.TestCase):
                 "psql -c \"DO $$ BEGIN EXECUTE format('DROP TABLE %I', 'users'); END $$\"",
                 "psql -c \"DO $$ BEGIN EXECUTE E'DROP TABLE users'; END $$\"",
                 "psql -c \"DO $$ BEGIN EXECUTE ('DROP TABLE users'); END $$\"",
+                'X=>".env"',
+                "echo x > `git rev-parse --show-toplevel`/.env",
+                "echo x > $(dirname $(pwd)/x)/.env",
+                "psql -c \"DO $$ BEGIN EXECUTE 'DROP ' || 'TABLE users'; END $$\"",
             ):
                 res = _ev("Bash", {"command": nested_bad}, mode="warn")
                 self.assertEqual(res.get("hookSpecificOutput", {}).get("permissionDecision"), "deny", f"Rule 1 escaped: {nested_bad[:70]}")
@@ -3332,6 +3336,9 @@ class GuardCheckTests(unittest.TestCase):
                 "git add -u src",
                 "echo hi 2>&1",
                 "psql -c \"SELECT 'EXECUTE DROP TABLE users'\"",
+                "V=`python3 -V 2>&1`; echo $V",
+                "ls >&$FD",
+                "ls >&${FD}",
             ):
                 self.assertEqual(_ev("Bash", {"command": safe_extra}), {}, f"False positive: {safe_extra}")
             self.assertEqual(

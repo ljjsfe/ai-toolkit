@@ -25,6 +25,7 @@ from pathlib import Path
 from _harness_common import (
     EMERGENCY_MAX_TTL_SECONDS,
     MAX_CONTENT_HASH_BYTES,
+    MAX_TOTAL_HASH_BYTES,
     _file_sha256,
     _norm_repo_rel,
     _parse_iso_timestamp,
@@ -260,15 +261,20 @@ def _git_dirty_files(repo_root: Path) -> set[str] | None:
         return None
 
 
-def _git_dirty_hashes(repo_root: Path, dirty_paths: set[str] | None = None) -> dict[str, str]:
-    """Snapshot `{rel_path: sha256_or_DELETED}` for all currently dirty files (used for inter-turn human-edit detection)."""
+def _git_dirty_hashes(
+    repo_root: Path,
+    dirty_paths: set[str] | None = None,
+    *,
+    expected_oids: dict[str, str] | None = None,
+    precomputed_oids: dict[str, str] | None = None,
+) -> dict[str, str]:
+    """Snapshot `{rel_path: git_oid_or_stat_or_DELETED}` for dirty files via the unified budgeted OID engine."""
+    if precomputed_oids is not None:
+        return dict(precomputed_oids)
     paths = dirty_paths if dirty_paths is not None else _git_dirty_files(repo_root)
     if not paths:
         return {}
-    out: dict[str, str] = {}
-    for rel in sorted(paths):
-        out[rel] = _file_sha256(repo_root / rel) or "__DELETED__"
-    return out
+    return _git_working_tree_oids(repo_root, paths, expected_oids=expected_oids)
 
 
 def _git_file_exists_in_head(repo_root: Path, rel_path: str) -> bool:
@@ -524,29 +530,6 @@ def _git_blob_sha1(path: Path) -> str:
         return ""
 
 
-def _git_blob_sizes(repo_root: Path, oids: list[str]) -> dict[str, int]:
-    """Return `{blob_oid: byte_size}` via batched `git cat-file --batch-check` (zero content read)."""
-    cand = sorted({o for o in oids if re.fullmatch(r"[0-9a-f]{40,64}", o)})
-    if not cand:
-        return {}
-    try:
-        r = subprocess.run(
-            ["git", "cat-file", "--batch-check=%(objectname) %(objectsize)"],
-            input="\n".join(cand) + "\n",
-            cwd=repo_root, capture_output=True, text=True, check=False, timeout=2,
-        )
-        if r.returncode != 0:
-            return {}
-        out: dict[str, int] = {}
-        for ln in r.stdout.splitlines():
-            parts = ln.split()
-            if len(parts) == 2 and parts[1].isdigit():
-                out[parts[0]] = int(parts[1])
-        return out
-    except (OSError, subprocess.SubprocessError):
-        return {}
-
-
 def _git_toplevel_path(repo_root: Path) -> Path:
     try:
         r = subprocess.run(
@@ -590,13 +573,21 @@ def _git_index_oids(repo_root: Path, paths: set[str] | list[str]) -> dict[str, s
     return res
 
 
-def _git_working_tree_oids(repo_root: Path, paths: set[str] | list[str]) -> dict[str, str]:
-    """Return `{rel: git_blob_oid_or_DELETED}` via batched `git hash-object --stdin-paths` (CRLF & symlink accurate)."""
+def _git_working_tree_oids(
+    repo_root: Path,
+    paths: set[str] | list[str],
+    *,
+    expected_oids: dict[str, str] | None = None,
+    max_total_bytes: int = MAX_TOTAL_HASH_BYTES,
+) -> dict[str, str]:
+    """Return `{rel: git_blob_oid_or_stat_or_DELETED}` via batched `git hash-object --stdin-paths` with a strict total-byte budget."""
     plist = sorted(paths)
     if not plist:
         return {}
+    exp_map = expected_oids if isinstance(expected_oids, dict) else {}
     res: dict[str, str] = {}
     regular: list[str] = []
+    total_bytes = 0
     for rel in plist:
         p = repo_root / rel
         try:
@@ -610,12 +601,19 @@ def _git_working_tree_oids(repo_root: Path, paths: set[str] | list[str]) -> dict
                 res[rel] = "__DELETED__"
             elif p.is_file():
                 st = p.stat()
-                if st.st_size > MAX_CONTENT_HASH_BYTES:
+                exp_v = exp_map.get(rel)
+                if isinstance(exp_v, str) and exp_v.startswith("stat:"):
                     res[rel] = f"stat:{st.st_size}:{st.st_mtime_ns}"
-                elif "\n" in rel or "\r" in rel:
-                    res[rel] = _git_blob_sha1(p) or "__DELETED__"
+                elif st.st_size > MAX_CONTENT_HASH_BYTES or (
+                    not (isinstance(exp_v, str) and bool(exp_v)) and total_bytes + st.st_size > max_total_bytes
+                ):
+                    res[rel] = f"stat:{st.st_size}:{st.st_mtime_ns}"
                 else:
-                    regular.append(rel)
+                    total_bytes += st.st_size
+                    if "\n" in rel or "\r" in rel:
+                        res[rel] = _git_blob_sha1(p) or "__DELETED__"
+                    else:
+                        regular.append(rel)
             else:
                 res[rel] = "__DELETED__"
         except OSError:
@@ -1060,6 +1058,41 @@ def _git_committed_files_since(
         return set(), set()
 
 
+def _match_baseline_or_human_oids(
+    repo_root: Path,
+    cands: list[str],
+    c_set: set[str],
+    cur_dirty_set: set[str],
+    bw: dict[str, str],
+    bi: dict[str, str],
+    prefix: str,
+) -> set[str]:
+    """Unified Git-native verifier for pre-session & inter-turn human edits (handles OIDs, partial staging, LFS/clean filters, CRLF, and `stat:` budgets)."""
+    if not cands:
+        return set()
+    cur_wt_oids = _git_working_tree_oids(repo_root, cands, expected_oids=bw)
+    comm_cands = [rel for rel in cands if rel in c_set]
+    head_oids = _ls_blob_oids(repo_root, "HEAD", comm_cands, prefix) if comm_cands else {}
+    exempt: set[str] = set()
+    for rel in cands:
+        wt_oid = cur_wt_oids.get(rel, "__DELETED__")
+        bw_v = bw.get(rel)
+        if rel in c_set:
+            head_oid = head_oids.get(rel, "__DELETED__")
+            if isinstance(bw_v, str) and bw_v.startswith("stat:"):
+                # Git-native check: untouched on disk AND Git reports clean vs HEAD (handles LFS/clean filters/CRLF) or index OID matched
+                wt_ok = wt_oid == bw_v
+                head_ok = (rel not in cur_dirty_set) or (rel in bi and head_oid == bi[rel])
+            else:
+                head_ok = (rel in bw and head_oid == bw_v) or (rel in bi and head_oid == bi[rel])
+                wt_ok = (rel in bw and wt_oid == bw_v) or (wt_oid == head_oid)
+            if head_ok and wt_ok:
+                exempt.add(rel)
+        elif rel in bw and wt_oid == bw_v:
+            exempt.add(rel)
+    return exempt
+
+
 def _filter_external_working_tree_files(
     repo_root: Path,
     newly_dirty: set[str],
@@ -1067,51 +1100,27 @@ def _filter_external_working_tree_files(
     session_created_shas: set[str],
     *,
     committed_since: set[str] | None = None,
+    cur_dirty: set[str] | None = None,
 ) -> set[str]:
     """Exclude dirty/committed files matching verbatim pre-session dirty edits, stashes, active merges, or inter-turn human edits."""
     if not newly_dirty:
         return newly_dirty
     prefix = _git_toplevel_prefix(repo_root)
-    # 0. Verbatim pre-session dirty edits (batched Git blob OID algebra: handles partial staging, CRLF, symlinks, & 600+ files in O(1) calls)
+    c_set = committed_since or set()
+    cur_dirty_set = cur_dirty if cur_dirty is not None else (_git_dirty_files(repo_root) or set())
+    # 0. Verbatim pre-session dirty edits (unified OID + Git-native clean-vs-HEAD check for budgeted `stat:` files)
     base_wt_oids = srec.get("baseline_wt_oids")
     base_idx_oids = srec.get("baseline_index_oids")
     base_dirty_h = srec.get("baseline_dirty_hashes")
-    c_set = committed_since or set()
     if (isinstance(base_wt_oids, dict) and base_wt_oids) or (isinstance(base_idx_oids, dict) and base_idx_oids):
         bw = base_wt_oids if isinstance(base_wt_oids, dict) else {}
         bi = base_idx_oids if isinstance(base_idx_oids, dict) else {}
         cands = [rel for rel in newly_dirty if rel in bw or rel in bi]
-        if cands:
-            cur_wt_oids = _git_working_tree_oids(repo_root, cands)
-            comm_cands = [rel for rel in cands if rel in c_set]
-            head_oids = _ls_blob_oids(repo_root, "HEAD", comm_cands, prefix) if comm_cands else {}
-            stat_comm_oids = [
-                head_oids[rel] for rel in comm_cands
-                if rel in head_oids and isinstance(bw.get(rel), str) and bw[rel].startswith("stat:")
-            ]
-            head_sizes = _git_blob_sizes(repo_root, stat_comm_oids) if stat_comm_oids else {}
-            exempt0: set[str] = set()
-            for rel in cands:
-                wt_oid = cur_wt_oids.get(rel, "__DELETED__")
-                if rel in c_set:
-                    head_oid = head_oids.get(rel, "__DELETED__")
-                    bw_v = bw.get(rel)
-                    if isinstance(bw_v, str) and bw_v.startswith("stat:"):
-                        parts_st = bw_v.split(":")
-                        exp_sz = int(parts_st[1]) if len(parts_st) >= 2 and parts_st[1].isdigit() else -1
-                        head_ok = (rel in bi and head_oid == bi[rel]) or (exp_sz >= 0 and head_sizes.get(head_oid) == exp_sz)
-                        wt_ok = wt_oid == bw_v
-                    else:
-                        head_ok = (rel in bw and head_oid == bw[rel]) or (rel in bi and head_oid == bi[rel])
-                        wt_ok = (rel in bw and wt_oid == bw[rel]) or (wt_oid == head_oid)
-                    if head_ok and wt_ok:
-                        exempt0.add(rel)
-                elif rel in bw and wt_oid == bw[rel]:
-                    exempt0.add(rel)
-            if exempt0:
-                newly_dirty = newly_dirty - exempt0
-                if not newly_dirty:
-                    return newly_dirty
+        exempt0 = _match_baseline_or_human_oids(repo_root, cands, c_set, cur_dirty_set, bw, bi, prefix)
+        if exempt0:
+            newly_dirty = newly_dirty - exempt0
+            if not newly_dirty:
+                return newly_dirty
     elif isinstance(base_dirty_h, dict) and base_dirty_h:
         # Legacy receipt fallback without `baseline_wt_oids`
         kept0: set[str] = set()
@@ -1129,23 +1138,15 @@ def _filter_external_working_tree_files(
     if (isinstance(ext_human_oids, dict) and ext_human_oids) or (isinstance(ext_human, dict) and ext_human):
         eh_o = ext_human_oids if isinstance(ext_human_oids, dict) else {}
         eh_h = ext_human if isinstance(ext_human, dict) else {}
-        cands_h = [rel for rel in newly_dirty if rel in eh_o or rel in eh_h]
-        if cands_h:
-            cur_wt_h = _git_working_tree_oids(repo_root, [r for r in cands_h if r in eh_o]) if eh_o else {}
-            comm_h = [r for r in cands_h if r in c_set]
-            head_h_oids = _ls_blob_oids(repo_root, "HEAD", comm_h, prefix) if (comm_h and eh_o) else {}
-            exempt1: set[str] = set()
-            for rel in cands_h:
-                if rel in eh_o:
-                    wt_oid = cur_wt_h.get(rel, "__DELETED__")
-                    if wt_oid == eh_o[rel] and (rel not in c_set or head_h_oids.get(rel, "__DELETED__") == eh_o[rel]):
-                        exempt1.add(rel)
-                elif rel in eh_h and rel not in c_set and (_file_sha256(repo_root / rel) or "__DELETED__") == eh_h[rel]:
-                    exempt1.add(rel)
-            if exempt1:
-                newly_dirty = newly_dirty - exempt1
-                if not newly_dirty:
-                    return newly_dirty
+        cands_o = [rel for rel in newly_dirty if rel in eh_o]
+        exempt1 = _match_baseline_or_human_oids(repo_root, cands_o, c_set, cur_dirty_set, eh_o, {}, prefix)
+        for rel in newly_dirty - exempt1:
+            if rel in eh_h and rel not in eh_o and rel not in c_set and (_file_sha256(repo_root / rel) or "__DELETED__") == eh_h[rel]:
+                exempt1.add(rel)
+        if exempt1:
+            newly_dirty = newly_dirty - exempt1
+            if not newly_dirty:
+                return newly_dirty
 
     baseline_head = str(srec.get("baseline_head") or "").strip()
     excluded = session_created_shas | ({baseline_head} if baseline_head else set())
@@ -1199,6 +1200,7 @@ def _absorb_inter_turn_human_edits(
     prev_turn_write_paths: set[str] | None = None,
     prev_turn_had_exec: bool = False,
     prev_turn_had_write_or_commit: bool = False,
+    precomputed_wt_oids: dict[str, str] | None = None,
 ) -> bool:
     """Absorb commits and working-tree edits made externally between turns without laundering agent writes.
 
@@ -1215,6 +1217,14 @@ def _absorb_inter_turn_human_edits(
     blocked_hashes = dict(srec.get("stop_blocked_hashes") or {}) if isinstance(srec.get("stop_blocked_hashes"), dict) else {}
     blocked_head = str(srec.get("stop_blocked_head") or "")
     had_opaque_exec = bool(prev_turn_had_exec or prev_turn_had_write_or_commit)
+    base_wt_hint = srec.get("baseline_wt_oids") if isinstance(srec.get("baseline_wt_oids"), dict) else None
+    cur_dirty_cache: dict[str, str] | None = dict(precomputed_wt_oids) if precomputed_wt_oids is not None else None
+
+    def _get_cur_dirty(exp_hint: dict[str, str] | None = None) -> dict[str, str]:
+        nonlocal cur_dirty_cache
+        if cur_dirty_cache is None:
+            cur_dirty_cache = _git_dirty_hashes(repo_root, expected_oids=exp_hint or base_wt_hint)
+        return cur_dirty_cache
 
     if stop_completed:
         last_head = str(srec.get("last_stop_head") or "")
@@ -1227,17 +1237,12 @@ def _absorb_inter_turn_human_edits(
                 changed = True
         last_dirty = srec.get("last_stop_dirty_hashes")
         if isinstance(last_dirty, dict):
-            cur_dirty = _git_dirty_hashes(repo_root)
-            ext_hashes = dict(srec.get("external_human_hashes") or {})
-            newly_ext: list[str] = []
+            cur_dirty = _get_cur_dirty(last_dirty)
+            ext_oids = dict(srec.get("external_human_oids") or {})
             for rel, digest in cur_dirty.items():
                 if last_dirty.get(rel) != digest and blocked_hashes.get(rel) != digest:
-                    ext_hashes[rel] = digest
-                    newly_ext.append(rel)
-            if ext_hashes != (srec.get("external_human_hashes") or {}):
-                srec["external_human_hashes"] = ext_hashes
-                ext_oids = dict(srec.get("external_human_oids") or {})
-                ext_oids.update(_git_working_tree_oids(repo_root, newly_ext))
+                    ext_oids[rel] = digest
+            if ext_oids != (srec.get("external_human_oids") or {}):
                 srec["external_human_oids"] = ext_oids
                 changed = True
         srec["stop_completed"] = False
@@ -1245,8 +1250,8 @@ def _absorb_inter_turn_human_edits(
     elif interrupted_new_turn:
         cur_head = read_git_head_fast(repo_root)
         last_head = str(srec.get("last_turn_head") or srec.get("baseline_head") or "")
-        cur_dirty = _git_dirty_hashes(repo_root)
         last_dirty = srec.get("last_turn_dirty_hashes") if isinstance(srec.get("last_turn_dirty_hashes"), dict) else {}
+        cur_dirty = _get_cur_dirty(last_dirty)
         attributed = prev_turn_write_paths or set()
         if had_opaque_exec:
             # Pin unverified changes from the interrupted exec turn so later read-only turns cannot absorb them
@@ -1267,27 +1272,22 @@ def _absorb_inter_turn_human_edits(
                     ext_commits.append(cur_head)
                     srec["external_commit_shas"] = ext_commits
                     changed = True
-            ext_hashes = dict(srec.get("external_human_hashes") or {})
-            newly_ext_i: list[str] = []
+            ext_oids = dict(srec.get("external_human_oids") or {})
             for rel, digest in cur_dirty.items():
                 if rel not in attributed and last_dirty.get(rel) != digest and blocked_hashes.get(rel) != digest:
-                    ext_hashes[rel] = digest
-                    newly_ext_i.append(rel)
-            if ext_hashes != (srec.get("external_human_hashes") or {}):
-                srec["external_human_hashes"] = ext_hashes
-                ext_oids = dict(srec.get("external_human_oids") or {})
-                ext_oids.update(_git_working_tree_oids(repo_root, newly_ext_i))
+                    ext_oids[rel] = digest
+            if ext_oids != (srec.get("external_human_oids") or {}):
                 srec["external_human_oids"] = ext_oids
                 changed = True
 
     if cur_turn_fp and cur_turn_fp != prev_fp:
         srec["last_turn_fp"] = cur_turn_fp
         srec["last_turn_head"] = read_git_head_fast(repo_root)
-        srec["last_turn_dirty_hashes"] = _git_dirty_hashes(repo_root)
+        srec["last_turn_dirty_hashes"] = _get_cur_dirty(base_wt_hint)
         changed = True
     elif cur_turn_fp and "last_turn_head" not in srec:
         srec["last_turn_head"] = read_git_head_fast(repo_root)
-        srec["last_turn_dirty_hashes"] = _git_dirty_hashes(repo_root)
+        srec["last_turn_dirty_hashes"] = _get_cur_dirty(base_wt_hint)
         changed = True
     return changed
 

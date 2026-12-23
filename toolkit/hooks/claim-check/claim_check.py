@@ -1013,7 +1013,7 @@ def _is_verification_segment(
         "--version", "-version", "--help", "--collect-only", "--co", "--list-tests", "--list",
         "--show-only", "--exit-zero", "--fixtures", "--markers", "--fixtures-per-test", "--setup-plan",
         "--clearCache", "--listTests", "--showConfig", "--print-config", "--listenvs",
-        "--init", "--listFilesOnly",
+        "--init", "--listFilesOnly", "--list-rules", "--list-tags", "--list-profiles",
     }
     if prog not in _HOST_FLAG_PROGS:
         non_verif_flags.add("-h")
@@ -1092,7 +1092,7 @@ def _is_verification_segment(
         return not _is_non_verify_task_name(prog, pos_m[1])
     if prog in _SUBCMD_VERIFY_PROGS:
         pos = _subcmd_positional_args(prog, rest)
-        if prog == "go" and pos and pos[0] == "test" and "-list" in rest:
+        if prog == "go" and pos and pos[0] == "test" and any(t in ("-list", "-c") for t in rest):
             return False
         if prog == "cargo" and pos and pos[0] == "fmt":
             return "--check" in rest
@@ -1184,8 +1184,8 @@ def _is_verification_segment(
             if script_base in ("spec_check.py", "check_indexes.py"):
                 return False
             if script_base in ("manage.py", "wsgi.py", "asgi.py"):
-                sub_pos = _non_flag_args(rest[idx + 1 :])
-                return bool(sub_pos) and not _is_non_verify_task_name("python", sub_pos[0])
+                sub_pos = _pos_args_skipping(rest[idx + 1 :], frozenset({"--settings", "--pythonpath", "-v", "--verbosity"}))
+                return bool(sub_pos and sub_pos[0].lower() in ("test", "check"))
             return True
         return False
     if prog in ("node", "ruby", "perl", "php"):
@@ -1210,7 +1210,7 @@ def _is_verification_segment(
     ):
         pos_u = [p.lower() for p in _non_flag_args(rest)]
         if pos_u and not _is_non_verify_task_name(prog, pos_u[0]):
-            if any(p in _GENERIC_VERIFY_SUBCMDS for p in pos_u[:2]):
+            if any(p.split(":")[-1] in _GENERIC_VERIFY_SUBCMDS for p in pos_u[:2]):
                 return True
 
     return False
@@ -1397,8 +1397,20 @@ def _entry_writes(entry: dict[str, object]) -> bool:
     return False
 
 
+def _seg_is_always_true(entry: dict[str, object]) -> bool:
+    toks = _unwrap_transparent_runners([str(t) for t in (entry.get("tokens") or [])])
+    seg = str(entry.get("seg") or "").strip()
+    return bool((toks and Path(toks[0]).name in ("true", ":", "echo", "printf")) or re.fullmatch(r"!\s+false(?:\s.*)?", seg))
+
+
 def _is_unreachable_and_chain(entries: list[dict[str, object]], idx: int) -> bool:
-    """True when `entries[idx]` is short-circuited (`false && cmd` or `true || cmd`), respecting `&&`/`||` precedence."""
+    """True when `entries[idx]` is unreachable (`exit ...; cmd`, `false && cmd`, `true/echo || cmd`, `true && true || cmd`)."""
+    for m in range(idx):
+        prev_sep = entries[m - 1].get("sep_after") if m > 0 else ""
+        if prev_sep not in ("&&", "||"):
+            toks_m = _unwrap_transparent_runners([str(t) for t in (entries[m].get("tokens") or [])])
+            if toks_m and Path(toks_m[0]).name == "exit":
+                return True
     j = idx - 1
     while j >= 0 and entries[j].get("sep_after") == "&&":
         prev_sep = entries[j - 1].get("sep_after") if j > 0 else ""
@@ -1410,11 +1422,16 @@ def _is_unreachable_and_chain(entries: list[dict[str, object]], idx: int) -> boo
         j -= 1
     k = idx - 1
     while k >= 0 and entries[k].get("sep_after") == "||":
-        prev_sep = entries[k - 1].get("sep_after") if k > 0 else ""
-        if prev_sep != "&&":
-            toks_k = _unwrap_transparent_runners([str(t) for t in (entries[k].get("tokens") or [])])
-            seg_k = str(entries[k].get("seg") or "").strip()
-            if (toks_k and Path(toks_k[0]).name in ("true", ":")) or re.fullmatch(r"!\s+false(?:\s.*)?", seg_k):
+        if _seg_is_always_true(entries[k]):
+            # Also handle `true && true || pytest`: ensure any preceding `&&`-chain feeding `k` is unconditionally true
+            p = k
+            chain_always_true = True
+            while p > 0 and entries[p - 1].get("sep_after") == "&&":
+                p -= 1
+                if not _seg_is_always_true(entries[p]):
+                    chain_always_true = False
+                    break
+            if chain_always_true and (p == 0 or entries[p - 1].get("sep_after") != "||"):
                 return True
         k -= 1
     return False
@@ -2440,9 +2457,10 @@ def _record_stop_blocked_state(repo_root: Path, session_id: str, flagged_files: 
     if not isinstance(srec, dict):
         return
     blocked_hashes = dict(srec.get("stop_blocked_hashes") or {}) if isinstance(srec.get("stop_blocked_hashes"), dict) else {}
+    cur_oids = _git_working_tree_oids(repo_root, flagged_files, expected_oids=srec.get("baseline_wt_oids"))
     changed = False
     for rel in sorted(flagged_files):
-        h = _file_sha256(repo_root / rel) or "__DELETED__"
+        h = cur_oids.get(rel, "__DELETED__")
         if blocked_hashes.get(rel) != h:
             blocked_hashes[rel] = h
             changed = True
@@ -2457,7 +2475,12 @@ def _record_stop_blocked_state(repo_root: Path, session_id: str, flagged_files: 
 
 
 def _unchanged_baseline_dirty(
-    repo_root: Path, srec: dict, baseline: set[str], cur_dirty: set[str] | None = None
+    repo_root: Path,
+    srec: dict,
+    baseline: set[str],
+    cur_dirty: set[str] | None = None,
+    *,
+    wt_oids_sink: dict[str, str] | None = None,
 ) -> set[str]:
     """Return pre-session dirty paths still dirty on disk whose content matches baseline OIDs/hashes (O(1) batched)."""
     cands = (baseline & cur_dirty) if cur_dirty is not None else baseline
@@ -2466,7 +2489,9 @@ def _unchanged_baseline_dirty(
     base_wt_oids = srec.get("baseline_wt_oids")
     if isinstance(base_wt_oids, dict) and base_wt_oids:
         to_check = [r for r in cands if r in base_wt_oids]
-        cur_oids = _git_working_tree_oids(repo_root, to_check) if to_check else {}
+        cur_oids = _git_working_tree_oids(repo_root, to_check, expected_oids=base_wt_oids) if to_check else {}
+        if wt_oids_sink is not None:
+            wt_oids_sink.update(cur_oids)
         return {
             r for r in cands
             if r not in base_wt_oids or cur_oids.get(r, "__DELETED__") == base_wt_oids[r]
@@ -2546,17 +2571,19 @@ def _git_reconcile_block_reason(
         if baseline_head
         else (set(), set())
     )
-    unchanged_base = _unchanged_baseline_dirty(repo_root, srec, baseline, cur_dirty)
+    checked_wt_oids: dict[str, str] = {}
+    unchanged_base = _unchanged_baseline_dirty(repo_root, srec, baseline, cur_dirty, wt_oids_sink=checked_wt_oids)
     raw_newly_dirty = {
         r for r in ((cur_dirty - unchanged_base) | committed_since)
         if r not in captured_outs and not _is_reconcile_noise(r, repo_root=repo_root)
     }
     newly_dirty = _filter_external_working_tree_files(
-        repo_root, raw_newly_dirty, srec, session_created_shas, committed_since=committed_since
+        repo_root, raw_newly_dirty, srec, session_created_shas, committed_since=committed_since, cur_dirty=cur_dirty
     )
     if state_sink is not None:
         state_sink["cur_dirty"] = cur_dirty
         state_sink["newly_dirty"] = newly_dirty
+        state_sink["checked_wt_oids"] = checked_wt_oids
     exempt_git_paths.update(raw_newly_dirty - newly_dirty)
     if exempt_git_paths:
         edited_prod_files.difference_update(exempt_git_paths)
@@ -2723,7 +2750,7 @@ def _persist_reconciled_git_state(
         unchanged_base = _unchanged_baseline_dirty(repo_root, srec, baseline, cur_dirty)
         persist_paths = _filter_external_working_tree_files(
             repo_root, (cur_dirty - unchanged_base) | committed_since, srec, session_created_shas,
-            committed_since=committed_since,
+            committed_since=committed_since, cur_dirty=cur_dirty,
         )
     rec_liv = dict(srec.get("reconciled_living_hashes") or {}) if isinstance(srec.get("reconciled_living_hashes"), dict) else {}
     rec_prod = dict(srec.get("reconciled_prod_hashes") or {}) if isinstance(srec.get("reconciled_prod_hashes"), dict) else {}
@@ -2759,7 +2786,15 @@ def _persist_reconciled_git_state(
                 changed = True
     if mark_stop_completed:
         stop_head = read_git_head_fast(repo_root)
-        stop_dirty = _git_dirty_hashes(repo_root, cur_dirty)
+        base_wt_hint = srec.get("baseline_wt_oids") if isinstance(srec.get("baseline_wt_oids"), dict) else None
+        pre_wt = reconciled_state.get("checked_wt_oids") if isinstance(reconciled_state, dict) else None
+        if isinstance(pre_wt, dict) and pre_wt:
+            stop_dirty = {r: pre_wt[r] for r in cur_dirty if r in pre_wt}
+            missing_dirty = cur_dirty - stop_dirty.keys()
+            if missing_dirty:
+                stop_dirty.update(_git_working_tree_oids(repo_root, missing_dirty, expected_oids=base_wt_hint))
+        else:
+            stop_dirty = _git_dirty_hashes(repo_root, cur_dirty, expected_oids=base_wt_hint)
         if (
             srec.get("last_stop_head") != stop_head
             or srec.get("last_stop_dirty_hashes") != stop_dirty
@@ -3282,6 +3317,7 @@ def active_harness_block_reason(
             _persist_reconciled_git_state(
                 repo_root, session_id, audited_living=audited_living,
                 include_prod=not unverified_edit, verified_archives=verified_archive_digests,
+                unverified_prod_files=(edited_prod_files | edited_code_paths) if unverified_edit else None,
                 clear_unverified_prod=ran_verify and not unverified_edit,
                 reconciled_state=recon_state,
             )

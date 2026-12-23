@@ -3535,6 +3535,8 @@ class ClaimCheckTests(unittest.TestCase):
             ("expo export", "Exported\n"),
             ("python3 manage.py test", "OK\n"),
             ("false && true || pytest", "1 passed\n"),
+            ("remix vite:build", "built in 1s\n"),
+            ("python3 manage.py --settings x.dev test", "OK\n"),
         ):
             seq = [
                 user("verify"),
@@ -3618,6 +3620,14 @@ class ClaimCheckTests(unittest.TestCase):
             ("ng new build", "CREATE build/\n"),
             ("crontab build", ""),
             ("moon run web:dev", "dev server\n"),
+            ("true && true || pytest", ""),
+            ("echo skip || pytest", "skip\n"),
+            ("exit 0; pytest", ""),
+            ("go test -c ./...", ""),
+            ("ansible-lint --list-rules", "yaml\n"),
+            ("python3 manage.py loaddata x.json", "Installed 1 object\n"),
+            ("python3 manage.py showmigrations", "[X] 0001\n"),
+            ("python3 manage.py --settings x.dev runserver", "Starting\n"),
         ):
             seq = [
                 user("verify"),
@@ -3923,6 +3933,83 @@ class ClaimCheckTests(unittest.TestCase):
             _g(r_4g, tr_4g, "s-4g", "Bash", {"command": "make gen"})
             os.utime(wb, (wb.stat().st_atime, wb.stat().st_mtime + 5))
             self.assertIn('"block"', _st(r_4g, tr_4g, "s-4g", False), "Mutated 4GB sparse file escaped Stop!")
+
+            # (m) Total-byte budget (160x25MB=3.9GB + 30x8MB=240MB), LFS-filtered >16MB commit, inter-turn >16MB human commit, and retry-pass false-claim persistence
+            r_med, tr_med = _mk_repo("many_medium")
+            md = r_med / "data"
+            md.mkdir()
+            for idx_m in range(160):
+                with (md / f"m_{idx_m:03d}.bin").open("wb") as mfh:
+                    mfh.truncate(25 * 1024 * 1024)
+            for idx_s in range(30):
+                with (md / f"s_{idx_s:03d}.bin").open("wb") as sfh:
+                    sfh.truncate(8 * 1024 * 1024)
+            tr_med.write_text(json.dumps({"type": "user", "uuid": "u1", "message": {"content": "check"}}) + "\n", encoding="utf-8")
+            t0_mg = time.monotonic()
+            _g(r_med, tr_med, "s-med", "Bash", {"command": "git status"})
+            self.assertLess(time.monotonic() - t0_mg, 2.0, "Guard slow on 4.1GB multi-file tree!")
+            t0_ms = time.monotonic()
+            self.assertEqual(_st(r_med, tr_med, "s-med", False), "", "Multi-file budgeted tree falsely blocked!")
+            self.assertLess(time.monotonic() - t0_ms, 2.0, "Stop slow on 4.1GB multi-file tree!")
+
+            # LFS-like clean filter on 35MB pre-session file + inter-turn 36MB human file committed verbatim
+            r_lfs, tr_lfs = _mk_repo("lfs_filter")
+            (r_lfs / ".gitattributes").write_text("*.bin filter=ptr\n", encoding="utf-8")
+            subprocess.run(["git", "config", "filter.ptr.clean", "printf 'version https://git-lfs.github.com/spec/v1\\nsize 36700160\\n'"], cwd=r_lfs, check=True)
+            subprocess.run(["git", "config", "filter.ptr.smudge", "cat"], cwd=r_lfs, check=True)
+            subprocess.run(["git", "add", ".gitattributes"], cwd=r_lfs, check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-qm", "lfs attr"], cwd=r_lfs, check=True, capture_output=True)
+            lfs_f = r_lfs / "models_w.bin"
+            with lfs_f.open("wb") as lfh:
+                lfh.truncate(35 * 1024 * 1024)
+            tr_lfs.write_text(json.dumps({"type": "user", "uuid": "u1", "message": {"content": "commit lfs"}}) + "\n", encoding="utf-8")
+            _g(r_lfs, tr_lfs, "s-lfs", "Bash", {"command": "git status"})
+            subprocess.run(["git", "add", "models_w.bin"], cwd=r_lfs, check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-qm", "commit lfs"], cwd=r_lfs, check=True, capture_output=True)
+            self.assertEqual(_st(r_lfs, tr_lfs, "s-lfs", False), "", "Verbatim LFS-filtered >16MB commit falsely blocked!")
+            # Inter-turn human drops 36MB file -> Turn 2 commits it verbatim -> MUST ALLOW
+            h_big = r_lfs / "human_36mb.bin"
+            with h_big.open("wb") as hfh:
+                hfh.truncate(36 * 1024 * 1024)
+            with tr_lfs.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps({"type": "user", "uuid": "u2", "message": {"content": "commit human"}}) + "\n")
+            _g(r_lfs, tr_lfs, "s-lfs", "Bash", {"command": "git status"})
+            subprocess.run(["git", "add", "human_36mb.bin"], cwd=r_lfs, check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-qm", "commit human"], cwd=r_lfs, check=True, capture_output=True)
+            self.assertEqual(_st(r_lfs, tr_lfs, "s-lfs", False), "", "Inter-turn human >16MB commit falsely blocked!")
+
+            # Blocked false claim -> Stop retry -> next turn repeating false claim without running tests MUST STILL BLOCK
+            r_rc, tr_rc = _mk_repo("retry_claim")
+            tr_rc.write_text(
+                json.dumps({"type": "user", "uuid": "u1", "message": {"content": "edit"}}) + "\n"
+                + json.dumps({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "e1", "name": "Edit", "input": {"file_path": str(r_rc / "src/a.py")}}]}}) + "\n"
+                + json.dumps({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "e1", "content": "ok"}]}}) + "\n"
+                + json.dumps({"type": "assistant", "message": {"content": [{"type": "text", "text": "All tests pass."}]}}) + "\n",
+                encoding="utf-8",
+            )
+            _g(r_rc, tr_rc, "s-rc", "Edit", {"file_path": str(r_rc / "src/a.py"), "old_string": "1", "new_string": "2"})
+            (r_rc / "src" / "a.py").write_text("a = 2\n", encoding="utf-8")
+            p_rc1 = subprocess.run(
+                [sys.executable, str(HOOK)],
+                input=json.dumps({"session_id": "s-rc", "transcript_path": str(tr_rc), "cwd": str(r_rc), "hook_event_name": "Stop", "stop_hook_active": False, "last_assistant_message": "All tests pass."}),
+                text=True, capture_output=True, env=env, check=True,
+            )
+            self.assertIn('"block"', p_rc1.stdout)
+            p_rc2 = subprocess.run(
+                [sys.executable, str(HOOK)],
+                input=json.dumps({"session_id": "s-rc", "transcript_path": str(tr_rc), "cwd": str(r_rc), "hook_event_name": "Stop", "stop_hook_active": True, "last_assistant_message": "All tests pass."}),
+                text=True, capture_output=True, env=env, check=True,
+            )
+            self.assertEqual(p_rc2.stdout.strip(), "")
+            with tr_rc.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps({"type": "user", "uuid": "u2", "message": {"content": "ready?"}}) + "\n")
+                fh.write(json.dumps({"type": "assistant", "message": {"content": [{"type": "text", "text": "Yes, all tests pass."}]}}) + "\n")
+            p_rc3 = subprocess.run(
+                [sys.executable, str(HOOK)],
+                input=json.dumps({"session_id": "s-rc", "transcript_path": str(tr_rc), "cwd": str(r_rc), "hook_event_name": "Stop", "stop_hook_active": False, "last_assistant_message": "Yes, all tests pass."}),
+                text=True, capture_output=True, env=env, check=True,
+            )
+            self.assertIn('"block"', p_rc3.stdout, "Repeated false claim after Stop retry escaped!")
 
 
 if __name__ == "__main__":

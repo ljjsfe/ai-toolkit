@@ -573,6 +573,10 @@ def _strip_sql_literals_and_comments(sql: str, *, backslash_escapes: bool = Fals
             out.append(ch)
             i += 1
             continue
+        if in_execute_stmt and ch == "|" and i + 1 < n and sql[i + 1] == "|":
+            out.append(" ")
+            i += 2
+            continue
         if ch == "'":
             pg_esc_str = (
                 not backslash_escapes
@@ -3511,6 +3515,8 @@ def extract_shell_write_targets(
             if not cand:
                 continue
             if cand == "__DYNAMIC__" or ("$" in cand and not SCRATCH_TARGET_RE.match(cand)):
+                if cand != "__DYNAMIC__" and _is_secret_path(cand):
+                    out.append((mode, cand))
                 out.append((mode, "<inline-script-write>"))
                 continue
             exp_t = _expand_tilde(cand)
@@ -3841,6 +3847,8 @@ def extract_shell_write_targets(
     normalized_out: list[tuple[str, str]] = []
     for m_op, tgt in out:
         if "$" in tgt and not SCRATCH_TARGET_RE.match(tgt):
+            if _is_secret_path(tgt):
+                normalized_out.append((m_op, Path(tgt).name))
             normalized_out.append((m_op, "<inline-script-write>"))
         else:
             normalized_out.append((m_op, tgt))

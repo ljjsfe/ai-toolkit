@@ -1667,11 +1667,13 @@ def _sync_session_receipt(gdir: Path, repo_root: Path, session_id: str, cur_turn
     sess_key = f"sess:{repo_root}:{session_id}"
     srec = _read_receipt(gdir, sess_key)
     s_changed = False
+    init_wt_oids: dict[str, str] | None = None
     if "baseline_dirty" not in srec:
         d0 = _git_dirty_files(repo_root)
         if d0 is not None:
             srec["baseline_dirty"] = sorted(d0)
-            srec["baseline_wt_oids"] = _git_working_tree_oids(repo_root, d0)
+            init_wt_oids = _git_working_tree_oids(repo_root, d0)
+            srec["baseline_wt_oids"] = init_wt_oids
             srec["baseline_index_oids"] = _git_index_oids(repo_root, d0)
             s_changed = True
     if "baseline_head" not in srec:
@@ -1699,6 +1701,7 @@ def _sync_session_receipt(gdir: Path, repo_root: Path, session_id: str, cur_turn
         cur_turn_fp=cur_turn_fp,
         prev_turn_write_paths=set(srec.get("cur_turn_write_paths") or []),
         prev_turn_had_exec=bool(srec.get("cur_turn_had_exec") or srec.get("cur_turn_had_write_or_commit")),
+        precomputed_wt_oids=init_wt_oids,
     ):
         s_changed = True
     if cur_turn_fp and cur_turn_fp != prev_fp:
