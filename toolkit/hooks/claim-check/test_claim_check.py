@@ -3507,6 +3507,7 @@ class ClaimCheckTests(unittest.TestCase):
             ("python3 -m django test", "OK\n"),
             ("python3 -m tests.smoke", "OK\n"),
             ("uv run bash -c 'pytest -q'", "1 passed\n"),
+            ("kubectl exec api -- pytest -q", "1 passed\n"),
             ("hatch run test", "3 passed\n"),
             ("pdm run test", "3 passed\n"),
             ("cargo +nightly test", "test result: ok.\n"),
@@ -3544,12 +3545,26 @@ class ClaimCheckTests(unittest.TestCase):
             ("mvn test -DskipTests", "BUILD SUCCESS\n"),
             ("mvn test -Dmaven.test.skip", "BUILD SUCCESS\n"),
             ("make -q test", ""),
+            ("make -t test", ""),
+            ("make -nk test", ""),
             ("make generate", "ok\n"),
             ("make docs", "ok\n"),
             ("npm run generate", "ok\n"),
+            ("bun ci", "ok\n"),
+            ("pnpm ci", "ok\n"),
             ("turbo run test --dry", "ok\n"),
+            ("turbo run test --dry=json", "{}\n"),
             ('node -e "let a=1; process.exit(0)"', ""),
+            ('node -e "console.log(\'tests passed; ok\')"', "tests passed; ok\n"),
             ("python3 -m django runserver", ""),
+            ("python3 -m alembic upgrade head", ""),
+            ("python3 -m uvicorn app:app", ""),
+            ("python3 -m venv .venv", ""),
+            ("python3 -m timeit '1+1'", "100000 loops\n"),
+            ("tree tests", "tests/\n"),
+            ("du -sh tests", "4K tests\n"),
+            ("fd smoke tests", "tests/smoke.py\n"),
+            ("man test", "TEST(1)\n"),
             ("dbt docs generate", ""),
             ("uv run bash -c 'pytest -q >/dev/null 2>&1 || true'", ""),
             ("poetry run sh -c 'pytest | grep collecting'", "collecting 1 item\n"),
@@ -3766,7 +3781,16 @@ class ClaimCheckTests(unittest.TestCase):
             (r2 / "src" / "b.py").write_text("AGENT_TAMPERED\n", encoding="utf-8")
             subprocess.run(["git", "add", "src/b.py"], cwd=r2, check=True, capture_output=True)
             subprocess.run(["git", "commit", "-qm", "tamper"], cwd=r2, check=True, capture_output=True)
-            self.assertIn('"block"', _st(r2, tr2, "s-pdt", False), "Agent-altered pre-session dirty file escaped!")
+            # Even restoring disk back to USER_B after committing AGENT_TAMPERED MUST still BLOCK!
+            (r2 / "src" / "b.py").write_text("USER_B\n", encoding="utf-8")
+            self.assertIn('"block"', _st(r2, tr2, "s-pdt", False), "Tamper-commit-restore on pre-session dirty file escaped!")
+            # Uncommitted opaque mutation on pre-session dirty Dockerfile MUST also BLOCK!
+            r3, tr3 = _mk_repo("pre_dirty_uncomm")
+            (r3 / "Dockerfile").write_text("FROM alpine:3.21\n", encoding="utf-8")
+            tr3.write_text(json.dumps({"type": "user", "uuid": "u1", "message": {"content": "run"}}) + "\n", encoding="utf-8")
+            _g(r3, tr3, "s-pdu", "Bash", {"command": "git status"})
+            (r3 / "Dockerfile").write_text("FROM ubuntu:24.04\n", encoding="utf-8")
+            self.assertIn('"block"', _st(r3, tr3, "s-pdu", False), "Uncommitted opaque mutation of pre-session dirty Dockerfile escaped!")
 
             # (j) Single transcript line >4MB (making _entries return []) must still block same-turn [DEC-01] self-approval
             r, tr = _mk_repo("single_line_4m")

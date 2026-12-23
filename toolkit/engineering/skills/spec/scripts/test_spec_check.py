@@ -2396,6 +2396,42 @@ class ActiveHarnessKernelTests(unittest.TestCase):
                 self.assertTrue(spec_check.is_ephemeral_artifact(f"{root_dir}/web/build/out.js", repo_root=repo))
             self.assertFalse(spec_check.is_ephemeral_artifact("src/build/compiler.py", repo_root=repo))
 
+        # openspec/ layout: find_managed_root resolves to repo root (not openspec/), so drift catches UNASKED under src/
+        with tempfile.TemporaryDirectory() as td_os:
+            os_repo = Path(td_os)
+            subprocess.run(["git", "init", "-b", "main"], cwd=os_repo, check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=os_repo, check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.name", "T"], cwd=os_repo, check=True, capture_output=True)
+            (os_repo / "src").mkdir()
+            (os_repo / "src" / "a.py").write_text("a = 1\n", encoding="utf-8")
+            (os_repo / "openspec" / "specs" / "auth").mkdir(parents=True)
+            (os_repo / "openspec" / "specs" / "auth" / "spec.md").write_text(
+                "# Auth\n\n## Purpose\nAuth.\n\n## Requirements\n\n"
+                "### Requirement: [REQ-AUTH-001] Login\nThe system SHALL log in.\n\n"
+                "#### Scenario: ok\n- **WHEN** ok\n- **THEN** ok\n",
+                encoding="utf-8",
+            )
+            os_ch = os_repo / "openspec" / "changes" / "os-feat"
+            (os_ch / "specs" / "auth").mkdir(parents=True)
+            (os_ch / "proposal.md").write_text(
+                "# OS Feat\n\n## Why\n" + "O" * 60 + "\n\n## What changes\n- Auth\n\n## Non-goals\n- None\n\n## Decisions needing sign-off\n- [x] [DEC-01] Ok\n",
+                encoding="utf-8",
+            )
+            (os_ch / "specs" / "auth" / "spec.md").write_text(
+                "# Auth (Delta)\n\n## ADDED Requirements\n\n"
+                "### Requirement: [REQ-AUTH-002] Logout\nThe system SHALL log out.\n\n"
+                "#### Scenario: ok\n- **WHEN** ok\n- **THEN** ok\n",
+                encoding="utf-8",
+            )
+            (os_ch / "tasks.md").write_text("## File Plan\n- [Modify] `src/a.py`\n\n- [x] 1.1 logout [REQ-AUTH-002]\n", encoding="utf-8")
+            subprocess.run(["git", "add", "."], cwd=os_repo, check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-qm", "init openspec"], cwd=os_repo, check=True, capture_output=True)
+            self.assertEqual(spec_check.find_managed_root(os_ch), os_repo.resolve())
+            (os_repo / "src" / "undeclared.py").write_text("x = 1\n", encoding="utf-8")
+            findings_d, rep_d = spec_check.drift_report(os_ch, specs_root=os_repo / "openspec" / "specs", auto_git=True)
+            self.assertTrue(any("UNASKED: src/undeclared.py" in x for x in findings_d), rep_d)
+            self.assertIn("UNASKED: src/undeclared.py", rep_d)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -78,8 +78,54 @@ _BARE_LONG_ALNUM_RE = re.compile(r"(?<![A-Za-z0-9_./-])[A-Za-z0-9_]{4096,}(?![A-
 _DQ_SPECIAL_RE = re.compile(r'(?:\\.)+|["`]|\$\(', re.DOTALL)
 _DQ_INNER_RE = re.compile(r'(?:\\.)+|\$\(|\$\{[^}]*\}|\$[A-Za-z_][A-Za-z0-9_]*|`', re.DOTALL)
 _DQ_UNESC_RE = re.compile(r'\\(["\\$`])')
-_SUB_HEREDOC_RE = re.compile(r"""<<(-?)\s*(?:(['"])([A-Za-z0-9_.-]+)\2|((?:\\?[A-Za-z0-9_.-])+))""")
+_SUB_HEREDOC_RE = re.compile(
+    r"""<<(-?)\s*(?!<)((?:'[^'\n]*'|"(?:\\.|[^"\\\n])*"|\\[^\s|&;<>()\n]|[^\s|&;<>()'"\\\n])+)"""
+)
 _SQL_DOLLAR_TAG_RE = re.compile(r"\$(?:[A-Za-z_][A-Za-z0-9_]*)?\$")
+
+
+def _parse_heredoc_delim_token(raw_tok: str) -> tuple[str, str]:
+    """Apply POSIX §2.7.4 quote removal to a heredoc delimiter token; returns `(delim, quote_marker)`."""
+    chars: list[str] = []
+    quoted = False
+    i, n = 0, len(raw_tok)
+    while i < n:
+        ch = raw_tok[i]
+        if ch == "'":
+            quoted = True
+            end = raw_tok.find("'", i + 1)
+            if end == -1:
+                chars.append(raw_tok[i + 1 :])
+                break
+            chars.append(raw_tok[i + 1 : end])
+            i = end + 1
+            continue
+        if ch == '"':
+            quoted = True
+            i += 1
+            while i < n and raw_tok[i] != '"':
+                if raw_tok[i] == "\\" and i + 1 < n and raw_tok[i + 1] in ('"', "\\", "$", "`"):
+                    chars.append(raw_tok[i + 1])
+                    i += 2
+                    continue
+                chars.append(raw_tok[i])
+                i += 1
+            i += 1
+            continue
+        if ch == "\\" and i + 1 < n:
+            quoted = True
+            chars.append(raw_tok[i + 1])
+            i += 2
+            continue
+        chars.append(ch)
+        i += 1
+    return "".join(chars), ("'" if quoted else "")
+
+
+def _unescape_redir_match(m: re.Match[str]) -> str:
+    if m.group(1) is not None:
+        return _DQ_UNESC_RE.sub(r"\1", m.group(1))
+    return m.group(2) or m.group(3) or ""
 
 
 # ---- Single-pass O(N) lossless literal folder & SQL sanitizer ------------------------------
@@ -176,7 +222,7 @@ def _skip_cmd_subst(text: str, start: int, _depth: int = 0) -> int:
         if ch == "<" and j + 1 < n and text[j + 1] == "<" and not (j + 2 < n and text[j + 2] == "<"):
             m_hd = _SUB_HEREDOC_RE.match(text, j)
             if m_hd:
-                delim = m_hd.group(3) or (m_hd.group(4).replace("\\", "") if m_hd.group(4) else "")
+                delim, _ = _parse_heredoc_delim_token(m_hd.group(2))
                 if delim and not delim.startswith("HEREDOC_"):
                     pending_heredocs.append((delim, m_hd.group(1) == "-"))
                     j = m_hd.end()
@@ -472,7 +518,12 @@ def _strip_sql_literals_and_comments(sql: str, *, backslash_escapes: bool = Fals
             if m_dq:
                 tag = m_dq.group(0)
                 end_dq = sql.find(tag, m_dq.end())
-                out.append(" ")
+                prev_tail = "".join(out[-32:])
+                if re.search(r"\bDO(?:\s+LANGUAGE\s+[A-Za-z_][A-Za-z0-9_]*)?\s*$", prev_tail, re.I):
+                    inner_end = end_dq if end_dq != -1 else n
+                    out.append(" " + _strip_sql_literals_and_comments(sql[m_dq.end() : inner_end], backslash_escapes=False) + " ")
+                else:
+                    out.append(" ")
                 i = (end_dq + len(tag)) if end_dq != -1 else n
                 continue
         if ch == '"':
@@ -1239,9 +1290,7 @@ def _parse_heredocs(cmd: str) -> tuple[str, list[dict[str, str]]]:
         pending: list[tuple[int, int, str, str, str]] = []
         for m in _HEREDOC_OPENER_RE.finditer(ln_scan[: len(scan_unq)]):
             if m.start() < len(scan_unq) and scan_unq[m.start()] == "<":
-                raw_d = m.group(4) or ""
-                qch = m.group(2) or ("\\" if "\\" in raw_d else "")
-                delim = m.group(3) or raw_d.replace("\\", "")
+                delim, qch = _parse_heredoc_delim_token(m.group(2))
                 if delim:
                     pending.append((m.start(), m.end(), m.group(1), qch, delim))
         if not pending:
@@ -1945,7 +1994,7 @@ def _extract_kubectl_exec_inner(tokens: list[str]) -> str | None:
         "-n", "--namespace", "--context", "--kubeconfig", "--cluster", "--user",
         "-s", "--server", "--token", "--as", "--as-group", "--certificate-authority",
     })
-    exec_vflags = frozenset({"-c", "--container", "-f", "--filename", "--pod-running-timeout"})
+    exec_vflags = global_vflags | frozenset({"-c", "--container", "-f", "--filename", "--pod-running-timeout"})
     i = 0
     while i < len(rest) and rest[i].startswith("-"):
         i += 2 if rest[i] in global_vflags else 1
@@ -3466,7 +3515,7 @@ def extract_shell_write_targets(
             for m in REDIRECT_RE.finditer(seg_clean_hd):
                 if m.start() < len(unquoted) and unquoted[m.start()] == " ":
                     continue
-                rt_r = m.group(1) or m.group(2) or m.group(3) or ""
+                rt_r = _unescape_redir_match(m)
                 redir_matches.append((m, _unfold_small_literals(rt_r, folded_map) if folded_map else rt_r))
             for m, _ in reversed(redir_matches):
                 seg_no_redir = seg_no_redir[: m.start()] + " " + seg_no_redir[m.end() :]
@@ -3477,7 +3526,7 @@ def extract_shell_write_targets(
             for m_in in INPUT_REDIRECT_RE.finditer(seg_no_redir):
                 if m_in.start() < len(uq2) and uq2[m_in.start()] == " ":
                     continue
-                in_t = m_in.group(1) or m_in.group(2) or m_in.group(3) or ""
+                in_t = _unescape_redir_match(m_in)
                 if in_t:
                     input_redirs.append(in_t)
                     in_matches.append(m_in)

@@ -159,9 +159,11 @@ HEREDOC_INTERPRETER_RE = re.compile(
     r"^\s*(?:(?:[A-Za-z_][A-Za-z0-9_]*=\S*\s+)*)(?:(?:sudo|env|command|nohup|time|nice|exec|doas|stdbuf)\s+)*"
     r"(?:python(?:\d+(?:\.\d+)*)?|node|bash|sh|zsh|perl|ruby|php|osascript)\b"
 )
-_HEREDOC_OPENER_RE = re.compile(r"""(?<!<)<<(-?)\s*(?!<)(?:(['"])([A-Za-z0-9_.-]+)\2|((?:\\?[A-Za-z0-9_.-])+))""")
-REDIRECT_RE = re.compile(r"""(?<![>=-])(?:&>>?|(?:[012])?(?:>>?|>\|\s*))\s*(?!&)(?:"([^"]+)"|'([^']+)'|([^\s|&;<>'"\)]+))""")
-INPUT_REDIRECT_RE = re.compile(r"""(?<![<])<\s*(?![<&])(?:"([^"]+)"|'([^']+)'|([^\s|&;<>'"\)]+))""")
+_HEREDOC_OPENER_RE = re.compile(
+    r"""(?<!<)<<(-?)\s*(?!<)((?:'[^'\n]*'|"(?:\\.|[^"\\\n])*"|\\[^\s|&;<>()\n]|[^\s|&;<>()'"\\\n])+)"""
+)
+REDIRECT_RE = re.compile(r"""(?<![>=-])(?:&>>?|(?:[012])?(?:>>?|>\|\s*))\s*(?!&)(?:"((?:\\.|[^"\\])+)"|'([^']+)'|([^\s|&;<>'"\)]+))""")
+INPUT_REDIRECT_RE = re.compile(r"""(?<![<])<\s*(?![<&])(?:"((?:\\.|[^"\\])+)"|'([^']+)'|([^\s|&;<>'"\)]+))""")
 
 RECEIPT_TTL_SECONDS = 24 * 3600
 EMERGENCY_MAX_TTL_SECONDS = 24 * 3600 + 60
@@ -433,6 +435,8 @@ def _is_managed_repo_dir(cand: Path) -> bool:
     mod = _load_spec_check()
     if mod is not None and hasattr(mod, "is_managed_repo"):
         return bool(mod.is_managed_repo(cand))
+    if cand.name == "openspec" and not _safe_exists(cand / ".git"):
+        return False
     is_active_pkg = cand.parent.name == "changes"
     is_archived_pkg = cand.parent.name == "archive" and cand.parent.parent.name == "changes"
     is_archive_dir = cand.name == "archive" and cand.parent.name == "changes"

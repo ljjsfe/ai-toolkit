@@ -140,6 +140,7 @@ from _harness_shell import (  # noqa: E402
     _strip_subshell_parens,
     _unfold_literals,
     _unfold_small_literals,
+    _unescape_redir_match,
     extract_node_script_info,
     extract_python_ast_info,
     extract_shell_write_targets as _extract_shell_write_targets,
@@ -1214,7 +1215,7 @@ def _check_global_cmd(
             uq_in = _strip_quoted_text(seg_clean)
             in_matches = [m_i for m_i in INPUT_REDIRECT_RE.finditer(seg_clean) if not (m_i.start() < len(uq_in) and uq_in[m_i.start()] == " ")]
             for m_i in reversed(in_matches):
-                in_raw = (m_i.group(1) or m_i.group(2) or m_i.group(3) or "").strip("'\"")
+                in_raw = _unescape_redir_match(m_i).strip("'\"")
                 if in_raw:
                     in_raw = _unfold_small_literals(in_raw, folded_map) if folded_map else in_raw
                     in_file_texts.append(_read_local_text_file(_expand_shell_vars(in_raw, global_vars, loop_vars)[0], cur_cwd))
@@ -1415,9 +1416,17 @@ def _check_global_cmd(
             # Destructive DB operations (allow `sqlite3 :memory:`)
             if prog == "dropdb" or (prog == "mysqladmin" and "drop" in _non_flag_args(rest)):
                 return f"Blocked: `{prog}` permanently destroys a database; ask the user for explicit confirmation first."
-            if prog in _SQL_CLIENT_PROGS and (prog != "clickhouse" or "client" in rest):
-                sql_rest = rest[rest.index("client") + 1 :] if prog == "clickhouse" else rest
-                is_mem_sqlite = prog in ("sqlite3", "duckdb") and ":memory:" in _non_flag_args(sql_rest)[:1]
+            if prog in _SQL_CLIENT_PROGS and (prog != "clickhouse" or any(t in ("client", "local") for t in rest)):
+                if prog == "clickhouse":
+                    ch_idx = next(idx_c for idx_c, tc in enumerate(rest) if tc in ("client", "local"))
+                    sql_rest = rest[ch_idx + 1 :]
+                else:
+                    sql_rest = rest
+                is_mem_sqlite = (
+                    prog in ("sqlite3", "duckdb")
+                    and ":memory:" in _non_flag_args(sql_rest)[:1]
+                    and (prog != "duckdb" or "attach" not in " ".join(sql_rest).lower())
+                )
                 if not is_mem_sqlite:
                     # Parse SQL CLI flags accurately so queries starting with `-- comment` are NEVER dropped as CLI flags
                     sql_parts: list[str] = []
@@ -1506,7 +1515,9 @@ def _check_global_guardrails(
         if precomputed_targets is not None
         else _extract_edit_targets(tool_name, tool_input, cwd=cwd, repo_root=repo_root)
     )
-    for _, target in targets_to_check:
+    for mode, target in targets_to_check:
+        if mode == "delete" and Path(target).name.lower() in (".env.backup", ".env.bak"):
+            continue
         if _is_secret_path(target):
             return f"Blocked: modifying secret/key file `{target}` directly is forbidden."
         if target != "<inline-script-write>":
@@ -1515,7 +1526,8 @@ def _check_global_guardrails(
                 p = cwd / p
             rp = _safe_resolve(p)
             if rp is not None and _is_secret_path(str(rp)):
-                return f"Blocked: target `{target}` resolves to secret/key file `{rp.name}`, which is forbidden."
+                if not (mode == "delete" and rp.name.lower() in (".env.backup", ".env.bak")):
+                    return f"Blocked: target `{target}` resolves to secret/key file `{rp.name}`, which is forbidden."
     return None
 
 

@@ -2844,6 +2844,8 @@ def is_managed_repo(cand: Path) -> bool:
     try:
         if _is_change_package_dir(cand):
             return False
+        if cand.name == "openspec" and not (cand / ".git").exists():
+            return False
         if (
             (cand / "openspec").is_dir()
             or (cand / "specs" / "index.md").is_file()

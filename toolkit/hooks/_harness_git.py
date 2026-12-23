@@ -933,23 +933,48 @@ def _git_committed_files_since(
         return set(), set()
 
 
+def _git_head_blob_sha256(repo_root: Path, rel: str) -> str:
+    """Return SHA-256 of `HEAD:<rel>` (or `'__DELETED__'` if absent in HEAD, `''` on git error)."""
+    prefix = _git_toplevel_prefix(repo_root)
+    git_rel = f"{prefix}/{rel}" if prefix else rel
+    try:
+        r = subprocess.run(
+            ["git", "show", f"HEAD:{git_rel}"],
+            cwd=repo_root, capture_output=True, check=False, timeout=1,
+        )
+        if r.returncode != 0:
+            err = r.stderr.decode("utf-8", errors="replace").lower()
+            if "does not exist" in err or "exists on disk, but not in" in err or "path '" in err:
+                return "__DELETED__"
+            return ""
+        return hashlib.sha256(r.stdout).hexdigest()
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
 def _filter_external_working_tree_files(
     repo_root: Path,
     newly_dirty: set[str],
     srec: dict,
     session_created_shas: set[str],
+    *,
+    committed_since: set[str] | None = None,
 ) -> set[str]:
     """Exclude dirty/committed files matching verbatim pre-session dirty edits, stashes, active merges, or inter-turn human edits."""
     if not newly_dirty:
         return newly_dirty
     # 0. Verbatim pre-session dirty edits (e.g. user asked agent to commit their own pre-existing edits)
+    #    For committed files, verify BOTH HEAD:<rel> AND working-tree content match `baseline_dirty_hashes`.
     base_dirty_h = srec.get("baseline_dirty_hashes")
     if isinstance(base_dirty_h, dict) and base_dirty_h:
         kept0: set[str] = set()
         for rel in newly_dirty:
-            cur_h = _file_sha256(repo_root / rel) or "__DELETED__"
-            if base_dirty_h.get(rel) == cur_h:
-                continue
+            expected_h = base_dirty_h.get(rel)
+            if expected_h:
+                cur_h = _file_sha256(repo_root / rel) or "__DELETED__"
+                if cur_h == expected_h:
+                    if not committed_since or rel not in committed_since or _git_head_blob_sha256(repo_root, rel) == expected_h:
+                        continue
             kept0.add(rel)
         newly_dirty = kept0
         if not newly_dirty:
@@ -959,9 +984,12 @@ def _filter_external_working_tree_files(
     if isinstance(ext_human, dict) and ext_human:
         kept: set[str] = set()
         for rel in newly_dirty:
-            cur_h = _file_sha256(repo_root / rel) or "__DELETED__"
-            if ext_human.get(rel) == cur_h:
-                continue
+            expected_h = ext_human.get(rel)
+            if expected_h:
+                cur_h = _file_sha256(repo_root / rel) or "__DELETED__"
+                if cur_h == expected_h:
+                    if not committed_since or rel not in committed_since or _git_head_blob_sha256(repo_root, rel) == expected_h:
+                        continue
             kept.add(rel)
         newly_dirty = kept
         if not newly_dirty:

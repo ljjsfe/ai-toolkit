@@ -92,6 +92,7 @@ from _harness_shell import (  # noqa: E402
     _extract_codex_exec_calls,
     _extract_docker_exec_inner,
     _extract_git_head_revert_paths_from_tokens,
+    _extract_kubectl_exec_inner,
     _extract_nested_shell_scripts,
     _format_printf_args,
     _git_subcommand_with_cwd,
@@ -266,15 +267,16 @@ _NON_VERIFY_TASK_EXACT = frozenset({
     "dev", "serve", "server", "start", "stop", "restart", "up", "down", "watch", "storybook",
     "shell", "repl", "console", "login", "logout", "link", "unlink", "connect",
     "deploy", "release", "publish", "push", "tag", "bump",
-    "migrate", "migration", "makemigrations", "seed", "reset", "prune", "gc", "telemetry", "daemon", "bin",
+    "migrate", "migration", "makemigrations", "upgrade", "downgrade", "seed", "reset", "prune", "gc", "telemetry", "daemon", "bin",
     "report", "graph", "show", "repair", "changed", "diff", "site", "logs", "tail", "open",
     "gen", "generate", "codegen", "doc", "docs", "runserver", "noop", "echo", "true", "false", "print", "hello",
 })
 _PY_NON_VERIFY_MODS = frozenset({
-    "pip", "pip3", "wheel", "twine", "virtualenv", "setuptools", "flit", "hatchling", "spec_check", "check_indexes",
+    "pip", "pip3", "wheel", "twine", "virtualenv", "venv", "ensurepip", "setuptools", "flit", "hatchling",
+    "uvicorn", "gunicorn", "hypercorn", "granian", "spec_check", "check_indexes",
 })
 _GENERIC_VERIFY_SUBCMDS = frozenset({
-    "test", "tests", "check", "checks", "lint", "typecheck", "verify", "validate", "ci", "e2e", "audit", "vet", "spec", "specs",
+    "test", "check", "lint", "typecheck", "verify", "validate", "ci", "e2e", "audit", "vet",
 })
 _GENERIC_NON_VERIFY_PROGS = frozenset({
     "git", "docker", "docker-compose", "podman", "podman-compose", "kubectl",
@@ -290,10 +292,13 @@ _NON_VERIFY_TASK_SUFFIXES = (
 )
 _NON_VERIFY_TASK_PREFIXES = ("db:", "dependency:", "versions:", "wrapper:", "archetype:", "help:")
 _NON_VERIFY_SHELL_UTILS = frozenset({
-    "echo", "printf", "true", "false", "cat", "ls", "pwd", "grep", "egrep", "fgrep", "rg",
+    "echo", "printf", "true", "false", "cat", "ls", "pwd", "grep", "egrep", "fgrep", "rg", "ag", "ack",
     "head", "tail", "wc", "sed", "gsed", "awk", "gawk", "sleep", "date", "seq", "git",
-    "rm", "cp", "mv", "mkdir", "touch", "chmod", "chown", "find", "which", "id", "whoami",
-    "uname", "env", "printenv", "sort", "uniq", "cut", "tr", "tee", "yes", "stat", "readlink",
+    "rm", "cp", "mv", "mkdir", "touch", "chmod", "chown", "find", "fd", "fdfind", "which", "id", "whoami",
+    "uname", "env", "printenv", "sort", "uniq", "cut", "tr", "tee", "yes", "stat", "readlink", "realpath",
+    "dirname", "basename", "tree", "du", "df", "man", "tldr", "less", "more", "bat", "exa", "eza", "lsd",
+    "file", "strings", "hexdump", "xxd", "od", "diff", "cmp", "comm", "jq", "yq", "fzf", "open", "xdg-open",
+    "pbcopy", "pbpaste",
 })
 _SHORT_V_IS_VERSION_PROGS = frozenset({
     "tsc", "vue-tsc", "eslint", "prettier", "biome", "vite", "next", "webpack", "esbuild",
@@ -320,17 +325,18 @@ _UNMASKED_HARD_FAILURE_RE = re.compile(
     r"^\s*#\s*fail\s+[1-9]\d*\b|^\s*not ok\s+\d+\b|\b(?:TEST|BUILD)\s+FAILED\b|\berror TS\d+\b)"
 )
 _PY_STDLIB_MODS: frozenset[str] = getattr(sys, "stdlib_module_names", frozenset()) | frozenset({
-    "abc", "argparse", "ast", "asyncio", "base64", "bisect", "builtins", "collections",
-    "concurrent", "configparser", "contextlib", "copy", "csv", "ctypes", "dataclasses",
-    "datetime", "decimal", "difflib", "email", "enum", "errno", "fnmatch", "fractions",
-    "functools", "gc", "glob", "gzip", "hashlib", "heapq", "hmac", "html", "http",
+    "abc", "argparse", "ast", "asyncio", "base64", "bisect", "builtins", "calendar", "cProfile",
+    "collections", "concurrent", "configparser", "contextlib", "copy", "csv", "ctypes", "dataclasses",
+    "datetime", "decimal", "difflib", "dis", "email", "ensurepip", "enum", "errno", "fnmatch", "fractions",
+    "functools", "gc", "glob", "gzip", "hashlib", "heapq", "hmac", "html", "http", "idlelib",
     "importlib", "inspect", "io", "itertools", "json", "keyword", "locale", "logging",
-    "math", "mimetypes", "multiprocessing", "numbers", "operator", "os", "pathlib",
-    "pickle", "platform", "posixpath", "pprint", "queue", "random", "re", "secrets",
-    "select", "shlex", "shutil", "signal", "socket", "sqlite3", "ssl", "stat",
-    "statistics", "string", "struct", "subprocess", "sys", "tarfile", "tempfile",
-    "textwrap", "threading", "time", "tomllib", "traceback", "types", "typing",
-    "unicodedata", "unittest", "urllib", "uuid", "warnings", "weakref", "xml", "zipfile", "zlib",
+    "math", "mimetypes", "modulefinder", "multiprocessing", "numbers", "operator", "os", "pathlib", "pdb",
+    "pickle", "platform", "posixpath", "pprint", "profile", "pstats", "pydoc", "queue", "random", "re", "runpy",
+    "secrets", "select", "shlex", "shutil", "signal", "site", "socket", "sqlite3", "ssl", "stat",
+    "statistics", "string", "struct", "subprocess", "sys", "sysconfig", "tabnanny", "tarfile", "tempfile",
+    "textwrap", "threading", "time", "timeit", "tokenize", "tomllib", "trace", "traceback", "turtledemo",
+    "types", "typing", "unicodedata", "unittest", "urllib", "uuid", "venv", "warnings", "weakref",
+    "webbrowser", "xml", "zipapp", "zipfile", "zlib",
 })
 _HOST_FLAG_PROGS = frozenset({
     "psql", "mysql", "mariadb", "redis-cli", "ssh", "scp", "sftp", "curl",
@@ -530,6 +536,13 @@ def _unwrap_transparent_runners(toks: list[str]) -> list[str]:
                 if inner_toks:
                     u = inner_toks
                     continue
+        if p0 == "kubectl":
+            inner_kb = _extract_kubectl_exec_inner(u)
+            if inner_kb:
+                inner_toks = _strip_shell_wrappers_and_keywords(_shlex_tokens(inner_kb))
+                if inner_toks:
+                    u = inner_toks
+                    continue
         break
     return u
 
@@ -653,7 +666,34 @@ def _is_pure_print_script(prog: str, rest: list[str], stdin_code: str | None = N
         node_trivial_stmt = re.compile(
             r"""^\s*(?:(?:console\.(?:log|info|warn|error)|process\.(?:stdout|stderr)\.write)\s*\(\s*(?:['"`][^'"`]*['"`]|\d+|\w+)\s*\)|process\.exit\s*\(\s*0?\s*\)|(?:const|let|var)\s+\w+\s*=\s*(?:['"`][^'"`]*['"`]|\d+|true|false|null|undefined)|['"`][^'"`]*['"`]|true|false|null|undefined|\d+(?:\s*[+\-*/]\s*\d+)*)\s*$"""
         )
-        stmts = [s for s in re.split(r"[;\n]+", code) if s.strip()]
+        stmts: list[str] = []
+        cur_s: list[str] = []
+        q_js: str | None = None
+        i_js, n_js = 0, len(code)
+        while i_js < n_js:
+            c_js = code[i_js]
+            if q_js:
+                cur_s.append(c_js)
+                if c_js == "\\" and i_js + 1 < n_js:
+                    cur_s.append(code[i_js + 1])
+                    i_js += 2
+                    continue
+                if c_js == q_js:
+                    q_js = None
+            elif c_js in ("'", '"', "`"):
+                q_js = c_js
+                cur_s.append(c_js)
+            elif c_js in (";", "\n"):
+                s_part = "".join(cur_s).strip()
+                if s_part:
+                    stmts.append(s_part)
+                cur_s = []
+            else:
+                cur_s.append(c_js)
+            i_js += 1
+        tail_s = "".join(cur_s).strip()
+        if tail_s:
+            stmts.append(tail_s)
         return not stmts or all(bool(node_trivial_stmt.match(s)) for s in stmts)
     if prog in ("ruby", "perl", "php"):
         return bool(re.fullmatch(r"""\s*(?:(?:puts|print|printf|echo)\s*\(?\s*['"][^'"]*['"]\s*\)?\s*;?\s*)+""", code))
@@ -812,14 +852,21 @@ def _subcmd_positional_args(prog: str, rest: list[str]) -> list[str]:
 
 def _build_runner_accepts(prog: str, rest: list[str], cwd_s: str, repo_s: str) -> bool:
     """Evaluate generic build/task runners by excluding known maintenance/dry-run invocations."""
-    if any(t in ("-n", "--dry-run", "--dry", "--just-print", "--recon") for t in rest):
+    if any(t in ("-n", "--dry-run", "--dry", "--just-print", "--recon") or t.startswith(("--dry=", "--dry-run=")) for t in rest):
         return False
     if prog in ("just", "task", "tox") and any(t in ("-l", "--list") for t in rest):
         return False
     vflags = _RUNNER_VFLAGS.get(prog, frozenset())
     if prog in ("make", "gmake"):
-        if any(t in ("-q", "--question") for t in rest):
-            return False
+        for t in rest:
+            if t in ("-q", "--question", "-t", "--touch"):
+                return False
+            if t.startswith("-") and not t.startswith("--") and len(t) > 1:
+                for ch_m in t[1:]:
+                    if ch_m in ("f", "C", "I", "o", "W", "E", "j", "l"):
+                        break
+                    if ch_m in ("n", "q", "t"):
+                        return False
         targets = _pos_args_skipping(rest, vflags, opt_num_flags=frozenset({"-j", "--jobs", "-l", "--load-average"}), skip_kv=True)
         return not targets or any(not _is_non_verify_task_name(prog, tgt) for tgt in targets)
     if prog in ("gradle", "gradlew"):
@@ -1020,7 +1067,7 @@ def _is_verification_segment(
             i += 1
         if len(pos_pkg) >= 3 and pos_pkg[0] == "workspace":
             pos_pkg = pos_pkg[2:]
-        if not pos_pkg or (pos_pkg[0] in _JS_PKG_NON_VERIF_SUBS and not (pos_pkg[0] == "ci" and prog != "npm")):
+        if not pos_pkg or (pos_pkg[0] in _JS_PKG_NON_VERIF_SUBS and not (pos_pkg[0] == "ci" and prog == "yarn")):
             return False
         if pos_pkg[0] in ("test", "t", "tst", "build", "lint", "typecheck", "check", "verify", "e2e", "audit", "compile"):
             return True
@@ -2331,6 +2378,17 @@ def _record_stop_blocked_state(repo_root: Path, session_id: str, flagged_files: 
         _write_guard_session_receipt(repo_root, session_id, srec)
 
 
+def _unchanged_baseline_dirty(repo_root: Path, srec: dict, baseline: set[str]) -> set[str]:
+    """Return pre-session dirty paths whose on-disk content still matches `baseline_dirty_hashes`."""
+    base_dirty_h = srec.get("baseline_dirty_hashes")
+    if not isinstance(base_dirty_h, dict) or not base_dirty_h:
+        return baseline
+    return {
+        r for r in baseline
+        if r not in base_dirty_h or (_file_sha256(repo_root / r) or "__DELETED__") == base_dirty_h[r]
+    }
+
+
 def _git_reconcile_block_reason(
     repo_root: Path,
     session_id: str,
@@ -2396,11 +2454,14 @@ def _git_reconcile_block_reason(
         if baseline_head
         else (set(), set())
     )
+    unchanged_base = _unchanged_baseline_dirty(repo_root, srec, baseline)
     raw_newly_dirty = {
-        r for r in ((cur_dirty - baseline) | committed_since)
+        r for r in ((cur_dirty - unchanged_base) | committed_since)
         if r not in captured_outs and not _is_reconcile_noise(r, repo_root=repo_root)
     }
-    newly_dirty = _filter_external_working_tree_files(repo_root, raw_newly_dirty, srec, session_created_shas)
+    newly_dirty = _filter_external_working_tree_files(
+        repo_root, raw_newly_dirty, srec, session_created_shas, committed_since=committed_since
+    )
     exempt_git_paths.update(raw_newly_dirty - newly_dirty)
     if exempt_git_paths:
         edited_prod_files.difference_update(exempt_git_paths)
@@ -2560,8 +2621,9 @@ def _persist_reconciled_git_state(
     rec_prod = dict(srec.get("reconciled_prod_hashes") or {}) if isinstance(srec.get("reconciled_prod_hashes"), dict) else {}
     rec_arch = dict(srec.get("reconciled_archives") or {}) if isinstance(srec.get("reconciled_archives"), dict) else {}
     unver_prod = dict(srec.get("unverified_prod_hashes") or {}) if isinstance(srec.get("unverified_prod_hashes"), dict) else {}
+    unchanged_base = _unchanged_baseline_dirty(repo_root, srec, baseline)
     changed = False
-    for rel in (cur_dirty - baseline) | committed_since:
+    for rel in (cur_dirty - unchanged_base) | committed_since:
         h = _file_sha256(repo_root / rel)
         if audited_living and LIVING_SPEC_PATH_RE.match(rel):
             liv_h = h or "__DELETED__"
@@ -2632,8 +2694,9 @@ def _has_overflowed_turn_unverified_edit(repo_root: Path | None, session_id: str
         cur_dirty = _git_dirty_files(repo_root)
         if cur_dirty:
             baseline = {str(x) for x in (srec.get("baseline_dirty") or []) if isinstance(x, str)}
+            unchanged_base = _unchanged_baseline_dirty(repo_root, srec, baseline)
             rec_prod = srec.get("reconciled_prod_hashes") if isinstance(srec.get("reconciled_prod_hashes"), dict) else {}
-            for rel in cur_dirty - baseline:
+            for rel in cur_dirty - unchanged_base:
                 if _is_reconcile_noise(rel, repo_root=repo_root):
                     continue
                 rl = rel.strip().lower()
