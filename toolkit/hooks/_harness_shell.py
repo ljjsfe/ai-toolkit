@@ -720,9 +720,7 @@ def _extract_balanced_arg(text: str, start_idx: int) -> str | None:
 
 
 def _extract_balanced_call_arg(text: str, start_idx: int) -> str | None:
-    n, depth = len(text), 1
-    quote: str | None = None
-    esc = False
+    n, depth, quote, esc = len(text), 1, None, False
     for i in range(start_idx, n):
         c = text[i]
         if quote:
@@ -744,11 +742,9 @@ def _extract_balanced_call_arg(text: str, start_idx: int) -> str | None:
 
 
 def _split_js_args(arg_expr: str) -> list[str]:
-    """Split a top-level JS call argument list on commas, respecting quotes and nested brackets."""
     args: list[str] = []
     cur: list[str] = []
-    quote: str | None = None
-    esc, depth = False, 0
+    quote, esc, depth = None, False, 0
     for c in arg_expr:
         if quote:
             cur.append(c)
@@ -778,156 +774,25 @@ def _split_js_args(arg_expr: str) -> list[str]:
     return args
 
 
-def _split_js_top_level_plus(expr: str) -> list[str]:
-    """Split a JS expression on top-level `+` operators outside quotes and brackets."""
-    terms: list[str] = []
-    cur: list[str] = []
-    quote: str | None = None
-    esc, depth = False, 0
-    for c in expr:
-        if quote:
-            cur.append(c)
-            if esc:
-                esc = False
-            elif c == "\\":
-                esc = True
-            elif c == quote:
-                quote = None
-        elif c in ('"', "'", "`"):
-            quote = c
-            cur.append(c)
-        elif c in "([{":
-            depth += 1
-            cur.append(c)
-        elif c in ")]}":
-            depth = max(0, depth - 1)
-            cur.append(c)
-        elif c == "+" and depth == 0:
-            terms.append("".join(cur).strip())
-            cur = []
-        else:
-            cur.append(c)
-    tail = "".join(cur).strip()
-    if tail:
-        terms.append(tail)
-    return terms
-
-
-def _eval_js_str_array(expr: str, js_vars: dict[str, str], js_arrays: dict[str, list[str]] | None = None) -> list[str] | None:
+def _eval_js_lit(expr: str, js_vars: dict[str, str]) -> str | None:
     s = expr.strip()
-    if js_arrays and s in js_arrays:
-        return list(js_arrays[s])
-    if not (s.startswith("[") and s.endswith("]")):
-        return None
-    inner = s[1:-1].strip()
-    if not inner:
-        return []
-    out: list[str] = []
-    for item in _split_js_args(inner):
-        val = _eval_js_str_expr(item, js_vars, js_arrays)
-        if val is None:
-            return None
-        out.append(val)
-    return out
-
-
-def _eval_js_single_term(term: str, js_vars: dict[str, str], js_arrays: dict[str, list[str]] | None = None) -> str | None:
-    s = term.strip()
     if not s:
         return None
-    if re.fullmatch(r"(?:(?:[A-Za-z_$][A-Za-z0-9_$]*|require\s*\(\s*['\"](?:node:)?os['\"]\s*\))\s*\.\s*)?homedir\s*\(\s*\)", s):
-        return str(Path.home())
-    if re.fullmatch(r"process\.env\.HOME", s):
-        return str(Path.home())
-    m_join = re.fullmatch(r"(.+?)\.join\s*\((.*)\)", s, re.S)
-    if m_join:
-        arr = _eval_js_str_array(m_join.group(1), js_vars, js_arrays)
-        if arr is not None:
-            sep_raw = m_join.group(2).strip()
-            sep = "," if not sep_raw else _eval_js_str_expr(sep_raw, js_vars, js_arrays)
-            if sep is not None:
-                return sep.join(arr)
     if s[0] in ('"', "'", "`"):
         lit = _extract_balanced_arg(s, 0)
-        if not lit or len(lit) != len(s):
+        if not lit or len(lit) != len(s) or (s[0] == "`" and "${" in lit):
             return None
-        if s[0] == "`" and "${" in lit:
-            inner_tpl = lit[1:-1]
-            def _sub_tpl(mt: re.Match[str]) -> str:
-                ev = _eval_js_str_expr(mt.group(1), js_vars, js_arrays)
-                return ev if ev is not None else "__DYN__"
-            return re.sub(r"\$\{([^}]+)\}", _sub_tpl, inner_tpl)
         if s[0] == '"':
             try:
                 return json.loads(lit)
             except json.JSONDecodeError:
                 return lit[1:-1]
         return lit[1:-1]
-    if re.fullmatch(r"[A-Za-z_$][A-Za-z0-9_$]*", s):
-        return js_vars.get(s)
-    return None
-
-
-def _eval_js_str_expr(expr: str, js_vars: dict[str, str], js_arrays: dict[str, list[str]] | None = None) -> str | None:
-    """Evaluate JS string literals, template `${...}`, string vars, `os.homedir()`, `.join(sep)`, and `+` concatenation."""
-    s = expr.strip()
-    if not s:
-        return None
-    terms = _split_js_top_level_plus(s)
-    if not terms:
-        return None
-    parts: list[str] = []
-    for t in terms:
-        val = _eval_js_single_term(t, js_vars, js_arrays)
-        if val is None:
-            return None
-        parts.append(val)
-    return "".join(parts)
-
-
-def _collect_js_vars_and_arrays(raw_code: str) -> tuple[dict[str, str], dict[str, list[str]], dict[str, str]]:
-    js_vars: dict[str, str] = {}
-    js_arrays: dict[str, list[str]] = {}
-    js_objs: dict[str, str] = {}
-    for m in re.finditer(r"\b(?:const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*=", raw_code):
-        vname = m.group(1)
-        pos, n = m.end(), len(raw_code)
-        quote: str | None = None
-        esc, depth, end = False, 0, pos
-        while end < n:
-            c = raw_code[end]
-            if quote:
-                if esc:
-                    esc = False
-                elif c == "\\":
-                    esc = True
-                elif c == quote:
-                    quote = None
-            elif c in ('"', "'", "`"):
-                quote = c
-            elif c in "([{":
-                depth += 1
-            elif c in ")]}":
-                depth = max(0, depth - 1)
-            elif c in (";", "\n") and depth == 0:
-                break
-            end += 1
-        rhs = raw_code[pos:end].strip()
-        if rhs.startswith("{") and rhs.endswith("}"):
-            js_objs[vname] = rhs
-            continue
-        arr = _eval_js_str_array(rhs, js_vars, js_arrays)
-        if arr is not None:
-            js_arrays[vname] = arr
-            continue
-        val = _eval_js_str_expr(rhs, js_vars, js_arrays)
-        if val is not None:
-            js_vars[vname] = val
-    return js_vars, js_arrays, js_objs
+    return js_vars.get(s) if re.fullmatch(r"[A-Za-z_$][A-Za-z0-9_$]*", s) else None
 
 
 _NODE_FS_WRITE_NAMES = frozenset({
-    "writeFileSync", "writeFile", "appendFileSync", "appendFile",
+    "writeFileSync", "writeFile", "appendFileSync", "appendFile", "createWriteStream",
     "unlinkSync", "unlink", "rmSync", "rm", "rmdirSync", "rmdir", "truncateSync", "truncate",
 })
 _NODE_FS_TWO_ARG_NAMES = frozenset({
@@ -936,30 +801,23 @@ _NODE_FS_TWO_ARG_NAMES = frozenset({
 _NODE_CP_EXEC_NAMES = frozenset({
     "execSync", "exec", "spawnSync", "spawn", "execFileSync", "execFile",
 })
+_NODE_API_CALL_RE = re.compile(
+    r"(?:\b[A-Za-z_$][A-Za-z0-9_$]*\s*\.\s*|\b)("
+    + "|".join(sorted(_NODE_FS_WRITE_NAMES | _NODE_FS_TWO_ARG_NAMES | _NODE_CP_EXEC_NAMES, key=len, reverse=True))
+    + r")\s*\("
+)
 
 
 def extract_node_script_info(
     code: str, cwd: Path | None = None, repo_root: Path | None = None
 ) -> tuple[list[tuple[str, str]], list[str], list[str]]:
-    """Unified Node.js inline-script extractor returning `(write_targets, child_process_cmds, delete_targets)`."""
-    js_vars, js_arrays, _ = _collect_js_vars_and_arrays(code)
+    """Lightweight Node.js inline-script write/exec scanner (dynamic targets fail closed to `<inline-script-write>`)."""
+    js_vars: dict[str, str] = {}
+    for m_v in re.finditer(r"""\b(?:const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*(?:"([^"\\\n]*)"|'([^'\\\n]*)')""", code):
+        js_vars[m_v.group(1)] = m_v.group(2) if m_v.group(2) is not None else (m_v.group(3) or "")
     writes: list[tuple[str, str]] = []
     cmds: list[str] = []
     dels: list[str] = []
-
-    cp_aliases: dict[str, str] = {n: n for n in _NODE_CP_EXEC_NAMES}
-    fs_aliases: dict[str, str] = {n: n for n in (_NODE_FS_WRITE_NAMES | _NODE_FS_TWO_ARG_NAMES)}
-    for m_des in re.finditer(r"\{\s*([^}]+)\s*\}\s*=\s*(?:await\s+)?(?:require|import)\s*\(\s*['\"](?:node:)?(child_process|fs(?:/promises)?)['\"]\s*\)", code):
-        mod_k = m_des.group(2)
-        for part in m_des.group(1).split(","):
-            part = part.strip()
-            if not part:
-                continue
-            orig, alias = (part.partition(":")[0].strip(), part.partition(":")[2].strip()) if ":" in part else (part, part)
-            if mod_k == "child_process" and orig in _NODE_CP_EXEC_NAMES:
-                cp_aliases[alias] = orig
-            elif mod_k.startswith("fs") and orig in (_NODE_FS_WRITE_NAMES | _NODE_FS_TWO_ARG_NAMES):
-                fs_aliases[alias] = orig
 
     def _emit_js(mode: str, raw_p: str | None, src_for_dir: str | None = None) -> None:
         if raw_p is None:
@@ -974,44 +832,29 @@ def extract_node_script_info(
         if _not_scratch_target(str(abs_d), cwd=cwd, repo_root=repo_root) or _is_secret_path(str(abs_d)):
             writes.append((mode, str(abs_d) if cwd is not None else d_exp))
 
-    all_names = sorted(set(cp_aliases.keys()) | set(fs_aliases.keys()), key=len, reverse=True)
-    if not all_names:
-        return writes, cmds, dels
-    call_re = re.compile(r"(?:\b[A-Za-z_$][A-Za-z0-9_$]*\s*\.\s*|\b)(" + "|".join(re.escape(n) for n in all_names) + r")\s*\(")
-    for m in call_re.finditer(code):
+    for m in _NODE_API_CALL_RE.finditer(code):
         fn_tok = m.group(1)
         arg_raw = _extract_balanced_call_arg(code, m.end())
         if arg_raw is None:
             continue
         arg_list = _split_js_args(arg_raw)
-        if fn_tok in cp_aliases:
-            orig_cp = cp_aliases[fn_tok]
-            if not arg_list:
-                continue
-            first = _eval_js_str_expr(arg_list[0], js_vars, js_arrays)
+        if fn_tok in _NODE_CP_EXEC_NAMES and arg_list:
+            first = _eval_js_lit(arg_list[0], js_vars)
             if first:
-                if orig_cp in ("spawnSync", "spawn", "execFileSync", "execFile") and len(arg_list) >= 2:
-                    arr_args = _eval_js_str_array(arg_list[1], js_vars, js_arrays)
-                    if arr_args is not None:
-                        cmds.append(" ".join([shlex.quote(first)] + [shlex.quote(a) for a in arr_args]))
-                        continue
                 cmds.append(first)
             else:
                 writes.append(("update", "<inline-script-write>"))
-        elif fn_tok in fs_aliases:
-            orig_fs = fs_aliases[fn_tok]
-            if orig_fs in _NODE_FS_TWO_ARG_NAMES and len(arg_list) >= 2:
-                src_v = _eval_js_str_expr(arg_list[0], js_vars, js_arrays)
-                dst_v = _eval_js_str_expr(arg_list[1], js_vars, js_arrays)
-                if orig_fs in ("renameSync", "rename") and src_v:
-                    _emit_js("delete", src_v)
-                if orig_fs in ("symlinkSync", "symlink") and src_v and _is_secret_path(src_v):
-                    writes.append(("update", src_v))
-                _emit_js("update", dst_v, src_for_dir=src_v)
-            elif orig_fs in _NODE_FS_WRITE_NAMES and arg_list:
-                op_m = "delete" if orig_fs in ("unlinkSync", "unlink", "rmSync", "rm", "rmdirSync", "rmdir") else "update"
-                p_v = _eval_js_str_expr(arg_list[0], js_vars, js_arrays)
-                _emit_js(op_m, p_v)
+        elif fn_tok in _NODE_FS_TWO_ARG_NAMES and len(arg_list) >= 2:
+            src_v = _eval_js_lit(arg_list[0], js_vars)
+            dst_v = _eval_js_lit(arg_list[1], js_vars)
+            if fn_tok in ("renameSync", "rename") and src_v:
+                _emit_js("delete", src_v)
+            if fn_tok in ("symlinkSync", "symlink") and src_v and _is_secret_path(src_v):
+                writes.append(("update", src_v))
+            _emit_js("update", dst_v, src_for_dir=src_v)
+        elif fn_tok in _NODE_FS_WRITE_NAMES and arg_list:
+            op_m = "delete" if fn_tok in ("unlinkSync", "unlink", "rmSync", "rm", "rmdirSync", "rmdir") else "update"
+            _emit_js(op_m, _eval_js_lit(arg_list[0], js_vars))
     return writes, cmds, dels
 
 
@@ -1019,7 +862,6 @@ def _extract_js_string_field(
     obj_raw: str,
     keys: tuple[str, ...],
     js_vars: dict[str, str] | None = None,
-    js_arrays: dict[str, list[str]] | None = None,
 ) -> str | None:
     key_pat = "|".join(re.escape(k) for k in keys)
     m = re.search(rf"""(?:["']?(?:{key_pat})["']?)\s*:\s*""", obj_raw)
@@ -1051,7 +893,7 @@ def _extract_js_string_field(
     rhs = obj_raw[pos:end].strip()
     if not rhs:
         return None
-    val = _eval_js_str_expr(rhs, js_vars or {}, js_arrays)
+    val = _eval_js_lit(rhs, js_vars or {})
     if val is not None:
         return val
     lit = _extract_balanced_arg(obj_raw, m.end())
@@ -1073,7 +915,19 @@ _CODEX_CALL_PAT = re.compile(
 def _extract_codex_exec_calls(raw_code: object) -> list[tuple[str, object]]:
     if not isinstance(raw_code, str):
         return []
-    js_vars, js_arrays, js_objs = _collect_js_vars_and_arrays(raw_code)
+    js_vars: dict[str, str] = {}
+    js_objs: dict[str, str] = {}
+    for m_v in re.finditer(r"""\b(?:const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*""", raw_code):
+        vname = m_v.group(1)
+        val_raw = _extract_balanced_arg(raw_code, m_v.end())
+        if not val_raw:
+            continue
+        if val_raw.startswith("{"):
+            js_objs[vname] = val_raw
+        else:
+            lit_v = _eval_js_lit(val_raw, js_vars)
+            if lit_v is not None:
+                js_vars[vname] = lit_v
     calls: list[tuple[str, object]] = []
 
     alias_map: dict[str, str] = {}
@@ -1101,10 +955,10 @@ def _extract_codex_exec_calls(raw_code: object) -> list[tuple[str, object]]:
                 return
             except json.JSONDecodeError:
                 pass
-            wd = _extract_js_string_field(eff_arg, ("workdir", "cwd", "Cwd"), js_vars, js_arrays)
-            sid = _extract_js_string_field(eff_arg, ("session_id",), js_vars, js_arrays)
+            wd = _extract_js_string_field(eff_arg, ("workdir", "cwd", "Cwd"), js_vars)
+            sid = _extract_js_string_field(eff_arg, ("session_id",), js_vars)
             if sub_name == "exec_command":
-                val = _extract_js_string_field(eff_arg, ("cmd", "command"), js_vars, js_arrays)
+                val = _extract_js_string_field(eff_arg, ("cmd", "command"), js_vars)
                 if val is not None:
                     obj: dict[str, str] = {"cmd": val}
                     if wd:
@@ -1115,20 +969,20 @@ def _extract_codex_exec_calls(raw_code: object) -> list[tuple[str, object]]:
                 else:
                     calls.append(("exec_command", {"cmd": "echo x > $CODEX_DYNAMIC_CMD"}))
             elif sub_name == "write_stdin":
-                val = _extract_js_string_field(eff_arg, ("chars",), js_vars, js_arrays)
+                val = _extract_js_string_field(eff_arg, ("chars",), js_vars)
                 if val and val.strip():
                     obj = {"cmd": val.strip()}
                     if sid:
                         obj["session_id"] = sid
                     calls.append(("exec_command", obj))
             elif sub_name == "apply_patch":
-                val = _extract_js_string_field(eff_arg, ("patch", "input"), js_vars, js_arrays)
+                val = _extract_js_string_field(eff_arg, ("patch", "input"), js_vars)
                 if val is not None:
                     calls.append(("apply_patch", {"patch": val}))
                 else:
                     calls.append(("exec_command", {"cmd": "echo x > $CODEX_DYNAMIC_PATCH"}))
         else:
-            eval_arg = _eval_js_str_expr(eff_arg, js_vars, js_arrays)
+            eval_arg = _eval_js_lit(eff_arg, js_vars)
             if eval_arg is not None:
                 if sub_name == "apply_patch":
                     calls.append(("apply_patch", eval_arg))
@@ -1144,7 +998,7 @@ def _extract_codex_exec_calls(raw_code: object) -> list[tuple[str, object]]:
             sub_name = m.group(1) or m.group(3)
             dyn_key = m.group(4)
             if not sub_name and dyn_key:
-                eval_k = _eval_js_str_expr(dyn_key, js_vars, js_arrays)
+                eval_k = _eval_js_lit(dyn_key, js_vars)
                 if eval_k in ("exec_command", "apply_patch", "write_stdin"):
                     sub_name = eval_k
                 else:
@@ -1178,7 +1032,7 @@ def _extract_codex_exec_calls(raw_code: object) -> list[tuple[str, object]]:
             elif arg_raw.startswith(("'", "`")):
                 inner = arg_raw[1:-1]
             elif arg_raw.startswith("{"):
-                inner = _extract_js_string_field(arg_raw, ("cmd", "command", "patch", "input"), js_vars, js_arrays) or ""
+                inner = _extract_js_string_field(arg_raw, ("cmd", "command", "patch", "input"), js_vars) or ""
             if inner:
                 calls.append(("apply_patch", inner) if "*** Begin Patch" in inner else ("exec_command", {"cmd": inner}))
     return calls
@@ -1244,99 +1098,104 @@ _ANSI_C_ESCAPES = {
 }
 
 
+_ANSI_C_ESC_RE = re.compile(r"\\(?:([abefnrtv\\'\"?])|x([0-9A-Fa-f]{1,2})|u([0-9A-Fa-f]{1,4})|U([0-9A-Fa-f]{1,8})|([0-7]{1,3}))")
+
+
 def _decode_ansi_c_quotes(seg: str) -> str:
-    """Convert unquoted bash/zsh ANSI-C `$'...'` literals into POSIX single-quoted strings for `shlex.split`."""
+    """Convert unquoted bash/zsh ANSI-C `$'...'` literals into POSIX-quoted strings for `shlex.split`."""
     if "$'" not in seg:
         return seg
     out: list[str] = []
-    i, n = 0, len(seg)
-    in_sq = False
-    in_dq = False
+    in_sq, in_dq, i, n = False, False, 0, len(seg)
+
+    def _sub_esc(m: re.Match[str]) -> str:
+        if m.group(1) is not None:
+            return _ANSI_C_ESCAPES[m.group(1)]
+        if m.group(2) is not None:
+            return chr(int(m.group(2), 16))
+        if m.group(3) is not None or m.group(4) is not None:
+            cp = int(m.group(3) or m.group(4), 16)
+            return chr(cp) if 0 <= cp <= 0x10FFFF else m.group(0)
+        return chr(int(m.group(5), 8) & 0xFF)
+
     while i < n:
         ch = seg[i]
+        if in_sq:
+            out.append(ch)
+            in_sq = ch != "'"
+            i += 1
+        elif in_dq or ch == "\\":
+            if ch == "\\" and i + 1 < n:
+                out.append(seg[i : i + 2])
+                i += 2
+            else:
+                out.append(ch)
+                if ch == '"':
+                    in_dq = False
+                i += 1
+        elif ch == "'":
+            in_sq = True
+            out.append(ch)
+            i += 1
+        elif ch == '"':
+            in_dq = True
+            out.append(ch)
+            i += 1
+        elif ch == "$" and i + 1 < n and seg[i + 1] == "'":
+            j = _skip_ansi_squote(seg, i)
+            if j > i + 2 and seg[j - 1] == "'":
+                decoded = _ANSI_C_ESC_RE.sub(_sub_esc, seg[i + 2 : j - 1])
+                if "'" not in decoded:
+                    out.append(f"'{decoded}'")
+                else:
+                    out.append('"' + decoded.replace("\\", "\\\\").replace('"', '\\"').replace("$", "\\$").replace("`", "\\`") + '"')
+                i = j
+            else:
+                out.append(ch)
+                i += 1
+        else:
+            out.append(ch)
+            i += 1
+    return "".join(out)
+
+
+def _strip_line_continuations(cmd: str) -> str:
+    """Remove POSIX `\\<newline>` line continuations outside single quotes (`'...'` and `$'...'`) once before segmentation."""
+    if "\\\n" not in cmd and "\\\r\n" not in cmd:
+        return cmd
+    out: list[str] = []
+    in_sq, in_dq, i, n = False, False, 0, len(cmd)
+    while i < n:
+        ch = cmd[i]
         if in_sq:
             out.append(ch)
             if ch == "'":
                 in_sq = False
             i += 1
-            continue
-        if in_dq:
-            if ch == "\\" and i + 1 < n:
-                out.append(seg[i : i + 2])
-                i += 2
-                continue
-            out.append(ch)
-            if ch == '"':
-                in_dq = False
-            i += 1
-            continue
-        if ch == "\\" and i + 1 < n:
-            out.append(seg[i : i + 2])
-            i += 2
-            continue
-        if ch == "'":
+        elif not in_dq and ch == "$" and i + 1 < n and cmd[i + 1] == "'":
+            j = _skip_ansi_squote(cmd, i)
+            out.append(cmd[i:j])
+            i = j
+        elif ch == "'" and not in_dq:
             in_sq = True
             out.append(ch)
             i += 1
-            continue
-        if ch == '"':
-            in_dq = True
+        elif ch == '"':
+            in_dq = not in_dq
             out.append(ch)
             i += 1
-            continue
-        if ch == "$" and i + 1 < n and seg[i + 1] == "'":
-            j = i + 2
-            chars: list[str] = []
-            closed = False
-            while j < n:
-                c = seg[j]
-                if c == "'":
-                    closed = True
-                    j += 1
-                    break
-                if c == "\\" and j + 1 < n:
-                    nxt = seg[j + 1]
-                    if nxt in _ANSI_C_ESCAPES:
-                        chars.append(_ANSI_C_ESCAPES[nxt])
-                        j += 2
-                        continue
-                    if nxt == "x":
-                        m_hx = re.match(r"[0-9A-Fa-f]{1,2}", seg[j + 2 :])
-                        if m_hx:
-                            chars.append(chr(int(m_hx.group(0), 16)))
-                            j += 2 + len(m_hx.group(0))
-                            continue
-                    if nxt in ("u", "U"):
-                        m_u = re.match(r"[0-9A-Fa-f]{1,4}" if nxt == "u" else r"[0-9A-Fa-f]{1,8}", seg[j + 2 :])
-                        if m_u:
-                            cp = int(m_u.group(0), 16)
-                            if 0 <= cp <= 0x10FFFF:
-                                chars.append(chr(cp))
-                                j += 2 + len(m_u.group(0))
-                                continue
-                    if nxt in "01234567":
-                        m_oct = re.match(r"[0-7]{1,3}", seg[j + 1 :])
-                        if m_oct:
-                            chars.append(chr(int(m_oct.group(0), 8) & 0xFF))
-                            j += 1 + len(m_oct.group(0))
-                            continue
-                    chars.append("\\")
-                    chars.append(nxt)
-                    j += 2
-                    continue
-                chars.append(c)
-                j += 1
-            if closed:
-                decoded = "".join(chars)
-                if "'" not in decoded:
-                    out.append(f"'{decoded}'")
-                else:
-                    esc = decoded.replace("\\", "\\\\").replace('"', '\\"').replace("$", "\\$").replace("`", "\\`")
-                    out.append(f'"{esc}"')
-                i = j
-                continue
-        out.append(ch)
-        i += 1
+        elif ch == "\\" and i + 1 < n:
+            if cmd[i + 1] == "\n":
+                i += 2
+            elif cmd[i + 1] == "\r" and i + 2 < n and cmd[i + 2] == "\n":
+                i += 3
+            else:
+                out.append(ch)
+                out.append(cmd[i + 1])
+                i += 2
+        else:
+            out.append(ch)
+            i += 1
     return "".join(out)
 
 
@@ -1345,7 +1204,7 @@ _FAST_SHLEX_ATOM_RE = re.compile(r"""'([^']*)'|"([^"\\]*(?:\\.[^"\\]*)*)"|\\(.)|
 
 
 def _fast_large_shlex_split(norm_seg: str) -> tuple[str, ...]:
-    """O(N) C-regex POSIX tokenizer for >32KB segments (preserves `\\\n` continuations and avoids slow stdlib `shlex.split`)."""
+    """O(N) C-regex POSIX tokenizer for >32KB segments (avoids slow stdlib `shlex.split`)."""
     out: list[str] = []
     for m in _FAST_SHLEX_WORD_RE.finditer(norm_seg):
         word = m.group(0)
@@ -1354,11 +1213,9 @@ def _fast_large_shlex_split(norm_seg: str) -> tuple[str, ...]:
             if am.group(1) is not None:
                 parts.append(am.group(1))
             elif am.group(2) is not None:
-                dq = am.group(2).replace("\\\n", "")
-                parts.append(re.sub(r'\\(["\\$`])', r"\1", dq))
+                parts.append(re.sub(r'\\(["\\$`])', r"\1", am.group(2)))
             elif am.group(3) is not None:
-                if am.group(3) != "\n":
-                    parts.append(am.group(3))
+                parts.append(am.group(3))
             elif am.group(4) is not None:
                 parts.append(am.group(4))
         out.append("".join(parts))
@@ -1392,9 +1249,9 @@ def _strip_subshell_parens(seg: str) -> str:
 
 
 def _parse_heredocs(cmd: str) -> tuple[str, list[dict[str, str]]]:
-    """Single-pass O(N) heredoc parser (immune to catastrophic backtracking on unclosed heredocs)."""
+    """Single-pass O(N) heredoc parser + POSIX line-continuation stripping on non-heredoc lines."""
     if "<<" not in cmd:
-        return cmd, []
+        return _strip_line_continuations(cmd), []
     lines = cmd.splitlines(keepends=True)
     out_lines: list[str] = []
     heredocs: list[dict[str, str]] = []
@@ -1449,11 +1306,12 @@ def _parse_heredocs(cmd: str) -> tuple[str, list[dict[str, str]]]:
                 "delim": delim,
                 "body": "".join(body_chunks),
             })
-    return "".join(out_lines), heredocs
+    return _strip_line_continuations("".join(out_lines)), heredocs
 
 
 def _iter_shell_segments_with_scopes(cmd: str, *, folded: bool = False) -> list[tuple[str, int, int, str, bool, tuple[int, ...], str, int]]:
     """Split shell command into `(segment, enter_subshells, exit_subshells, sep_after, guarded, scope_path, branch_kw, cond_brace_count)` preserving scopes and reachability."""
+    cmd = _strip_line_continuations(cmd)
     if not folded:
         cmd = _fold_large_shell_literals(cmd)
     raw_items: list[tuple[str, str]] = []
@@ -1670,6 +1528,9 @@ def _iter_shell_segments_with_scopes(cmd: str, *, folded: bool = False) -> list[
         scope_path = tuple(f[0] for f in scope_frame_stack) + (cur_scope_id,)
         if body or enters or exits or branch_kw:
             out.append((body, enters, exits, sep, cond_guarded, scope_path, branch_kw, cond_brace_count))
+        elif closed_braces > 0 and sep == "|" and out:
+            pb, pen, pex, _psep, pg, psp, pbk, pcb = out[-1]
+            out[-1] = (pb, pen, pex, "|", pg, psp, pbk, pcb)
         if closed_case:
             case_depth = max(0, case_depth - 1)
         if closed_if:
@@ -1778,13 +1639,14 @@ def _non_flag_args(tokens: list[str]) -> list[str]:
     return out
 
 
+_SAFE_METADATA_ARG_RE = re.compile(r"^(?:-[A-Za-z0-9-]+|\+[A-Za-z0-9_%:T . -]+)$")
+
+
 def _expand_shell_vars_rich(
     raw: str,
     shell_vars: dict[str, str],
-    loop_vars: dict[str, list[str]] | None = None,
-    array_vars: dict[str, list[str]] | None = None,
 ) -> list[str]:
-    """Unified POSIX variable expander supporting `$V`, `${V}`, `${V:?msg}`, `${V:-def}`, `${V:+alt}`, `${ARR[n]}`, `$(pwd)`, and `for` vars."""
+    """POSIX variable expander supporting `$V`, `${V}`, `${V:?msg}`, `${V:-def}`, `${V:+alt}`, `$(pwd)`, and `$(git rev-parse --show-toplevel)`."""
     if "$" not in raw and "`" not in raw:
         return [raw]
     if "PWD" in shell_vars and ("$(pwd" in raw or "`pwd`" in raw or "$( pwd" in raw):
@@ -1799,11 +1661,6 @@ def _expand_shell_vars_rich(
         )
         if "$" not in raw and "`" not in raw:
             return [raw]
-    lv = loop_vars or {}
-    arrs = array_vars or {}
-    m_exact = re.fullmatch(r"\$\{?([A-Za-z_][A-Za-z0-9_]*)(?:[:?+-][^}]*)?\}?", raw)
-    if m_exact and m_exact.group(1) in lv:
-        return list(lv[m_exact.group(1)])
 
     def _lookup(vname: str) -> str | None:
         if vname in shell_vars:
@@ -1815,15 +1672,8 @@ def _expand_shell_vars_rich(
         return None
 
     def _sub(m: re.Match[str]) -> str:
-        if m.group(1) is not None and m.group(2) is not None:
-            aname, aidx = m.group(1), int(m.group(2))
-            if aname in arrs and 0 <= aidx < len(arrs[aname]):
-                return arrs[aname][aidx]
-            return m.group(0)
-        if m.group(3) is not None:
-            vname = m.group(3)
-            op = m.group(4) or ""
-            arg = m.group(5) or ""
+        if m.group(1) is not None:
+            vname, op, arg = m.group(1), m.group(2) or "", m.group(3) or ""
             val = _lookup(vname)
             if op in ("-", ":-"):
                 return val if (val if op == ":-" else val is not None) else arg
@@ -1832,19 +1682,15 @@ def _expand_shell_vars_rich(
             if op in ("+", ":+"):
                 return arg if (val if op == ":+" else val is not None) else ""
             return val if val is not None else m.group(0)
-        vname2 = m.group(6) or ""
-        val2 = _lookup(vname2)
+        val2 = _lookup(m.group(4) or "")
         return val2 if val2 is not None else m.group(0)
 
     expanded = re.sub(
-        r"\$\{([A-Za-z_][A-Za-z0-9_]*)\[(\d+)\]\}|\$\{([A-Za-z_][A-Za-z0-9_]*)(?:(:?[-?+])([^}]*))?\}|\$([A-Za-z_][A-Za-z0-9_]*)",
+        r"\$\{([A-Za-z_][A-Za-z0-9_]*)(?:(:?[-?+])([^}]*))?\}|\$([A-Za-z_][A-Za-z0-9_]*)",
         _sub,
         raw,
     )
     return [expanded]
-
-
-_SAFE_METADATA_ARG_RE = re.compile(r"^(?:-[A-Za-z0-9-]+|\+[A-Za-z0-9_%:T.-]+)$")
 
 
 def _subst_known_dir_cmdsubsts(seg_str: str, shell_vars: dict[str, str]) -> str:
@@ -1901,13 +1747,24 @@ def _eval_cmdsubst_for_var(inner: str, shell_vars: dict[str, str]) -> str:
     if not s:
         return "__DYNAMIC__"
     uq_s = _strip_quoted_text(s)
-    if any(ch in uq_s for ch in (";", "|", "&", "\n", ">", "<")):
+    if any(ch in uq_s for ch in (";", "&", "\n", ">", "<")):
+        return "__DYNAMIC__"
+    # Allow safe single-stage metadata pipes like `git branch --show-current | tr / -`
+    if "|" in uq_s:
+        if "||" in uq_s:
+            return "__DYNAMIC__"
+        pipe_idx = uq_s.index("|")
+        lhs, rhs = s[:pipe_idx].strip(), s[pipe_idx + 1 :].strip()
+        rhs_toks = _shlex_tokens(rhs)
+        if rhs_toks and Path(rhs_toks[0]).name in ("tr", "sed", "cut", "head") and "$" not in rhs and "`" not in rhs and "|" not in _strip_quoted_text(rhs):
+            if _eval_cmdsubst_for_var(lhs, shell_vars) == "__SAFE_TOKEN__":
+                return "__SAFE_TOKEN__"
         return "__DYNAMIC__"
     if s == "pwd" and "PWD" in shell_vars:
         return shell_vars["PWD"]
     if re.fullmatch(r"git\s+rev-parse\s+--show-toplevel", s) and "GIT_TOPLEVEL" in shell_vars:
         return shell_vars["GIT_TOPLEVEL"]
-    if re.fullmatch(r"git\s+(?:rev-parse\s+(?:--short(?:=\d+)?\s+)?HEAD|branch\s+--show-current)", s):
+    if re.fullmatch(r"git\s+(?:rev-parse\s+(?:(?:--short(?:=\d+)?|--abbrev-ref)\s+)?HEAD|branch\s+--show-current)", s):
         return "__SAFE_TOKEN__"
     mk_toks = _shlex_tokens(s)
     if not mk_toks:
@@ -1942,7 +1799,7 @@ def _eval_cmdsubst_for_var(inner: str, shell_vars: dict[str, str]) -> str:
                 return bname
         return "__DYNAMIC__"
     if p0 in ("echo", "printf") and "$" not in s and "`" not in s and len(s) <= 4096:
-        lit_out = _eval_pipe_producer(s, shell_vars)
+        lit_out = " ".join(a for a in mk_toks[1:] if a not in ("-n", "-e", "-E")) if p0 == "echo" else _format_printf_args(mk_toks[1:])
         if isinstance(lit_out, str) and lit_out.strip() and "\n" not in lit_out.strip():
             return lit_out.strip()
         return "__DYNAMIC__"
@@ -1955,6 +1812,7 @@ def _eval_cmdsubst_for_var(inner: str, shell_vars: dict[str, str]) -> str:
         if all(
             _SAFE_METADATA_ARG_RE.fullmatch(arg)
             and ".." not in arg
+            and "/" not in arg
             and not arg.startswith("+.")
             for arg in mk_toks[1:]
         ):
@@ -1966,11 +1824,7 @@ def _eval_cmdsubst_for_var(inner: str, shell_vars: dict[str, str]) -> str:
     return "__DYNAMIC__"
 
 
-def _expand_var_rhs_with_subst(
-    v: str,
-    shell_vars: dict[str, str],
-    array_vars: dict[str, list[str]] | None = None,
-) -> str:
+def _expand_var_rhs_with_subst(v: str, shell_vars: dict[str, str]) -> str:
     """Substitute each `$(...)`/backtick span inside a variable RHS individually so literal prefixes/suffixes (e.g. `/tmp/t-$(date +%s).log`) survive."""
     parts: list[str] = []
     lit_buf: list[str] = []
@@ -1981,7 +1835,7 @@ def _expand_var_rhs_with_subst(
             return
         chunk = "".join(lit_buf)
         lit_buf.clear()
-        exp = _expand_shell_vars_rich(chunk, shell_vars, array_vars=array_vars)
+        exp = _expand_shell_vars_rich(chunk, shell_vars)
         parts.append(exp[0] if exp else chunk)
 
     while i < n:
@@ -2003,25 +1857,15 @@ def _expand_var_rhs_with_subst(
         lit_buf.append(ch)
         i += 1
     _flush_lit()
-    joined = "".join(parts)
-    return _expand_tilde(joined)
+    return _expand_tilde("".join(parts))
 
 
 def _consume_var_assignments(
     raw_toks: list[str],
     shell_vars: dict[str, str],
-    array_vars: dict[str, list[str]] | None = None,
     raw_seg: str = "",
 ) -> bool:
-    """Record pure `VAR=val`, `export VAR=val`, `VAR=$(mktemp ...)`, multi-var, and bash array `A=(x y)` assignments."""
-    if raw_seg and array_vars is not None:
-        m_arr = re.fullmatch(r"\s*(?:(?:export|local|declare(?:\s+-[A-Za-z]+)*)\s+)?([A-Za-z_][A-Za-z0-9_]*)=\(([^)]*)\)\s*", raw_seg)
-        if m_arr:
-            items: list[str] = []
-            for tok in _shlex_tokens(m_arr.group(2)):
-                items.extend(_expand_shell_vars_rich(tok, shell_vars, array_vars=array_vars))
-            array_vars[m_arr.group(1)] = items
-            return True
+    """Record pure `VAR=val`, `export VAR=val`, `VAR=$(mktemp ...)`, and multi-var assignments."""
     if raw_seg:
         if "=" not in raw_seg:
             return False
@@ -2041,10 +1885,10 @@ def _consume_var_assignments(
             if "$(" not in unq_v and "`" not in unq_v:
                 toks_v = _shlex_tokens(raw_v) if ("'" in raw_v or '"' in raw_v or "\\" in raw_v) else [raw_v]
                 val_s = toks_v[0] if toks_v else ""
-                exp_vals = _expand_shell_vars_rich(val_s, shell_vars, array_vars=array_vars)
+                exp_vals = _expand_shell_vars_rich(val_s, shell_vars)
                 shell_vars[k] = _expand_tilde(exp_vals[0]) if exp_vals else val_s
             else:
-                shell_vars[k] = _expand_var_rhs_with_subst(unq_v, shell_vars, array_vars=array_vars)
+                shell_vars[k] = _expand_var_rhs_with_subst(unq_v, shell_vars)
         return True
     if not raw_toks:
         return False
@@ -2056,19 +1900,17 @@ def _consume_var_assignments(
     for t in check_toks:
         k, _, v = t.partition("=")
         if "$(" not in v and "`" not in v:
-            exp_vals = _expand_shell_vars_rich(v, shell_vars, array_vars=array_vars)
+            exp_vals = _expand_shell_vars_rich(v, shell_vars)
             shell_vars[k] = _expand_tilde(exp_vals[0]) if exp_vals else v
         else:
-            shell_vars[k] = _expand_var_rhs_with_subst(v, shell_vars, array_vars=array_vars)
+            shell_vars[k] = _expand_var_rhs_with_subst(v, shell_vars)
     return True
 
 
 _HERESTRING_RE = re.compile(r"""<<<\s*(?:"((?:[^"\\]|\\.)*)"|'([^']*)'|([^\s|&;<>'"]+))""")
 
 
-def _extract_herestring_texts(
-    seg: str, shell_vars: dict[str, str], loop_vars: dict[str, list[str]] | None = None
-) -> tuple[str, list[str]]:
+def _extract_herestring_texts(seg: str, shell_vars: dict[str, str]) -> tuple[str, list[str]]:
     if "<<<" not in seg:
         return seg, []
     unq = _strip_quoted_text(seg)
@@ -2088,7 +1930,7 @@ def _extract_herestring_texts(
     texts: list[str] = []
     for m, raw_s, expand_v in reversed(matches):
         cleaned = cleaned[: m.start()] + " " + cleaned[m.end() :]
-        texts.append(_expand_shell_vars_rich(raw_s, shell_vars, loop_vars)[0] if expand_v else raw_s)
+        texts.append(_expand_shell_vars_rich(raw_s, shell_vars)[0] if expand_v else raw_s)
     texts.reverse()
     return cleaned, texts
 
@@ -2130,11 +1972,8 @@ def _expand_tokens_with_wordsplit(
     seg_no_redir: str,
     raw_toks: list[str],
     shell_vars: dict[str, str],
-    loop_vars: dict[str, list[str]] | None = None,
-    array_vars: dict[str, list[str]] | None = None,
 ) -> list[str]:
-    """Expand `$VAR`, `${arr[@]}` and `${arr[n]}` across tokens with POSIX single-quote preservation and unquoted word-splitting."""
-    arrs = array_vars or {}
+    """Expand `$VAR` across tokens with POSIX single-quote preservation and unquoted word-splitting."""
     unq = _strip_quoted_text(seg_no_redir)
     expandable_text = _strip_single_quoted(seg_no_redir)
     expandable_vars = set(re.findall(r"\$\{?([A-Za-z_][A-Za-z0-9_]*)", expandable_text))
@@ -2144,24 +1983,18 @@ def _expand_tokens_with_wordsplit(
         eff_vars["PWD"] = shell_vars["PWD"]
     if "GIT_TOPLEVEL" in shell_vars and "git rev-parse" in expandable_text and "--show-toplevel" in expandable_text:
         eff_vars["GIT_TOPLEVEL"] = shell_vars["GIT_TOPLEVEL"]
-    eff_loops = {k: v for k, v in (loop_vars or {}).items() if k in expandable_vars}
-    eff_arrs = {k: v for k, v in arrs.items() if k in expandable_vars}
     out: list[str] = []
     for tok in raw_toks:
-        m_arr = re.fullmatch(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\[[@*]\]\}", tok)
-        if m_arr and m_arr.group(1) in eff_arrs:
-            out.extend(_expand_tilde(x) for x in eff_arrs[m_arr.group(1)])
-            continue
         m_exact = re.fullmatch(r"\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?", tok)
         if m_exact and m_exact.group(1) in unquoted_vars and m_exact.group(1) in eff_vars:
             val = eff_vars[m_exact.group(1)]
             if any(ch.isspace() for ch in val):
                 out.extend(_expand_tilde(p) for p in _shlex_tokens(val))
                 continue
-        if "$" in tok and not eff_vars and not eff_loops and not eff_arrs:
+        if "$" in tok and not eff_vars:
             out.append(_expand_tilde(tok))
             continue
-        for ev in _expand_shell_vars_rich(tok, eff_vars, eff_loops, eff_arrs):
+        for ev in _expand_shell_vars_rich(tok, eff_vars):
             out.append(_expand_tilde(ev))
     return out
 
@@ -2188,12 +2021,7 @@ def _format_printf_args(args: list[str]) -> str | None:
             val_s = raw_vals[idx] if idx < len(raw_vals) else ("0" if sp in "diuoxXfFeEgG" else "")
             idx += 1
             try:
-                if sp in "diuoxX":
-                    chunk.append(int(val_s, 0))
-                elif sp in "fFeEgG":
-                    chunk.append(float(val_s))
-                else:
-                    chunk.append(val_s)
+                chunk.append(int(val_s, 0) if sp in "diuoxX" else (float(val_s) if sp in "fFeEgG" else val_s))
             except ValueError:
                 return None
         try:
@@ -2203,92 +2031,6 @@ def _format_printf_args(args: list[str]) -> str | None:
         if idx >= len(raw_vals):
             break
     return "".join(out_parts)
-
-
-def _eval_pipe_producer(
-    seg_clean: str,
-    shell_vars: dict[str, str],
-    loop_vars: dict[str, list[str]] | None = None,
-    cur_cwd: Path | None = None,
-    stdin_texts: list[str] | None = None,
-) -> str | None:
-    """Evaluate stdout produced by an upstream pipe producer (`echo`, `printf`, `cat <file|stdin>`)."""
-    toks = _strip_shell_wrappers(_shlex_tokens(seg_clean))
-    if not toks:
-        return None
-    prog = Path(toks[0]).name
-    rest = [ev for t in toks[1:] for ev in _expand_shell_vars_rich(t, shell_vars, loop_vars)]
-    if prog == "echo":
-        args = [a for a in rest if a not in ("-n", "-e", "-E")]
-        return " ".join(args).replace("\\n", "\n")
-    if prog == "printf" and rest:
-        rendered = _format_printf_args(rest)
-        return rendered if rendered is not None else " ".join(rest)
-    if prog == "cat":
-        files = _non_flag_args(rest)
-        chunks: list[str] = []
-        if not files:
-            if stdin_texts:
-                chunks.extend(t for t in stdin_texts if t)
-        else:
-            for fn in files:
-                if fn == "-":
-                    if stdin_texts:
-                        chunks.extend(t for t in stdin_texts if t)
-                    continue
-                p = Path(_expand_tilde(fn))
-                if not p.is_absolute() and cur_cwd is not None:
-                    p = cur_cwd / p
-                try:
-                    if _safe_is_file(p) and p.stat().st_size <= 512_000:
-                        chunks.append(p.read_text(encoding="utf-8", errors="replace"))
-                except OSError:
-                    pass
-        return "\n".join(chunks) if chunks else None
-    if prog == "find":
-        f_names = [rest[i + 1] for i in range(len(rest) - 1) if rest[i] in ("-name", "-iname")]
-        if f_names:
-            return "\n".join(f_names)
-        roots = _find_roots_before_predicates(rest)
-        return "\n".join(roots) if roots else None
-    return None
-
-
-def _extract_shell_functions(cmd: str) -> tuple[str, dict[str, str]]:
-    """Extract shell function definitions (`f() { body; }` and `function f { body; }`) so callers inspect bodies."""
-    if "{" not in cmd:
-        return cmd, {}
-    funcs: dict[str, str] = {}
-    pat = re.compile(r"(?:^|[;\n])\s*(?:(function)\s+([A-Za-z_][A-Za-z0-9_]*)(?:\s*\(\s*\))?|([A-Za-z_][A-Za-z0-9_]*)\s*\(\s*\))\s*\{([^{}]+)\}")
-
-    def _rec(m: re.Match[str]) -> str:
-        name = m.group(2) or m.group(3) or ""
-        body = m.group(4).strip()
-        if name and name not in ("if", "for", "while", "until", "case", "else", "elif", "then", "do"):
-            funcs[name] = body
-            return "\n"
-        return m.group(0)
-
-    return pat.sub(_rec, cmd), funcs
-
-
-def _instantiate_shell_func(body: str, call_args: list[str]) -> str:
-    """Bind positional parameters (`$1`..`$9`, `$@`, `$*`) when expanding a shell function call."""
-    if not call_args or "$" not in body:
-        return body
-    quoted_all = " ".join(shlex.quote(a) for a in call_args)
-
-    def _sub(m: re.Match[str]) -> str:
-        tok = m.group(1) or m.group(2) or ""
-        if tok in ("@", "*"):
-            return quoted_all
-        if tok.isdigit():
-            idx = int(tok) - 1
-            if 0 <= idx < len(call_args):
-                return call_args[idx]
-        return m.group(0)
-
-    return re.sub(r"\$\{([1-9]|@|\*)\}|\$([1-9]|@|\*)", _sub, body)
 
 
 # ---- `find`, container `exec|run`, nested shells & git subcommand helpers ------------------
@@ -2451,8 +2193,13 @@ def _extract_nested_shell_scripts(
         for idx, t in enumerate(rest):
             if t.startswith("-") and not t.startswith("--") and "c" in t[1:] and idx + 1 < len(rest):
                 body = _unfold_literals(rest[idx + 1], folded_map)
-                if idx + 3 < len(rest):
-                    body = _instantiate_shell_func(body, rest[idx + 3 :])
+                if idx + 3 < len(rest) and "$" in body:
+                    c_args = rest[idx + 3 :]
+                    body = re.sub(
+                        r"\$\{([1-9])\}|\$([1-9])",
+                        lambda m: c_args[int(m.group(1) or m.group(2)) - 1] if int(m.group(1) or m.group(2)) <= len(c_args) else m.group(0),
+                        body,
+                    )
                 scripts.append(body)
                 break
     elif prog == "eval" and rest:
@@ -2650,29 +2397,6 @@ def _extract_heredoc_patch_targets(text: str) -> list[str]:
     return targets
 
 
-def _expand_braces(pattern: str, limit: int = 128) -> list[str] | None:
-    if not re.search(r"\{([^{}]+,[^{}]+)\}", pattern):
-        return [pattern]
-    results = [pattern]
-    while True:
-        next_res: list[str] = []
-        expanded_any = False
-        for item in results:
-            mb = re.search(r"\{([^{}]+,[^{}]+)\}", item)
-            if not mb:
-                next_res.append(item)
-                continue
-            expanded_any = True
-            prefix, suffix = item[: mb.start()], item[mb.end() :]
-            for opt in mb.group(1).split(","):
-                next_res.append(prefix + opt + suffix)
-                if len(next_res) > limit:
-                    return None
-        results = next_res
-        if not expanded_any:
-            return results
-
-
 def _has_glob_meta(s: str) -> bool:
     return any(ch in s for ch in ("*", "?", "["))
 
@@ -2762,68 +2486,51 @@ def _extract_cmd_substitutions(seg: str) -> list[str]:
     return list(dict.fromkeys(out))
 
 
-# ---- Unified Python AST extractor (file writes + subprocess cmds + deletes) ----------------
+# ---- Python AST write/subprocess/delete extractor (no symbolic loop/comprehension VM) ------
 
-def _eval_py_path_exprs(
-    node: ast.AST, env: dict[str, str | None], loop_lists: dict[str, list[str]] | None = None
-) -> list[str] | None:
-    ll = loop_lists or {}
+def _eval_py_path_expr(node: ast.AST, env: dict[str, str | None]) -> str | None:
     if isinstance(node, ast.Constant) and isinstance(node.value, str):
-        return [node.value]
-    if isinstance(node, ast.JoinedStr):
-        acc = [""]
-        for val_part in node.values:
-            if isinstance(val_part, ast.Constant) and isinstance(val_part.value, str):
-                acc = [a + val_part.value for a in acc]
-            elif isinstance(val_part, ast.FormattedValue):
-                sub_vals = _eval_py_path_exprs(val_part.value, env, ll) or ["__DYN__"]
-                if len(acc) * len(sub_vals) > 128:
-                    return None
-                acc = [a + sv for a in acc for sv in sub_vals]
-        return acc
+        return node.value
     if isinstance(node, ast.Name):
-        if node.id in ll:
-            return list(ll[node.id])
-        v = env.get(node.id)
-        return [v] if v is not None else None
+        return env.get(node.id)
+    if isinstance(node, ast.JoinedStr):
+        parts: list[str] = []
+        for p in node.values:
+            if isinstance(p, ast.Constant) and isinstance(p.value, str):
+                parts.append(p.value)
+            elif isinstance(p, ast.FormattedValue):
+                parts.append(_eval_py_path_expr(p.value, env) or "__DYN__")
+        return "".join(parts)
     if isinstance(node, ast.BinOp):
-        lefts = _eval_py_path_exprs(node.left, env, ll)
-        rights = _eval_py_path_exprs(node.right, env, ll)
-        if not lefts or not rights or len(lefts) * len(rights) > 128:
+        lv, rv = _eval_py_path_expr(node.left, env), _eval_py_path_expr(node.right, env)
+        if lv is None or rv is None:
             return None
         if isinstance(node.op, ast.Add):
-            return [l + r for l in lefts for r in rights]
+            return lv + rv
         if isinstance(node.op, ast.Div):
-            return [posixpath.join(l.replace("\\", "/"), r.replace("\\", "/")) for l in lefts for r in rights]
+            return posixpath.join(lv.replace("\\", "/"), rv.replace("\\", "/"))
     if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name) and node.value.id == "sys" and node.attr == "executable":
-        return ["python3"]
+        return "python3"
     if isinstance(node, ast.Call):
         fn = node.func
         fname = fn.id if isinstance(fn, ast.Name) else (fn.attr if isinstance(fn, ast.Attribute) else "")
         if fname in ("Path", "PurePath", "PurePosixPath", "PosixPath", "str") or (fname == "join" and isinstance(fn, ast.Attribute)):
-            part_lists = [_eval_py_path_exprs(a, env, ll) for a in node.args]
-            if not part_lists or any(pl is None for pl in part_lists):
+            vals = [_eval_py_path_expr(a, env) for a in node.args]
+            if not vals or any(v is None for v in vals):
                 return None
-            acc = [""]
-            for pl in part_lists:
-                assert pl is not None
-                if len(acc) * len(pl) > 128:
-                    return None
-                acc = [posixpath.join(a, p.replace("\\", "/")) if a else p.replace("\\", "/") for a in acc for p in pl]
+            acc = ""
+            for v in vals:
+                assert v is not None
+                acc = posixpath.join(acc, v.replace("\\", "/")) if acc else v.replace("\\", "/")
             return acc
         if fname in ("gettempdir", "mkdtemp", "mktemp"):
-            return ["/tmp"]
+            return "/tmp"
         if fname == "expanduser":
-            bases = _eval_py_path_exprs(node.args[0], env, ll) if node.args else (_eval_py_path_exprs(fn.value, env, ll) if isinstance(fn, ast.Attribute) else None)
-            return [_expand_tilde(b) for b in bases] if bases else None
+            base = _eval_py_path_expr(node.args[0], env) if node.args else (_eval_py_path_expr(fn.value, env) if isinstance(fn, ast.Attribute) else None)
+            return _expand_tilde(base) if base is not None else None
         if fname == "home" and isinstance(fn, ast.Attribute):
-            return [str(Path.home())]
+            return str(Path.home())
     return None
-
-
-def _eval_py_path_expr(node: ast.AST, env: dict[str, str | None]) -> str | None:
-    vals = _eval_py_path_exprs(node, env)
-    return vals[0] if vals and len(vals) == 1 else None
 
 
 def _is_py_write_mode(mode_str: str | None) -> bool:
@@ -2858,13 +2565,12 @@ def extract_python_ast_info(
     repo_root: Path | None = None,
     shell_extractor: Callable[[str, Path | None], list[tuple[str, str]]] | None = None,
 ) -> tuple[list[tuple[str, str]], list[tuple[str, Path | None]], list[str]] | None:
-    """Single-pass Python AST extractor returning `(write_targets, subprocess_cmds, delete_targets)`."""
+    """Concise Python stdlib AST extractor returning `(write_targets, subprocess_cmds, delete_targets)`."""
     try:
         tree = ast.parse(code)
     except SyntaxError:
         return None
     env: dict[str, str | None] = {}
-    loop_lists: dict[str, list[str]] = {}
     module_aliases: dict[str, str] = {}
     imported_ops: dict[str, str] = {}
     cwd_dynamic = False
@@ -2876,7 +2582,7 @@ def extract_python_ast_info(
         if isinstance(node, ast.Import):
             for alias in node.names:
                 module_aliases[alias.asname or alias.name.split(".", 1)[0]] = alias.name.split(".", 1)[0]
-        elif isinstance(node, ast.ImportFrom) and node.module in ("os", "shutil", "io", "codecs", "subprocess", "fileinput"):
+        elif isinstance(node, ast.ImportFrom) and node.module in ("os", "shutil", "io", "codecs", "subprocess"):
             for alias in node.names:
                 imported_ops[alias.asname or alias.name] = f"{node.module}.{alias.name}"
 
@@ -2890,10 +2596,7 @@ def extract_python_ast_info(
             return
         abs_p = Path(p_exp) if Path(p_exp).is_absolute() else ((cwd / p_exp) if cwd is not None else Path(p_exp))
         if src_for_dir and (p_exp.endswith("/") or _safe_is_dir(abs_p)):
-            dest_p = abs_p / Path(src_for_dir).name
-            if _not_scratch_target(str(dest_p), cwd=cwd, repo_root=repo_root) or _is_secret_path(str(dest_p)):
-                writes.append((mode, str(dest_p)))
-            return
+            abs_p = abs_p / Path(src_for_dir).name
         if _not_scratch_target(str(abs_p), cwd=cwd, repo_root=repo_root) or _is_secret_path(str(abs_p)):
             writes.append((mode, str(abs_p) if cwd is not None else p_exp))
 
@@ -2908,119 +2611,71 @@ def extract_python_ast_info(
             mod_name, attr = imported_ops[name].split(".", 1)
 
         if name == "open" or (mod_name in ("io", "codecs") and attr == "open"):
-            mode_val: str | None = "r"
+            mode_val: str | None = _eval_py_path_expr(call.args[1], env) if len(call.args) >= 2 else "r"
             file_arg: ast.AST | None = call.args[0] if call.args else None
-            if len(call.args) >= 2:
-                mode_val = _eval_py_path_expr(call.args[1], env)
             for kw in call.keywords:
                 if kw.arg == "mode":
                     mode_val = _eval_py_path_expr(kw.value, env)
                 elif kw.arg in ("file", "filename"):
                     file_arg = kw.value
             if mode_val is None or _is_py_write_mode(mode_val):
-                vals = _eval_py_path_exprs(file_arg, env, loop_lists) if file_arg is not None else None
-                for lv in (vals or [None]):
-                    _emit_py("update", lv)
+                _emit_py("update", _eval_py_path_expr(file_arg, env) if file_arg is not None else None)
             return
-
         if mod_name == "os" and attr == "open":
-            is_ro = len(call.args) >= 2 and isinstance(call.args[1], ast.Attribute) and call.args[1].attr == "O_RDONLY"
-            if not is_ro:
-                vals = _eval_py_path_exprs(call.args[0], env, loop_lists) if call.args else None
-                for lv in (vals or [None]):
-                    _emit_py("update", lv)
+            if not (len(call.args) >= 2 and isinstance(call.args[1], ast.Attribute) and call.args[1].attr == "O_RDONLY"):
+                _emit_py("update", _eval_py_path_expr(call.args[0], env) if call.args else None)
             return
-
         if attr == "open" and isinstance(fn, ast.Attribute):
             mode_val = _eval_py_path_expr(call.args[0], env) if call.args else "r"
             for kw in call.keywords:
                 if kw.arg == "mode":
                     mode_val = _eval_py_path_expr(kw.value, env)
             if mode_val is None or _is_py_write_mode(mode_val):
-                vals = _eval_py_path_exprs(fn.value, env, loop_lists)
-                for lv in (vals or [None]):
-                    _emit_py("update", lv)
+                _emit_py("update", _eval_py_path_expr(fn.value, env))
             return
-
         if mod_name == "os" and attr == "chdir":
             cwd_dynamic = True
             return
-
-        if mod_name == "fileinput" and attr in ("input", "FileInput"):
-            if any(kw.arg == "inplace" and isinstance(kw.value, ast.Constant) and bool(kw.value.value) for kw in call.keywords):
-                vals = _eval_py_path_exprs(call.args[0], env, loop_lists) if call.args else None
-                for lv in (vals or [None]):
-                    _emit_py("update", lv)
-            return
-
-        if name in ("exec", "eval", "compile", "__import__"):
+        if name in ("exec", "eval", "compile", "__import__") or (name == "getattr" and len(call.args) >= 2):
             _emit_py("update", None)
             return
-
-        if name == "getattr" and len(call.args) >= 2:
-            attr_s = _eval_py_path_expr(call.args[1], env)
-            if attr_s is None or attr_s in ("write_text", "write_bytes", "open", "unlink", "remove", "replace", "rename", "copy", "copy2", "move", "rmtree", "system", "run", "Popen"):
-                _emit_py("update", None)
-            return
-
         if attr in ("write_text", "write_bytes", "unlink", "touch", "rmdir") and isinstance(fn, ast.Attribute) and mod_name not in ("os", "shutil"):
-            mode_op = "delete" if attr in ("unlink", "rmdir") else "update"
-            vals = _eval_py_path_exprs(fn.value, env, loop_lists)
-            for lv in (vals or [None]):
-                _emit_py(mode_op, lv)
-                if mode_op == "delete" and lv:
-                    del_targets.append(lv)
+            op = "delete" if attr in ("unlink", "rmdir") else "update"
+            lv = _eval_py_path_expr(fn.value, env)
+            _emit_py(op, lv)
+            if op == "delete" and lv:
+                del_targets.append(lv)
             return
-
         if attr in ("remove", "unlink", "rmdir", "rmtree") and mod_name in ("os", "shutil", ""):
-            vals = _eval_py_path_exprs(call.args[0], env, loop_lists) if call.args else None
-            for lv in (vals or [None]):
-                _emit_py("delete", lv)
-                if lv:
-                    del_targets.append(lv)
+            lv = _eval_py_path_expr(call.args[0], env) if call.args else None
+            _emit_py("delete", lv)
+            if lv:
+                del_targets.append(lv)
             return
-
         if attr in ("rename", "replace", "move", "copy", "copy2", "copyfile", "copytree"):
             if mod_name in ("os", "shutil") and len(call.args) >= 2:
-                src_v = _eval_py_path_expr(call.args[0], env)
-                dst_v = _eval_py_path_expr(call.args[1], env)
+                src_v, dst_v = _eval_py_path_expr(call.args[0], env), _eval_py_path_expr(call.args[1], env)
                 if attr in ("rename", "replace", "move") and src_v:
                     _emit_py("delete", src_v)
                 _emit_py("update", dst_v, src_for_dir=src_v)
-            elif mod_name in ("os", "shutil"):
-                _emit_py("update", None)
             elif attr in ("rename", "replace") and len(call.args) == 1 and isinstance(fn, ast.Attribute):
-                src_v = _eval_py_path_expr(fn.value, env)
-                dst_v = _eval_py_path_expr(call.args[0], env)
+                src_v, dst_v = _eval_py_path_expr(fn.value, env), _eval_py_path_expr(call.args[0], env)
                 if src_v is not None:
                     _emit_py("delete", src_v)
                     _emit_py("update", dst_v, src_for_dir=src_v)
+            elif mod_name in ("os", "shutil"):
+                _emit_py("update", None)
             return
-
-        if attr == "symlink" and mod_name == "os" and len(call.args) >= 2:
+        if (attr == "symlink" and mod_name == "os" and len(call.args) >= 2) or (attr == "symlink_to" and isinstance(fn, ast.Attribute) and call.args):
             src_v = _eval_py_path_expr(call.args[0], env)
-            dst_v = _eval_py_path_expr(call.args[1], env)
+            dst_v = _eval_py_path_expr(call.args[1] if attr == "symlink" else fn.value, env)
             if src_v and _is_secret_path(src_v):
                 writes.append(("update", src_v))
             _emit_py("update", dst_v)
             return
-
-        if attr == "symlink_to" and isinstance(fn, ast.Attribute) and call.args:
-            src_v = _eval_py_path_expr(call.args[0], env)
-            dst_v = _eval_py_path_expr(fn.value, env)
-            if src_v and _is_secret_path(src_v):
-                writes.append(("update", src_v))
-            _emit_py("update", dst_v)
-            return
-
-        if (
-            (mod_name == "os" and (attr in ("system", "popen") or attr.startswith(("exec", "spawn"))))
-            or (mod_name == "subprocess" and attr in ("run", "Popen", "call", "check_call", "check_output"))
-        ):
+        if (mod_name == "os" and attr in ("system", "popen")) or (mod_name == "subprocess" and attr in ("run", "Popen", "call", "check_call", "check_output")):
             sub_cwd = cwd
             cmd_arg: ast.AST | None = call.args[0] if call.args else None
-            if mod_name == "os" and attr.startswith("spawn") and len(call.args) >= 2:
-                cmd_arg = call.args[1]
             for kw in call.keywords:
                 if kw.arg == "cwd":
                     cv = _eval_py_path_expr(kw.value, env)
@@ -3031,109 +2686,30 @@ def extract_python_ast_info(
                     sub_cwd = cp if (cp.is_absolute() or cwd is None) else (cwd / cp)
                 elif kw.arg in ("args", "cmd") and cmd_arg is None:
                     cmd_arg = kw.value
-            if mod_name == "os" and attr.startswith(("execl", "spawnl")):
-                start_i = 1 if attr.startswith("spawnl") else 0
-                raw_parts = [_eval_py_path_expr(a, env) for a in call.args[start_i:]]
-                if raw_parts and all(isinstance(x, str) for x in raw_parts):
-                    joined_cmd = " ".join(shlex.quote(x) for x in raw_parts if x is not None)
-                    sub_cmds.append((joined_cmd, sub_cwd))
-                    if shell_extractor is not None:
-                        writes.extend(shell_extractor(joined_cmd, sub_cwd))
-                    return
             if cmd_arg is not None:
                 cmd_val = _eval_py_path_expr(cmd_arg, env)
+                if not cmd_val and isinstance(cmd_arg, (ast.List, ast.Tuple)):
+                    parts = [_eval_py_path_expr(el, env) for el in cmd_arg.elts]
+                    if parts and all(isinstance(x, str) for x in parts):
+                        cmd_val = " ".join(shlex.quote(x) for x in parts if x is not None)
                 if cmd_val:
                     sub_cmds.append((cmd_val, sub_cwd))
                     if shell_extractor is not None:
                         writes.extend(shell_extractor(cmd_val, sub_cwd))
-                elif isinstance(cmd_arg, (ast.List, ast.Tuple)):
-                    parts = [_eval_py_path_expr(el, env) for el in cmd_arg.elts]
-                    if parts and all(isinstance(x, str) for x in parts):
-                        joined_cmd = " ".join(shlex.quote(x) for x in parts if x is not None)
-                        sub_cmds.append((joined_cmd, sub_cwd))
-                        if shell_extractor is not None:
-                            writes.extend(shell_extractor(joined_cmd, sub_cwd))
-                    else:
-                        _emit_py("update", None)
                 else:
                     _emit_py("update", None)
 
-    def _visit_expr(expr: ast.AST) -> None:
-        if isinstance(expr, (ast.ListComp, ast.SetComp, ast.GeneratorExp, ast.DictComp)):
-            saved_loops: dict[str, list[str] | None] = {}
-            for gen in expr.generators:
-                _visit_expr(gen.iter)
-                if isinstance(gen.target, ast.Name) and isinstance(gen.iter, (ast.List, ast.Tuple, ast.Set)):
-                    vals = [_eval_py_path_expr(el, env) for el in gen.iter.elts]
-                    if vals and all(isinstance(x, str) for x in vals):
-                        saved_loops[gen.target.id] = loop_lists.get(gen.target.id)
-                        loop_lists[gen.target.id] = [x for x in vals if x is not None]
-                for cond in gen.ifs:
-                    _visit_expr(cond)
-            if isinstance(expr, ast.DictComp):
-                _visit_expr(expr.key)
-                _visit_expr(expr.value)
-            else:
-                _visit_expr(expr.elt)
-            for k, prev_v in saved_loops.items():
-                if prev_v is None:
-                    loop_lists.pop(k, None)
-                else:
-                    loop_lists[k] = prev_v
-            return
-        if isinstance(expr, ast.Call):
-            _check_call(expr)
-        for child in ast.iter_child_nodes(expr):
-            _visit_expr(child)
-
-    def _walk_stmts(stmts: list[ast.stmt]) -> None:
-        for st in stmts:
-            if isinstance(st, ast.Assign):
-                _visit_expr(st.value)
-                val = _eval_py_path_expr(st.value, env)
-                for tgt in st.targets:
-                    if isinstance(tgt, ast.Name):
-                        env[tgt.id] = val
-                        loop_lists.pop(tgt.id, None)
-            elif isinstance(st, ast.AnnAssign) and isinstance(st.target, ast.Name) and st.value is not None:
-                _visit_expr(st.value)
-                env[st.target.id] = _eval_py_path_expr(st.value, env)
-                loop_lists.pop(st.target.id, None)
-            elif isinstance(st, ast.For):
-                if isinstance(st.target, ast.Name) and isinstance(st.iter, (ast.List, ast.Tuple, ast.Set)):
-                    vals = [_eval_py_path_expr(el, env) for el in st.iter.elts]
-                    if vals and all(isinstance(x, str) for x in vals):
-                        loop_lists[st.target.id] = [x for x in vals if x is not None]
-                        env[st.target.id] = None
-                    else:
-                        loop_lists.pop(st.target.id, None)
-                        env[st.target.id] = None
-                elif isinstance(st.target, ast.Name):
-                    loop_lists.pop(st.target.id, None)
-                    env[st.target.id] = None
-                _walk_stmts(st.body)
-                _walk_stmts(st.orelse)
-            elif isinstance(st, ast.With):
-                for item in st.items:
-                    _visit_expr(item.context_expr)
-                _walk_stmts(st.body)
-            elif isinstance(st, ast.If):
-                _visit_expr(st.test)
-                _walk_stmts(st.body)
-                _walk_stmts(st.orelse)
-            elif isinstance(st, ast.Try):
-                _walk_stmts(st.body)
-                for h in st.handlers:
-                    _walk_stmts(h.body)
-                _walk_stmts(st.orelse)
-                _walk_stmts(st.finalbody)
-            elif isinstance(st, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                _walk_stmts(st.body)
-            else:
-                for child in ast.iter_child_nodes(st):
-                    _visit_expr(child)
-
-    _walk_stmts(tree.body)
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Assign):
+            val = _eval_py_path_expr(node.value, env)
+            for tgt in node.targets:
+                if isinstance(tgt, ast.Name):
+                    env[tgt.id] = val
+        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.value is not None:
+            env[node.target.id] = _eval_py_path_expr(node.value, env)
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call):
+            _check_call(node)
     return writes, sub_cmds, del_targets
 
 
@@ -3253,21 +2829,13 @@ def _split_raw_shell_words(seg: str) -> list[str]:
 def _extract_quoted_bracket_vals(
     seg: str,
     shell_vars: dict[str, str] | None = None,
-    loop_vars: dict[str, list[str]] | None = None,
-    array_vars: dict[str, list[str]] | None = None,
     folded_map: dict[str, str] | None = None,
 ) -> set[str]:
     """Return expanded token values whose brackets are suppressed by quoting/escaping across every occurrence in `seg`."""
     if not seg or ("'" not in seg and '"' not in seg and "\\" not in seg):
         return set()
     sv = shell_vars or {}
-    has_bracket = (
-        "[" in seg
-        or any("[" in v for v in sv.values())
-        or any("[" in it for vs in (loop_vars or {}).values() for it in vs)
-        or any("[" in it for vs in (array_vars or {}).values() for it in vs)
-    )
-    if not has_bracket:
+    if "[" not in seg and not any("[" in v for v in sv.values()):
         return set()
     quoted_vals: set[str] = set()
     unquoted_vals: set[str] = set()
@@ -3279,7 +2847,7 @@ def _extract_quoted_bracket_vals(
         if not toks:
             continue
         val = toks[0]
-        expanded = _expand_shell_vars_rich(val, sv, loop_vars, array_vars) if sv or loop_vars or array_vars else [val]
+        expanded = _expand_shell_vars_rich(val, sv) if sv else [val]
         cands = {val, _expand_tilde(val)}
         for ev in expanded:
             cands.add(ev)
@@ -3362,38 +2930,6 @@ def _extract_inline_script_targets(
     return out
 
 
-def _apply_xargs_stdin(raw_toks: list[str], pipe_text: str) -> list[str]:
-    """Splice static stdin tokens from an upstream pipe into `xargs [flags] <cmd...>`."""
-    if not raw_toks or not pipe_text:
-        return raw_toks
-    for idx, t in enumerate(raw_toks):
-        if Path(t).name != "xargs":
-            continue
-        items = _shlex_tokens(pipe_text)
-        if not items:
-            return raw_toks
-        replace_tok: str | None = None
-        j = idx + 1
-        while j < len(raw_toks) and raw_toks[j].startswith("-"):
-            opt = raw_toks[j]
-            if opt == "-I" and j + 1 < len(raw_toks):
-                replace_tok = raw_toks[j + 1]
-                j += 2
-                continue
-            if opt.startswith("-I") and len(opt) > 2:
-                replace_tok = opt[2:]
-                j += 1
-                continue
-            j += 2 if opt in ("-n", "-L", "-P", "-d", "-s", "-E") else 1
-        cmd_tail = raw_toks[j:]
-        if not cmd_tail:
-            return raw_toks
-        if replace_tok:
-            return raw_toks[:j] + [tok.replace(replace_tok, items[0]) for tok in cmd_tail]
-        return raw_toks + items
-    return raw_toks
-
-
 def _is_env_backup_copy(srcs: list[str], dest_abs: Path, base_cwd: Path | None, repo_root: Path | None) -> bool:
     if len(srcs) != 1 or _safe_exists(dest_abs):
         return False
@@ -3411,43 +2947,6 @@ def _is_env_backup_copy(srcs: list[str], dest_abs: Path, base_cwd: Path | None, 
             except ValueError:
                 return False
     return not SCRATCH_TARGET_RE.match(str(dest_abs))
-
-
-def _extract_curl_output_targets(rest: list[str]) -> list[str]:
-    """Extract output file targets from `curl -o file`, `-ofile`, `-sLo file`, `--output file`, `--output=file`."""
-    out: list[str] = []
-    i = 0
-    while i < len(rest):
-        t = rest[i]
-        if t in ("-o", "--output") and i + 1 < len(rest):
-            if rest[i + 1] != "-":
-                out.append(rest[i + 1])
-            i += 2
-            continue
-        if t.startswith("--output="):
-            v = t.split("=", 1)[1]
-            if v not in ("", "-"):
-                out.append(v)
-            i += 1
-            continue
-        if t.startswith("-") and not t.startswith("--") and len(t) > 2:
-            if t.startswith("-o"):
-                v = t[2:]
-                if v != "-":
-                    out.append(v)
-            elif "o" in t[1:]:
-                idx_o = t.index("o", 1)
-                if idx_o == len(t) - 1 and i + 1 < len(rest):
-                    if rest[i + 1] != "-":
-                        out.append(rest[i + 1])
-                    i += 2
-                    continue
-                elif idx_o < len(t) - 1:
-                    v = t[idx_o + 1 :]
-                    if v != "-":
-                        out.append(v)
-        i += 1
-    return out
 
 
 def _extract_git_write_ops(
@@ -3529,11 +3028,12 @@ def _extract_command_write_ops(
     emit_copy_fn: Callable[..., None],
     out: list[tuple[str, str]],
 ) -> None:
+    """Extract direct write targets for everyday shell commands (obscure tools are reconciled on disk by Stop Git OIDs)."""
     if prog == "tee":
         for t in _non_flag_args(rest):
             if t != "-" and not t.lower().endswith(CAPTURE_SUFFIXES):
                 emit_fn("update", t, seg_cwd)
-    elif prog in ("rm", "unlink", "truncate", "shred"):
+    elif prog in ("rm", "unlink"):
         is_rec = prog == "rm" and any(
             t in ("-r", "-R", "--recursive") or (t.startswith("-") and not t.startswith("--") and ("r" in t[1:] or "R" in t[1:]))
             for t in rest
@@ -3543,88 +3043,31 @@ def _extract_command_write_ops(
     elif prog == "touch":
         for t in _non_flag_args(rest):
             emit_fn("create", t, seg_cwd)
-    elif prog in ("cp", "mv", "ln", "install", "rsync"):
+    elif prog in ("cp", "mv", "ln"):
         target_dir: str | None = None
         pos: list[str] = []
-        is_rec = prog == "rsync"
-        is_sym = False
-        after_dd, idx_r = False, 0
+        is_rec, is_sym, after_dd, idx_r = False, False, False, 0
         while idx_r < len(rest):
             tok = rest[idx_r]
             if not after_dd and tok == "--":
                 after_dd = True
-                idx_r += 1
-                continue
-            if not after_dd and tok in ("-t", "--target-directory") and idx_r + 1 < len(rest):
+            elif not after_dd and tok in ("-t", "--target-directory") and idx_r + 1 < len(rest):
                 target_dir = rest[idx_r + 1]
-                idx_r += 2
-                continue
-            if not after_dd and tok.startswith("--target-directory="):
-                target_dir = tok.split("=", 1)[1]
                 idx_r += 1
-                continue
-            if not after_dd and prog == "install" and tok in ("-m", "-o", "-g", "-S") and idx_r + 1 < len(rest):
-                idx_r += 2
-                continue
-            if not after_dd and tok.startswith("-") and tok != "-":
+            elif not after_dd and tok.startswith("--target-directory="):
+                target_dir = tok.split("=", 1)[1]
+            elif not after_dd and tok.startswith("-") and tok != "-":
                 if tok in ("--recursive", "--archive") or (not tok.startswith("--") and any(c in tok[1:] for c in ("r", "R", "a"))):
                     is_rec = True
                 if prog == "ln" and (tok == "--symbolic" or (not tok.startswith("--") and "s" in tok[1:])):
                     is_sym = True
-                idx_r += 1
-                continue
-            pos.append(tok)
+            else:
+                pos.append(tok)
             idx_r += 1
         if target_dir is not None and pos:
             emit_copy_fn(prog, pos, target_dir if target_dir.endswith("/") else target_dir + "/", seg_cwd, is_recursive=is_rec, is_symlink=is_sym)
         elif len(pos) >= 2:
             emit_copy_fn(prog, pos[:-1], pos[-1], seg_cwd, is_recursive=is_rec, is_symlink=is_sym)
-    elif prog == "tar":
-        is_extract, tar_dir, idx_t = False, seg_cwd, 0
-        while idx_t < len(rest):
-            tok = rest[idx_t]
-            if tok in ("-C", "--directory") and idx_t + 1 < len(rest):
-                tar_dir = _resolve_with_cwd(rest[idx_t + 1], seg_cwd)
-                idx_t += 2
-                continue
-            if tok.startswith("--directory="):
-                tar_dir = _resolve_with_cwd(tok.split("=", 1)[1], seg_cwd)
-                idx_t += 1
-                continue
-            if tok in ("-x", "--extract") or (tok.startswith("-") and not tok.startswith("--") and "x" in tok[1:]) or (idx_t == 0 and not tok.startswith("-") and "x" in tok):
-                is_extract = True
-            idx_t += 1
-        if is_extract and (tar_dir is None or _not_scratch_target(str(tar_dir), cwd=seg_cwd, repo_root=repo_root)):
-            out.append(("update", "<inline-script-write>"))
-    elif prog in ("ed", "ex", "vi", "vim", "nvim"):
-        idx_e = 0
-        while idx_e < len(rest):
-            tok = rest[idx_e]
-            if tok in ("-p", "-c", "--cmd", "-u", "-i", "-S") and idx_e + 1 < len(rest):
-                idx_e += 2
-                continue
-            if not tok.startswith(("-", "+")):
-                emit_fn("update", tok, seg_cwd)
-            idx_e += 1
-    elif prog == "curl":
-        for t in _extract_curl_output_targets(rest):
-            emit_fn("update", t, seg_cwd, allow_secret_outside=True)
-    elif prog == "wget":
-        for idx_t, t in enumerate(rest):
-            if t in ("-O", "--output-document") and idx_t + 1 < len(rest) and rest[idx_t + 1] != "-":
-                emit_fn("update", rest[idx_t + 1], seg_cwd, allow_secret_outside=True)
-            elif t.startswith("--output-document=") and t.split("=", 1)[1] not in ("", "-"):
-                emit_fn("update", t.split("=", 1)[1], seg_cwd, allow_secret_outside=True)
-    elif prog == "dd":
-        for t in rest:
-            if t.startswith("of=") and len(t) > 3:
-                emit_fn("update", t[3:], seg_cwd, allow_secret_outside=True)
-    elif prog == "sort":
-        for idx_t, t in enumerate(rest):
-            if t in ("-o", "--output") and idx_t + 1 < len(rest):
-                emit_fn("update", rest[idx_t + 1], seg_cwd, allow_secret_outside=True)
-            elif t.startswith("--output=") and len(t) > 9:
-                emit_fn("update", t.split("=", 1)[1], seg_cwd, allow_secret_outside=True)
     elif prog == "patch":
         patch_inputs = list(input_redirs)
         pos_files, patch_cwd, skip_next = [], seg_cwd, False
@@ -3635,18 +3078,14 @@ def _extract_command_write_ops(
             if t in ("-i", "--input") and idx_t + 1 < len(rest):
                 patch_inputs.append(rest[idx_t + 1])
                 skip_next = True
-                continue
-            if t.startswith("--input="):
+            elif t.startswith("--input="):
                 patch_inputs.append(t.split("=", 1)[1])
-                continue
-            if t == "-d" and idx_t + 1 < len(rest):
+            elif t == "-d" and idx_t + 1 < len(rest):
                 patch_cwd = _resolve_with_cwd(rest[idx_t + 1], seg_cwd)
                 skip_next = True
-                continue
-            if t in ("-p", "-o", "-r", "-F", "-b", "-B", "-Y", "-z", "-g", "-V"):
+            elif t in ("-p", "-o", "-r", "-F", "-b", "-B", "-Y", "-z", "-g", "-V"):
                 skip_next = True
-                continue
-            if not t.startswith("-"):
+            elif not t.startswith("-"):
                 pos_files.append(t)
         extracted = [pt for p_in in patch_inputs for pt in _targets_from_patch_file(p_in, seg_cwd)]
         for hd_id in seg_hd_ids:
@@ -3659,78 +3098,15 @@ def _extract_command_write_ops(
                 emit_fn("update", t, patch_cwd)
         else:
             out.append(("update", "<inline-script-write>"))
-    elif prog in ("perl", "ruby"):
-        has_inplace = any(t.startswith("-") and not t.startswith("--") and "i" in t[1:] for t in rest)
-        if has_inplace:
-            files, skip_next, saw_expr = [], False, False
-            for t in rest:
-                if skip_next:
-                    skip_next = False
-                    continue
-                if t in ("-e", "-E", "-I", "-M", "-m", "-r"):
-                    saw_expr = saw_expr or t in ("-e", "-E")
-                    skip_next = True
-                    continue
-                if not t.startswith("-"):
-                    files.append(t)
-            targets = files if saw_expr else files[1:]
-            if not targets or any("{}" in t for t in targets):
-                out.append(("update", "<inline-script-write>"))
-            else:
-                for t in targets:
-                    emit_fn("update", t, seg_cwd)
-        elif prog == "ruby":
-            for expr in (rest[i + 1] for i, t in enumerate(rest) if t in ("-e", "-E") and i + 1 < len(rest)):
-                if re.search(r"\b(?:File\.(?:write|binwrite|open|delete|unlink|rename|truncate)|IO\.write|FileUtils\.)", expr):
-                    rb_paths = re.findall(
-                        r"""\b(?:File\.(?:write|binwrite|open|delete|unlink|truncate)|IO\.write|FileUtils\.(?:rm|rm_rf|rm_f|touch))\s*\(?\s*['"]([^'"]+)['"]""",
-                        expr,
-                    )
-                    if rb_paths:
-                        for rp in rb_paths:
-                            emit_fn("update", rp, seg_cwd, allow_secret_outside=True)
-                    else:
-                        out.append(("update", "<inline-script-write>"))
-    elif prog in ("awk", "gawk"):
-        has_inplace = any(t == "-iinplace" for t in rest) or any(
-            t == "-i" and idx + 1 < len(rest) and rest[idx + 1] == "inplace" for idx, t in enumerate(rest)
-        )
-        if has_inplace:
-            files, skip_next, saw_f = [], False, False
-            for t in rest:
-                if skip_next:
-                    skip_next = False
-                    continue
-                if t in ("-i", "-F", "-v", "-f"):
-                    saw_f = saw_f or t == "-f"
-                    skip_next = True
-                    continue
-                if not t.startswith("-"):
-                    files.append(t)
-            targets = files if saw_f else files[1:]
-            if not targets or any("{}" in t for t in targets):
-                out.append(("update", "<inline-script-write>"))
-            else:
-                for t in targets:
-                    emit_fn("update", t, seg_cwd)
-    elif prog == "unzip":
-        uz_dir = seg_cwd
-        for idx_u, t in enumerate(rest):
-            if t == "-d" and idx_u + 1 < len(rest):
-                uz_dir = _resolve_with_cwd(rest[idx_u + 1], seg_cwd)
-                break
-        if uz_dir is None or _not_scratch_target(str(uz_dir), cwd=seg_cwd, repo_root=repo_root):
-            out.append(("update", "<inline-script-write>"))
-    elif prog == "find":
-        if "-delete" in rest:
-            for sn in _find_secret_names(rest):
-                emit_fn("delete", sn, seg_cwd, allow_secret_outside=True)
-            if not _find_targets_only_ephemeral(rest):
-                for fr in _find_roots_before_predicates(rest):
-                    fr_abs = _resolve_with_cwd(fr, seg_cwd)
-                    if _not_scratch_target(str(fr_abs), cwd=seg_cwd, repo_root=repo_root) and not _is_ephemeral_or_ignored_path(fr_abs, repo_root):
-                        out.append(("delete", "<inline-script-write>"))
-                        break
+    elif prog == "find" and "-delete" in rest:
+        for sn in _find_secret_names(rest):
+            emit_fn("delete", sn, seg_cwd, allow_secret_outside=True)
+        if not _find_targets_only_ephemeral(rest):
+            for fr in _find_roots_before_predicates(rest):
+                fr_abs = _resolve_with_cwd(fr, seg_cwd)
+                if _not_scratch_target(str(fr_abs), cwd=seg_cwd, repo_root=repo_root) and not _is_ephemeral_or_ignored_path(fr_abs, repo_root):
+                    out.append(("delete", "<inline-script-write>"))
+                    break
     elif prog in ("ruff", "eslint", "prettier", "gofmt", "black", "isort", "biome", "rubocop"):
         if any(t in ("--version", "-V", "--help", "-h") for t in rest):
             return
@@ -3748,13 +3124,12 @@ def _extract_command_write_ops(
                     emit_fn("update", t, seg_cwd)
             else:
                 out.append(("update", "<inline-script-write>"))
-    elif prog == "cargo" and _non_flag_args(rest)[:1] == ["fmt"] and not any(t in ("--check", "--help", "-h") for t in rest):
-        out.append(("update", "<inline-script-write>"))
-    elif prog == "go" and _non_flag_args(rest)[:1] == ["fmt"] and not any(t in ("--help", "-h") for t in rest):
-        out.append(("update", "<inline-script-write>"))
-    elif prog == "dart" and _non_flag_args(rest)[:1] == ["format"] and not any(t in ("--output=none", "-o", "--help", "-h") for t in rest):
-        out.append(("update", "<inline-script-write>"))
-    elif prog == "prisma" and _non_flag_args(rest)[:1] == ["generate"]:
+    elif (
+        (prog == "cargo" and _non_flag_args(rest)[:1] == ["fmt"] and not any(t in ("--check", "--help", "-h") for t in rest))
+        or (prog == "go" and _non_flag_args(rest)[:1] == ["fmt"] and not any(t in ("--help", "-h") for t in rest))
+        or (prog == "dart" and _non_flag_args(rest)[:1] == ["format"] and not any(t in ("--output=none", "-o", "--help", "-h") for t in rest))
+        or (prog == "prisma" and _non_flag_args(rest)[:1] == ["generate"])
+    ):
         out.append(("update", "<inline-script-write>"))
     elif prog in ("sed", "gsed"):
         has_inplace = any(
@@ -3771,12 +3146,10 @@ def _extract_command_write_ops(
                 if t in ("-e", "-f"):
                     saw_expr = True
                     skip_next = True
-                    continue
-                if t == "-i":
+                elif t == "-i":
                     if idx + 1 < len(rest) and (rest[idx + 1] == "" or rest[idx + 1].startswith(".")):
                         skip_next = True
-                    continue
-                if not t.startswith("-"):
+                elif not t.startswith("-"):
                     files.append(t)
             targets = files if saw_expr else files[1:]
             if not targets or any("{}" in t for t in targets):
@@ -3795,7 +3168,6 @@ def _emit_copy_or_move_target(
     base_cwd: Path | None,
     repo_root: Path | None,
     shell_vars: dict[str, str],
-    loop_vars: dict[str, list[str]],
     emit_fn: Callable[..., None],
     emit_concrete_fn: Callable[..., None],
     out: list[tuple[str, str]],
@@ -3805,7 +3177,7 @@ def _emit_copy_or_move_target(
     quoted_vals: set[str] | None = None,
 ) -> None:
     qv = quoted_vals or set()
-    dest_cands = _expand_shell_vars_rich(dest_raw, shell_vars, loop_vars)
+    dest_cands = _expand_shell_vars_rich(dest_raw, shell_vars)
     if len(dest_cands) != 1 or "__DYNAMIC__" in dest_cands[0] or ("$" in dest_cands[0] and not SCRATCH_TARGET_RE.match(dest_cands[0])):
         out.append(("update", "<inline-script-write>"))
         return
@@ -3822,18 +3194,14 @@ def _emit_copy_or_move_target(
 
     expanded_srcs: list[str] = []
     for s_raw in srcs:
-        for s_v in _expand_shell_vars_rich(s_raw, shell_vars, loop_vars):
-            b_list = _expand_braces(_expand_tilde(s_v))
-            if b_list is None:
-                out.append(("update", "<inline-script-write>"))
-                return
-            for bi in b_list:
-                src_quoted = (s_raw in qv) or (bi in qv)
-                if _has_glob_meta(bi) and not _is_literal_bracket_route(bi, quoted=src_quoted):
-                    ms = _expand_shell_glob(bi, base_cwd)
-                    expanded_srcs.extend(ms if ms else [bi])
-                else:
-                    expanded_srcs.append(bi)
+        for s_v in _expand_shell_vars_rich(s_raw, shell_vars):
+            bi = _expand_tilde(s_v)
+            src_quoted = (s_raw in qv) or (bi in qv)
+            if _has_glob_meta(bi) and not _is_literal_bracket_route(bi, quoted=src_quoted):
+                ms = _expand_shell_glob(bi, base_cwd)
+                expanded_srcs.extend(ms if ms else [bi])
+            else:
+                expanded_srcs.append(bi)
 
     if prog_name == "cp" and not is_recursive and not is_symlink and not dest_is_dir_hint and len(expanded_srcs) == 1:
         src_p = _resolve_with_cwd(expanded_srcs[0], base_cwd)
@@ -3868,7 +3236,7 @@ def _emit_copy_or_move_target(
             out.append(("update", str(dest_abs)))
         for src in expanded_srcs:
             src_abs = _resolve_with_cwd(src, base_cwd)
-            if _safe_is_dir(src_abs) and (is_recursive or prog_name in ("mv", "rsync")):
+            if _safe_is_dir(src_abs) and (is_recursive or prog_name == "mv"):
                 base_dst = dest_abs if (src in (".", "./") or src.endswith(("/.", "/"))) else (dest_abs / src_abs.name if _safe_is_dir(dest_abs) else dest_abs)
                 children = _walk_dir_files(src_abs)
                 if children is None:
@@ -3886,7 +3254,7 @@ def _emit_copy_or_move_target(
         return
     if len(expanded_srcs) == 1:
         src_abs = _resolve_with_cwd(expanded_srcs[0], base_cwd)
-        if _safe_is_dir(src_abs) and (is_recursive or prog_name in ("mv", "rsync")):
+        if _safe_is_dir(src_abs) and (is_recursive or prog_name == "mv"):
             children = _walk_dir_files(src_abs)
             if children is None:
                 out.append(("update", "<inline-script-write>"))
@@ -3909,19 +3277,17 @@ def extract_shell_write_targets(
     repo_root: Path | None = None,
     *,
     _depth: int = 0,
-    _scratch_scripts: dict[str, str] | None = None,
     segment_sink: list[dict[str, object]] | None = None,
     _folded_map: dict[str, str] | None = None,
 ) -> list[tuple[str, str]]:
-    """Single-source Shell write-effect extractor shared by Guard & Stop."""
+    """Single-source Shell write-effect extractor shared by Guard & Stop (tricky/opaque writes are caught on disk by Stop Git OIDs)."""
     if _depth > 3 or not cmd or not cmd.strip():
         return []
     out: list[tuple[str, str]] = []
     marked, heredocs = _parse_heredocs(cmd)
     hd_by_idx = {hd["idx"]: hd for hd in heredocs}
     folded_map: dict[str, str] = dict(_folded_map) if _folded_map else {}
-    marked_folded, folded_map = _fold_large_shell_literals_with_map(marked, _out_map=folded_map)
-    cleaned_cmd, shell_funcs = _extract_shell_functions(marked_folded)
+    cleaned_cmd, folded_map = _fold_large_shell_literals_with_map(marked, _out_map=folded_map)
     cur_cwd = cwd
     cwd_unknown = False
     dir_stack: list[tuple[Path | None, bool]] = []
@@ -3930,11 +3296,9 @@ def extract_shell_write_targets(
         shell_vars["PWD"] = str(cur_cwd)
     if repo_root is not None and _safe_exists(repo_root / ".git"):
         shell_vars["GIT_TOPLEVEL"] = str(repo_root)
-    loop_vars: dict[str, list[str]] = {}
-    array_vars: dict[str, list[str]] = {}
-    scope_stack: list[tuple[Path | None, bool, list[tuple[Path | None, bool]], dict[str, str], dict[str, list[str]], dict[str, list[str]]]] = []
-    scratch_scripts: dict[str, str] = dict(_scratch_scripts) if _scratch_scripts else {}
-    created_scratch_paths: set[str] = set()
+    scope_stack: list[tuple[Path | None, bool, list[tuple[Path | None, bool]], dict[str, str]]] = []
+    scratch_scripts: dict[str, str] = {}
+    cur_quoted_vals: set[str] = set()
 
     def _emit_concrete(
         mode: str, raw_p: str, base_cwd: Path | None, *, recurse_delete: bool = False, allow_secret_outside: bool = False
@@ -3961,20 +3325,12 @@ def extract_shell_write_targets(
         if _not_scratch_target(str(abs_p), cwd=base_cwd, repo_root=repo_root) or (allow_secret_outside and _is_secret_path(str(abs_p))):
             out.append((mode, str(abs_p) if base_cwd is not None else raw_p))
 
-    cur_quoted_vals: set[str] = set()
-
     def _emit(
-        mode: str,
-        raw_target: str,
-        base_cwd: Path | None,
-        *,
-        recurse_delete: bool = False,
-        allow_secret_outside: bool = False,
-        quoted: bool = False,
+        mode: str, raw_target: str, base_cwd: Path | None, *, recurse_delete: bool = False, allow_secret_outside: bool = False, quoted: bool = False
     ) -> None:
         if not raw_target:
             return
-        for cand in _expand_shell_vars_rich(raw_target, shell_vars, loop_vars, array_vars):
+        for cand in _expand_shell_vars_rich(raw_target, shell_vars):
             if not cand:
                 continue
             if "__DYNAMIC__" in cand or ("$" in cand and not SCRATCH_TARGET_RE.match(cand)):
@@ -3982,106 +3338,66 @@ def extract_shell_write_targets(
                     out.append((mode, cand))
                 out.append((mode, "<inline-script-write>"))
                 continue
-            exp_t = _expand_tilde(cand)
-            if exp_t == "/dev/null" or (SCRATCH_TARGET_RE.match(exp_t) and not _not_scratch_target(exp_t, cwd=base_cwd, repo_root=repo_root)):
+            item = _expand_tilde(cand)
+            if item == "/dev/null" or (SCRATCH_TARGET_RE.match(item) and not _not_scratch_target(item, cwd=base_cwd, repo_root=repo_root)):
                 continue
-            b_list = _expand_braces(exp_t)
-            if b_list is None:
-                out.append((mode, "<inline-script-write>"))
-                continue
-            for item in b_list:
-                if _has_glob_meta(item):
-                    is_q = quoted or (raw_target in cur_quoted_vals) or (item in cur_quoted_vals)
-                    if _is_literal_bracket_route(item, quoted=is_q):
-                        _emit_concrete(mode, item, base_cwd, recurse_delete=recurse_delete, allow_secret_outside=allow_secret_outside)
-                        continue
-                    matches = _expand_shell_glob(item, base_cwd)
-                    if matches is None:
-                        out.append((mode, "<inline-script-write>"))
-                    elif matches:
-                        for m_p in matches:
-                            _emit_concrete(mode, m_p, base_cwd, recurse_delete=recurse_delete, allow_secret_outside=allow_secret_outside)
-                    else:
-                        if mode == "delete":
-                            low_item = item.lower()
-                            base_it = Path(low_item).name
-                            if not _is_secret_path(item) and not any(s in f"/{low_item}/" for s in ("/specs/", "/openspec/", "/changes/", "/.harness/")) and (
-                                low_item.endswith(EPHEMERAL_GLOB_SUFFIXES) or base_it in EPHEMERAL_CLEANUP_DIRS or EPHEMERAL_ARTIFACT_BASENAME_RE.match(base_it)
-                            ):
-                                continue
-                        out.append((mode, "<inline-script-write>"))
-                else:
+            if _has_glob_meta(item):
+                is_q = quoted or (raw_target in cur_quoted_vals) or (item in cur_quoted_vals)
+                if _is_literal_bracket_route(item, quoted=is_q):
                     _emit_concrete(mode, item, base_cwd, recurse_delete=recurse_delete, allow_secret_outside=allow_secret_outside)
+                    continue
+                matches = _expand_shell_glob(item, base_cwd)
+                if matches is None:
+                    out.append((mode, "<inline-script-write>"))
+                elif matches:
+                    for m_p in matches:
+                        _emit_concrete(mode, m_p, base_cwd, recurse_delete=recurse_delete, allow_secret_outside=allow_secret_outside)
+                else:
+                    if mode == "delete":
+                        low_item, base_it = item.lower(), Path(item.lower()).name
+                        if not _is_secret_path(item) and not any(s in f"/{low_item}/" for s in ("/specs/", "/openspec/", "/changes/", "/.harness/")) and (
+                            low_item.endswith(EPHEMERAL_GLOB_SUFFIXES) or base_it in EPHEMERAL_CLEANUP_DIRS or EPHEMERAL_ARTIFACT_BASENAME_RE.match(base_it)
+                        ):
+                            continue
+                    out.append((mode, "<inline-script-write>"))
+            else:
+                _emit_concrete(mode, item, base_cwd, recurse_delete=recurse_delete, allow_secret_outside=allow_secret_outside)
 
     def _emit_copy_or_move(
         prog_name: str, srcs: list[str], dest_raw: str, base_cwd: Path | None, *, is_recursive: bool = False, is_symlink: bool = False
     ) -> None:
         _emit_copy_or_move_target(
-            prog_name, srcs, dest_raw, base_cwd, repo_root, shell_vars, loop_vars,
-            _emit, _emit_concrete, out, is_recursive=is_recursive, is_symlink=is_symlink,
-            quoted_vals=cur_quoted_vals,
+            prog_name, srcs, dest_raw, base_cwd, repo_root, shell_vars,
+            _emit, _emit_concrete, out, is_recursive=is_recursive, is_symlink=is_symlink, quoted_vals=cur_quoted_vals,
         )
 
-    prev_pipe_text: str | None = None
-    prev_sep = ""
     for seg, enters, exits, sep_after, guarded, scope_path, branch_kw, cond_brace in _iter_shell_segments_with_scopes(cleaned_cmd, folded=True):
         for _ in range(enters):
-            scope_stack.append((cur_cwd, cwd_unknown, list(dir_stack), dict(shell_vars), dict(loop_vars), dict(array_vars)))
-        has_env_cwd = False
-        saved_env_cwd: Path | None = None
-        cur_quoted_vals = set()
-        out_start = len(out)
+            scope_stack.append((cur_cwd, cwd_unknown, list(dir_stack), dict(shell_vars)))
+        has_env_cwd, saved_env_cwd, cur_quoted_vals, out_start = False, None, set(), len(out)
         try:
             if not seg:
                 if branch_kw and segment_sink is not None and _depth == 0:
                     segment_sink.append({"seg": "", "seg_clean": "", "sep_after": sep_after, "cwd": cur_cwd, "tokens": [], "writes": [], "env_vars": dict(shell_vars), "is_meta": True, "had_false": False, "guarded": guarded, "scope_path": scope_path, "branch_kw": branch_kw, "cond_brace": cond_brace})
-                prev_pipe_text, prev_sep = None, sep_after
-                continue
-            m_for = re.match(r"^\s*for\s+([A-Za-z_][A-Za-z0-9_]*)\s+in\s+(.+)$", seg)
-            if m_for:
-                for_quoted = _extract_quoted_bracket_vals(m_for.group(2), shell_vars, loop_vars, array_vars, folded_map)
-                exp_items: list[str] = []
-                for it in _shlex_tokens(m_for.group(2)):
-                    for iv in _expand_shell_vars_rich(it, shell_vars, loop_vars, array_vars):
-                        bl = _expand_braces(_expand_tilde(iv))
-                        if bl is None:
-                            exp_items.append("<inline-script-write>")
-                        else:
-                            for bi in bl:
-                                if _has_glob_meta(bi) and not _is_literal_bracket_route(bi, quoted=(it in for_quoted or bi in for_quoted)):
-                                    ms = _expand_shell_glob(bi, cur_cwd)
-                                    exp_items.extend(ms if ms else [bi])
-                                else:
-                                    exp_items.append(bi)
-                loop_vars[m_for.group(1)] = exp_items
-                if segment_sink is not None and _depth == 0:
-                    segment_sink.append({"seg": seg, "seg_clean": seg, "sep_after": sep_after, "cwd": cur_cwd, "tokens": [], "writes": [], "env_vars": dict(shell_vars), "is_meta": True, "had_false": False, "guarded": guarded, "scope_path": scope_path, "branch_kw": branch_kw, "cond_brace": cond_brace})
-                prev_pipe_text, prev_sep = None, sep_after
                 continue
 
             seg_hd_ids = re.findall(r"<<HEREDOC_(\d+)", seg) if "<<HEREDOC_" in seg else []
             seg_clean_hd = re.sub(r"<<HEREDOC_\d+", " ", seg) if seg_hd_ids else seg
 
             for sub_cmd in _extract_cmd_substitutions(seg_clean_hd):
-                out.extend(
-                    extract_shell_write_targets(
-                        sub_cmd, cwd=cur_cwd, repo_root=repo_root,
-                        _depth=_depth + 1, _scratch_scripts=scratch_scripts, _folded_map=folded_map,
-                    )
-                )
+                out.extend(extract_shell_write_targets(sub_cmd, cwd=cur_cwd, repo_root=repo_root, _depth=_depth + 1, _folded_map=folded_map))
 
             if not _extract_redir_matches(seg, regex=REDIRECT_RE):
                 assign_toks = [_unfold_small_literals(t, folded_map) for t in _shlex_tokens(seg_clean_hd)] if folded_map else _shlex_tokens(seg_clean_hd)
-                if _consume_var_assignments(assign_toks, shell_vars, array_vars=array_vars, raw_seg=seg):
+                if _consume_var_assignments(assign_toks, shell_vars, raw_seg=seg):
                     if segment_sink is not None and _depth == 0:
                         sink_a_toks = [_unfold_literals(t, folded_map) for t in assign_toks] if folded_map else assign_toks
                         segment_sink.append({"seg": seg, "seg_clean": seg, "sep_after": sep_after, "cwd": cur_cwd, "tokens": sink_a_toks, "writes": out[out_start:], "env_vars": dict(shell_vars), "is_meta": True, "had_false": False, "guarded": guarded, "scope_path": scope_path, "branch_kw": branch_kw, "cond_brace": cond_brace})
-                    prev_pipe_text, prev_sep = None, sep_after
                     continue
 
             if "$'" in seg_clean_hd:
                 seg_clean_hd = _decode_ansi_c_quotes(seg_clean_hd)
-            seg_clean_hd, hs_texts = _extract_herestring_texts(seg_clean_hd, shell_vars, loop_vars)
+            seg_clean_hd, hs_texts = _extract_herestring_texts(seg_clean_hd, shell_vars)
             if folded_map and hs_texts:
                 hs_texts = [_unfold_literals(h, folded_map) for h in hs_texts]
 
@@ -4104,8 +3420,6 @@ def extract_shell_write_targets(
 
             seg_no_redir = _subst_known_dir_cmdsubsts(seg_no_redir, shell_vars)
             raw_seg_toks = _shlex_tokens(seg_no_redir)
-            if prev_sep == "|" and prev_pipe_text:
-                raw_seg_toks = _apply_xargs_stdin(raw_seg_toks, prev_pipe_text)
             for idx_ev, rt in enumerate(raw_seg_toks):
                 if Path(rt).name == "env":
                     j_ev = idx_ev + 1
@@ -4130,15 +3444,15 @@ def extract_shell_write_targets(
                 if not m_kv:
                     break
                 if "$(" not in m_kv.group(2) and "`" not in m_kv.group(2):
-                    seg_env_vars[m_kv.group(1)] = _expand_tilde(_expand_shell_vars_rich(m_kv.group(2), seg_env_vars, loop_vars, array_vars)[0])
+                    seg_env_vars[m_kv.group(1)] = _expand_tilde(_expand_shell_vars_rich(m_kv.group(2), seg_env_vars)[0])
                 else:
-                    seg_env_vars[m_kv.group(1)] = _expand_var_rhs_with_subst(m_kv.group(2), seg_env_vars, array_vars=array_vars)
+                    seg_env_vars[m_kv.group(1)] = _expand_var_rhs_with_subst(m_kv.group(2), seg_env_vars)
 
-            cur_quoted_vals = _extract_quoted_bracket_vals(seg_no_redir, seg_env_vars, loop_vars, array_vars, folded_map)
+            cur_quoted_vals = _extract_quoted_bracket_vals(seg_no_redir, seg_env_vars, folded_map)
             pre_tokens = _strip_shell_wrappers(raw_seg_toks)
             if folded_map:
                 pre_tokens = [_unfold_small_literals(t, folded_map) for t in pre_tokens]
-            tokens = _expand_tokens_with_wordsplit(seg_no_redir, pre_tokens, seg_env_vars, loop_vars, array_vars)
+            tokens = _expand_tokens_with_wordsplit(seg_no_redir, pre_tokens, seg_env_vars)
             prog = "." if (tokens and tokens[0] == ".") else (Path(tokens[0]).name if tokens else "")
             rest = tokens[1:] if tokens else []
 
@@ -4148,42 +3462,22 @@ def extract_shell_write_targets(
                 redir_quoted = _word_suppresses_bracket_glob(raw_redir_word)
                 if _m.group(0).lstrip().startswith(">&"):
                     m_fdv = re.fullmatch(r"\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?", target)
-                    if m_fdv:
-                        v_fd = m_fdv.group(1)
-                        if v_fd not in seg_env_vars and v_fd not in loop_vars and v_fd not in array_vars:
-                            continue
-                        if v_fd in seg_env_vars and re.fullmatch(r"\d+|-", seg_env_vars[v_fd].strip()):
-                            continue
-                for exp_t in _expand_shell_vars_rich(target, seg_env_vars, loop_vars, array_vars):
+                    if m_fdv and (m_fdv.group(1) not in seg_env_vars or re.fullmatch(r"\d+|-", seg_env_vars[m_fdv.group(1)].strip())):
+                        continue
+                for exp_t in _expand_shell_vars_rich(target, seg_env_vars):
                     if not exp_t:
                         continue
                     exp_tilde = _expand_tilde(exp_t)
                     if "__DYNAMIC__" not in exp_tilde and SCRATCH_TARGET_RE.match(exp_tilde) and not _not_scratch_target(exp_tilde, cwd=seg_cwd, repo_root=repo_root):
-                        created_scratch_paths.add(exp_tilde)
                         if seg_hd_ids:
                             scratch_scripts[exp_tilde] = "\n".join(hd_by_idx[i]["body"] for i in seg_hd_ids if i in hd_by_idx)
-                        elif prog in ("echo", "printf") and rest:
-                            scratch_scripts[exp_tilde] = " ".join(rest)
                         continue
                     if "__DYNAMIC__" not in exp_tilde and _is_output_capture_redirect(seg_clean_hd, tokens, exp_tilde):
                         continue
                     _emit("update", exp_t, seg_cwd, allow_secret_outside=True, quoted=redir_quoted)
 
-            # 2. Collect stdin payloads (heredocs + here-strings + `< file` + upstream pipes)
-            all_stdin_for_pipe: list[str] = list(hs_texts)
-            for hd_id in seg_hd_ids:
-                if hd_id in hd_by_idx:
-                    all_stdin_for_pipe.append(hd_by_idx[hd_id]["body"])
-            for in_f in input_redirs:
-                p_in = _resolve_with_cwd(in_f, seg_cwd)
-                try:
-                    if _safe_is_file(p_in) and p_in.stat().st_size <= 512_000:
-                        all_stdin_for_pipe.append(p_in.read_text(encoding="utf-8", errors="replace"))
-                except OSError:
-                    pass
+            # 2. Stdin payloads (heredocs & here-strings into shell/python/node)
             stdin_payloads: list[str] = list(hs_texts)
-            if prev_sep == "|" and prev_pipe_text:
-                stdin_payloads.append(prev_pipe_text)
             for hd_id in seg_hd_ids:
                 hd = hd_by_idx.get(hd_id)
                 if hd and HEREDOC_INTERPRETER_RE.match(hd["opener"]):
@@ -4191,24 +3485,14 @@ def extract_shell_write_targets(
             for sp_body in stdin_payloads:
                 if prog in SHELL_PROGS:
                     if len(sp_body) > MAX_SHELL_PARSE_BYTES:
-                        if re.search(r"(?:>>?|\b(?:rm|mv|cp|sed|tee|patch|dd|shred|touch|unlink|truncate|git\s+(?:apply|am|rm|mv|checkout|restore))\b)", sp_body):
+                        if re.search(r"(?:>>?|\b(?:rm|mv|cp|sed|tee|patch|touch|unlink|git\s+(?:apply|am|rm|mv|checkout|restore))\b)", sp_body):
                             out.append(("update", "<inline-script-write>"))
                     else:
-                        out.extend(extract_shell_write_targets(sp_body, cwd=seg_cwd, repo_root=repo_root, _depth=_depth + 1, _scratch_scripts=scratch_scripts))
+                        out.extend(extract_shell_write_targets(sp_body, cwd=seg_cwd, repo_root=repo_root, _depth=_depth + 1))
                 elif prog.startswith("python") or prog == "node":
                     out.extend(_extract_inline_script_targets(sp_body, cwd=seg_cwd, repo_root=repo_root, is_python=prog.startswith("python"), _depth=_depth))
 
-            # 3. Shell function invocation (with `$1`..`$9` & `$@` substitution)
-            if prog in shell_funcs:
-                fn_body = _instantiate_shell_func(shell_funcs[prog], rest)
-                out.extend(
-                    extract_shell_write_targets(
-                        fn_body, cwd=seg_cwd, repo_root=repo_root,
-                        _depth=_depth + 1, _scratch_scripts=scratch_scripts, _folded_map=folded_map,
-                    )
-                )
-
-            # 4. CWD tracking (`cd`, `pushd`, `popd`)
+            # 3. CWD tracking (`cd`, `pushd`, `popd`)
             if prog in ("cd", "pushd"):
                 if prog == "pushd":
                     dir_stack.append((cur_cwd, cwd_unknown))
@@ -4217,14 +3501,7 @@ def extract_shell_write_targets(
                     cur_cwd, cwd_unknown = Path.home(), False
                 else:
                     d = pos_cd[0]
-                    if (
-                        d == "-"
-                        or "__DYNAMIC__" in d
-                        or "$" in d
-                        or "$(" in d
-                        or "`" in d
-                        or (_has_glob_meta(d) and not _is_literal_bracket_route(d, quoted=(d in cur_quoted_vals)))
-                    ):
+                    if d == "-" or "__DYNAMIC__" in d or "$" in d or "$(" in d or "`" in d or (_has_glob_meta(d) and not _is_literal_bracket_route(d, quoted=(d in cur_quoted_vals))):
                         cwd_unknown = True
                     else:
                         cur_cwd, cwd_unknown = _resolve_with_cwd(d, cur_cwd), False
@@ -4232,7 +3509,6 @@ def extract_shell_write_targets(
                     shell_vars["PWD"] = str(cur_cwd)
                 if segment_sink is not None and _depth == 0:
                     segment_sink.append({"seg": seg, "seg_clean": seg_clean_hd, "sep_after": sep_after, "cwd": cur_cwd, "tokens": tokens, "writes": out[out_start:], "env_vars": dict(seg_env_vars), "is_meta": True, "had_false": False, "guarded": guarded, "scope_path": scope_path, "branch_kw": branch_kw, "cond_brace": cond_brace})
-                prev_pipe_text, prev_sep = None, sep_after
                 continue
             if prog == "popd":
                 if dir_stack:
@@ -4243,26 +3519,17 @@ def extract_shell_write_targets(
                     cwd_unknown = True
                 if segment_sink is not None and _depth == 0:
                     segment_sink.append({"seg": seg, "seg_clean": seg_clean_hd, "sep_after": sep_after, "cwd": cur_cwd, "tokens": tokens, "writes": out[out_start:], "env_vars": dict(seg_env_vars), "is_meta": True, "had_false": False, "guarded": guarded, "scope_path": scope_path, "branch_kw": branch_kw, "cond_brace": cond_brace})
-                prev_pipe_text, prev_sep = None, sep_after
                 continue
 
-            # 5. Nested shell scripts (`bash -c`, `eval`, `docker [compose] exec|run`, `find -exec`)
+            # 4. Nested shell scripts (`bash -c`, `eval`, `docker/kubectl exec`, `find -exec`)
             for nested in _extract_nested_shell_scripts(tokens, folded_map=folded_map):
-                out.extend(
-                    extract_shell_write_targets(
-                        nested, cwd=seg_cwd, repo_root=repo_root,
-                        _depth=_depth + 1, _scratch_scripts=scratch_scripts, _folded_map=folded_map,
-                    )
-                )
+                out.extend(extract_shell_write_targets(nested, cwd=seg_cwd, repo_root=repo_root, _depth=_depth + 1, _folded_map=folded_map))
 
-            # 6. Command-specific write targets
+            # 5. Direct command write targets
             if tokens:
-                _extract_command_write_ops(
-                    prog, tokens, rest, seg_cwd, repo_root, input_redirs, seg_hd_ids, hd_by_idx,
-                    _emit, _emit_copy_or_move, out,
-                )
+                _extract_command_write_ops(prog, tokens, rest, seg_cwd, repo_root, input_redirs, seg_hd_ids, hd_by_idx, _emit, _emit_copy_or_move, out)
 
-            # 7. Inline interpreter scripts & scratch scripts
+            # 6. Inline interpreter scripts (`python -c`, `node -e`)
             if _is_interpreter_inline_segment(tokens):
                 code_str = seg_clean_hd
                 if prog.startswith("python"):
@@ -4276,67 +3543,30 @@ def extract_shell_write_targets(
                             code_str = rest[idx_e + 1]
                             break
                 out.extend(_extract_inline_script_targets(_unfold_literals(code_str, folded_map), cwd=seg_cwd, repo_root=repo_root, is_python=prog.startswith("python"), _depth=_depth))
-            elif INTERPRETER_PROGS_RE.match(prog) or prog in SHELL_PROGS or prog in ("source", "."):
-                script_arg: str | None = None
-                idx_s = 0
-                while idx_s < len(rest):
-                    tok = rest[idx_s]
-                    if tok in ("-m", "-c", "-e", "-E", "-p", "--eval", "--print", "-r"):
-                        script_arg = None
-                        break
-                    if tok in ("-W", "-X", "-O", "-I"):
-                        idx_s += 2
-                        continue
-                    if tok.startswith("-"):
-                        idx_s += 1
-                        continue
-                    script_arg = tok
-                    break
-                if script_arg:
-                    sa_exp = _expand_tilde(script_arg)
-                    if Path(sa_exp).name not in ("spec_check.py", "check_indexes.py") and SCRATCH_TARGET_RE.match(sa_exp):
-                        if sa_exp in created_scratch_paths or not _not_scratch_target(sa_exp, cwd=seg_cwd, repo_root=repo_root):
-                            script_text = scratch_scripts.get(sa_exp)
-                            if script_text is None and _safe_is_file(Path(sa_exp)):
-                                try:
-                                    if Path(sa_exp).stat().st_size <= MAX_SHELL_PARSE_BYTES:
-                                        script_text = Path(sa_exp).read_text(encoding="utf-8", errors="replace")
-                                except OSError:
-                                    script_text = None
-                            if script_text is not None:
-                                if prog in SHELL_PROGS or prog in ("source", "."):
-                                    out.extend(extract_shell_write_targets(script_text, cwd=seg_cwd, repo_root=repo_root, _depth=_depth + 1, _scratch_scripts=scratch_scripts))
-                                else:
-                                    out.extend(_extract_inline_script_targets(script_text, cwd=seg_cwd, repo_root=repo_root, is_python=prog.startswith("python"), _depth=_depth))
-                            elif sa_exp in created_scratch_paths:
-                                out.append(("update", "<inline-script-write>"))
+            elif scratch_scripts and (INTERPRETER_PROGS_RE.match(prog) or prog in SHELL_PROGS or prog in ("source", ".")):
+                pos_sc = _non_flag_args(rest)
+                sc_key = _expand_tilde(pos_sc[0]) if pos_sc else ""
+                if sc_key in scratch_scripts:
+                    sc_body = scratch_scripts[sc_key]
+                    if prog in SHELL_PROGS or prog in ("source", "."):
+                        out.extend(extract_shell_write_targets(sc_body, cwd=seg_cwd, repo_root=repo_root, _depth=_depth + 1))
+                    else:
+                        out.extend(_extract_inline_script_targets(sc_body, cwd=seg_cwd, repo_root=repo_root, is_python=prog.startswith("python"), _depth=_depth))
 
             if segment_sink is not None and _depth == 0:
                 sink_toks = [_unfold_literals(t, folded_map) for t in tokens] if folded_map else tokens
                 segment_sink.append({
-                    "seg": seg,
-                    "seg_clean": seg_clean_hd,
-                    "sep_after": sep_after,
-                    "cwd": seg_cwd,
-                    "tokens": sink_toks,
-                    "writes": out[out_start:],
-                    "env_vars": dict(seg_env_vars),
-                    "is_meta": False,
-                    "had_false": prog == "false",
-                    "guarded": guarded,
-                    "scope_path": scope_path,
-                    "branch_kw": branch_kw,
-                    "cond_brace": cond_brace,
+                    "seg": seg, "seg_clean": seg_clean_hd, "sep_after": sep_after, "cwd": seg_cwd,
+                    "tokens": sink_toks, "writes": out[out_start:], "env_vars": dict(seg_env_vars),
+                    "is_meta": False, "had_false": prog == "false", "guarded": guarded,
+                    "scope_path": scope_path, "branch_kw": branch_kw, "cond_brace": cond_brace,
                 })
-            raw_pipe_out = _eval_pipe_producer(seg_clean_hd, seg_env_vars, loop_vars, seg_cwd, stdin_texts=all_stdin_for_pipe) if sep_after == "|" else None
-            prev_pipe_text = _unfold_literals(raw_pipe_out, folded_map) if raw_pipe_out is not None else None
-            prev_sep = sep_after
         finally:
             if has_env_cwd:
                 cur_cwd = saved_env_cwd
             for _ in range(exits):
                 if scope_stack:
-                    cur_cwd, cwd_unknown, dir_stack, shell_vars, loop_vars, array_vars = scope_stack.pop()
+                    cur_cwd, cwd_unknown, dir_stack, shell_vars = scope_stack.pop()
 
     normalized_out: list[tuple[str, str]] = []
     for m_op, tgt in out:

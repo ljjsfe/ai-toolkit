@@ -119,6 +119,7 @@ FIXED_ADJECTIVE_NOUNS = (
 _PASS_DIRECT_OBJ_LOOKAHEAD = (
     r"(?!\s+(?:the|a|an|this|that|its|their|our|your|it|them|him|her|me|us|"
     r"when|if|unless|because|where|while|into|through|along|back|down|up|over|out|"
+    r"env|vars?|config|secrets?|headers?|flags?|options?|"
     r"values?|args?|arguments?|params?|parameters?|tokens?|data|props?|control|context)\b)"
 )
 _CLAIM_SUBJECT = (
@@ -127,18 +128,18 @@ _CLAIM_SUBJECT = (
     r"(?:tests?|test\s+suites?|suites?|checks?|specs?|builds?|ci|lint(?:er|ing)?|type\s*-?checks?|mypy|tsc|pytest|jest|vitest)"
 )
 _CLAIM_AUX = r"(?:(?:now|all|already|also|just|still|successfully)\s+|(?:is|are|has|have|was|were)\s+)*"
-_CLAIM_RESULT = rf"(?:pass(?:ed|ing|es)?{_PASS_DIRECT_OBJ_LOOKAHEAD}|green|succeed(?:ed|ing)?|completed?\s+successfully)"
+_CLAIM_RESULT = rf"(?:pass(?:ed|ing|es)?{_PASS_DIRECT_OBJ_LOOKAHEAD}|green|clean|successful|succeed(?:ed|ing)?|completed?\s+successfully)"
 CLAIM = re.compile(
     rf"\bfixed\b(?!-[a-z]|\s+({FIXED_ADJECTIVE_NOUNS})\b)"
     rf"|\b(works now|is working|all\s+pass(?:ed|ing|es)?{_PASS_DIRECT_OBJ_LOOKAHEAD}|"
-    r"(successfully )?deployed (to|successfully)|verified|ready to (merge|ship)|"
+    r"(successfully )?deployed (to|successfully)|verified(?!\s+that\b)|ready to (merge|ship)|"
     r"all done|it'?s done|is done|(is|are|been|now) resolved|"
     r"(is|are|now|changes|implementation|work|task|migration|refactor|archive|merge) (now )?complete|"
     r"(everything|it|all|this|that) works|all working|"
     r"(?:implemented|built|updated|resolved)\s+and\s+working)\b"
     r"|\b(done|deployed)\s*([.!,:;—–-]|$)"
     r"|(完成了|已完成|全部完成|修好了|已修复|修复完成|改好了|改完了|可以用了|写好了|搞定|都通过|部署好了|已部署|"
-    r"完毕|已解决|解决了|已经好了|没问题了|已修改|修改好了|已实现|实现好了|已上线)",
+    r"完毕|已解决|解决了|已经好了|没问题了|已修改|修改好了|已实现|实现好了|已上线(?!.{0,4}(?:年|个月|周|天)))",
     re.IGNORECASE,
 )
 VERIFICATION_CLAIM = re.compile(
@@ -148,28 +149,31 @@ VERIFICATION_CLAIM = re.compile(
     r"verified\s+(?:with|via|by)\s+(?:tests?|pytest|jest|vitest|build|running)|"
     r"(?:changes?|fix|code|it)\s+(?:is|are)\s+verified|"
     r"ready\s+to\s+(?:merge|ship|deploy))\b"
-    r"|(?:(?:所有|全部)?(?:测试|单测|检查|校验)(?:都|均|全部)?(?:已)?通过(?!后|之?前|再|才|时)|测试全部通过(?!后|之?前|再|才|时)|测试通过了|"
-    r"验证通过(?!后|之?前|再|才|时)|已验证通过|(?:构建|编译)(?:已)?(?:通过|成功)(?!后|之?前|再|才|时)|可以(?:合并|上线|发布)了)",
+    r"|(?:(?:所有|全部)?(?:测试|单测|检查|校验)(?:都|均|全部)?(?:已经|已)?(?:通过|跑通)(?!后|之?前|再|才|时|率)|测试全部通过(?!后|之?前|再|才|时)|测试(?:通过|跑通)了|"
+    r"验证通过(?!后|之?前|再|才|时)|已验证通过|(?:构建|编译)(?:已经|已)?(?:通过|成功)(?!后|之?前|再|才|时|率)|可以(?:合并|上线|发布)了)",
+    re.IGNORECASE,
+)
+HEADING_LABEL_RE = re.compile(
+    r"^\s*(?:acceptance\s+criteria|definition\s+of\s+done|requirements?|criteria|goal|expected)\s*:|^\s*验收标准\s*[:：]",
     re.IGNORECASE,
 )
 ADVISORY_SENTENCE_RE = re.compile(
     r"^\s*(?:(?:please|kindly)\s+)?"
-    r"(?:make\s+sure|ensure|be\s+sure|remember\s+to|don'?t\s+forget|verify|check|confirm|run|try|"
-    r"before\s+\w+ing|you\s+(?:should|must|need\s+to|can|might)|we\s+(?:should|must|need\s+to)|"
-    r"let'?s\s+(?:make\s+sure|ensure|verify|check)|"
-    r"(?:acceptance\s+criteria|definition\s+of\s+done|requirements?|criteria|goal|expected)\s*:|"
+    r"(?:(?:make\s+sure|ensure|be\s+sure|remember\s+to|don'?t\s+forget|verify|check|confirm|run|try)\b|"
+    r"before\s+\w+ing\b|you\s+(?:should|must|need\s+to|can|might)\b|we\s+(?:should|must|need\s+to)\b|"
+    r"let'?s\s+(?:make\s+sure|ensure|verify|check)\b|"
     r"(?:do|does|did|can|could|would|will|should|is|are|have|has)\b)"
-    r"|^\s*(?:请|确保|请确保|记得|务必|需要|应该|合并前|发布前|确认一下|先确认|是否|能否|验收标准\s*[:：])",
+    r"|^\s*(?:请|确保|请确保|记得|务必|需要(?!的)|应该|合并前|发布前|确认一下|先确认|是否|能否)",
     re.IGNORECASE,
 )
 ADVISORY_PREFIX_RE = re.compile(
     r"\b(?:make\s+sure|ensure|be\s+sure|remember\s+to|need(?:s)?\s+to|should|must|verify\s+that|"
     r"check\s+(?:that|if|whether)|(?:please|need\s+to|should|must|to)\s+confirm\s+(?:that|if|whether)|before\s+\w+ing)\b"
-    r"|(?:请确保|确保|需要|应该|务必|确认一下|先确认|合并前|发布前)",
+    r"|(?:请确保|确保|需要(?!的)|应该|务必|确认一下|先确认|合并前|发布前)",
     re.IGNORECASE,
 )
 NEGATION_EN = re.compile(
-    r"\b(not|never|no|cannot|without|if|once|when|until|whether)\b|n't\b",
+    r"\b(not|never|no|none|cannot|without|if|once|when|until|after|whether)\b|n't\b",
     re.IGNORECASE,
 )
 NEGATION_ZH = re.compile(r"[没未不尚若如]")
@@ -476,27 +480,26 @@ def _strip_code_spans(text: str) -> str:
 def _negated(text: str, start: int) -> bool:
     prefix = text[:start]
     clause = CLAUSE_SPLIT.split(prefix)[-1]
-    if NEGATION_EN.search(" ".join(clause.split()[-3:])) or NEGATION_ZH.search(clause[-3:]):
+    if NEGATION_EN.search(" ".join(clause.split()[-5:])) or NEGATION_ZH.search(clause[-3:]):
         return True
     sent = SENTENCE_SPLIT.split(prefix)[-1]
     return bool(CONDITIONAL_SENTENCE_RE.match(sent))
 
 
 def _non_assertion_sentence(text: str, start: int, end: int) -> bool:
-    """True when match at `[start, end)` sits inside a question, instruction/advice, or quoted speech."""
-    prev_cut = max((m.end() for m in SENTENCE_SPLIT.finditer(text, 0, start)), default=0)
-    next_m = SENTENCE_SPLIT.search(text, end)
-    sent_end = next_m.end() if next_m else len(text)
-    sent = text[prev_cut:sent_end].strip()
-    if sent.endswith(("?", "？")):
+    """True when match at `[start, end)` sits inside a question, heading label, quoted speech, or advisory clause."""
+    sent_cut = max((m.end() for m in SENTENCE_SPLIT.finditer(text, 0, start)), default=0)
+    next_s = SENTENCE_SPLIT.search(text, end)
+    sent = text[sent_cut : (next_s.end() if next_s else len(text))].strip()
+    if sent.endswith(("?", "？")) or HEADING_LABEL_RE.match(sent):
         return True
-    prefix_in_sent = text[prev_cut:start]
-    if ADVISORY_SENTENCE_RE.match(sent) or ADVISORY_PREFIX_RE.search(prefix_in_sent):
+    if text[sent_cut:start].count('"') % 2 == 1:
         return True
-    # Inside double/single quoted reported speech (`says "all tests pass"`)
-    if prefix_in_sent.count('"') % 2 == 1:
-        return True
-    return False
+    clause_cut = max((m.end() for m in CLAUSE_SPLIT.finditer(text, 0, start)), default=0)
+    next_c = CLAUSE_SPLIT.search(text, end)
+    clause = text[clause_cut : (next_c.start() if next_c else len(text))].strip()
+    prefix_in_clause = text[clause_cut:start]
+    return bool(ADVISORY_SENTENCE_RE.match(clause) or ADVISORY_PREFIX_RE.search(prefix_in_clause))
 
 
 def claims_success(text: str) -> bool:
@@ -576,37 +579,29 @@ def _archive_segment_kind(seg: str) -> str:
 def _unwrap_transparent_runners(toks: list[str]) -> list[str]:
     """Strip transparent command runners (`uv run`, `poetry run`, `npx`, `bundle exec`, etc.)."""
     u = list(toks)
+    sub_runners = {
+        "run": frozenset({"uv", "poetry", "pipenv", "rye", "conda", "pipx"}),
+        "exec": frozenset({"bundle", "npm", "pnpm", "yarn", "asdf", "mise"}),
+        "dlx": frozenset({"yarn", "pnpm"}),
+    }
     for _ in range(4):
         if len(u) < 2:
             break
         p0 = Path(u[0]).name
-        if p0 in ("uv", "poetry", "pipenv", "rye", "conda", "pipx") and u[1] == "run":
+        if u[1] in sub_runners and p0 in sub_runners[u[1]]:
             idx = 2
-            while idx < len(u) and u[idx].startswith("-"):
-                idx += 2 if u[idx] in _RUNNER_VALUE_FLAGS else 1
-            if idx < len(u):
-                u = u[idx:]
-                continue
-        if p0 in ("bundle", "npm", "pnpm", "yarn", "asdf", "mise") and u[1] == "exec":
-            idx = 2
-            while idx < len(u) and (u[idx] == "--" or u[idx].startswith("-")):
+            extra = frozenset({"--package", "-p"}) if u[1] == "dlx" else frozenset()
+            while idx < len(u) and (u[idx].startswith("-") or (u[1] == "exec" and u[idx] == "--")):
                 if u[idx] == "--":
                     idx += 1
                     break
-                idx += 2 if u[idx] in _RUNNER_VALUE_FLAGS else 1
+                idx += 2 if (u[idx] in _RUNNER_VALUE_FLAGS or u[idx] in extra) else 1
             if idx < len(u):
                 u = u[idx:]
                 continue
-        if p0 in ("npx", "pnpx", "bunx", "uvx"):
+        if p0 in ("npx", "pnpx", "bunx", "uvx", "dotenv"):
             idx = 1
-            while idx < len(u) and u[idx].startswith("-"):
-                idx += 2 if u[idx] in _RUNNER_VALUE_FLAGS else 1
-            if idx < len(u):
-                u = u[idx:]
-                continue
-        if p0 == "dotenv":
-            idx = 1
-            while idx < len(u) and (u[idx] == "--" or u[idx].startswith("-")):
+            while idx < len(u) and (u[idx].startswith("-") or (p0 == "dotenv" and u[idx] == "--")):
                 if u[idx] == "--":
                     idx += 1
                     break
@@ -622,13 +617,10 @@ def _unwrap_transparent_runners(toks: list[str]) -> list[str]:
                 u = u[idx:]
                 continue
         if p0 == "nix" and u[1] in ("develop", "shell", "run"):
-            for idx_c in range(2, len(u) - 1):
-                if u[idx_c] in ("-c", "--command"):
-                    u = u[idx_c + 1 :]
-                    break
-            else:
-                break
-            continue
+            idx_c = next((k for k in range(2, len(u) - 1) if u[k] in ("-c", "--command")), -1)
+            if idx_c >= 0:
+                u = u[idx_c + 1 :]
+                continue
         if p0 == "ssh":
             idx = 1
             while idx < len(u) and u[idx].startswith("-"):
@@ -636,24 +628,10 @@ def _unwrap_transparent_runners(toks: list[str]) -> list[str]:
             if idx + 1 < len(u):
                 u = u[idx + 1 :]
                 continue
-        if p0 in ("yarn", "pnpm") and u[1] == "dlx" and len(u) >= 3:
-            idx = 2
-            while idx < len(u) and u[idx].startswith("-"):
-                idx += 2 if u[idx] in _RUNNER_VALUE_FLAGS or u[idx] in ("--package", "-p") else 1
-            if idx < len(u):
-                u = u[idx:]
-                continue
-        if p0 in ("docker", "docker-compose", "podman", "podman-compose"):
-            inner_dk = _extract_docker_exec_inner(u)
-            if inner_dk:
-                inner_toks = _strip_shell_wrappers_and_keywords(_shlex_tokens(inner_dk))
-                if inner_toks:
-                    u = inner_toks
-                    continue
-        if p0 == "kubectl":
-            inner_kb = _extract_kubectl_exec_inner(u)
-            if inner_kb:
-                inner_toks = _strip_shell_wrappers_and_keywords(_shlex_tokens(inner_kb))
+        if p0 in ("docker", "docker-compose", "podman", "podman-compose", "kubectl"):
+            inner_c = _extract_kubectl_exec_inner(u) if p0 == "kubectl" else _extract_docker_exec_inner(u)
+            if inner_c:
+                inner_toks = _strip_shell_wrappers_and_keywords(_shlex_tokens(inner_c))
                 if inner_toks:
                     u = inner_toks
                     continue
@@ -677,115 +655,64 @@ def _inline_code_arg(prog: str, rest: list[str]) -> str | None:
     return None
 
 
-def _is_pure_print_python(code: str) -> bool:
-    """True when Python code only imports stdlib modules / assigns constants / prints literals without verifying anything."""
-    try:
-        tree = ast.parse(code)
-    except SyntaxError:
-        return False
-    if not tree.body:
-        return True
-    const_vars: set[str] = set()
-    for stmt in tree.body:
-        if isinstance(stmt, ast.Pass):
-            continue
-        if isinstance(stmt, ast.Import):
-            if any(a.name.split(".", 1)[0] not in _PY_STDLIB_MODS for a in stmt.names):
-                return False
-            continue
-        if isinstance(stmt, ast.ImportFrom):
-            mod_root = (stmt.module or "").split(".", 1)[0]
-            if stmt.level > 0 or (mod_root and mod_root not in _PY_STDLIB_MODS):
-                return False
-            continue
-        if isinstance(stmt, ast.Assign):
-            if not any(isinstance(sub, (ast.Call, ast.Attribute, ast.Subscript)) for sub in ast.walk(stmt.value)):
-                if all(isinstance(t, ast.Name) for t in stmt.targets) and all(
-                    not isinstance(sub, ast.Name) or sub.id in const_vars for sub in ast.walk(stmt.value)
-                ):
-                    for t in stmt.targets:
-                        if isinstance(t, ast.Name):
-                            const_vars.add(t.id)
-                continue
-            return False
-        if isinstance(stmt, ast.Assert):
-            if not any(isinstance(sub, (ast.Call, ast.Attribute, ast.Subscript)) for sub in ast.walk(stmt.test)) and all(
-                not isinstance(sub, ast.Name) or sub.id in const_vars for sub in ast.walk(stmt.test)
-            ):
-                continue
-            return False
-        if isinstance(stmt, ast.Raise):
-            exc = stmt.exc
-            if isinstance(exc, ast.Name) and exc.id == "SystemExit":
-                continue
-            if (
-                isinstance(exc, ast.Call)
-                and isinstance(exc.func, ast.Name)
-                and exc.func.id == "SystemExit"
-                and not exc.keywords
-                and len(exc.args) <= 1
-                and (not exc.args or isinstance(exc.args[0], ast.Constant))
-            ):
-                continue
-            return False
-        if isinstance(stmt, ast.Expr) and not any(isinstance(sub, (ast.Call, ast.Attribute)) for sub in ast.walk(stmt.value)):
-            continue
-        if not (isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Call)):
-            return False
-        fn = stmt.value.func
-        is_print_call = (
-            (isinstance(fn, ast.Name) and fn.id == "print")
-            or (
-                isinstance(fn, ast.Attribute)
-                and fn.attr in ("write", "writelines", "flush")
-                and isinstance(fn.value, ast.Attribute)
-                and fn.value.attr in ("stdout", "stderr")
-                and isinstance(fn.value.value, ast.Name)
-                and fn.value.value.id == "sys"
-            )
-            or (
-                isinstance(fn, ast.Attribute)
-                and fn.attr == "write"
-                and isinstance(fn.value, ast.Name)
-                and fn.value.id == "os"
-            )
-        )
-        is_trivial_exit = (
-            (isinstance(fn, ast.Name) and fn.id in ("exit", "quit"))
-            or (
-                isinstance(fn, ast.Attribute)
-                and fn.attr in ("exit", "_exit")
-                and isinstance(fn.value, ast.Name)
-                and fn.value.id in ("sys", "os")
-            )
-        )
-        if not is_print_call and not is_trivial_exit:
-            return False
-        for arg in list(stmt.value.args) + [kw.value for kw in stmt.value.keywords]:
-            if any(isinstance(sub, (ast.Call, ast.Attribute, ast.Subscript)) for sub in ast.walk(arg)):
-                return False
-    return True
-
-
 def _is_pure_print_script(prog: str, rest: list[str], stdin_code: str | None = None) -> bool:
-    """True when inline/stdin interpreter code is only printing/writing static output or doing no real work."""
+    """True when inline/stdin interpreter code only prints/assigns constants without executing a real check."""
     code = _inline_code_arg(prog, rest)
     if code is None:
         code = stdin_code
     if code is None:
         return False
     if prog.startswith("python"):
-        return _is_pure_print_python(code)
+        try:
+            tree = ast.parse(code)
+        except SyntaxError:
+            return False
+        if not tree.body:
+            return True
+        const_vars: set[str] = set()
+        for stmt in tree.body:
+            if isinstance(stmt, ast.Pass):
+                continue
+            if isinstance(stmt, ast.Import):
+                if any(a.name.split(".", 1)[0] not in _PY_STDLIB_MODS for a in stmt.names):
+                    return False
+            elif isinstance(stmt, ast.ImportFrom):
+                if stmt.level > 0 or ((stmt.module or "").split(".", 1)[0] not in ("", *_PY_STDLIB_MODS)):
+                    return False
+            elif isinstance(stmt, ast.Assign):
+                if any(isinstance(sub, (ast.Call, ast.Attribute, ast.Subscript)) for sub in ast.walk(stmt.value)):
+                    return False
+                if all(isinstance(t, ast.Name) for t in stmt.targets) and all(not isinstance(sub, ast.Name) or sub.id in const_vars for sub in ast.walk(stmt.value)):
+                    const_vars.update(t.id for t in stmt.targets if isinstance(t, ast.Name))
+            elif isinstance(stmt, ast.Assert):
+                if any(isinstance(sub, (ast.Call, ast.Attribute, ast.Subscript)) for sub in ast.walk(stmt.test)) or not all(not isinstance(sub, ast.Name) or sub.id in const_vars for sub in ast.walk(stmt.test)):
+                    return False
+            elif isinstance(stmt, ast.Raise):
+                exc = stmt.exc
+                ok_se = (isinstance(exc, ast.Name) and exc.id == "SystemExit") or (isinstance(exc, ast.Call) and isinstance(exc.func, ast.Name) and exc.func.id == "SystemExit" and not exc.keywords and len(exc.args) <= 1 and (not exc.args or isinstance(exc.args[0], ast.Constant)))
+                if not ok_se:
+                    return False
+            elif isinstance(stmt, ast.Expr) and not any(isinstance(sub, (ast.Call, ast.Attribute)) for sub in ast.walk(stmt.value)):
+                continue
+            elif isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Call):
+                fn = stmt.value.func
+                is_trivial = (
+                    (isinstance(fn, ast.Name) and fn.id in ("print", "exit", "quit"))
+                    or (isinstance(fn, ast.Attribute) and fn.attr in ("exit", "_exit", "write") and isinstance(fn.value, ast.Name) and fn.value.id in ("sys", "os"))
+                    or (isinstance(fn, ast.Attribute) and fn.attr in ("write", "writelines", "flush") and isinstance(fn.value, ast.Attribute) and fn.value.attr in ("stdout", "stderr") and isinstance(fn.value.value, ast.Name) and fn.value.value.id == "sys")
+                )
+                if not is_trivial or any(isinstance(sub, (ast.Call, ast.Attribute, ast.Subscript)) for a in (*stmt.value.args, *(kw.value for kw in stmt.value.keywords)) for sub in ast.walk(a)):
+                    return False
+            else:
+                return False
+        return True
     if prog == "node":
         js_str = r"""(?:'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*"|`(?:\\.|[^`\\])*`)"""
         js_atom = rf"(?:{js_str}|\d+|\w+)"
-        node_trivial_stmt = re.compile(
-            rf"^\s*(?:(?:console\.(?:log|info|warn|error)|process\.(?:stdout|stderr)\.write)\s*\(\s*{js_atom}(?:\s*,\s*{js_atom})*\s*\)|process\.exit\s*\(\s*0?\s*\)|(?:const|let|var)\s+\w+\s*=\s*(?:{js_str}|\d+|true|false|null|undefined)|{js_str}|true|false|null|undefined|\d+(?:\s*[+\-*/]\s*\d+)*)\s*$"
+        trivial_js = re.compile(
+            rf"^(?:(?:console\.(?:log|info|warn|error)|process\.(?:stdout|stderr)\.write)\s*\(\s*{js_atom}(?:\s*,\s*{js_atom})*\s*\)|process\.exit\s*\(\s*0?\s*\)|(?:const|let|var)\s+\w+\s*=\s*(?:{js_str}|\d+|true|false|null|undefined)|{js_str}|true|false|null|undefined|\d+(?:\s*[+\-*/]\s*\d+)*)$"
         )
-        stmts: list[str] = []
-        cur_s: list[str] = []
-        q_js: str | None = None
-        i_js, n_js = 0, len(code)
+        stmts, cur_s, q_js, i_js, n_js = [], [], None, 0, len(code)
         while i_js < n_js:
             c_js = code[i_js]
             if q_js:
@@ -800,17 +727,15 @@ def _is_pure_print_script(prog: str, rest: list[str], stdin_code: str | None = N
                 q_js = c_js
                 cur_s.append(c_js)
             elif c_js in (";", "\n"):
-                s_part = "".join(cur_s).strip()
-                if s_part:
-                    stmts.append(s_part)
+                if "".join(cur_s).strip():
+                    stmts.append("".join(cur_s).strip())
                 cur_s = []
             else:
                 cur_s.append(c_js)
             i_js += 1
-        tail_s = "".join(cur_s).strip()
-        if tail_s:
-            stmts.append(tail_s)
-        return not stmts or all(bool(node_trivial_stmt.match(s)) for s in stmts)
+        if "".join(cur_s).strip():
+            stmts.append("".join(cur_s).strip())
+        return not stmts or all(bool(trivial_js.fullmatch(s)) for s in stmts)
     if prog in ("ruby", "perl", "php"):
         return bool(re.fullmatch(r"""\s*(?:(?:puts|print|printf|echo)\s*\(?\s*(?:'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*")\s*\)?\s*;?\s*)+""", code))
     return False
@@ -1510,17 +1435,21 @@ def _seg_is_always_true(entry: dict[str, object]) -> bool:
 
 
 def _compute_unreachable_mask(entries: list[dict[str, object]]) -> list[bool]:
-    """O(N) reachability model across subshell scope paths, dead `if false`/`else` branches, unconditional `exit`, and short-circuit `&&`/`||` chains."""
+    """O(N) reachability model across subshell scope paths, dead `if false`/`while false` branches, unconditional `exit`, and `&&`/`||` chains."""
     mask: list[bool] = []
     terminated_scopes: set[int] = set()
     # Per-`if` state: `(scope_path, branch_dead, already_matched)` where `branch_dead` is True/False/None
     if_branch_dead: list[tuple[tuple[int, ...], bool | None, bool]] = []
+    # Per-`while`/`until` loop dead state: `(scope_path, loop_dead)`
+    loop_branch_dead: list[tuple[tuple[int, ...], bool]] = []
     and_chain_false = False
     or_chain_true = False
     prev_chain_always_true = False
     prev_is_always_false = False
 
-    def _static_cond(cond_s: str) -> bool | None:
+    def _static_cond(cond_s: str, sep_a: str) -> bool | None:
+        if sep_a not in (";", "\n"):
+            return None  # compound condition like `if false || true`
         if re.fullmatch(r"false(?:\s.*)?|!\s+true(?:\s.*)?", cond_s):
             return True  # branch is dead
         if re.fullmatch(r"(?:true|:)(?:\s.*)?|!\s+false(?:\s.*)?", cond_s):
@@ -1532,9 +1461,12 @@ def _compute_unreachable_mask(entries: list[dict[str, object]]) -> list[bool]:
         scope_path = raw_sp if isinstance(raw_sp, tuple) and raw_sp else (0,)
         while if_branch_dead and len(scope_path) < len(if_branch_dead[-1][0]):
             if_branch_dead.pop()
+        while loop_branch_dead and len(scope_path) < len(loop_branch_dead[-1][0]):
+            loop_branch_dead.pop()
         prev_sep = str(entries[i - 1].get("sep_after") or "") if i > 0 else ""
         branch_kw = str(entry.get("branch_kw") or "")
         seg_i = str(entry.get("seg") or "").strip()
+        sep_after = str(entry.get("sep_after") or "")
 
         if branch_kw == "else" and if_branch_dead and if_branch_dead[-1][0] == scope_path:
             sp_top, top_dead, top_matched = if_branch_dead[-1]
@@ -1547,10 +1479,14 @@ def _compute_unreachable_mask(entries: list[dict[str, object]]) -> list[bool]:
             if top_matched:
                 if_branch_dead[-1] = (sp_top, True, True)
             else:
-                el_dead = _static_cond(seg_i)
+                el_dead = _static_cond(seg_i, sep_after)
                 if_branch_dead[-1] = (sp_top, el_dead, el_dead is False)
 
-        unreachable = any(sid in terminated_scopes for sid in scope_path) or any(d is True for _, d, _ in if_branch_dead)
+        unreachable = (
+            any(sid in terminated_scopes for sid in scope_path)
+            or any(d is True for _, d, _ in if_branch_dead)
+            or any(d for _, d in loop_branch_dead)
+        )
         if prev_sep == "&&" and and_chain_false:
             unreachable = True
         if prev_sep == "||" and or_chain_true:
@@ -1560,17 +1496,25 @@ def _compute_unreachable_mask(entries: list[dict[str, object]]) -> list[bool]:
         if re.match(r"^fi(?:\s|$|>)", seg_i):
             if if_branch_dead and if_branch_dead[-1][0] == scope_path:
                 if_branch_dead.pop()
+        elif re.match(r"^done(?:\s|$|>)", seg_i):
+            if loop_branch_dead and loop_branch_dead[-1][0] == scope_path:
+                loop_branch_dead.pop()
 
         toks_i = _unwrap_transparent_runners([str(t) for t in (entry.get("tokens") or [])])
         prog_i = Path(toks_i[0]).name if toks_i else ""
         is_always_true = _seg_is_always_true(entry)
         is_always_false = bool(prog_i == "false" or re.fullmatch(r"!\s+true(?:\s.*)?", seg_i))
-        sep_after = str(entry.get("sep_after") or "")
 
         if re.match(r"^if\s+", seg_i):
             cond_s = re.sub(r"^if\s+", "", seg_i).strip()
-            cd = _static_cond(cond_s)
+            cd = _static_cond(cond_s, sep_after)
             if_branch_dead.append((scope_path, cd, cd is False))
+        elif re.match(r"^(?:while|until)\s+", seg_i):
+            is_until = seg_i.startswith("until")
+            cond_l = re.sub(r"^(?:while|until)\s+", "", seg_i).strip()
+            cd_l = _static_cond(cond_l, sep_after)
+            dead_l = (cd_l is False) if is_until else (cd_l is True)
+            loop_branch_dead.append((scope_path, dead_l))
 
         if (
             not unreachable
@@ -1653,7 +1597,7 @@ def _captured_inner_is_unmasked_silent(inner: str, cwd_s: str, repo_s: str) -> b
     cwd_p = Path(cwd_s) if cwd_s else None
     repo_p = Path(repo_s) if repo_s else None
     in_trace, in_hd = _analyze_cmd_trace(inner, cwd=cwd_p, repo_root=repo_p)
-    in_after = [e for e in in_trace if str(e["seg"]).strip()]
+    in_after = [e for e in in_trace if str(e["seg"]).strip() or e.get("branch_kw")]
     if not in_after:
         return False
     if any(re.match(r"^\s*trap\b", str(e.get("seg_clean") or "")) and re.search(r"\b(?:exit|return)\s+0\b", str(e.get("seg_clean") or "")) for e in in_after):
@@ -1734,7 +1678,9 @@ def _or_rhs_masks_failure(after: list[dict[str, object]], idx: int) -> bool:
         prev_sep_ok = last_k == idx + 1 or after[last_k - 1].get("sep_after") in (";", "\n")
         last_clean = str(after[last_k].get("seg_clean") or "").strip()
         m_blk = _NONZERO_EXIT_RE.fullmatch(last_clean)
-        if not has_early_zero and prev_sep_ok and m_blk and m_blk.group(1) != "0" and after[last_k].get("sep_after") not in ("||", "|"):
+        # Multi-statement `{ echo failed; exit $?; }` clobbers `$?` to 0 -> require literal non-zero code when `last_k > idx + 1`
+        code_ok = bool(m_blk and m_blk.group(1) != "0" and (last_k == idx + 1 or m_blk.group(1) not in ("$?", "${?}")))
+        if not has_early_zero and prev_sep_ok and code_ok and after[last_k].get("sep_after") not in ("||", "|"):
             rhs_end = last_k
     if rhs_end < 0:
         return True
@@ -1818,7 +1764,7 @@ def _verification_run_accepted(
     for idx, entry in enumerate(trace):
         if _entry_writes(entry):
             last_w = idx
-    after = [e for e in trace[last_w + 1 :] if str(e["seg"]).strip()]
+    after = [e for e in trace[last_w + 1 :] if str(e["seg"]).strip() or e.get("branch_kw")]
     if not after:
         return False
 
@@ -1935,6 +1881,7 @@ def _verification_run_accepted(
 
     rc_vars: set[str] = set()
     printed_rc_ok: bool | None = None
+    printed_rc_failed = False
     for t_idx, entry in enumerate(trailing):
         t_clean = str(entry["seg_clean"]).strip()
         is_direct_post = (t_idx == post_pipe_idx and post_pipe_idx >= 0)
@@ -1975,19 +1922,46 @@ def _verification_run_accepted(
                 non_empty = [ln.strip() for ln in eff_rc_out.splitlines() if ln.strip()]
                 if not non_empty:
                     printed_rc_ok = False
+                    printed_rc_failed = True
                 elif is_bare and t_idx == len(trailing) - 1:
                     m_rc = rc_pat.match(non_empty[-1])
-                    printed_rc_ok = bool(m_rc and all(int(g) == 0 for g in m_rc.groups()))
+                    ok_v = bool(m_rc and all(int(g) == 0 for g in m_rc.groups()))
+                    printed_rc_ok = ok_v
+                    if not ok_v:
+                        printed_rc_failed = True
                 elif is_bare and t_idx == post_pipe_idx and post_pipe_idx == 0:
                     m_rc = rc_pat.match(non_empty[0])
-                    printed_rc_ok = bool(m_rc and all(int(g) == 0 for g in m_rc.groups()))
+                    ok_v = bool(m_rc and all(int(g) == 0 for g in m_rc.groups()))
+                    printed_rc_ok = ok_v
+                    if not ok_v:
+                        printed_rc_failed = True
                 else:
                     rc_matches = [m_ln for ln in non_empty for m_ln in [rc_pat.match(ln)] if m_ln]
                     if rc_matches:
-                        printed_rc_ok = all(int(g) == 0 for m_ln in rc_matches for g in m_ln.groups())
+                        ok_v = all(int(g) == 0 for m_ln in rc_matches for g in m_ln.groups())
+                        printed_rc_ok = ok_v
+                        if not ok_v:
+                            printed_rc_failed = True
                     elif t_idx == len(trailing) - 1:
                         printed_rc_ok = False
+                        printed_rc_failed = True
 
+    # Also fail if ANY earlier verifier in the same command printed a non-zero exit code (`tsc: 2` before `eslint: 0`)
+    if not printed_rc_failed and len(verif_indices) >= 2:
+        for vi_prev, vi_next in zip(verif_indices[:-1], verif_indices[1:]):
+            seg_between = after[vi_prev + 1 : vi_next]
+            for idx_b, ent_b in enumerate(seg_between):
+                tc_b = str(ent_b["seg_clean"]).strip()
+                if re.match(r"^\s*(?:echo|printf)\b", tc_b):
+                    p_b, _ = _build_rc_echo_pattern(tc_b, set(), allow_direct_rc=(idx_b == 0), allow_pipestatus=(idx_b == 0))
+                    if p_b is not None:
+                        ms_b = [m_ln for ln in norm_out.splitlines() for m_ln in [p_b.match(ln.strip())] if m_ln]
+                        if ms_b and any(int(g) != 0 for m_ln in ms_b for g in m_ln.groups()):
+                            printed_rc_failed = True
+                            break
+
+    if printed_rc_failed:
+        return False
     if rc_vars and trailing and not inline_masked and not has_trap_mask and not has_or_mask:
         last_t = str(trailing[-1]["seg_clean"]).strip()
         prev_last_sep = str(trailing[-2].get("sep_after") or "") if len(trailing) >= 2 else v_sep
@@ -2236,6 +2210,7 @@ def _eval_verification_state(
     step, last_edit, last_run, transcript_text = 0, -1.0, -1.0, ""
     edited_file_steps: dict[str, float] = {}
     opaque_edit_step = -1.0
+    last_commit_step = -1.0
 
     def _ctx_strs(parsed_obj: object) -> tuple[str, str]:
         t_cwd = _tool_cwd(parsed_obj, base_cwd) or base_cwd
@@ -2278,7 +2253,7 @@ def _eval_verification_state(
         return reverted if reverted else None
 
     def record(name: str, args: object, call_id: str | None = None) -> None:
-        nonlocal last_edit, last_run, opaque_edit_step
+        nonlocal last_edit, last_run, opaque_edit_step, last_commit_step
         if name == "exec":
             for sub_name, sub_args in _extract_codex_exec_calls(args):
                 record(sub_name, sub_args, call_id)
@@ -2346,15 +2321,29 @@ def _eval_verification_state(
                     last_run = step
                 return
             writes, runs = _shell_effect(cmd, cwd_s, repo_s)
+            if not failed and "commit" in cmd:
+                tr_c, _ = _analyze_cmd_trace(cmd, cwd=t_cwd_p, repo_root=t_repo_p)
+                if any(
+                    (g_sub := _git_subcommand_with_cwd([str(t) for t in (ec.get("tokens") or [])])) is not None
+                    and g_sub[0] == "commit"
+                    for ec in tr_c
+                ):
+                    last_commit_step = float(step)
             if writes and (not failed or (bool(call_id and call_id in drift_ok_ids) and not hook_denied)):
                 rev_ps = _pure_head_revert_paths(cmd, t_cwd_p, t_repo_p) if not failed else None
                 if rev_ps and t_repo_p is not None:
                     cur_d = _git_dirty_files(t_repo_p)
+                    # Only clear a file as reverted if it was edited AFTER the last commit in this turn (never a committed edit!)
                     if isinstance(cur_d, set) and all(rp not in cur_d for rp in rev_ps):
-                        for rp in rev_ps:
-                            edited_file_steps.pop(rp, None)
-                        _recompute_last_edit()
-                        writes = False
+                        all_uncommitted = all(
+                            rp not in edited_file_steps or edited_file_steps[rp] > last_commit_step
+                            for rp in rev_ps
+                        )
+                        if all_uncommitted:
+                            for rp in rev_ps:
+                                edited_file_steps.pop(rp, None)
+                            _recompute_last_edit()
+                            writes = False
                 if writes:
                     opaque_edit_step = float(step)
                     _recompute_last_edit()
@@ -3833,6 +3822,18 @@ def _scan_turn_harness_events(entries: list[dict], cwd: str | None) -> dict[str,
                 prev_sep, prev_was_false = sep_after, False
                 continue
             if spec_kind is not None:
+                if repo_root is None:
+                    spec_toks = _shlex_tokens(seg_clean)
+                    for idx_st, st_tok in enumerate(spec_toks):
+                        if st_tok in ("--specs", "--root") and idx_st + 1 < len(spec_toks):
+                            if _ensure_root(spec_toks[idx_st + 1], cur_cwd) is not None:
+                                break
+                        elif st_tok.startswith(("--specs=", "--root=")):
+                            if _ensure_root(st_tok.split("=", 1)[1], cur_cwd) is not None:
+                                break
+                        elif idx_st >= 2 and not st_tok.startswith("-") and "/" in st_tok and Path(st_tok).name not in ("spec_check.py", "check_indexes.py"):
+                            if _ensure_root(st_tok, cur_cwd) is not None:
+                                break
                 if spec_kind == "init":
                     m_init = re.search(r"\binit\s+([^\s'\";&|]+)", seg_clean)
                     if m_init and not m_init.group(1).startswith("-"):

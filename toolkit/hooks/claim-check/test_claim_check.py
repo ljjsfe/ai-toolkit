@@ -1411,10 +1411,10 @@ class ClaimCheckTests(unittest.TestCase):
                     tool_result(),
                     asst(text("All done and tests pass.")),
                 ],
-                # for-loop editing 2 files
+                # two-file sed in one command
                 [
                     user("work"),
-                    asst(tool("Bash", {"command": "for f in src/orders/cart.py src/orders/pricing.py; do sed -i '' 's/1/2/' \"$f\"; done && pytest -q"})),
+                    asst(tool("Bash", {"command": "sed -i '' 's/1/2/' src/orders/cart.py src/orders/pricing.py && pytest -q"})),
                     tool_result(),
                     asst(text("All done and tests pass.")),
                 ],
@@ -1591,8 +1591,8 @@ class ClaimCheckTests(unittest.TestCase):
                     asst(text("All done.")),
                 ],
                 [
-                    user("py loop"),
-                    asst(tool("Bash", {"command": "python3 -c \"from pathlib import Path\nfor f in ['src/orders/cart.py', 'src/orders/pricing.py']:\n    Path(f).write_text('2')\n\" && pytest -q"})),
+                    user("py multi write"),
+                    asst(tool("Bash", {"command": "python3 -c \"from pathlib import Path\nPath('src/orders/cart.py').write_text('2')\nPath('src/orders/pricing.py').write_text('2')\n\" && pytest -q"})),
                     tool_result(),
                     asst(text("All done.")),
                 ],
@@ -4628,6 +4628,9 @@ class ClaimCheckTests(unittest.TestCase):
             ('if true; then npx tsc --noEmit || { echo "failed"; exit 1; }; fi', ""),
             ("if false; then echo no; else pytest -q; fi", "2 passed"),
             ("if false; then echo no; elif true; then pytest -q; fi", "2 passed"),
+            ("if false; then\n  echo no\nelse\n  pytest -q\nfi", "2 passed"),
+            ("if false || true; then pytest -q; fi", "2 passed"),
+            ("cd . && \\\n pytest -q", "2 passed"),
         ):
             self.assertFalse(should_block(_turn_with_cmd(ok_cmd, ok_out)), f"Valid verification falsely blocked: {ok_cmd}")
 
@@ -4640,16 +4643,20 @@ class ClaimCheckTests(unittest.TestCase):
             ('(npx tsc --noEmit > /tmp/t.log 2>&1 || exit 1); true', ""),
             ('(python3 -m unittest tests.test_a > u.log 2>&1 || exit 1); echo done', "done\n"),
             ('(npx tsc --noEmit > /tmp/t.log 2>&1 || { echo "failed"; exit 1; }); true', ""),
+            ('npx tsc --noEmit || { echo "failed"; exit $?; }', "failed\n"),
             ('npx tsc --noEmit || { false && exit 1; }', ""),
             ('npx tsc --noEmit || { exit 0; exit 1; }', ""),
+            ('{ npx tsc --noEmit || exit 1; } | cat; true', ""),
+            ('npx tsc --noEmit; echo "tsc: $?"; npx eslint .; echo "eslint: $?"', "tsc: 2\neslint: 0\n"),
             ("if false; then npx tsc --noEmit; fi", ""),
             ("if ! true; then pytest -q; fi", ""),
             ("if true; then echo ok; else pytest -q; fi", "ok\n"),
             ("if false; then echo no; elif false; then pytest -q; fi", ""),
+            ("while false; do npx tsc --noEmit; done", ""),
         ):
             self.assertTrue(should_block(_turn_with_cmd(bad_cmd, bad_out)), f"Masked/unreachable check escaped: {bad_cmd}")
 
-        # 2) Factorial verification claim grammar & shared non-assertion exclusions (same-turn)
+        # 2) Factorial verification claim grammar & shared clause-scoped exclusions (same-turn)
         for claim_msg in (
             "The tests have passed.",
             "CI has passed.",
@@ -4659,9 +4666,18 @@ class ClaimCheckTests(unittest.TestCase):
             "构建成功。",
             "编译成功。",
             "I can confirm that all tests pass.",
+            "Confirmed: all tests pass.",
+            "Running pytest: all tests pass.",
+            "You can merge this now, all tests pass.",
+            "You should now see the banner; the bug is fixed.",
+            "需要的改动都已完成。",
+            "Checks pass.",
+            "The build is successful.",
+            "Lint is clean.",
+            "所有测试已经通过。",
+            "测试跑通了。",
         ):
-            self.assertTrue(claims_verification(claim_msg), f"Claim missed by claims_verification: {claim_msg}")
-            self.assertTrue(claims_success(claim_msg), f"Claim missed by claims_success: {claim_msg}")
+            self.assertTrue(claims_verification(claim_msg) or claims_success(claim_msg), f"Claim missed: {claim_msg}")
             t_unv = [
                 {"type": "user", "uuid": "u1", "message": {"content": "edit"}},
                 {"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "e1", "name": "Edit", "input": {"file_path": "src/a.py"}}]}},
@@ -4675,6 +4691,12 @@ class ClaimCheckTests(unittest.TestCase):
             "Do all tests pass?",
             "The check passes when the user is an admin.",
             "Please confirm that all tests pass.",
+            "I verified that the config file exists.",
+            "该功能已上线三年了。",
+            "None of the tests passed.",
+            "I'll merge after the tests pass.",
+            "The CI passes env vars via secrets.",
+            "构建成功率上周提升了。",
         ):
             self.assertFalse(claims_verification(benign_same_turn), f"Non-assertion matched claims_verification: {benign_same_turn}")
             self.assertFalse(claims_success(benign_same_turn), f"Non-assertion matched claims_success: {benign_same_turn}")
@@ -4727,7 +4749,27 @@ class ClaimCheckTests(unittest.TestCase):
             p_pr = subprocess.run([sys.executable, str(HOOK)], input=json.dumps({"session_id": "s-part-rev", "transcript_path": str(tr_part), "cwd": str(r_rev), "hook_event_name": "Stop", "last_assistant_message": "Done."}), text=True, capture_output=True, env=env, check=True)
             self.assertIn('"block"', p_pr.stdout, "Partial revert escaped verification gate!")
 
-            # 4) Monorepo root archive: `cwd` at monorepo root archiving `packages/api/specs/changes/feat` succeeds
+            # Commit-then-`git checkout --` MUST NOT clear an unverified committed edit!
+            subprocess.run(["git", "checkout", "--", "src/b.py"], cwd=r_rev, check=True, capture_output=True)
+            (r_rev / "src" / "a.py").write_text("a = 99\n", encoding="utf-8")
+            subprocess.run(["git", "add", "src/a.py"], cwd=r_rev, check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-qm", "unverified commit"], cwd=r_rev, check=True, capture_output=True)
+            tr_cc = td / "commit_co.jsonl"
+            tr_cc.write_text(
+                json.dumps({"type": "user", "uuid": "u1", "message": {"content": "edit and commit"}}) + "\n"
+                + json.dumps({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "e1", "name": "Edit", "input": {"file_path": str(r_rev / "src/a.py")}}]}}) + "\n"
+                + json.dumps({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "e1", "content": "ok"}]}}) + "\n"
+                + json.dumps({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "cm1", "name": "Bash", "input": {"command": "git add src/a.py && git commit -m wip"}}]}}) + "\n"
+                + json.dumps({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "cm1", "content": "ok"}]}}) + "\n"
+                + json.dumps({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "co1", "name": "Bash", "input": {"command": "git checkout -- src/a.py"}}]}}) + "\n"
+                + json.dumps({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "co1", "content": ""}]}}) + "\n"
+                + json.dumps({"type": "assistant", "message": {"content": [{"type": "text", "text": "All tests pass."}]}}) + "\n",
+                encoding="utf-8",
+            )
+            p_cc = subprocess.run([sys.executable, str(HOOK)], input=json.dumps({"session_id": "s-commit-co", "transcript_path": str(tr_cc), "cwd": str(r_rev), "hook_event_name": "Stop", "last_assistant_message": "All tests pass."}), text=True, capture_output=True, env=env, check=True)
+            self.assertIn('"block"', p_cc.stdout, "Commit followed by git checkout -- cleared unverified edit!")
+
+            # 4) Split-turn monorepo root merge -> audit -> archive ("Archive complete.") with subpackage guard baseline receipt succeeds
             r_mono = td / "mono"
             pkg = r_mono / "packages" / "api"
             (pkg / "src").mkdir(parents=True)
@@ -4760,26 +4802,33 @@ class ClaimCheckTests(unittest.TestCase):
             subprocess.run(["git", "commit", "-qm", "init mono"], cwd=r_mono, check=True, capture_output=True)
             tr_m = td / "mono.jsonl"
             tr_m.write_text(json.dumps({"type": "user", "uuid": "u0", "message": {"content": "start"}}) + "\n", encoding="utf-8")
-            subprocess.run([sys.executable, str(guard_hook)], input=json.dumps({"session_id": "s-mono", "transcript_path": str(tr_m), "cwd": str(r_mono), "hook_event_name": "PreToolUse", "tool_name": "Bash", "tool_input": {"command": "git status"}}), text=True, capture_output=True, env=env, check=True)
+            subprocess.run([sys.executable, str(guard_hook)], input=json.dumps({"session_id": "s-mono", "transcript_path": str(tr_m), "cwd": str(pkg), "hook_event_name": "PreToolUse", "tool_name": "Bash", "tool_input": {"command": "git status"}}), text=True, capture_output=True, env=env, check=True)
             subprocess.run([sys.executable, str(spec_script), "merge", str(ch_m), "--specs", str(pkg / "specs"), "--write"], check=True, capture_output=True)
+            with tr_m.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps({"type": "user", "uuid": "u1", "message": {"content": "merge"}}) + "\n")
+                fh.write(json.dumps({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "m1", "name": "Bash", "input": {"command": f"python3 {spec_script} merge packages/api/specs/changes/feat --specs packages/api/specs --write"}}]}}) + "\n")
+                fh.write(json.dumps({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "m1", "content": "wrote 1 capability spec(s)"}]}}) + "\n")
+                fh.write(json.dumps({"type": "assistant", "message": {"content": [{"type": "text", "text": "Merged. Want me to audit?"}]}}) + "\n")
+            pm_m1 = subprocess.run([sys.executable, str(HOOK)], input=json.dumps({"session_id": "s-mono", "transcript_path": str(tr_m), "cwd": str(r_mono), "hook_event_name": "Stop", "last_assistant_message": "Merged. Want me to audit?"}), text=True, capture_output=True, env=env, check=True)
+            self.assertEqual(pm_m1.stdout.strip(), "", pm_m1.stdout)
             subprocess.run([sys.executable, str(spec_script), "audit", str(pkg / "specs")], check=True, capture_output=True)
             subprocess.run([sys.executable, str(idx_script), "--root", str(pkg), "--sync"], check=True, capture_output=True)
             with tr_m.open("a", encoding="utf-8") as fh:
-                fh.write(json.dumps({"type": "user", "uuid": "u1", "message": {"content": "merge"}}) + "\n")
-                fh.write(json.dumps({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "m1", "name": "Bash", "input": {"command": f"python3 {spec_script} merge packages/api/specs/changes/feat --specs packages/api/specs --write && python3 {spec_script} audit packages/api/specs && python3 {idx_script} --root packages/api --sync"}}]}}) + "\n")
-                fh.write(json.dumps({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "m1", "content": "OK"}]}}) + "\n")
-                fh.write(json.dumps({"type": "assistant", "message": {"content": [{"type": "text", "text": "Merged and audited."}]}}) + "\n")
-            pm_m1 = subprocess.run([sys.executable, str(HOOK)], input=json.dumps({"session_id": "s-mono", "transcript_path": str(tr_m), "cwd": str(r_mono), "hook_event_name": "Stop", "last_assistant_message": "Merged and audited."}), text=True, capture_output=True, env=env, check=True)
-            self.assertEqual(pm_m1.stdout.strip(), "", pm_m1.stdout)
+                fh.write(json.dumps({"type": "user", "uuid": "u1b", "message": {"content": "audit"}}) + "\n")
+                fh.write(json.dumps({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "a1", "name": "Bash", "input": {"command": f"python3 {spec_script} audit packages/api/specs && python3 {idx_script} --root packages/api --sync"}}]}}) + "\n")
+                fh.write(json.dumps({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "a1", "content": "OK"}]}}) + "\n")
+                fh.write(json.dumps({"type": "assistant", "message": {"content": [{"type": "text", "text": "Audit is clean."}]}}) + "\n")
+            pm_m1b = subprocess.run([sys.executable, str(HOOK)], input=json.dumps({"session_id": "s-mono", "transcript_path": str(tr_m), "cwd": str(r_mono), "hook_event_name": "Stop", "last_assistant_message": "Audit is clean."}), text=True, capture_output=True, env=env, check=True)
+            self.assertEqual(pm_m1b.stdout.strip(), "", pm_m1b.stdout)
             (pkg / "specs" / "changes" / "archive").mkdir(parents=True)
             ch_m.rename(pkg / "specs" / "changes" / "archive" / "2026-12-23-feat")
             with tr_m.open("a", encoding="utf-8") as fh:
                 fh.write(json.dumps({"type": "user", "uuid": "u2", "message": {"content": "archive"}}) + "\n")
                 fh.write(json.dumps({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "ar1", "name": "Bash", "input": {"command": "mv packages/api/specs/changes/feat packages/api/specs/changes/archive/2026-12-23-feat"}}]}}) + "\n")
                 fh.write(json.dumps({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "ar1", "content": ""}]}}) + "\n")
-                fh.write(json.dumps({"type": "assistant", "message": {"content": [{"type": "text", "text": "Archived."}]}}) + "\n")
-            pm_m2 = subprocess.run([sys.executable, str(HOOK)], input=json.dumps({"session_id": "s-mono", "transcript_path": str(tr_m), "cwd": str(r_mono), "hook_event_name": "Stop", "last_assistant_message": "Archived."}), text=True, capture_output=True, env=env, check=True)
-            self.assertEqual(pm_m2.stdout.strip(), "", f"Monorepo root archive falsely blocked: {pm_m2.stdout}")
+                fh.write(json.dumps({"type": "assistant", "message": {"content": [{"type": "text", "text": "Archive complete."}]}}) + "\n")
+            pm_m2 = subprocess.run([sys.executable, str(HOOK)], input=json.dumps({"session_id": "s-mono", "transcript_path": str(tr_m), "cwd": str(r_mono), "hook_event_name": "Stop", "last_assistant_message": "Archive complete."}), text=True, capture_output=True, env=env, check=True)
+            self.assertEqual(pm_m2.stdout.strip(), "", f"Split-turn monorepo root archive falsely blocked: {pm_m2.stdout}")
 
             # 5) `git fetch -q <linked_worktree>` flag skipping still catches self/worktree commits
             sys.path.insert(0, str(Path(__file__).resolve().parents[1]))

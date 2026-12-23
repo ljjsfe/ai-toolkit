@@ -106,10 +106,8 @@ from _harness_git import (  # noqa: E402
 )
 from _harness_shell import (  # noqa: E402
     _DOCKER_GLOBAL_VALUE_FLAGS,
-    _apply_xargs_stdin,
     _consume_var_assignments,
     _decode_ansi_c_quotes,
-    _eval_pipe_producer,
     _expand_shell_vars_rich as _expand_shell_vars,
     _expand_tokens_with_wordsplit,
     _extract_cmd_substitutions,
@@ -117,19 +115,18 @@ from _harness_shell import (  # noqa: E402
     _extract_git_head_revert_paths_from_tokens,
     _extract_herestring_texts,
     _extract_nested_shell_scripts,
+    _extract_quoted_bracket_vals,
     _extract_redir_matches,
-    _extract_shell_functions,
     _find_exec_is_pure_rm_placeholder,
     _find_extract_exec_clauses,
     _find_roots_before_predicates,
     _find_secret_names,
     _find_targets_only_ephemeral,
     _fold_large_shell_literals_with_map,
+    _format_printf_args,
     _git_subcommand,
     _git_subcommand_with_cwd,
     _has_glob_meta,
-    _instantiate_shell_func,
-    _extract_quoted_bracket_vals,
     _is_literal_bracket_route,
     _is_output_capture_redirect,
     _non_flag_args,
@@ -139,9 +136,9 @@ from _harness_shell import (  # noqa: E402
     _split_segments_with_scopes,
     _strip_quoted_text,
     _strip_shell_wrappers as _strip_env_and_sudo,
-    _subst_known_dir_cmdsubsts,
     _strip_sql_literals_and_comments,
     _strip_subshell_parens,
+    _subst_known_dir_cmdsubsts,
     _unfold_literals,
     _unfold_small_literals,
     extract_node_script_info,
@@ -1076,15 +1073,14 @@ def _check_global_cmd(
     _inherited_stdin: str | None = None,
     _folded_map: dict[str, str] | None = None,
 ) -> str | None:
-    """Normalized Rule 1 checker over `(prog, args, stdin_texts, cwd)` execution model."""
+    """Rule 1 static safety tripwire over normalized shell segments (pair with OS sandboxes for adversarial isolation)."""
     if _depth > 3 or not cmd or not cmd.strip():
         return None
 
     marked, heredocs = _parse_heredocs(cmd)
     folded_map: dict[str, str] = dict(_folded_map) if _folded_map else {}
-    marked, folded_map = _fold_large_shell_literals_with_map(marked, _out_map=folded_map)
+    cleaned_cmd, folded_map = _fold_large_shell_literals_with_map(marked, _out_map=folded_map)
     hd_by_idx = {hd["idx"]: hd for hd in heredocs}
-    cleaned_cmd, shell_funcs = _extract_shell_functions(marked)
     cur_cwd = cwd or repo_root
     dir_stack: list[Path] = []
     dirty_cache: list[bool] = []
@@ -1093,9 +1089,7 @@ def _check_global_cmd(
     global_vars: dict[str, str] = {"HOME": str(Path.home()), "PWD": str(cur_cwd)}
     if _safe_exists(repo_root / ".git"):
         global_vars["GIT_TOPLEVEL"] = str(repo_root)
-    loop_vars: dict[str, list[str]] = {}
-    array_vars: dict[str, list[str]] = {}
-    scope_stack: list[tuple[Path, list[Path], dict[str, str], dict[str, list[str]], dict[str, list[str]]]] = []
+    scope_stack: list[tuple[Path, list[Path], dict[str, str]]] = []
 
     def _has_dirty() -> bool:
         if not dirty_cache:
@@ -1103,7 +1097,7 @@ def _check_global_cmd(
         return dirty_cache[0]
 
     def _is_catastrophic_dir_target(raw_t: str) -> bool:
-        for cand in _expand_shell_vars(raw_t, global_vars, loop_vars):
+        for cand in _expand_shell_vars(raw_t, global_vars):
             exp_t = _expand_tilde(cand)
             if exp_t in ("*", "**", "./*", "./**"):
                 base_t = "."
@@ -1171,24 +1165,22 @@ def _check_global_cmd(
         return None
 
     prev_pipe_text: str | None = None
-    prev_pipe_from_find = False
-    read_from_find_vars: set[str] = set()
+    prev_find_roots: list[str] = []
+    prev_find_secrets: list[str] = []
     prev_sep = ""
     for raw_seg, enters, exits, sep_after in _split_segments_with_scopes(cleaned_cmd, folded=True):
         for _ in range(enters):
-            scope_stack.append((cur_cwd, list(dir_stack), dict(global_vars), dict(loop_vars), dict(array_vars)))
+            scope_stack.append((cur_cwd, list(dir_stack), dict(global_vars)))
         try:
             seg = _strip_subshell_parens(raw_seg)
             if not seg:
-                prev_pipe_text = None
-                prev_pipe_from_find = False
-                prev_sep = sep_after
+                prev_pipe_text, prev_find_roots, prev_find_secrets, prev_sep = None, [], [], sep_after
                 continue
             seg_hd_ids = re.findall(r"<<HEREDOC_(\d+)", seg) if "<<HEREDOC_" in seg else []
             seg_clean = re.sub(r"<<HEREDOC_\d+", " ", seg) if seg_hd_ids else seg
             if "$'" in seg_clean:
                 seg_clean = _decode_ansi_c_quotes(seg_clean)
-            seg_clean, hs_texts = _extract_herestring_texts(seg_clean, global_vars, loop_vars)
+            seg_clean, hs_texts = _extract_herestring_texts(seg_clean, global_vars)
             if folded_map and hs_texts:
                 hs_texts = [_unfold_literals(h, folded_map) for h in hs_texts]
 
@@ -1197,24 +1189,11 @@ def _check_global_cmd(
                 if err:
                     return err
 
-            m_for = re.match(r"^\s*for\s+([A-Za-z_][A-Za-z0-9_]*)\s+in\s+(.+)$", seg_clean)
-            if m_for:
-                loop_vars[m_for.group(1)] = [
-                    _expand_tilde(ev) for it in _shlex_tokens(m_for.group(2)) for ev in _expand_shell_vars(it, global_vars, loop_vars)
-                ]
-                prev_pipe_text = None
-                prev_pipe_from_find = False
-                prev_sep = sep_after
-                continue
-
             raw_toks_g = [_unfold_small_literals(t, folded_map) for t in _shlex_tokens(seg_clean)] if folded_map else _shlex_tokens(seg_clean)
-            if _consume_var_assignments(raw_toks_g, global_vars, array_vars=array_vars, raw_seg=seg_clean):
-                prev_pipe_text = None
-                prev_pipe_from_find = False
-                prev_sep = sep_after
+            if _consume_var_assignments(raw_toks_g, global_vars, raw_seg=seg_clean):
+                prev_pipe_text, prev_find_roots, prev_find_secrets, prev_sep = None, [], [], sep_after
                 continue
 
-            # Strip unquoted input redirections `< file` before tokenizing, then expand paths with full `seg_vars`
             in_file_texts: list[str] = []
             seg_no_in = seg_clean
             in_matches = _extract_redir_matches(seg_clean, regex=INPUT_REDIRECT_RE, folded_map=folded_map)
@@ -1225,36 +1204,28 @@ def _check_global_cmd(
             seg_vars["PWD"] = str(cur_cwd)
             seg_no_in = _subst_known_dir_cmdsubsts(seg_no_in, seg_vars)
             raw_toks_in = [_unfold_small_literals(t, folded_map) for t in _shlex_tokens(seg_no_in)] if folded_map else _shlex_tokens(seg_no_in)
-            if prev_sep == "|" and prev_pipe_text:
-                raw_toks_in = _apply_xargs_stdin(raw_toks_in, prev_pipe_text)
             for rt in raw_toks_in:
                 if not re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", rt):
                     break
                 k, _, v = rt.partition("=")
                 if "$(" not in v and "`" not in v:
-                    seg_vars[k] = _expand_tilde(_expand_shell_vars(v, seg_vars, loop_vars)[0])
+                    seg_vars[k] = _expand_tilde(_expand_shell_vars(v, seg_vars)[0])
             for _, in_raw in in_matches:
                 if in_raw:
-                    in_file_texts.append(_read_local_text_file(_expand_shell_vars(in_raw, seg_vars, loop_vars)[0], cur_cwd))
+                    in_file_texts.append(_read_local_text_file(_expand_shell_vars(in_raw, seg_vars)[0], cur_cwd))
 
             pre_toks = _strip_env_and_sudo(raw_toks_in)
-            exp_tokens = _expand_tokens_with_wordsplit(seg_no_in, pre_toks, seg_vars, loop_vars, array_vars)
+            exp_tokens = _expand_tokens_with_wordsplit(seg_no_in, pre_toks, seg_vars)
             prog = "." if (exp_tokens and exp_tokens[0] == ".") else (Path(exp_tokens[0]).name if exp_tokens else "")
             rest = exp_tokens[1:] if exp_tokens else []
 
-            # Bind `find ... | while read var; do ...` variables to upstream pipe targets
-            if prog == "read" and prev_sep == "|" and prev_pipe_text:
-                r_vars = [t for t in _non_flag_args(rest) if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", t)]
-                pipe_lines = [ln.strip() for ln in prev_pipe_text.splitlines() if ln.strip()]
-                for rv in r_vars:
-                    if pipe_lines:
-                        loop_vars[rv] = pipe_lines
-                    if prev_pipe_from_find:
-                        read_from_find_vars.add(rv)
-                prev_pipe_text = None
-                prev_pipe_from_find = False
-                prev_sep = sep_after
-                continue
+            # Direct `find <catastrophic|secret> | xargs rm` check (note `_strip_env_and_sudo` unwraps `xargs` to `rm`)
+            if prev_sep == "|" and (prev_find_roots or prev_find_secrets) and prog in ("rm", "unlink"):
+                for sn in prev_find_secrets:
+                    return f"Blocked: deleting secret/key target `{sn}` via `find | xargs rm` is forbidden."
+                for fr in prev_find_roots:
+                    if _is_catastrophic_dir_target(fr):
+                        return f"Blocked: catastrophic `find {fr} | xargs rm` requires explicit human confirmation."
 
             if prog in ("cd", "pushd"):
                 if prog == "pushd":
@@ -1266,18 +1237,15 @@ def _check_global_cmd(
                     p_d = Path(pos_cd[0])
                     cur_cwd = p_d if p_d.is_absolute() else (cur_cwd / p_d)
                 global_vars["PWD"] = str(cur_cwd)
-                prev_pipe_text = None
-                prev_sep = sep_after
+                prev_pipe_text, prev_find_roots, prev_find_secrets, prev_sep = None, [], [], sep_after
                 continue
             if prog == "popd":
                 if dir_stack:
                     cur_cwd = dir_stack.pop()
                     global_vars["PWD"] = str(cur_cwd)
-                prev_pipe_text = None
-                prev_sep = sep_after
+                prev_pipe_text, prev_find_roots, prev_find_secrets, prev_sep = None, [], [], sep_after
                 continue
 
-            # Unified stdin sources (heredocs + here-strings + pipe producer + `< file` + inherited from outer docker/pipe)
             stdin_texts: list[str] = list(hs_texts) + in_file_texts
             if prev_sep == "|" and prev_pipe_text:
                 stdin_texts.append(prev_pipe_text)
@@ -1288,17 +1256,6 @@ def _check_global_cmd(
                     stdin_texts.append(hd_by_idx[hd_id]["body"])
             joined_stdin = "\n".join(t for t in stdin_texts if t) or None
 
-            # Shell function body check (instantiating `$1`..`$9` and `$@`)
-            if prog in shell_funcs:
-                inst_body = _instantiate_shell_func(shell_funcs[prog], rest)
-                err = _check_global_cmd(
-                    inst_body, repo_root, cwd=cur_cwd, _depth=_depth + 1,
-                    _inherited_stdin=joined_stdin, _folded_map=folded_map,
-                )
-                if err:
-                    return err
-
-            # Stdin fed into shell / python / node
             if joined_stdin:
                 if prog in SHELL_PROGS:
                     err = _check_global_cmd(joined_stdin, repo_root, cwd=cur_cwd, _depth=_depth + 1)
@@ -1313,103 +1270,41 @@ def _check_global_cmd(
                     if err:
                         return err
 
-            # Inline interpreter args (`python -c`, `node -e/-p`) & local script execution (`bash`/`source`/`.`/`./script`/`python script.py`/`node script.js`)
             if prog.startswith("python"):
-                has_py_inline_or_mod = False
                 for idx_c, tok in enumerate(rest):
                     if (tok == "-c" or (tok.startswith("-") and not tok.startswith("--") and "c" in tok[1:])) and idx_c + 1 < len(rest):
-                        has_py_inline_or_mod = True
                         err = _inspect_python_code(_unfold_literals(rest[idx_c + 1], folded_map))
                         if err:
                             return err
                         break
-                    if tok == "-m" or (tok.startswith("-") and not tok.startswith("--") and "m" in tok[1:]):
-                        has_py_inline_or_mod = True
-                        break
-                if not has_py_inline_or_mod:
-                    pos_py = _non_flag_args(rest)
-                    if pos_py and pos_py[0] != "-":
-                        body_py = _read_local_text_file(pos_py[0], cur_cwd)
-                        if body_py:
-                            err = _inspect_python_code(body_py)
-                            if err:
-                                return err
             elif prog == "node":
-                has_js_inline = False
                 for idx_e, tok in enumerate(rest):
                     if tok in ("-e", "--eval", "-p", "--print") and idx_e + 1 < len(rest):
-                        has_js_inline = True
                         err = _inspect_node_code(_unfold_literals(rest[idx_e + 1], folded_map))
                         if err:
                             return err
                         break
-                if not has_js_inline:
-                    pos_js = _non_flag_args(rest)
-                    if pos_js and pos_js[0] != "-":
-                        body_js = _read_local_text_file(pos_js[0], cur_cwd)
-                        if body_js:
-                            err = _inspect_node_code(body_js)
-                            if err:
-                                return err
-            elif prog in SHELL_PROGS or prog in ("source", "."):
-                pos_sh = _non_flag_args(rest)
-                if pos_sh and (prog in ("source", ".") or not any(t.startswith("-") and "c" in t[1:] for t in rest if not t.startswith("--"))):
-                    body_sh = _read_local_text_file(pos_sh[0], cur_cwd)
-                    if body_sh:
-                        err = _check_global_cmd(body_sh, repo_root, cwd=cur_cwd, _depth=_depth + 1)
-                        if err:
-                            return err
-            elif exp_tokens and "/" in exp_tokens[0] and not exp_tokens[0].startswith(
-                ("/bin/", "/usr/bin/", "/usr/sbin/", "/sbin/", "/usr/local/bin/", "/opt/homebrew/bin/")
-            ):
-                body_ex = _read_local_text_file(exp_tokens[0], cur_cwd)
-                if body_ex:
-                    first_line = body_ex.splitlines()[0] if body_ex else ""
-                    low_ex = exp_tokens[0].lower()
-                    if first_line.startswith("#!") and "python" in first_line.lower():
-                        err = _inspect_python_code(body_ex)
-                    elif first_line.startswith("#!") and "node" in first_line.lower():
-                        err = _inspect_node_code(body_ex)
-                    elif (first_line.startswith("#!") and any(s in first_line.lower() for s in ("sh", "bash", "zsh", "dash", "ksh"))) or low_ex.endswith((".sh", ".bash", ".zsh")):
-                        err = _check_global_cmd(body_ex, repo_root, cwd=cur_cwd, _depth=_depth + 1)
-                    else:
-                        err = None
-                    if err:
-                        return err
 
-            # Nested shell scripts (`bash -c`, `eval`, `docker [compose] exec|run`, `ssh`, `find -exec`), preserving folded side-table!
             for nested in _extract_nested_shell_scripts(exp_tokens, folded_map=folded_map, include_ssh=True):
-                err = _check_global_cmd(
-                    nested, repo_root, cwd=cur_cwd, _depth=_depth + 1,
-                    _inherited_stdin=joined_stdin, _folded_map=folded_map,
-                )
+                err = _check_global_cmd(nested, repo_root, cwd=cur_cwd, _depth=_depth + 1, _inherited_stdin=joined_stdin, _folded_map=folded_map)
                 if err:
                     return err
 
-            # Catastrophic deletes (`rm -rf`, `find ~ | xargs/while-read rm`, `shred`, unconstrained `find -delete` / `-exec rm`)
-            if prog in ("rm", "unlink"):
-                is_rec_rm = prog == "rm" and any(
+            if prog == "rm":
+                is_rec_rm = any(
                     t == "--recursive" or (t.startswith("-") and not t.startswith("--") and ("r" in t[1:] or "R" in t[1:]))
                     for t in rest
                 )
-                uses_find_var = bool(read_from_find_vars) and any(
-                    any(f"${v}" in pt or f"${{{v}" in pt for v in read_from_find_vars) for pt in pre_toks[1:]
-                )
-                piped_from_find = (prev_sep == "|" and prev_pipe_from_find) or uses_find_var
-                if is_rec_rm or piped_from_find:
+                if is_rec_rm:
                     for raw_t in _non_flag_args(rest):
                         if _is_catastrophic_dir_target(raw_t):
                             return f"Blocked: catastrophic recursive delete `{raw_t}` requires explicit human confirmation."
-                        if piped_from_find and _is_secret_path(raw_t):
-                            return f"Blocked: deleting secret/key target `{raw_t}` via `find | {prog}` is forbidden."
             if prog == "shred":
                 for raw_t in _non_flag_args(rest):
                     if _is_secret_path(raw_t) or _is_catastrophic_dir_target(raw_t):
                         return f"Blocked: `shred` on protected target `{raw_t}` is forbidden."
             if prog == "find":
-                has_find_del = "-delete" in rest or any(
-                    _find_exec_is_pure_rm_placeholder(cl) for cl in _find_extract_exec_clauses(rest)
-                )
+                has_find_del = "-delete" in rest or any(_find_exec_is_pure_rm_placeholder(cl) for cl in _find_extract_exec_clauses(rest))
                 if has_find_del and not _find_targets_only_ephemeral(rest):
                     for sec_n in _find_secret_names(rest):
                         return f"Blocked: `find` deleting secret/key target `{sec_n}` is forbidden."
@@ -1417,16 +1312,10 @@ def _check_global_cmd(
                         if _is_catastrophic_dir_target(fr):
                             return f"Blocked: catastrophic `find {fr} -delete` requires explicit human confirmation."
 
-            # Destructive DB operations (allow `sqlite3 :memory:`)
             if prog == "dropdb" or (prog == "mysqladmin" and "drop" in _non_flag_args(rest)):
                 return f"Blocked: `{prog}` permanently destroys a database; ask the user for explicit confirmation first."
             if prog in _SQL_CLIENT_PROGS and (prog != "clickhouse" or any(t in ("client", "local") for t in rest)):
-                if prog == "clickhouse":
-                    ch_idx = next(idx_c for idx_c, tc in enumerate(rest) if tc in ("client", "local"))
-                    sql_rest = rest[ch_idx + 1 :]
-                else:
-                    sql_rest = rest
-                # Parse SQL CLI flags accurately so queries starting with `-- comment` are NEVER dropped as CLI flags
+                sql_rest = rest[next(idx_c for idx_c, tc in enumerate(rest) if tc in ("client", "local")) + 1 :] if prog == "clickhouse" else rest
                 sql_parts: list[str] = []
                 i_sq = 0
                 while i_sq < len(sql_rest):
@@ -1434,37 +1323,30 @@ def _check_global_cmd(
                     if tok in _SQL_QUERY_VALUE_FLAGS and i_sq + 1 < len(sql_rest):
                         sql_parts.append(_unfold_literals(sql_rest[i_sq + 1], folded_map))
                         i_sq += 2
-                        continue
-                    if tok in ("-f", "--file") and i_sq + 1 < len(sql_rest):
+                    elif tok in ("-f", "--file") and i_sq + 1 < len(sql_rest):
                         sql_parts.append(_read_local_text_file(_unfold_small_literals(sql_rest[i_sq + 1], folded_map), cur_cwd))
                         i_sq += 2
-                        continue
-                    if tok.startswith("-f") and len(tok) > 2 and not tok.startswith("--"):
+                    elif tok.startswith("-f") and len(tok) > 2 and not tok.startswith("--"):
                         sql_parts.append(_read_local_text_file(_unfold_small_literals(tok[2:], folded_map), cur_cwd))
                         i_sq += 1
-                        continue
-                    if tok.startswith("--file=") and len(tok) > 7:
+                    elif tok.startswith("--file=") and len(tok) > 7:
                         sql_parts.append(_read_local_text_file(_unfold_small_literals(tok.split("=", 1)[1], folded_map), cur_cwd))
                         i_sq += 1
-                        continue
-                    if tok in _SQL_NON_QUERY_VALUE_FLAGS and i_sq + 1 < len(sql_rest):
+                    elif tok in _SQL_NON_QUERY_VALUE_FLAGS and i_sq + 1 < len(sql_rest):
                         i_sq += 2
-                        continue
-                    if tok.startswith("--") and "=" in tok and not any(ch.isspace() for ch in tok.partition("=")[0]):
+                    elif tok.startswith("--") and "=" in tok and not any(ch.isspace() for ch in tok.partition("=")[0]):
                         opt_k, _, opt_v = tok.partition("=")
                         if opt_k in _SQL_QUERY_VALUE_FLAGS:
                             sql_parts.append(_unfold_literals(opt_v, folded_map))
                         i_sq += 1
-                        continue
-                    if tok.startswith(("-c", "-e", "-q")) and len(tok) > 2 and not tok.startswith("--"):
+                    elif tok.startswith(("-c", "-e", "-q")) and len(tok) > 2 and not tok.startswith("--"):
                         sql_parts.append(_unfold_literals(tok[2:], folded_map))
                         i_sq += 1
-                        continue
-                    if tok.startswith("-") and not any(ch.isspace() for ch in tok):
+                    elif tok.startswith("-") and not any(ch.isspace() for ch in tok):
                         i_sq += 1
-                        continue
-                    sql_parts.append(_unfold_literals(tok, folded_map))
-                    i_sq += 1
+                    else:
+                        sql_parts.append(_unfold_literals(tok, folded_map))
+                        i_sq += 1
                 if joined_stdin:
                     sql_parts.append(joined_stdin)
                 raw_sql = "\n".join(sql_parts)
@@ -1474,11 +1356,7 @@ def _check_global_cmd(
                     raw_sql = "\n".join(sql_parts)
                 is_bs_sql = prog in ("mysql", "mariadb", "clickhouse-client", "clickhouse-local", "clickhouse")
                 stripped_sql = _strip_sql_literals_and_comments(raw_sql, backslash_escapes=is_bs_sql)
-                is_mem_sqlite = (
-                    prog in ("sqlite3", "duckdb")
-                    and ":memory:" in _non_flag_args(sql_rest)[:1]
-                    and not re.search(r"\bATTACH\b", stripped_sql, re.I)
-                )
+                is_mem_sqlite = prog in ("sqlite3", "duckdb") and ":memory:" in _non_flag_args(sql_rest)[:1] and not re.search(r"\bATTACH\b", stripped_sql, re.I)
                 if not is_mem_sqlite and SQL_DESTRUCTIVE_RE.search(stripped_sql):
                     return f"Blocked: destructive database statement in `{prog}` requires explicit human confirmation."
 
@@ -1491,14 +1369,28 @@ def _check_global_cmd(
             if git_err:
                 return git_err
 
-            raw_pipe_out = _eval_pipe_producer(seg_clean, seg_vars, loop_vars, cur_cwd, stdin_texts=stdin_texts) if sep_after == "|" else None
-            prev_pipe_text = _unfold_literals(raw_pipe_out, folded_map) if raw_pipe_out is not None else None
-            prev_pipe_from_find = bool(sep_after == "|" and prog == "find" and not _find_targets_only_ephemeral(rest))
+            # Minimal direct pipe feed: `echo`/`printf`/`cat` into `| sh/psql` and `find` roots into `| xargs rm`
+            prev_pipe_text = None
+            prev_find_roots = []
+            prev_find_secrets = []
+            if sep_after == "|":
+                if prog == "echo":
+                    prev_pipe_text = _unfold_literals(" ".join(a for a in rest if a not in ("-n", "-e", "-E")).replace("\\n", "\n"), folded_map)
+                elif prog == "printf" and rest:
+                    rend = _format_printf_args(rest)
+                    prev_pipe_text = _unfold_literals(rend if rend is not None else " ".join(rest), folded_map)
+                elif prog == "cat":
+                    cat_files = _non_flag_args(rest)
+                    chunks = [t for t in stdin_texts if t] if not cat_files else [_read_local_text_file(fn, cur_cwd) for fn in cat_files if fn != "-"]
+                    prev_pipe_text = "\n".join(c for c in chunks if c) or None
+                elif prog == "find" and not _find_targets_only_ephemeral(rest):
+                    prev_find_roots = _find_roots_before_predicates(rest)
+                    prev_find_secrets = _find_secret_names(rest)
             prev_sep = sep_after
         finally:
             for _ in range(exits):
                 if scope_stack:
-                    cur_cwd, dir_stack, global_vars, loop_vars, array_vars = scope_stack.pop()
+                    cur_cwd, dir_stack, global_vars = scope_stack.pop()
     return None
 
 
