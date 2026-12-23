@@ -1271,8 +1271,38 @@ def _merge_receipt_path(change: Path, living_path: Path) -> Path:
     return _merge_receipts_dir(living_path.parent) / f"{key}.json"
 
 
+def _archive_dir_names_for_change(change: Path) -> list[str]:
+    arch = change.parent / "archive"
+    if not arch.is_dir():
+        return []
+    try:
+        return sorted(d.name for d in arch.iterdir() if d.is_dir())
+    except OSError:
+        return []
+
+
+def _is_stale_slug_receipt(change: Path, data: dict[str, object]) -> bool:
+    """True when `data` belongs to an older archived incarnation of the same slug (Opus P1-9)."""
+    saved_ino = data.get("change_dir_ino")
+    if isinstance(saved_ino, int):
+        try:
+            cur_ino = change.stat().st_ino
+            if cur_ino != saved_ino:
+                return True
+        except OSError:
+            pass
+    saved_arch = data.get("archive_snapshot")
+    if isinstance(saved_arch, list):
+        slug = change.name
+        old_set = {str(x) for x in saved_arch}
+        for name in _archive_dir_names_for_change(change):
+            if name not in old_set and (name == slug or name.endswith(f"-{slug}")):
+                return True
+    return False
+
+
 def _list_change_receipts(change: Path, specs_root: Path | None = None) -> list[tuple[Path, dict[str, object]]]:
-    """Return all merge receipts belonging to `change` (catches capability deltas deleted after a prior merge)."""
+    """Return all active merge receipts belonging to `change` (skips stale receipts from archived same-slug changes)."""
     ch_res = str(change.resolve())
     probe = specs_root if specs_root is not None else change
     rdir = _merge_receipts_dir(probe)
@@ -1286,6 +1316,8 @@ def _list_change_receipts(change: Path, specs_root: Path | None = None) -> list[
             except (OSError, json.JSONDecodeError):
                 continue
             if isinstance(data, dict) and str(data.get("change_dir") or "") == ch_res:
+                if _is_stale_slug_receipt(change, data):
+                    continue
                 out.append((fp, data))
     except OSError:
         return []
@@ -1327,7 +1359,11 @@ def _read_merge_receipt(change: Path, living_path: Path) -> dict[str, object] | 
         return None
     try:
         data = json.loads(p.read_text(encoding="utf-8"))
-        return data if isinstance(data, dict) else None
+        if not isinstance(data, dict):
+            return None
+        if _is_stale_slug_receipt(change, data):
+            return None
+        return data
     except (OSError, json.JSONDecodeError):
         return None
 
@@ -1630,11 +1666,22 @@ def validate_change(change: Path, require_signoff: bool = False,
                 resync_base_exists = True
                 if receipt is not None:
                     cur_txt = living_path.read_text(encoding="utf-8", errors="replace")
-                    can_resync, base_ex, base_txt, _ = _reconstruct_base_from_receipt(living_path, cur_txt, receipt)
-                    if can_resync:
-                        check_blocks = _parse_living_blocks_from_text(base_txt, living_path) if (base_ex and base_txt is not None) else []
-                        pending_resync = True
-                        resync_base_exists = base_ex
+                    r_orig_exists = bool(receipt.get("base_exists"))
+                    r_orig_text = receipt.get("base_text") if isinstance(receipt.get("base_text"), str) else None
+                    if r_orig_exists and r_orig_text is not None and _sha256_text(cur_txt) == _sha256_text(r_orig_text):
+                        receipt = None
+                    else:
+                        can_resync, base_ex, base_txt, _ = _reconstruct_base_from_receipt(living_path, cur_txt, receipt)
+                        if can_resync:
+                            check_blocks = _parse_living_blocks_from_text(base_txt, living_path) if (base_ex and base_txt is not None) else []
+                            pending_resync = True
+                            resync_base_exists = base_ex
+                        else:
+                            errors.append(
+                                f'{rel}: living spec "{living_path}" has human edits to requirements previously merged from this change; '
+                                "reconcile those edits into the delta spec before re-running merge --write"
+                            )
+                            continue
                 removed_or_renamed = sets["removed"] | set(froms)
                 surviving_living = [lb for lb in check_blocks if norm(lb.name) not in removed_or_renamed]
                 for b in d.added:
@@ -1899,14 +1946,20 @@ def _plan_capability_with_base(
     if change is not None and base_exists and base_text is not None:
         receipt = _read_merge_receipt(change, living_path)
         if receipt is not None:
-            can_resync, r_base_exists, r_base_text, _ = _reconstruct_base_from_receipt(living_path, base_text, receipt)
-            if not can_resync:
-                raise MergeError(
-                    f'{cap}: living spec "{living_path}" has human edits to requirements previously merged from this change; '
-                    "reconcile those edits into the delta spec before re-running merge --write"
-                )
-            base_exists = r_base_exists
-            base_text = r_base_text
+            r_orig_exists = bool(receipt.get("base_exists"))
+            r_orig_text = receipt.get("base_text") if isinstance(receipt.get("base_text"), str) else None
+            # Opus P1-5: Living spec reverted back to pre-merge base (`git restore` / `stash`) -> treat as clean first merge
+            if r_orig_exists and r_orig_text is not None and _sha256_text(base_text) == _sha256_text(r_orig_text):
+                receipt = None
+            else:
+                can_resync, r_base_exists, r_base_text, _ = _reconstruct_base_from_receipt(living_path, base_text, receipt)
+                if not can_resync:
+                    raise MergeError(
+                        f'{cap}: living spec "{living_path}" has human edits to requirements previously merged from this change; '
+                        "reconcile those edits into the delta spec before re-running merge --write"
+                    )
+                base_exists = r_base_exists
+                base_text = r_base_text
 
     if base_exists and base_text is not None:
         doc = parse_doc_text(base_text, living_path)
@@ -2078,6 +2131,10 @@ def merge_change(change: Path, specs_root: Path, write: bool, retire: set[str], 
         if not rliv.is_file():
             continue
         cur_txt = rliv.read_text(encoding="utf-8", errors="replace")
+        r_orig_exists = bool(rdata.get("base_exists"))
+        r_orig_text = rdata.get("base_text") if isinstance(rdata.get("base_text"), str) else None
+        if r_orig_exists and r_orig_text is not None and _sha256_text(cur_txt) == _sha256_text(r_orig_text):
+            continue
         can_resync, r_base_ex, r_base_txt, _ = _reconstruct_base_from_receipt(rliv, cur_txt, rdata)
         if not can_resync:
             raise MergeError(
@@ -2146,8 +2203,14 @@ def merge_change(change: Path, specs_root: Path, write: bool, retire: set[str], 
                         except OSError:
                             pass
                 else:
+                    try:
+                        ch_ino = change.stat().st_ino
+                    except OSError:
+                        ch_ino = None
                     _write_merge_receipt(change, living, {
                         "change_dir": str(change.resolve()),
+                        "change_dir_ino": ch_ino,
+                        "archive_snapshot": _archive_dir_names_for_change(change),
                         "living_path": str(living.resolve()),
                         "capability": delta.capability,
                         "base_exists": base_ex,
@@ -2452,6 +2515,7 @@ def drift_report(change: Path, specs_root: Path | None = None, git_base: str | N
     fp_mode = file_plan_status(change, repo_root=g_root)
     changed_paths: set[str] = set()
     focus_paths: list[str] = []
+    focus_non_spec: list[str] = []
     focus_caps: set[str] = set()
     focus_req_ids: set[str] = set()
     if eff_base is not None:
@@ -2532,6 +2596,8 @@ def drift_report(change: Path, specs_root: Path | None = None, git_base: str | N
                 continue
             if norm_p.startswith(("specs/", "openspec/", "changes/", ".harness/")):
                 continue
+            if extra_declared and file_plan_matches(norm_p, extra_declared) and not (declared and file_plan_matches(norm_p, declared)):
+                continue
             focus_non_spec.append(norm_p)
             focus_paths.append(norm_p)
 
@@ -2601,10 +2667,11 @@ def drift_report(change: Path, specs_root: Path | None = None, git_base: str | N
             focus_items: list[str] = []
             folded_tasks = 0
             folded_reqs: list[str] = []
-            code_stems = {Path(fp).stem.lower() for fp in focus_paths if len(Path(fp).stem) >= 3}
+            # Carbon P2-2: derive code_stems from focus_non_spec (not focus_paths) so editing tasks.md still folds unrelated tasks
+            code_stems = {Path(fp).stem.lower() for fp in focus_non_spec if len(Path(fp).stem) >= 3}
             for f_str, _lbl, line_rids in unfinished_entries:
-                low_f = f_str.lower()
-                is_rel = bool(line_rids & focus_req_ids) or any(req_to_cap.get(r) in focus_caps for r in line_rids) or any(st in low_f for st in code_stems)
+                low_body = f_str.partition("): ")[2].lower() if "): " in f_str else f_str.lower()
+                is_rel = bool(line_rids & focus_req_ids) or any(req_to_cap.get(r) in focus_caps for r in line_rids) or any(st in low_body for st in code_stems)
                 if is_rel:
                     focus_items.append(f_str)
                 else:
@@ -2650,8 +2717,11 @@ def _has_root_proposal(cand: Path) -> bool:
 
 
 def _is_change_package_dir(cand: Path) -> bool:
-    """True when `cand` is a `.../changes/<slug>/` change package (never mistaken for a repo root)."""
-    if cand.parent.name != "changes":
+    """True when `cand` is a `.../changes/<slug>/`, `.../changes/archive`, or `.../changes/archive/<slug>/` dir (Carbon P1-1 / Opus P1-6)."""
+    is_active_pkg = cand.parent.name == "changes"
+    is_archived_pkg = cand.parent.name == "archive" and cand.parent.parent.name == "changes"
+    is_archive_dir = cand.name == "archive" and cand.parent.name == "changes"
+    if not (is_active_pkg or is_archived_pkg or is_archive_dir):
         return False
     if (
         (cand / ".git").exists()
@@ -2661,6 +2731,8 @@ def _is_change_package_dir(cand: Path) -> bool:
         or (cand / "specs" / "changes").is_dir()
     ):
         return False
+    if is_archived_pkg or is_archive_dir:
+        return True
     return (
         cand.parent.parent.name in ("specs", "openspec")
         or (cand / "proposal.md").is_file()
@@ -2931,9 +3003,12 @@ def main(argv: list[str] | None = None) -> int:
         if not a.change.is_dir():
             print(f"error: {a.change} is not a directory", file=sys.stderr)
             return 2
+        m_root = a.repo_root.resolve() if a.repo_root is not None else find_managed_root(a.change)
+        sibling_decl = _approved_sibling_declared_files(a.change, m_root)
         findings, report = drift_report(
             a.change, specs_root=a.specs, git_base=a.git_base, repo_root=a.repo_root,
             full=a.full, auto_git=(not a.no_git and a.git_base is None),
+            extra_declared=sibling_decl,
         )
         print(report, end="")
         return 1 if findings else 0

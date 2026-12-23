@@ -636,7 +636,9 @@ def _is_output_capture_redirect(seg: str, tokens: list[str], target: str) -> boo
 
 
 def _is_ephemeral_or_ignored_path(abs_p: Path, repo_root: Path | None) -> bool:
-    """True for repo-relative cache/root-build/artifact paths or gitignored paths (never structural or git-tracked source)."""
+    """True for repo-relative cache/root-build/artifact paths or gitignored paths (never secret, structural, or git-tracked source)."""
+    if _is_secret_path(str(abs_p)):
+        return False
     rel_str = str(abs_p).replace("\\", "/")
     if repo_root is not None:
         rr = _safe_resolve(repo_root)
@@ -1416,7 +1418,8 @@ def _extract_shell_write_targets(
         keep = _not_scratch(abs_s, cwd=base_cwd, repo_root=repo_root)
         if not keep and not (allow_secret_outside and _is_secret_path(abs_s)):
             return
-        if mode == "delete" and _is_ephemeral_or_ignored_path(abs_p, repo_root):
+        # Opus P0-1: Never skip deleting a secret path (`.env`, `*.pem`) just because it is in `.gitignore`!
+        if mode == "delete" and not _is_secret_path(abs_s) and _is_ephemeral_or_ignored_path(abs_p, repo_root):
             return
         out.append((mode, abs_s if base_cwd is not None or Path(path_s).is_absolute() else path_s))
         if recurse_delete and _safe_is_dir(abs_p):
@@ -3168,12 +3171,17 @@ def _ratchet_adds_requirement(
 
 def _safe_resolve(p: Path) -> Path | None:
     try:
-        if p.is_symlink():
+        cur = p
+        for _ in range(64):
             try:
-                os.stat(p)
+                os.stat(cur)
+                break
             except OSError as exc:
                 if exc.errno == errno.ELOOP:
                     return None
+                if cur == cur.parent:
+                    break
+                cur = cur.parent
         return p.resolve()
     except (OSError, RuntimeError):
         return None
@@ -3362,14 +3370,19 @@ def _is_managed_repo_dir(cand: Path) -> bool:
     mod = _load_spec_check()
     if mod is not None and hasattr(mod, "is_managed_repo"):
         return bool(mod.is_managed_repo(cand))
-    if cand.parent.name == "changes" and not (
+    is_active_pkg = cand.parent.name == "changes"
+    is_archived_pkg = cand.parent.name == "archive" and cand.parent.parent.name == "changes"
+    is_archive_dir = cand.name == "archive" and cand.parent.name == "changes"
+    if (is_active_pkg or is_archived_pkg or is_archive_dir) and not (
         _safe_exists(cand / ".git")
         or _safe_is_dir(cand / "openspec")
         or _safe_is_dir(cand / ".harness")
         or _safe_is_file(cand / "specs" / "index.md")
         or _safe_is_dir(cand / "specs" / "changes")
     ) and (
-        cand.parent.parent.name in ("specs", "openspec")
+        is_archived_pkg
+        or is_archive_dir
+        or cand.parent.parent.name in ("specs", "openspec")
         or _safe_is_file(cand / "proposal.md")
         or _safe_is_file(cand / ".openspec.yaml")
     ):
@@ -4217,6 +4230,13 @@ def _path_covers_repo_root(raw_p: str, base_cwd: Path, repo_root: Path) -> bool:
         return False
 
 
+_SYSTEM_CRITICAL_ROOTS = frozenset({
+    "/", "/etc", "/usr", "/bin", "/sbin", "/var", "/lib", "/lib64",
+    "/System", "/Library", "/Users", "/home", "/root", "/boot", "/opt",
+    "/private/etc", "/private/var",
+})
+
+
 def _check_global_cmd(cmd: str, repo_root: Path, cwd: Path | None = None, _depth: int = 0) -> str | None:
     if _depth > 3:
         return None
@@ -4224,12 +4244,48 @@ def _check_global_cmd(cmd: str, repo_root: Path, cwd: Path | None = None, _depth
     hd_by_idx = {hd["idx"]: hd for hd in heredocs}
     cur_cwd = cwd or repo_root
     dirty_cache: list[bool] = []
+    home_str = str(Path.home())
+    home_res = _safe_resolve(Path.home())
+    global_vars: dict[str, str] = {"HOME": home_str}
 
     def _has_dirty() -> bool:
         if not dirty_cache:
             d = _git_dirty_files(repo_root)
             dirty_cache.append(bool(d))
         return dirty_cache[0]
+
+    def _expand_gvars(s: str) -> str:
+        def _sub(m: re.Match[str]) -> str:
+            k = m.group(1) or m.group(2) or ""
+            return global_vars.get(k, m.group(0))
+        return _expand_tilde(re.sub(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}|\$([A-Za-z_][A-Za-z0-9_]*)", _sub, s))
+
+    def _is_catastrophic_dir_target(raw_t: str) -> bool:
+        exp_t = _expand_gvars(raw_t)
+        if exp_t in ("*", "**", "./*", "./**"):
+            base_t = "."
+        elif re.match(r"^/+(?:\*+|\.)?$", exp_t):
+            base_t = "/"
+        else:
+            base_t = re.sub(r"/(?:\*+|\.)?$", "", exp_t) or "/"
+        if base_t in _SYSTEM_CRITICAL_ROOTS or ".git" in Path(base_t).parts:
+            return True
+        p_t = Path(base_t)
+        if not p_t.is_absolute():
+            p_t = cur_cwd / p_t
+        rp_t = _safe_resolve(p_t)
+        if rp_t is None:
+            return False
+        rp_s = str(rp_t)
+        if rp_s in _SYSTEM_CRITICAL_ROOTS or ".git" in rp_t.parts:
+            return True
+        if home_res is not None:
+            try:
+                home_res.relative_to(rp_t)
+                return True
+            except ValueError:
+                pass
+        return False
 
     prev_piped_seg = ""
     prev_sep = ""
@@ -4241,26 +4297,37 @@ def _check_global_cmd(cmd: str, repo_root: Path, cwd: Path | None = None, _depth
         seg_hd_ids = re.findall(r"<<HEREDOC_(\d+)", seg)
         seg_clean = re.sub(r"<<HEREDOC_\d+", " ", seg)
 
+        # Track pure variable assignments (`H=$HOME; rm -rf $H` — Opus P2)
+        raw_toks_g = _shlex_tokens(seg_clean)
+        if raw_toks_g and all(re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", t) for t in raw_toks_g):
+            for t in raw_toks_g:
+                k, _, v = t.partition("=")
+                if "$(" not in v and "`" not in v:
+                    global_vars[k] = _expand_gvars(v)
+            prev_piped_seg = seg_clean
+            prev_sep = sep_after
+            continue
+
         # Carbon P0-2: Recursively inspect `$(...)` and backtick command substitutions
         for sub_cmd in _extract_cmd_substitutions(seg_clean):
             err = _check_global_cmd(sub_cmd, repo_root, cwd=cur_cwd, _depth=_depth + 1)
             if err:
                 return err
 
-        tokens = _strip_env_and_sudo(_shlex_tokens(seg_clean))
+        tokens = _strip_env_and_sudo(raw_toks_g)
         prog = Path(tokens[0]).name if tokens else ""
         rest = tokens[1:] if tokens else []
 
-        # Track `cd` so `cd src && git add ..` and `cd ~ && rm -rf ./*` resolve accurately
+        # Track `cd` so `cd src && git add ..` and `cd ~ && rm -rf *` resolve accurately
         if prog == "cd":
             pos_cd = _non_flag_args(rest)
             if not pos_cd:
                 cur_cwd = Path.home()
-            elif "$" not in pos_cd[0]:
-                p_d = Path(_expand_tilde(pos_cd[0]))
-                cur_cwd = p_d if p_d.is_absolute() else (cur_cwd / p_d)
-            elif pos_cd[0] in ("$HOME", "${HOME}"):
-                cur_cwd = Path.home()
+            else:
+                exp_cd = _expand_gvars(pos_cd[0])
+                if "$" not in exp_cd:
+                    p_d = Path(exp_cd)
+                    cur_cwd = p_d if p_d.is_absolute() else (cur_cwd / p_d)
             prev_piped_seg = seg_clean
             prev_sep = sep_after
             continue
@@ -4295,47 +4362,41 @@ def _check_global_cmd(cmd: str, repo_root: Path, cwd: Path | None = None, _depth
             if err:
                 return err
 
-        # Opus P0-2 / P1-7 / Carbon P2-2: Catastrophic non-Git red lines (always enforced in both enforce and warn modes)
+        # Opus P0-2 / P1-7 / P2 / Carbon P2-2: Catastrophic non-Git red lines (always enforced in both enforce and warn modes)
         if prog == "rm":
             is_rec = any(
                 t == "--recursive" or (t.startswith("-") and not t.startswith("--") and ("r" in t[1:] or "R" in t[1:]))
                 for t in rest
             )
             if is_rec:
-                home_str = str(Path.home())
-                home_res = _safe_resolve(Path.home())
                 for raw_t in _non_flag_args(rest):
-                    exp_t = raw_t.replace("${HOME}", home_str).replace("$HOME", home_str)
-                    exp_t = _expand_tilde(exp_t)
-                    # Strip trailing wildcard (`/*`, `/**`, `/.`, `/`) while preserving bare `/`
-                    base_t = re.sub(r"/(?:\*+|\.)?$", "", exp_t) if not re.match(r"^/+(?:\*+|\.)?$", exp_t) else "/"
-                    if not base_t:
-                        base_t = "/"
-                    if (
-                        re.match(r"^/+(?:\*+)?$", exp_t)
-                        or base_t == "/"
-                        or ".git" in Path(base_t).parts
-                    ):
+                    if _is_catastrophic_dir_target(raw_t):
                         return f"Blocked: catastrophic recursive delete `{raw_t}` requires explicit human confirmation."
-                    p_t = Path(base_t)
-                    if not p_t.is_absolute():
-                        p_t = cur_cwd / p_t
-                    rp_t = _safe_resolve(p_t)
-                    if rp_t is not None:
-                        covers_home = False
-                        if home_res is not None:
-                            try:
-                                home_res.relative_to(rp_t)
-                                covers_home = True
-                            except ValueError:
-                                covers_home = False
-                        if str(rp_t) == "/" or covers_home or ".git" in rp_t.parts:
-                            return f"Blocked: catastrophic recursive delete targeting `{raw_t}` requires explicit human confirmation."
+        if prog == "find" and "-delete" in rest:
+            f_roots = [t for t in rest if not t.startswith("-") and t not in ("!", "(", ")")]
+            for fr in (f_roots[:1] if f_roots else ["."]):
+                if _is_catastrophic_dir_target(fr):
+                    return f"Blocked: catastrophic `find {fr} -delete` requires explicit human confirmation."
         if prog == "dropdb" or (prog == "mysqladmin" and "drop" in _non_flag_args(rest)):
             return f"Blocked: `{prog}` permanently destroys a database; ask the user for explicit confirmation first."
         if prog in ("psql", "mysql", "mariadb", "sqlite3", "mongosh", "mongo", "clickhouse-client", "cockroach"):
             piped_sql = prev_piped_seg if prev_sep == "|" else ""
-            sql_blob = " ".join(rest) + "\n" + piped_sql + "\n" + "\n".join(hd_by_idx[h]["body"] for h in seg_hd_ids if h in hd_by_idx)
+            in_sql_parts: list[str] = []
+            uq_sql = _strip_quoted_text(seg_clean)
+            for m_in in INPUT_REDIRECT_RE.finditer(seg_clean):
+                if m_in.start() < len(uq_sql) and uq_sql[m_in.start()] == " ":
+                    continue
+                in_raw = _expand_gvars((m_in.group(1) or m_in.group(2) or m_in.group(3) or "").strip("'\""))
+                if in_raw:
+                    in_p = Path(in_raw)
+                    if not in_p.is_absolute():
+                        in_p = cur_cwd / in_p
+                    try:
+                        if _safe_is_file(in_p) and in_p.stat().st_size <= 512_000:
+                            in_sql_parts.append(in_p.read_text(encoding="utf-8", errors="replace"))
+                    except OSError:
+                        pass
+            sql_blob = " ".join(rest) + "\n" + piped_sql + "\n" + "\n".join(in_sql_parts) + "\n" + "\n".join(hd_by_idx[h]["body"] for h in seg_hd_ids if h in hd_by_idx)
             if re.search(r"\b(?:DROP\s+(?:DATABASE|SCHEMA)|TRUNCATE\s+TABLE)\b|dropDatabase\s*\(", sql_blob, re.I):
                 return f"Blocked: destructive database statement in `{prog}` requires explicit human confirmation."
         if prog in ("docker", "docker-compose", "podman", "podman-compose"):
@@ -4382,8 +4443,9 @@ def _check_global_cmd(cmd: str, repo_root: Path, cwd: Path | None = None, _depth
             if sub_name == "clean":
                 is_dry = any(t in ("-n", "--dry-run") or _short_opt_has_flag(t, "n") for t in sub_args)
                 is_force = any(t == "--force" or _short_opt_has_flag(t, "f") for t in sub_args)
-                if is_force and not is_dry and _has_dirty():
-                    return "Blocked: `git clean -f` would permanently delete untracked files; ask the user for explicit confirmation first."
+                deletes_ignored = any(_short_opt_has_flag(t, "X") or _short_opt_has_flag(t, "x") for t in sub_args)
+                if is_force and not is_dry and (_has_dirty() or deletes_ignored):
+                    return "Blocked: `git clean -f` (especially `-X`/`-x`) would permanently delete untracked/ignored files (such as `.env`); ask the user for explicit confirmation first."
             if sub_name == "checkout" and not any(t in ("-b", "-B", "--orphan") for t in sub_args):
                 pos_co = sub_args[sub_args.index("--") + 1 :] if "--" in sub_args else _non_flag_args(sub_args)
                 if any(p in (".", "./", ":/") for p in pos_co) and _has_dirty():
@@ -5043,7 +5105,15 @@ def _evaluate_for_root(
                         touched.add(r)
 
         projected = touched | set(prod_targets_tier0)
-        if len(projected) > 1:
+        # Opus P2: Allow a pure single-file rename (`mv A B` / `git mv A B`) under Tier 0 when no other source file is dirty
+        is_single_mv_rename = (
+            len(targets) == 2
+            and targets[0][0] == "delete"
+            and targets[1][0] == "update"
+            and len(set(prod_targets_tier0)) == 2
+            and not (touched - set(prod_targets_tier0))
+        )
+        if len(projected) > 1 and not is_single_mv_rename:
             files_list = ", ".join(sorted(projected))
             if approved_fileplan_slugs:
                 slugs_str = ", ".join(f"`changes/{s}/`" for s in approved_fileplan_slugs)
@@ -5423,6 +5493,17 @@ def evaluate(payload: dict) -> dict:
             if h0:
                 early_srec["baseline_head"] = h0
                 s_changed = True
+        if "baseline_reflog_len" not in early_srec:
+            try:
+                rf0 = subprocess.run(
+                    ["git", "log", "-g", "--format=%H", "HEAD"],
+                    cwd=cwd_managed, capture_output=True, text=True, check=False, timeout=2,
+                )
+                if rf0.returncode == 0:
+                    early_srec["baseline_reflog_len"] = len([ln for ln in rf0.stdout.splitlines() if ln.strip()])
+                    s_changed = True
+            except (OSError, subprocess.SubprocessError):
+                pass
         early_base_head = str(early_srec.get("baseline_head") or "") or None
         cap_rels = _extract_capture_output_rels(tool_name, tool_input, eff_cwd, cwd_managed)
         if cap_rels:

@@ -316,7 +316,7 @@ MASKED_TEST_FAILURE_RE = re.compile(
     r"(?m)(?:^FAILED(?:\s|\(|:|$)|^FAIL(?:\s|:|$)|\b[1-9]\d*\s+failed\b|\b[1-9]\d*\s+failing\b|"
     r"\b[1-9]\d*\s+errors?\b|^\s*#\s*fail\s+[1-9]\d*\b|^\s*not ok\s+\d+\b|\berror TS\d+\b|\berror\[E\d+\]|"
     r"Traceback \(most recent call last\)|AssertionError:|ERRORS\s*\(|npm ERR!|\bBUILD FAILED\b|"
-    r"Command failed|exit status [1-9]|EXIT_CODE=[1-9]|^\s*exit\s*[=:]\s*[1-9]\d*\s*$|\bpanic:|\b(?:build|compilation) failed\b)"
+    r"Command failed|exit status [1-9]|EXIT_CODE=[1-9]|^\s*(?:[Ee][Xx][Ii][Tt](?:\s+[Cc][Oo][Dd][Ee])?)\s*[=:]\s*[1-9]\d*\s*$|\bpanic:|\b(?:build|compilation) failed\b)"
 )
 MASKED_TEST_PASS_RE = re.compile(
     r"(?m)(?:^OK(?:\s|\(|$)|^ok\s+\S|\b\d+\s+[Pp]ass(?:ed|ing)\b|\b0\s+[Ff]ailed\b|\b0\s+[Ff]ailures?\b|"
@@ -1030,6 +1030,15 @@ def _git_seg_mutates_workspace(seg: str) -> bool:
     return True
 
 
+_HOST_FLAG_PROGS = frozenset({
+    "psql", "mysql", "mariadb", "redis-cli", "ssh", "scp", "sftp", "curl",
+    "pg_isready", "mongosh", "mongo", "nc", "telnet", "ping", "rsync", "sqlite3",
+})
+_PKG_MGR_VALUE_FLAGS = frozenset({
+    "-C", "--dir", "--prefix", "--filter", "-F", "--workspace", "-w", "--cwd",
+})
+
+
 def _is_non_verification_segment(seg: str) -> bool:
     """True for read-only commands, no-ops, pure git staging/commits, or spec_check/check_indexes metadata runs."""
     clean = re.sub(r"<<HEREDOC_\d+", " ", seg).strip()
@@ -1052,7 +1061,13 @@ def _is_non_verification_segment(seg: str) -> bool:
     if prog in ("mkdir", "chmod", "chown", "true", ":"):
         return True
     # Opus P2: `--version`, `--help`, `--collect-only`, `--co`, `--list-tests` do not execute tests
-    if any(t in ("--version", "-V", "--help", "-h", "--collect-only", "--co", "--list-tests") for t in toks[1:]):
+    # Opus P2 #3: `-h` means host for DB/network CLIs (`psql -h`, `redis-cli -h`); `-V` means verbose for `ctest -V`
+    non_verif_flags = {"--version", "--help", "--collect-only", "--co", "--list-tests"}
+    if prog not in _HOST_FLAG_PROGS:
+        non_verif_flags.add("-h")
+    if prog != "ctest":
+        non_verif_flags.add("-V")
+    if any(t in non_verif_flags for t in toks[1:]):
         return True
     if prog == "rm":
         pos = [t for t in toks[1:] if not t.startswith("-")]
@@ -1097,16 +1112,55 @@ def _is_silent_verify_segment(seg: str) -> bool:
     if not u:
         return False
     p = Path(u[0]).name
-    args = [t for t in u[1:] if not t.startswith("-")]
+    args: list[str] = []
+    i = 1
+    while i < len(u):
+        t = u[i]
+        if p in ("npm", "pnpm", "yarn", "bun") and t in _PKG_MGR_VALUE_FLAGS:
+            i += 2
+            continue
+        if not t.startswith("-"):
+            args.append(t)
+        i += 1
     if p == "go" and args and args[0] in ("vet", "build", "generate"):
         return True
     if p == "cargo" and args and args[0] in ("check", "build", "clippy"):
         return True
-    if p in ("npm", "pnpm", "yarn", "bun"):
-        joined = " ".join(args).lower()
-        if "test" not in joined and any(k in joined for k in ("lint", "build", "typecheck", "check", "tsc", "fmt", "format")):
+    if p in ("npm", "pnpm", "yarn", "bun") and args:
+        script_tok = args[1] if (args[0] == "run" and len(args) >= 2) else args[0]
+        sl = script_tok.lower()
+        if "test" not in sl and any(k in sl for k in ("lint", "build", "typecheck", "check", "tsc", "fmt", "format")):
             return True
     return False
+
+
+def _trailing_truncates_tail(trailing: list[tuple[str, int, int, str]]) -> bool:
+    """True when a trailing pipe/reader drops the end of a stream (`head`, `sed -n`, `awk`), which could hide errors after npm banners."""
+    for t_seg, _, _, _ in trailing:
+        clean = re.sub(r"<<HEREDOC_\d+", " ", t_seg).strip()
+        try:
+            toks = _strip_shell_wrappers_and_keywords(shlex.split(clean))
+        except ValueError:
+            toks = _strip_shell_wrappers_and_keywords(clean.split())
+        if not toks:
+            continue
+        p = Path(toks[0]).name
+        if p in ("head", "awk") or (p == "sed" and "-n" in toks[1:]):
+            return True
+    return False
+
+
+def _strip_pkg_mgr_banners(out_s: str) -> str:
+    """Strip npm/pnpm/bun/yarn script echo banner lines (`> pkg@1.0.0 lint`, `> eslint .`, `yarn run v...`, `$ eslint .`)."""
+    kept: list[str] = []
+    for ln in out_s.splitlines():
+        s = ln.strip()
+        if not s:
+            continue
+        if re.match(r"^(?:>\s+\S|yarn\s+run\s+v\d|\$\s+\S)", s):
+            continue
+        kept.append(ln)
+    return "\n".join(kept)
 
 
 def _normalize_tool_output(out_s: str) -> str:
@@ -1291,14 +1345,14 @@ def _verification_run_accepted(cmd: str, out_s: str, has_out: bool) -> bool:
     v_seg, _, _, v_sep = after[v_idx]
     trailing = after[v_idx + 1 :]
 
-    # Carbon P1-1: If a trailing `echo`/`printf` prints real `$?`, parse ONLY the last non-empty line (`0` or `<label>=0`)
+    # Carbon P1-1 & Opus P1-3: If a trailing `echo`/`printf` prints real `$?`, parse ONLY the last non-empty line (`0`, `exit=0`, `Exit code: 0`)
     for t_seg, _, _, _ in trailing:
         t_clean = re.sub(r"<<HEREDOC_\d+", " ", t_seg).strip()
         if re.match(r"^\s*(?:echo|printf)\b", t_clean) and ("$?" in t_clean or "${?}" in t_clean):
             non_empty = [ln.strip() for ln in norm_out.splitlines() if ln.strip()]
             if not non_empty:
                 return False
-            m_rc = re.match(r"^(?:[A-Za-z_][A-Za-z0-9_-]*\s*[=:]\s*)?(\d+)$", non_empty[-1])
+            m_rc = re.match(r"^(?:[A-Za-z_][A-Za-z0-9 _-]*\s*[=:]\s*)?(\d+)$", non_empty[-1])
             return bool(m_rc and int(m_rc.group(1)) == 0)
 
     # Strip forged literal `echo`/`printf` outputs (`; echo "OK"`, `; printf '%d passed\n' 1`, `; echo 0`) before pass check
@@ -1307,7 +1361,7 @@ def _verification_run_accepted(cmd: str, out_s: str, has_out: bool) -> bool:
     if eff_out.strip() and MASKED_TEST_PASS_RE.search(eff_out):
         return True
 
-    # Silent-on-pass compilers/linters (`tsc --noEmit > tsc.log 2>&1; cat tsc.log`, `tsc --noEmit | head` with empty output)
+    # Silent-on-pass compilers/linters (`tsc --noEmit > tsc.log 2>&1; cat tsc.log`, `npm run lint 2>&1 | tail -20`)
     if _is_silent_verify_segment(v_seg) and v_sep != "||":
         unq_v = _strip_quoted(v_seg)
         v_redirs = [
@@ -1321,7 +1375,9 @@ def _verification_run_accepted(cmd: str, out_s: str, has_out: bool) -> bool:
             any(Path(r).name in t_seg for r in v_redirs if r != "/dev/null")
             for t_seg, _, _, _ in trailing
         )
-        if eff_out.strip() == "" and (not hides_output or reads_redir):
+        # Opus P1-4: Strip npm/pnpm/yarn script echo banners ONLY when trailing does not truncate the tail (`| head` stays blocked!)
+        silent_out = eff_out if _trailing_truncates_tail(trailing) else _strip_pkg_mgr_banners(eff_out)
+        if silent_out.strip() == "" and (not hides_output or reads_redir):
             return True
 
     return False
@@ -2221,14 +2277,19 @@ def _is_managed_repo(cand: Path) -> bool:
     mod = _load_spec_check()
     if mod is not None and hasattr(mod, "is_managed_repo"):
         return bool(mod.is_managed_repo(cand))
-    if cand.parent.name == "changes" and not (
+    if (
+        cand.parent.name == "changes"
+        or (cand.parent.name == "archive" and cand.parent.parent.name == "changes")
+    ) and not (
         (cand / ".git").exists()
         or (cand / "openspec").is_dir()
         or (cand / ".harness").is_dir()
         or (cand / "specs" / "index.md").is_file()
         or (cand / "specs" / "changes").is_dir()
     ) and (
-        cand.parent.parent.name in ("specs", "openspec")
+        cand.parent.name == "archive"
+        or cand.name == "archive"
+        or cand.parent.parent.name in ("specs", "openspec")
         or (cand / "proposal.md").is_file()
         or (cand / ".openspec.yaml").is_file()
     ):
@@ -3284,11 +3345,18 @@ def _is_reconcile_noise(rel: str, repo_root: Path | None = None) -> bool:
     return rel.lower().endswith((".pyc", ".pyo"))
 
 
-def _git_committed_files_since(repo_root: Path, baseline_head: str) -> set[str]:
-    """Return repo-relative paths changed by local `commit`/`amend`/`cherry-pick` actions in THIS worktree since `baseline_head`.
+def _git_committed_files_since(
+    repo_root: Path,
+    baseline_head: str,
+    baseline_reflog_len: int | None = None,
+) -> set[str]:
+    """Return workspace-relative paths modified by THIS session's local commits since `baseline_head`.
 
-    Walks `HEAD` reflog so `git pull`, local worktree `git merge <branch>`, and `git switch` cause zero false positives,
-    while `git commit --amend` and `git push` cannot launder session commits (Opus P1-1, P1-3, P1-4).
+    Uses `HEAD` reflog delta (`baseline_reflog_len`) intersected with net `baseline_head..HEAD` tree diff so:
+    - `switch -c feat -> commit -> switch main -> merge feat` is caught (Opus P1-1),
+    - `git reset --hard` and `git revert` clear reverted files (Opus P1-2),
+    - `git pull`, local worktree `git merge --squash` / `git cherry-pick`, and `git switch` cause zero false positives (Opus P1-8),
+    - `git commit --amend` and `git push` cannot launder session commits.
     """
     if not baseline_head:
         return set()
@@ -3311,7 +3379,7 @@ def _git_committed_files_since(repo_root: Path, baseline_head: str) -> set[str]:
             return res
 
         rf = subprocess.run(
-            ["git", "log", "-g", "--format=%H\t%gs", "HEAD", "-n", "200"],
+            ["git", "log", "-g", "--format=%H\t%gs", "HEAD"],
             cwd=repo_root, capture_output=True, text=True, check=False, timeout=2,
         )
         rows: list[tuple[str, str]] = []
@@ -3320,17 +3388,30 @@ def _git_committed_files_since(repo_root: Path, baseline_head: str) -> set[str]:
                 if "\t" in ln:
                     sha, gs = ln.split("\t", 1)
                     rows.append((sha.strip(), gs.strip()))
-        base_idx = next((i for i, (sha, _) in enumerate(rows) if sha == baseline_head), -1)
-        if base_idx == 0:
+
+        n_new = -1
+        if isinstance(baseline_reflog_len, int) and baseline_reflog_len >= 0 and len(rows) >= baseline_reflog_len:
+            n_new = len(rows) - baseline_reflog_len
+        elif rows:
+            # Legacy fallback without baseline_reflog_len: use OLDEST occurrence in recent window so
+            # `switch -c feat -> commit -> switch main -> merge feat` does not stop early at `switch main` (Opus P1-1)
+            matches = [i for i, (sha, _) in enumerate(rows[:200]) if sha == baseline_head]
+            if matches:
+                n_new = matches[-1]
+
+        if n_new == 0:
             return set()
-        if base_idx > 0:
+
+        if n_new > 0:
             out: set[str] = set()
-            for i in range(base_idx):
+            session_created_shas: set[str] = set()
+            for i in range(n_new):
                 cur_sha, gs = rows[i]
-                prev_sha = rows[i + 1][0]
+                prev_sha = rows[i + 1][0] if (i + 1) < len(rows) else ""
                 if not gs.startswith(("commit:", "commit (amend):", "commit (initial):", "cherry-pick:")):
                     continue
-                if gs.startswith("commit (initial):"):
+                session_created_shas.add(cur_sha)
+                if gs.startswith("commit (initial):") or not prev_sha:
                     r = subprocess.run(
                         ["git", "-c", "core.quotepath=false", "diff-tree", "--no-commit-id", "--name-only", "-r", "-z", "--root", cur_sha],
                         cwd=repo_root, capture_output=True, check=False, timeout=2,
@@ -3342,6 +3423,88 @@ def _git_committed_files_since(repo_root: Path, baseline_head: str) -> set[str]:
                     )
                 if r.returncode == 0:
                     out.update(_parse_z_paths(r.stdout))
+
+            if not out:
+                return set()
+
+            # Opus P1-2: Intersect with net `baseline_head..HEAD` tree diff so `git reset --hard` / `git revert` clears reverted files
+            r_net = subprocess.run(
+                ["git", "-c", "core.quotepath=false", "diff", "--name-only", "-z", baseline_head, "HEAD"],
+                cwd=repo_root, capture_output=True, check=False, timeout=2,
+            )
+            if r_net.returncode == 0:
+                out &= _parse_z_paths(r_net.stdout)
+            if not out:
+                return set()
+
+            # Opus P1-8: Exclude files whose HEAD blob matches an external (non-session) branch/remote tip
+            # (handles `git merge --squash <worktree-branch> && git commit` & `git cherry-pick <external-branch>`,
+            # while NEVER exempting branches created in this session whose tip is in `session_created_shas`!)
+            head_ref_r = subprocess.run(
+                ["git", "symbolic-ref", "-q", "HEAD"],
+                cwd=repo_root, capture_output=True, text=True, check=False, timeout=2,
+            )
+            cur_ref = head_ref_r.stdout.strip() if head_ref_r.returncode == 0 else ""
+            refs_r = subprocess.run(
+                ["git", "for-each-ref", "--sort=-committerdate", "--format=%(objectname)\t%(refname)", "refs/heads", "refs/remotes"],
+                cwd=repo_root, capture_output=True, text=True, check=False, timeout=2,
+            )
+            ext_tips: list[str] = []
+            seen_tips: set[str] = set()
+            if refs_r.returncode == 0:
+                for ln in refs_r.stdout.splitlines():
+                    if "\t" not in ln:
+                        continue
+                    r_sha, r_name = ln.split("\t", 1)
+                    r_sha = r_sha.strip()
+                    r_name = r_name.strip()
+                    if not r_sha or r_name == cur_ref or r_sha == baseline_head or r_sha in session_created_shas or r_sha in seen_tips:
+                        continue
+                    seen_tips.add(r_sha)
+                    ext_tips.append(r_sha)
+                    if len(ext_tips) >= 20:
+                        break
+            if ext_tips:
+                git_paths = [f"{prefix}/{p}" if prefix else p for p in sorted(out)]
+
+                def _ls_blob_oids(treeish: str, paths: list[str]) -> dict[str, str]:
+                    lr = subprocess.run(
+                        ["git", "-c", "core.quotepath=false", "ls-tree", "-z", treeish, "--", *paths],
+                        cwd=repo_root, capture_output=True, check=False, timeout=2,
+                    )
+                    if lr.returncode != 0:
+                        return {}
+                    res: dict[str, str] = {}
+                    for entry in lr.stdout.decode("utf-8", errors="replace").split("\x00"):
+                        if "\t" not in entry:
+                            continue
+                        meta_s, p_s = entry.split("\t", 1)
+                        parts = meta_s.split()
+                        if len(parts) < 3:
+                            continue
+                        oid = parts[2]
+                        norm_p = _strip_dot_slash(posixpath.normpath(unicodedata.normalize("NFC", p_s.replace("\\", "/"))))
+                        if prefix_slash:
+                            if not norm_p.startswith(prefix_slash):
+                                continue
+                            norm_p = norm_p[len(prefix_slash):]
+                        res[norm_p] = oid
+                    return res
+
+                head_oids = _ls_blob_oids("HEAD", git_paths)
+                matched_ext: set[str] = set()
+                if head_oids:
+                    rem = set(head_oids.keys())
+                    for tip in ext_tips:
+                        if not rem:
+                            break
+                        rem_git = [f"{prefix}/{p}" if prefix else p for p in sorted(rem)]
+                        tip_oids = _ls_blob_oids(tip, rem_git)
+                        for p in list(rem):
+                            if tip_oids.get(p) == head_oids[p]:
+                                matched_ext.add(p)
+                                rem.discard(p)
+                out -= matched_ext
             return out
 
         # Fallback when reflog is unavailable or truncated: local unpushed commits since ancestor baseline_head
@@ -3384,6 +3547,26 @@ def _git_ls_tree_ref(repo_root: Path, ref: str, rel_dir: str) -> list[str]:
         return []
 
 
+def _archive_dir_digest(arch_ch: Path) -> str:
+    """Deterministic SHA-256 over all files inside an archived change directory ("" if missing)."""
+    if not arch_ch.is_dir():
+        return ""
+    h = hashlib.sha256()
+    try:
+        items: list[tuple[str, Path]] = []
+        for p in arch_ch.rglob("*"):
+            if p.is_file():
+                items.append((p.relative_to(arch_ch).as_posix(), p))
+        for rel_p, p in sorted(items):
+            h.update(rel_p.encode("utf-8", errors="replace"))
+            h.update(b"\x00")
+            h.update(p.read_bytes())
+            h.update(b"\x00")
+        return h.hexdigest()
+    except OSError:
+        return ""
+
+
 def _verified_archived_change_info(
     repo_root: Path,
     baseline_head: str,
@@ -3392,22 +3575,34 @@ def _verified_archived_change_info(
     mod: object | None,
     *,
     from_turn_mv: bool,
+    reconciled_archives: dict[str, str] | None = None,
+    same_turn_created_proposals: set[str] | None = None,
 ) -> tuple[bool, set[str], bool]:
-    """Verify an archived change legitimately originated from a pre-session active change (Carbon P0-2, Opus P1-5 & P1-8).
+    """Verify an archived change legitimately originated from an active change (Carbon P0-2, Opus P0-2, P1-5 & P1-8).
 
-    Returns (is_verified_archive, declared_file_plan_from_baseline, is_verified_brownfield_no_fp).
-    Never trusts fabricated or tampered `changes/archive/*` directories!
+    Returns (is_verified_archive, declared_file_plan, is_verified_brownfield_no_fp).
+    Never trusts fabricated, deleted, or tampered `changes/archive/*` directories!
     """
     try:
-        arch_rel = arch_ch.resolve().relative_to(repo_root.resolve()).as_posix()
+        arch_rel = arch_ch.relative_to(repo_root).as_posix() if not arch_ch.exists() else arch_ch.resolve().relative_to(repo_root.resolve()).as_posix()
     except (ValueError, OSError, RuntimeError):
         return False, set(), False
     m_ar = re.match(r"^((?:openspec/|specs/)?changes)/archive/([^/]+)$", arch_rel, re.I)
     if not m_ar:
         return False, set(), False
     ch_root, arch_name = m_ar.group(1), m_ar.group(2)
+    # Deleted archive directory (e.g. `rm -rf changes/archive/<slug>`) is ALWAYS tampering (Carbon P1-1 / Opus P1-6)
+    if not arch_ch.is_dir():
+        return False, set(), False
     # If this archive dir ALREADY existed in baseline_head, modifying it in this session is historical tampering!
     if baseline_head and _git_ls_tree_ref(repo_root, baseline_head, arch_rel):
+        return False, set(), False
+    # Opus P0-2: Already-reconciled archive from an earlier turn of THIS session -> valid iff content digest is intact!
+    if reconciled_archives and arch_rel in reconciled_archives:
+        cur_dig = _archive_dir_digest(arch_ch)
+        if cur_dig and cur_dig == reconciled_archives.get(arch_rel):
+            declared = _change_declared_files(arch_ch)
+            return True, declared, False
         return False, set(), False
     prop = arch_ch / "proposal.md"
     if not prop.is_file() or _proposal_has_open_decisions(prop):
@@ -3480,6 +3675,33 @@ def _verified_archived_change_info(
                 else "degraded_single_file"
             )
             return True, set(), fp_mode == "disabled_legacy"
+
+    # 3) Opus P0-2: Same-session full lifecycle (`create -> approve -> implement -> merge/audit -> archive mv` in one session)
+    #    Valid ONLY on the real `mv`/`git mv` turn (`from_turn_mv=True`), NOT created in the same turn,
+    #    and backed by merged delta specs (already verified above) or explicit `skip_specs: true` + completed tasks!
+    if from_turn_mv:
+        same_turn_set = same_turn_created_proposals or set()
+        for slug in cand_slugs:
+            orig_rel = f"{ch_root}/{slug}"
+            if (repo_root / orig_rel).exists():
+                continue
+            if orig_rel in same_turn_set or slug in same_turn_set:
+                continue
+            has_delta = (arch_ch / "specs").is_dir() and any((arch_ch / "specs").rglob("spec.md"))
+            meta_p = arch_ch / ".openspec.yaml"
+            meta = _parse_yaml_simple_exact(meta_p.read_text(encoding="utf-8", errors="replace")) if meta_p.is_file() else {}
+            skip_ok = meta.get("skip_specs") is True
+            tasks_p = arch_ch / "tasks.md"
+            has_done_task = False
+            if tasks_p.is_file():
+                try:
+                    t_body = _strip_markdown_fences(tasks_p.read_text(encoding="utf-8", errors="replace"))
+                    has_done_task = any(re.match(r"^\s*(?:[-*+]|\d{1,9}[.)])\s*\[[xX]\]", ln) for ln in t_body.splitlines())
+                except OSError:
+                    has_done_task = False
+            if has_delta or (skip_ok and has_done_task):
+                declared = _change_declared_files(arch_ch)
+                return True, declared, False
     return False, set(), False
 
 
@@ -3537,32 +3759,50 @@ def _git_reconcile_block_reason(
     edited_prod_files: set[str],
     edited_signal_files: set[str],
     archive_mv_dests: list[Path] | None = None,
-) -> tuple[str | None, bool]:
+    same_turn_created_proposals: set[str] | None = None,
+) -> tuple[str | None, bool, dict[str, str]]:
     """Stop-time ground-truth git reconciliation against guard_check's session baseline_dirty.
 
-    Returns (immediate_block_reason_or_None, added_new_prod_or_signal_dirty).
-    Uses per-file content hashes persisted across turns so merged+audited living specs and
-    already-verified prior-turn code edits never cause cross-turn Stop false positives (Opus P1-1).
+    Returns (immediate_block_reason_or_None, added_new_prod_or_signal_dirty, verified_archive_digests).
+    Uses per-file content hashes persisted across turns so merged+audited living specs,
+    same-session archived changes, and already-verified prior-turn code edits never cause
+    cross-turn Stop false positives (Opus P0-2, P1-1).
     """
     srec = _read_guard_session_receipt(repo_root, session_id)
     if srec is None or not isinstance(srec.get("baseline_dirty"), list) or _emergency_active(repo_root, agent_emergencies):
-        return None, False
+        return None, False, {}
     baseline = {str(x) for x in srec["baseline_dirty"] if isinstance(x, str)}
     baseline_head = str(srec.get("baseline_head") or "").strip()
+    raw_rlen = srec.get("baseline_reflog_len")
+    baseline_reflog_len = raw_rlen if isinstance(raw_rlen, int) else None
     captured_outs = {str(x) for x in (srec.get("captured_output_files") or []) if isinstance(x, str)}
     reconciled_living = srec.get("reconciled_living_hashes") if isinstance(srec.get("reconciled_living_hashes"), dict) else {}
     reconciled_prod = srec.get("reconciled_prod_hashes") if isinstance(srec.get("reconciled_prod_hashes"), dict) else {}
+    reconciled_archives = srec.get("reconciled_archives") if isinstance(srec.get("reconciled_archives"), dict) else {}
+
+    # Opus P0-2 & Carbon P1-1: Verify any archive created earlier in this session is still intact (catches `rm -rf` of uncommitted session archive!)
+    for prev_arch_rel, prev_dig in reconciled_archives.items():
+        if not isinstance(prev_arch_rel, str) or not isinstance(prev_dig, str):
+            continue
+        prev_ad = repo_root / prev_arch_rel
+        if not prev_ad.is_dir() or _archive_dir_digest(prev_ad) != prev_dig:
+            return (
+                f"Ground-truth git check blocked: `{prev_arch_rel}` under `changes/archive/` was modified or deleted "
+                "after being archived in this session. Revert archive tampering.",
+                False,
+                {},
+            )
 
     cur_dirty = _git_dirty_files(repo_root)
     if cur_dirty is None:
-        return None, False
-    committed_since = _git_committed_files_since(repo_root, baseline_head) if baseline_head else set()
+        return None, False, {}
+    committed_since = _git_committed_files_since(repo_root, baseline_head, baseline_reflog_len=baseline_reflog_len) if baseline_head else set()
     newly_dirty = {
         r for r in ((cur_dirty - baseline) | committed_since)
         if r not in captured_outs and not _is_reconcile_noise(r, repo_root=repo_root)
     }
     if not newly_dirty:
-        return None, False
+        return None, False, {}
 
     mod = _load_spec_check()
     # 1. Protected `.openspec.yaml` tampering check vs session baseline_head (or HEAD), honoring intact archive moves
@@ -3585,18 +3825,20 @@ def _git_reconcile_block_reason(
                 low = k.lower()
                 if low in ("legacy_unscoped", "max_deltas", "created"):
                     if k != low or low in seen_pk:
-                        return f"Ground-truth git check blocked: invalid/duplicate protected key `{k}` in `{rel}`.", False
+                        return f"Ground-truth git check blocked: invalid/duplicate protected key `{k}` in `{rel}`.", False, {}
                     seen_pk.add(low)
             if after.get("legacy_unscoped") != before.get("legacy_unscoped") or after.get("max_deltas") != before.get("max_deltas"):
                 return (
                     f"Ground-truth git check blocked: `{rel}` modified protected metadata (`legacy_unscoped`/`max_deltas`) "
                     "during this session. Revert that change; only a human may grant overrides.",
                     False,
+                    {},
                 )
             if before.get("created") not in (None, "") and after.get("created") != before.get("created"):
                 return (
                     f"Ground-truth git check blocked: `{rel}` altered or removed an existing `created:` date during this session.",
                     False,
+                    {},
                 )
 
     # Collect active changes for living-spec, ratchet, & File Plan reconciliation
@@ -3625,6 +3867,7 @@ def _git_reconcile_block_reason(
                         f"Ground-truth git check blocked: `changes/{ch.name}/` exceeded [DRAIN-ONLY] ratchet "
                         f"({cap_st['ratchet_exceeded_reasons'][0]}). Revert additions or split into a new change.",
                         False,
+                        {},
                     )
             except Exception:
                 pass
@@ -3642,14 +3885,16 @@ def _git_reconcile_block_reason(
                 f"Ground-truth git check blocked: living spec(s) {', '.join(f'`{x}`' for x in dirty_living)} "
                 f"were modified directly while active change(s) ({slugs}) are in flight without `spec_check.py merge --write`.",
                 False,
+                {},
             )
         if last_audit < 0 or (_has_spec_index(repo_root) and last_index_check < 0):
-            return LIVING_SPEC_AUDIT_REASON, False
+            return LIVING_SPEC_AUDIT_REASON, False, {}
 
-    # 3. Approved in-progress & baseline-verified archived File Plan reconciliation (Carbon P0-1/P0-2/P1-3, Opus P1-5/P1-8)
+    # 3. Approved in-progress & verified archived File Plan reconciliation (Carbon P0-1/P0-2/P1-1/P1-3, Opus P0-2/P1-5/P1-6/P1-8)
     approved_fp_union: set[str] = set()
     archived_approved_fp: set[str] = set()
     archived_brownfield_ok = False
+    verified_archive_digests: dict[str, str] = {}
     in_progress_fp_slugs: list[str] = []
     has_unbounded_legacy = False
     degraded_undeclared_slugs: list[str] = []
@@ -3668,33 +3913,43 @@ def _git_reconcile_block_reason(
         m_ar = re.match(r"^((?:openspec/|specs/)?changes/archive/[^/]+)/", rel, re.I)
         if m_ar:
             ad = repo_root / m_ar.group(1)
-            if ad.is_dir():
-                try:
-                    rad = ad.resolve()
-                except (OSError, RuntimeError):
-                    rad = ad
-                if rad not in seen_arch:
-                    seen_arch.add(rad)
-                    recently_archived.append((ad, False))
+            try:
+                rad = ad.resolve() if ad.exists() else ad
+            except (OSError, RuntimeError):
+                rad = ad
+            if rad not in seen_arch:
+                seen_arch.add(rad)
+                recently_archived.append((ad, False))
     for arch_ch, from_mv in recently_archived:
         v_ok, v_fp, v_bf = _verified_archived_change_info(
-            repo_root, baseline_head, baseline, arch_ch, mod, from_turn_mv=from_mv
+            repo_root, baseline_head, baseline, arch_ch, mod,
+            from_turn_mv=from_mv,
+            reconciled_archives=reconciled_archives,
+            same_turn_created_proposals=same_turn_created_proposals,
         )
         if v_ok:
             if v_fp:
                 archived_approved_fp.update(v_fp)
             if v_bf:
                 archived_brownfield_ok = True
-        elif baseline_head and not from_mv:
-            # Opus P2: Reject direct creation or tampering of `changes/archive/*` even when 0 source files changed
             try:
                 arch_rel_s = arch_ch.resolve().relative_to(repo_root.resolve()).as_posix()
+                dig = _archive_dir_digest(arch_ch)
+                if dig:
+                    verified_archive_digests[arch_rel_s] = dig
+            except (ValueError, OSError, RuntimeError):
+                pass
+        elif baseline_head and not from_mv:
+            # Opus P2 & Carbon P1-1 / Opus P1-6: Reject direct creation, modification, or deletion (`rm -rf`) of `changes/archive/*`
+            try:
+                arch_rel_s = arch_ch.relative_to(repo_root).as_posix() if not arch_ch.exists() else arch_ch.resolve().relative_to(repo_root.resolve()).as_posix()
             except (ValueError, OSError, RuntimeError):
                 arch_rel_s = str(arch_ch)
             return (
-                f"Ground-truth git check blocked: `{arch_rel_s}` under `changes/archive/` was created or modified "
-                "directly without archiving a pre-existing active change. Revert archive tampering.",
+                f"Ground-truth git check blocked: `{arch_rel_s}` under `changes/archive/` was created, modified, or deleted "
+                "directly without archiving an active change. Revert archive tampering.",
                 False,
+                {},
             )
 
     for ch in active_changes:
@@ -3751,6 +4006,7 @@ def _git_reconcile_block_reason(
                 f"Ground-truth git check blocked: {', '.join(unlisted_dirty)} changed outside the "
                 f"approved File Plan of in-progress {slugs}. Revert out-of-scope edits or update the File Plan.",
                 False,
+                {},
             )
     elif (not active_changes or degraded_undeclared_slugs) and not has_unbounded_legacy:
         # Carbon P1-2 + Carbon Design #2: Tier 0 & degraded_single_file Stop ground-truth backup!
@@ -3771,10 +4027,24 @@ def _git_reconcile_block_reason(
                 f"Ground-truth git check blocked: structural boundary file(s) {', '.join(unreconciled_struct)} "
                 "changed without an approved File Plan declaration. Create/update a change package with explicit paths.",
                 False,
+                {},
             )
+        # Opus P2 #5: Pure single-file rename (old file deleted + new file with identical baseline content) counts as 1 file under Tier 0
+        eff_unreconciled_count = len(unreconciled_prod)
+        if eff_unreconciled_count == 2:
+            deleted_p = [p for p in unreconciled_prod if not (repo_root / p).exists()]
+            existing_p = [p for p in unreconciled_prod if (repo_root / p).exists()]
+            if len(deleted_p) == 1 and len(existing_p) == 1:
+                old_txt = _git_show_ref(repo_root, baseline_head or "HEAD", deleted_p[0])
+                try:
+                    new_txt = (repo_root / existing_p[0]).read_text(encoding="utf-8", errors="replace")
+                except OSError:
+                    new_txt = None
+                if old_txt is not None and new_txt is not None and old_txt == new_txt:
+                    eff_unreconciled_count = 1
         # Carbon P1-3: On an archive turn for a change with an explicit File Plan, allow 0 extra undeclared prod files
         max_unreconciled = 0 if (archive_mv_dests and archived_approved_fp and not archived_brownfield_ok) else 1
-        if len(unreconciled_prod) > max_unreconciled and not (archived_brownfield_ok and not active_changes):
+        if eff_unreconciled_count > max_unreconciled and not (archived_brownfield_ok and not active_changes):
             ctx_lbl = (
                 f"active {', '.join(f'`changes/{s}/`' for s in degraded_undeclared_slugs)} has no `## File Plan`"
                 if degraded_undeclared_slugs
@@ -3784,6 +4054,7 @@ def _git_reconcile_block_reason(
                 f"Ground-truth git check blocked: {len(unreconciled_prod)} production files changed "
                 f"({', '.join(unreconciled_prod[:5])}) while {ctx_lbl}. Declare a `## File Plan` or revert extra edits.",
                 False,
+                {},
             )
 
     # 4. Feed ONLY prod/signal files modified in THIS turn (hash differs from reconciled_prod) into [DEC-04] sync tracking
@@ -3797,7 +4068,7 @@ def _git_reconcile_block_reason(
         if _is_prod_source_path(rel, repo_root=repo_root) and rel not in edited_prod_files:
             edited_prod_files.add(rel)
             added_any = True
-    return None, added_any
+    return None, added_any, verified_archive_digests
 
 
 def _living_specs_already_reconciled(repo_root: Path | None, session_id: str) -> bool:
@@ -3825,20 +4096,24 @@ def _persist_reconciled_git_state(
     *,
     audited_living: bool,
     include_prod: bool = True,
+    verified_archives: dict[str, str] | None = None,
 ) -> None:
-    """Persist content hashes of legitimately reconciled dirty + session-committed files across turns (Opus P0-1 & P1-1)."""
+    """Persist content hashes of legitimately reconciled dirty + session-committed files & archives across turns (Opus P0-1, P0-2, P1-1)."""
     srec = _read_guard_session_receipt(repo_root, session_id)
     if srec is None or not isinstance(srec.get("baseline_dirty"), list):
         return
     baseline = {str(x) for x in srec["baseline_dirty"] if isinstance(x, str)}
     baseline_head = str(srec.get("baseline_head") or "").strip()
+    raw_rlen = srec.get("baseline_reflog_len")
+    baseline_reflog_len = raw_rlen if isinstance(raw_rlen, int) else None
     cur_dirty = _git_dirty_files(repo_root)
     if cur_dirty is None:
         return
-    committed_since = _git_committed_files_since(repo_root, baseline_head) if baseline_head else set()
+    committed_since = _git_committed_files_since(repo_root, baseline_head, baseline_reflog_len=baseline_reflog_len) if baseline_head else set()
     newly_dirty = {r for r in ((cur_dirty - baseline) | committed_since) if not _is_reconcile_noise(r, repo_root=repo_root)}
     rec_liv = dict(srec.get("reconciled_living_hashes") or {}) if isinstance(srec.get("reconciled_living_hashes"), dict) else {}
     rec_prod = dict(srec.get("reconciled_prod_hashes") or {}) if isinstance(srec.get("reconciled_prod_hashes"), dict) else {}
+    rec_arch = dict(srec.get("reconciled_archives") or {}) if isinstance(srec.get("reconciled_archives"), dict) else {}
     changed = False
     for rel in newly_dirty:
         h = _file_sha256(repo_root / rel)
@@ -3851,9 +4126,15 @@ def _persist_reconciled_git_state(
             if rec_prod.get(rel) != h:
                 rec_prod[rel] = h
                 changed = True
+    if verified_archives:
+        for arch_rel, dig in verified_archives.items():
+            if arch_rel and dig and rec_arch.get(arch_rel) != dig:
+                rec_arch[arch_rel] = dig
+                changed = True
     if changed:
         srec["reconciled_living_hashes"] = rec_liv
         srec["reconciled_prod_hashes"] = rec_prod
+        srec["reconciled_archives"] = rec_arch
         _write_guard_session_receipt(repo_root, session_id, srec)
 
 
@@ -3953,6 +4234,7 @@ def active_harness_block_reason(entries: list[dict], final_text: str | None = No
     edited_code_paths: set[str] = set()
     edited_prod_files: set[str] = set()
     edited_signal_files: set[str] = set()
+    turn_created_proposals: set[str] = set()
     pty_session_cwds: dict[str, Path] = {}
     persistent_cwd: list[Path | None] = [cwd_path]
 
@@ -4203,6 +4485,10 @@ def active_harness_block_reason(entries: list[dict], final_text: str | None = No
                                 last_audit = max(last_audit, seg_step)
                             elif spec_kind == "check_indexes":
                                 last_index_check = max(last_index_check, seg_step)
+                        elif spec_kind == "init":
+                            m_init = re.search(r"\binit\s+([^\s'\";&|]+)", seg_clean)
+                            if m_init and not m_init.group(1).startswith("-"):
+                                turn_created_proposals.add(m_init.group(1))
                         prev_sep = sep_after
                         prev_was_false = False
                         continue
@@ -4226,10 +4512,18 @@ def active_harness_block_reason(entries: list[dict], final_text: str | None = No
                         seg_clean, cwd_path=cur_cwd, loop_vars=loop_vars,
                         scratch_scripts=scratch_scripts, created_scratch=created_scratch,
                     )
+                    is_in_place_edit = bool(re.match(r"^\s*(?:sed|perl|patch)\b", seg_clean))
                     matched_spec = False
                     for raw_t in write_targets:
                         if _record_path_edit(raw_t, seg_step, cur_cwd):
                             matched_spec = True
+                        if not is_in_place_edit:
+                            rr_t = repo_root or _find_managed_root(cur_cwd)
+                            rel_t = _norm_rel_path(raw_t, rr_t, cur_cwd)
+                            m_pt = re.match(r"^((?:openspec/|specs/)?changes/([^/]+))/proposal\.md$", rel_t or "", re.I)
+                            if m_pt and m_pt.group(2).lower() != "archive":
+                                turn_created_proposals.add(m_pt.group(1))
+                                turn_created_proposals.add(m_pt.group(2))
                     if not matched_spec and write_targets:
                         last_code_edit = max(last_code_edit, seg_step)
                     elif not matched_spec and not write_targets:
@@ -4262,8 +4556,16 @@ def active_harness_block_reason(entries: list[dict], final_text: str | None = No
         if _is_edit_tool(name, parsed):
             if not failed:
                 paths = _extract_edited_paths(name, parsed)
+                is_create_tool = name in ("Write", "write_file", "write_to_file", "create_file")
                 for p in paths:
                     _record_path_edit(p, step, eff_cwd)
+                    if is_create_tool:
+                        rr_p = repo_root or _find_managed_root(eff_cwd)
+                        rel_pr = _norm_rel_path(p, rr_p, eff_cwd)
+                        m_pr = re.match(r"^((?:openspec/|specs/)?changes/([^/]+))/proposal\.md$", rel_pr or "", re.I)
+                        if m_pr and m_pr.group(2).lower() != "archive":
+                            turn_created_proposals.add(m_pr.group(1))
+                            turn_created_proposals.add(m_pr.group(2))
             if _is_mcp_apply_edits(name) and isinstance(parsed, dict):
                 vcmd = parsed.get("verify")
                 if isinstance(vcmd, str) and vcmd.strip():
@@ -4341,23 +4643,70 @@ def active_harness_block_reason(entries: list[dict], final_text: str | None = No
         if arch_err:
             return arch_err
 
+    # Filter out proposals that already existed in an earlier turn (Opus P0-2: prevent single-turn fake archive while allowing Turn 2 Write)
+    same_turn_created_proposals: set[str] = set()
+    if turn_created_proposals and archive_mv_dests:
+        pre_props: set[str] = set()
+        if repo_root is not None and session_id:
+            srec_pre = _read_guard_session_receipt(repo_root, session_id)
+            if isinstance(srec_pre, dict) and isinstance(srec_pre.get("preexisting_proposals"), list):
+                pre_props = {str(x) for x in srec_pre["preexisting_proposals"]}
+        prior_blob = json.dumps(entries[:start], ensure_ascii=False) if start > 0 else ""
+        for item in turn_created_proposals:
+            if item in pre_props or (prior_blob and item in prior_blob):
+                continue
+            same_turn_created_proposals.add(item)
+
     text = final_text if final_text is not None else transcript_text
     if not claims_success(text):
-        if persist_on_allow and repo_root is not None and session_id and audited_living:
-            _persist_reconciled_git_state(repo_root, session_id, audited_living=True, include_prod=False)
+        verified_arch_nonclaim: dict[str, str] = {}
+        if persist_on_allow and repo_root is not None and session_id and archive_mv_dests:
+            srec_nc = _read_guard_session_receipt(repo_root, session_id)
+            if isinstance(srec_nc, dict) and isinstance(srec_nc.get("baseline_dirty"), list):
+                b_dirty_nc = {str(x) for x in srec_nc["baseline_dirty"] if isinstance(x, str)}
+                b_head_nc = str(srec_nc.get("baseline_head") or "").strip()
+                r_arch_nc = srec_nc.get("reconciled_archives") if isinstance(srec_nc.get("reconciled_archives"), dict) else {}
+                mod_nc = _load_spec_check()
+                for ad in archive_mv_dests:
+                    v_ok, _, _ = _verified_archived_change_info(
+                        repo_root, b_head_nc, b_dirty_nc, ad, mod_nc,
+                        from_turn_mv=True, reconciled_archives=r_arch_nc,
+                        same_turn_created_proposals=same_turn_created_proposals,
+                    )
+                    if v_ok:
+                        try:
+                            arel = ad.resolve().relative_to(repo_root.resolve()).as_posix()
+                            dig = _archive_dir_digest(ad)
+                            if dig:
+                                verified_arch_nonclaim[arel] = dig
+                        except (ValueError, OSError, RuntimeError):
+                            pass
+        if persist_on_allow and repo_root is not None and session_id and (audited_living or verified_arch_nonclaim):
+            _persist_reconciled_git_state(
+                repo_root, session_id, audited_living=audited_living, include_prod=False,
+                verified_archives=verified_arch_nonclaim,
+            )
         return None
 
     # Ground-truth git reconciliation (Opus P2 architecture): catches shell bypasses that actually mutated disk
     turn_had_sync_edits = last_sync_edit >= 0
+    verified_archive_digests: dict[str, str] = {}
     if repo_root is not None and session_id:
-        git_block, added_dirty_prod = _git_reconcile_block_reason(
+        git_block, added_dirty_prod, verified_archive_digests = _git_reconcile_block_reason(
             repo_root, session_id, agent_emergencies,
             last_merge_write=last_merge_write, last_audit=last_audit, last_index_check=last_index_check,
             edited_prod_files=edited_prod_files, edited_signal_files=edited_signal_files,
             archive_mv_dests=archive_mv_dests,
+            same_turn_created_proposals=same_turn_created_proposals,
         )
         if git_block:
             return git_block
+        # Even if `should_block` (missing test) blocks this turn, lock verified archive digest so Turn 2-retry won't misflag it!
+        if verified_archive_digests and not persist_on_allow:
+            _persist_reconciled_git_state(
+                repo_root, session_id, audited_living=False, include_prod=False,
+                verified_archives=verified_archive_digests,
+            )
         # On a pure merge/archive turn with no source edits in THIS turn, don't re-trigger [DEC-04] from prior turns' dirty files
         if added_dirty_prod and not turn_had_sync_edits and last_merge_write < 0 and last_archive_mv < 0:
             last_sync_edit = float(step)
@@ -4420,7 +4769,10 @@ def active_harness_block_reason(entries: list[dict], final_text: str | None = No
             _write_guard_session_receipt(repo_root, session_id, srec_sync)
 
     if persist_on_allow and repo_root is not None and session_id:
-        _persist_reconciled_git_state(repo_root, session_id, audited_living=audited_living, include_prod=True)
+        _persist_reconciled_git_state(
+            repo_root, session_id, audited_living=audited_living, include_prod=True,
+            verified_archives=verified_archive_digests,
+        )
 
     return None
 

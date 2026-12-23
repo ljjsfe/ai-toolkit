@@ -2088,6 +2088,136 @@ class ActiveHarnessKernelTests(unittest.TestCase):
             self.assertIn("human edits", str(ctx_h.exception))
             self.assertIn("HUMAN_DIRECT_FIX", living.read_text(encoding="utf-8"))
 
+    def test_round8_archive_root_restore_slug_reuse_and_drift_folding(self) -> None:
+        import shutil
+
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            (repo / "specs" / "auth").mkdir(parents=True)
+            living = repo / "specs" / "auth" / "spec.md"
+            living.write_text(
+                "# Auth\n\n## Purpose\nAuth cap.\n\n## Requirements\n\n"
+                "### Requirement: [REQ-A-001] Login\nThe system SHALL login.\n\n"
+                "#### Scenario: S\n- **WHEN** login\n- **THEN** token\n",
+                encoding="utf-8",
+            )
+            (repo / "src" / "invoices").mkdir(parents=True)
+            (repo / "src" / "invoices" / "tax.py").write_text("x = 1\n", encoding="utf-8")
+            (repo / "src" / "billing").mkdir(parents=True)
+            (repo / "src" / "billing" / "inv.py").write_text("y = 1\n", encoding="utf-8")
+            subprocess.run(["git", "init", "-b", "main"], cwd=repo, check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=repo, check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.name", "T"], cwd=repo, check=True, capture_output=True)
+            subprocess.run(["git", "add", "."], cwd=repo, check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-m", "init"], cwd=repo, check=True, capture_output=True)
+
+            # 1) Carbon P1-1 / Opus P1-6: archived change WITH `specs/<cap>/spec.md` is NEVER treated as managed repo root!
+            arch = repo / "specs" / "changes" / "archive" / "2026-01-01-old"
+            (arch / "specs" / "auth").mkdir(parents=True)
+            (arch / "specs" / "auth" / "spec.md").write_text("# Old\n", encoding="utf-8")
+            self.assertFalse(spec_check.is_managed_repo(arch))
+            self.assertFalse(spec_check.is_managed_repo(repo / "specs" / "changes" / "archive"))
+            self.assertEqual(spec_check.find_managed_root(arch / "specs" / "auth" / "spec.md"), repo.resolve())
+
+            # 2) Opus P1-5 & P2 #6: `git restore` living spec after merge -> clean re-merge succeeds;
+            #    human edit on merged ADDED block -> validate reports clear `human edits` error (not `use MODIFIED instead`)!
+            ch = repo / "specs" / "changes" / "c1"
+            (ch / "specs" / "auth").mkdir(parents=True)
+            (ch / "proposal.md").write_text(
+                "# P\n\n## Why\n" + "A" * 60 + "\n\n## What changes\n- X\n\n## Non-goals\n- Y\n\n## Decisions needing sign-off\n- [x] [DEC-01] Ok.\n",
+                encoding="utf-8",
+            )
+            (ch / "specs" / "auth" / "spec.md").write_text(
+                "# Auth (Delta)\n\n## ADDED Requirements\n\n"
+                "### Requirement: [REQ-A-002] MFA\nThe system SHALL check MFA.\n\n"
+                "#### Scenario: otp\n- **WHEN** otp sent\n- **THEN** verified\n",
+                encoding="utf-8",
+            )
+            (ch / "tasks.md").write_text("- [x] 1.1 deliver [REQ-A-002]\n", encoding="utf-8")
+            spec_check.merge_change(ch, repo / "specs", write=True, retire=set())
+            self.assertIn("[REQ-A-002]", living.read_text(encoding="utf-8"))
+
+            # Human edits merged ADDED block directly -> validate reports `human edits` (Opus P2 #6)
+            living.write_text(living.read_text(encoding="utf-8").replace("verified", "HUMAN_OTP"), encoding="utf-8")
+            errs_he, _ = spec_check.validate_change(ch, require_signoff=True, repo_root=repo)
+            self.assertTrue(any("human edits" in e for e in errs_he), errs_he)
+            self.assertFalse(any("use MODIFIED instead" in e for e in errs_he), errs_he)
+
+            # `git checkout -- specs/auth/spec.md` restores living spec to pre-merge base -> clean re-merge succeeds (Opus P1-5)!
+            subprocess.run(["git", "checkout", "--", "specs/auth/spec.md"], cwd=repo, check=True, capture_output=True)
+            errs_r, _ = spec_check.validate_change(ch, require_signoff=True, repo_root=repo)
+            self.assertEqual(errs_r, [], errs_r)
+            spec_check.merge_change(ch, repo / "specs", write=True, retire=set())
+            self.assertIn("[REQ-A-002]", living.read_text(encoding="utf-8"))
+
+            # 3) Opus P1-9: Archive `c1` and reuse slug `c1` with new `[REQ-A-003]` -> stale receipt invalidated, `[REQ-A-002]` preserved!
+            shutil.move(str(ch), str(repo / "specs" / "changes" / "archive" / "2026-12-22-c1"))
+            subprocess.run(["git", "add", "."], cwd=repo, check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-m", "archived c1"], cwd=repo, check=True, capture_output=True)
+
+            ch_new = repo / "specs" / "changes" / "c1"
+            (ch_new / "specs" / "auth").mkdir(parents=True)
+            (ch_new / "proposal.md").write_text(
+                "# P2\n\n## Why\n" + "B" * 60 + "\n\n## What changes\n- Y\n\n## Non-goals\n- Z\n\n## Decisions needing sign-off\n- [x] [DEC-01] Ok.\n",
+                encoding="utf-8",
+            )
+            (ch_new / "specs" / "auth" / "spec.md").write_text(
+                "# Auth (Delta)\n\n## ADDED Requirements\n\n"
+                "### Requirement: [REQ-A-003] WebAuthn\nThe system SHALL allow passkeys.\n\n"
+                "#### Scenario: passkey\n- **WHEN** passkey ok\n- **THEN** signed in\n",
+                encoding="utf-8",
+            )
+            (ch_new / "tasks.md").write_text("- [x] 1.1 deliver [REQ-A-003]\n", encoding="utf-8")
+            spec_check.merge_change(ch_new, repo / "specs", write=True, retire=set())
+            liv_reused = living.read_text(encoding="utf-8")
+            self.assertIn("[REQ-A-002]", liv_reused)
+            self.assertIn("[REQ-A-003]", liv_reused)
+            shutil.rmtree(ch_new)
+
+            # 4) Carbon P2-2: Editing `tasks.md` still folds unrelated backlog, and CLI `drift` excludes approved sibling File Plans!
+            ch_big = repo / "specs" / "changes" / "big-fold"
+            ch_big.mkdir(parents=True)
+            (ch_big / "proposal.md").write_text(
+                "# Big\n\n## Why\n" + "C" * 60 + "\n\n## What changes\n- Big\n\n## Non-goals\n- None\n\n## Decisions needing sign-off\n- [x] [DEC-01] Ok.\n",
+                encoding="utf-8",
+            )
+            t_lines = ["## File Plan", "- [Modify] `src/invoices/tax.py`", ""]
+            for cap, pref in (("invoices", "INV"), ("reporting", "REP"), ("shipping", "SHP"), ("ledger", "LED"), ("audit", "AUD")):
+                (ch_big / "specs" / cap).mkdir(parents=True)
+                blocks = [f"# {cap.title()} (Delta)\n\n## Purpose\nManage {cap}.\n\n## ADDED Requirements\n"]
+                for i in range(1, 7):
+                    rid = f"REQ-{pref}-{i:03d}"
+                    blocks.append(f"### Requirement: [{rid}] {cap} {i}\nThe system SHALL handle {cap} {i}.\n\n#### Scenario: ok\n- **WHEN** ok\n- **THEN** ok\n")
+                    t_lines.append(f"- [ ] {i}.1 deliver [{rid}]")
+                (ch_big / "specs" / cap / "spec.md").write_text("\n".join(blocks), encoding="utf-8")
+            (ch_big / "tasks.md").write_text("\n".join(t_lines) + "\n", encoding="utf-8")
+
+            ch_sib = repo / "specs" / "changes" / "sib-billing"
+            ch_sib.mkdir(parents=True)
+            (ch_sib / "proposal.md").write_text(
+                "# Sib\n\n## Why\n" + "D" * 60 + "\n\n## What changes\n- Sib\n\n## Non-goals\n- None\n\n## Decisions needing sign-off\n- [x] [DEC-01] Ok.\n",
+                encoding="utf-8",
+            )
+            (ch_sib / "tasks.md").write_text("## File Plan\n- [Modify] `src/billing/inv.py`\n\n- [ ] 1.1 work\n", encoding="utf-8")
+            subprocess.run(["git", "add", "."], cwd=repo, check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-m", "add big and sib"], cwd=repo, check=True, capture_output=True)
+
+            # Edit BOTH tasks.md (check 1 item) AND src/invoices/tax.py AND sibling's src/billing/inv.py
+            (ch_big / "tasks.md").write_text(
+                (ch_big / "tasks.md").read_text(encoding="utf-8").replace("- [ ] 1.1 deliver [REQ-INV-001]", "- [x] 1.1 deliver [REQ-INV-001]", 1),
+                encoding="utf-8",
+            )
+            (repo / "src" / "invoices" / "tax.py").write_text("x = 2\n", encoding="utf-8")
+            (repo / "src" / "billing" / "inv.py").write_text("y = 2\n", encoding="utf-8")
+
+            proc = subprocess.run(
+                [sys.executable, str(Path(spec_check.__file__)), "drift", str(ch_big), "--specs", str(repo / "specs")],
+                cwd=repo, text=True, capture_output=True, check=False,
+            )
+            self.assertIn("BACKLOG_SUMMARY:", proc.stdout, proc.stdout)
+            self.assertNotIn("REQ-AUD-006", proc.stdout)
+            self.assertNotIn("src/billing/inv.py", proc.stdout, f"CLI drift failed to exclude sibling File Plan: {proc.stdout}")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -2706,12 +2706,13 @@ class GuardCheckTests(unittest.TestCase):
                 _assert_hard_deny(env_cmd, root, "warn")
                 _assert_hard_deny(env_cmd, unmanaged, "enforce")
 
-            # 2) Opus P0-2: `$HOME/`, `cd ~ && rm -rf ./*`, `/Users`, `.git/*`, piped SQL, mysqladmin drop, --volumes=true -> ALL DENIED!
+            # 2) Opus P0-2 & P2 #1: `$HOME/`, `cd ~ && rm -rf ./*`, parent of $HOME, `/etc`, `.git/*`, piped SQL, mysqladmin drop, --volumes=true -> ALL DENIED!
             for cat_cmd in (
                 "rm -rf $HOME/",
                 'rm -rf "${HOME}/"',
                 "cd ~ && rm -rf ./*",
-                "rm -rf /Users",
+                f"rm -rf {Path.home().parent}",
+                "rm -rf /etc",
                 "rm -rf .git/*",
                 "echo 'DROP DATABASE prod' | psql",
                 "mysqladmin drop prod",
@@ -2740,6 +2741,80 @@ class GuardCheckTests(unittest.TestCase):
             la.symlink_to(lb)
             lb.symlink_to(la)
             self.assertIsNone(gc_r7._safe_resolve(la))
+            # Carbon P2-1: child through symlink loop (`loop_a/foo.py`) also returns None on BOTH Py3.9 and Py3.15
+            self.assertIsNone(gc_r7._safe_resolve(la / "foo.py"))
+
+    def test_round8_gitignored_env_archive_specs_rule1_and_tier0_rename(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "repo"
+            root.mkdir()
+            changes = make_managed_repo(root, layout="specs")
+            (root / ".gitignore").write_text(".env\n*.pem\n", encoding="utf-8")
+            (root / ".env").write_text("SECRET=1\n", encoding="utf-8")
+            (root / "k.pem").write_text("PRIVATE KEY\n", encoding="utf-8")
+            (root / "drop.sql").write_text("DROP DATABASE prod;\n", encoding="utf-8")
+            (root / "app" / "[id]").mkdir(parents=True)
+            (root / "app" / "[id]" / "page.tsx").write_text("export default function Page() { return null; }\n", encoding="utf-8")
+            (root / "app" / "[slug]").mkdir(parents=True)
+            arch = changes / "archive" / "2026-01-01-old"
+            (arch / "specs" / "billing").mkdir(parents=True)
+            (arch / "proposal.md").write_text("# Old\n", encoding="utf-8")
+            (arch / "tasks.md").write_text("- [x] 1.1 old\n", encoding="utf-8")
+            (arch / "specs" / "billing" / "spec.md").write_text("# Old Delta\n", encoding="utf-8")
+            subprocess.run(["git", "add", "."], cwd=root, check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-m", "seed r8"], cwd=root, check=True, capture_output=True)
+            gdir = Path(tmp) / "gdir"
+
+            def _deny(tool_name: str, tool_input: dict, mode: str = "enforce", cwd_p: Path = root) -> None:
+                res = self._run_hook(
+                    dict(REAL_CLAUDE_SAMPLE, cwd=str(cwd_p), session_id="s-r8",
+                         tool_name=tool_name, tool_input=tool_input),
+                    gdir, mode=mode,
+                )
+                self.assertEqual(res.get("hookSpecificOutput", {}).get("permissionDecision"), "deny", f"{tool_name} {tool_input} ({mode}) -> {res}")
+
+            # 1) Opus P0-1: gitignored `.env` & `k.pem` MUST still be hard-denied on rm/mv/glob in BOTH enforce & warn!
+            for env_cmd in (
+                "rm .env",
+                "rm .en[v]",
+                "rm .en[[:alpha:]]",
+                "rm k.pem",
+                "mv .env /tmp/zz_leak",
+            ):
+                _deny("Bash", {"command": env_cmd}, mode="enforce")
+                _deny("Bash", {"command": env_cmd}, mode="warn")
+
+            # 2) Carbon P1-1 / Opus P1-6: archived change containing `specs/<cap>/spec.md` is STILL protected against Write/Edit/rm -rf!
+            _deny("Write", {"file_path": str(arch / "tasks.md"), "content": "hacked\n"})
+            _deny("Edit", {"file_path": str(arch / "specs" / "billing" / "spec.md"), "old_string": "Old", "new_string": "New"})
+            _deny("Bash", {"command": "rm -rf specs/changes/archive/2026-01-01-old"})
+
+            # 3) Opus P1-7 & Opus P2 #2: `cd ~ && rm -rf *`, `H=$HOME; rm -rf $H`, `find ~ -delete`, `psql < drop.sql`, `git clean -fdX` -> ALL DENIED!
+            for cat_cmd in (
+                "cd ~ && rm -rf *",
+                "H=$HOME; rm -rf $H",
+                "find ~ -delete",
+                "psql < drop.sql",
+                "git clean -fdX",
+                "git clean -fdx",
+            ):
+                _deny("Bash", {"command": cat_cmd}, mode="warn")
+                _deny("Bash", {"command": cat_cmd}, mode="enforce")
+
+            # 4) Opus P2 #5: Pure single-file rename under Tier 0 (`git mv` / `mv`) ALLOWED!
+            for ok_mv in (
+                "git mv 'app/[id]/page.tsx' 'app/[slug]/page.tsx'",
+                "mv 'app/[id]/page.tsx' 'app/[slug]/page.tsx'",
+            ):
+                self.assertEqual(
+                    self._run_hook(
+                        dict(REAL_CLAUDE_SAMPLE, cwd=str(root), session_id="s-r8-mv",
+                             tool_name="Bash", tool_input={"command": ok_mv}),
+                        gdir, mode="enforce",
+                    ),
+                    {},
+                    ok_mv,
+                )
 
 
 if __name__ == "__main__":
