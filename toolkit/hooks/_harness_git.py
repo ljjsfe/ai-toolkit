@@ -797,6 +797,30 @@ def _git_commit_touched_paths(repo_root: Path, sha: str, prefix_slash: str) -> s
         return set()
 
 
+def _git_paths_changed_between(repo_root: Path, old_head: str, new_head: str) -> set[str] | None:
+    """Return repo-relative paths changed between two commit OIDs (pure Git ground truth, no shell parsing)."""
+    if not old_head or not new_head:
+        return None
+    if old_head == new_head:
+        return set()
+    prefix = _git_toplevel_prefix(repo_root)
+    prefix_slash = f"{prefix}/" if prefix else ""
+    try:
+        r = subprocess.run(
+            ["git", "-c", "core.quotepath=false", "diff", "--name-only", "-z", old_head, new_head],
+            cwd=repo_root, capture_output=True, check=False, timeout=2,
+        )
+        return _parse_git_z_paths(r.stdout, prefix_slash) if r.returncode == 0 else None
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def _git_head_changed_paths(repo_root: Path) -> set[str]:
+    """Return repo-relative paths touched by the current `HEAD` commit."""
+    prefix = _git_toplevel_prefix(repo_root)
+    return _git_commit_touched_paths(repo_root, "HEAD", f"{prefix}/" if prefix else "")
+
+
 def _merge_and_revert_exempt_paths(
     repo_root: Path,
     session_created_shas: set[str],

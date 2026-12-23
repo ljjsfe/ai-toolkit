@@ -1285,7 +1285,7 @@ def _check_global_cmd(
                             return err
                         break
 
-            for nested in _extract_nested_shell_scripts(exp_tokens, folded_map=folded_map, include_ssh=True):
+            for nested in _extract_nested_shell_scripts(exp_tokens, folded_map=folded_map):
                 err = _check_global_cmd(nested, repo_root, cwd=cur_cwd, _depth=_depth + 1, _inherited_stdin=joined_stdin, _folded_map=folded_map)
                 if err:
                     return err
@@ -1627,6 +1627,11 @@ def _record_allowed_turn_action(
     sess_key = f"sess:{repo_root}:{session_id}"
     srec = _read_receipt(gdir, sess_key)
     s_changed = False
+    if "last_turn_head" not in srec or srec.get("stop_completed") is True:
+        h_now = read_git_head_fast(repo_root)
+        if h_now and srec.get("last_turn_head") != h_now:
+            srec["last_turn_head"] = h_now
+            s_changed = True
     if targets:
         ci_m = _is_case_insensitive_fs(repo_root)
         turn_w = set(srec.get("cur_turn_write_paths") or [])

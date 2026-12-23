@@ -83,7 +83,9 @@ from _harness_git import (  # noqa: E402
     _git_committed_files_since,
     _git_dirty_files,
     _git_dirty_hashes,
+    _git_head_changed_paths,
     _git_ls_tree_ref,
+    _git_paths_changed_between,
     _git_show_ref,
     _git_working_tree_oids,
     read_git_head_fast,
@@ -94,7 +96,6 @@ from _harness_shell import (  # noqa: E402
     _extract_codex_exec_calls,
     _extract_docker_exec_inner,
     _extract_git_head_revert_paths_from_tokens,
-    _extract_kubectl_exec_inner,
     _extract_nested_shell_scripts,
     _extract_redir_matches,
     _format_printf_args,
@@ -102,8 +103,6 @@ from _harness_shell import (  # noqa: E402
     _non_flag_args,
     _parse_heredocs,
     _shlex_tokens,
-    _skip_backtick_subst,
-    _skip_cmd_subst,
     _strip_quoted_text as _strip_quoted,
     _strip_shell_wrappers as _strip_shell_wrappers_and_keywords,
     extract_shell_write_targets,
@@ -173,12 +172,12 @@ ADVISORY_PREFIX_RE = re.compile(
     re.IGNORECASE,
 )
 NEGATION_EN = re.compile(
-    r"\b(not|never|no|none|cannot|without|if|once|when|until|after|whether)\b|n't\b",
+    r"\b(?:not|never|no|none|cannot|without|if|once|when|until|whether)\b|n't\b|\bafter(?:\s+(?:the|all|our|these))*\s*$",
     re.IGNORECASE,
 )
 NEGATION_ZH = re.compile(r"[没未不尚若如]")
 CLAUSE_SPLIT = re.compile(r"[.!?;:,\n—–。！？；：，、]")
-SENTENCE_SPLIT = re.compile(r"[.!?\n。！？]")
+SENTENCE_SPLIT = re.compile(r"[.!?;；\n。！？]")
 CONDITIONAL_SENTENCE_RE = re.compile(
     r"^\s*(?:if|once|when|unless|assuming|provided|should|whether)\b|^\s*(?:如果|若|一旦|只要|等)",
     re.IGNORECASE,
@@ -286,7 +285,6 @@ _SUBCMD_VERIFY_PROGS: dict[str, frozenset[str]] = {
     "terraform": frozenset({"validate", "plan", "test", "apply"}),
     "tofu": frozenset({"validate", "plan", "test", "apply"}),
     "helm": frozenset({"lint", "template", "test"}),
-    "hatch": frozenset({"test", "build"}),
     "uv": frozenset({"build"}),
     "poetry": frozenset({"build", "check"}),
     "rails": frozenset({"test", "spec"}),
@@ -367,8 +365,7 @@ _SHORT_V_IS_VERSION_PROGS = frozenset({
     "npm", "pnpm", "yarn", "bun", "node", "make", "gmake", "gradle", "gradlew", "mvn", "mvnw",
 })
 _BUILD_TASK_RUNNERS = frozenset({
-    "make", "gmake", "just", "task", "poe", "rake", "gradle", "gradlew",
-    "mvn", "mvnw", "nx", "turbo", "lerna", "moon", "sbt", "ant",
+    "make", "gmake", "just", "task", "poe", "rake", "gradle", "gradlew", "mvn", "mvnw", "nx", "turbo",
 })
 _NON_VERIFY_SUBCMDS: dict[str, frozenset[str]] = {
     "playwright": frozenset({"install", "install-deps", "uninstall", "codegen", "show-report", "open", "cr", "ff", "wk", "pdf", "screenshot", "show-trace", "clear-cache"}),
@@ -386,30 +383,10 @@ _UNMASKED_HARD_FAILURE_RE = re.compile(
     r"^\s*#\s*fail\s+[1-9]\d*\b|^\s*not ok\s+\d+\b|\b(?:TEST|BUILD)\s+FAILED\b|\berror TS\d+\b)"
 )
 _PY_STDLIB_MODS: frozenset[str] = getattr(sys, "stdlib_module_names", frozenset()) | frozenset({
-    "__future__", "__hello__", "abc", "aifc", "antigravity", "argparse", "array", "ast", "asynchat",
-    "asyncio", "asyncore", "atexit", "audioop", "base64", "bdb", "binascii", "binhex", "bisect",
-    "builtins", "bz2", "calendar", "cgi", "cgitb", "chunk", "cmath", "cmd", "code", "codecs", "codeop",
-    "collections", "colorsys", "compileall", "concurrent", "configparser", "contextlib", "contextvars",
-    "copy", "copyreg", "cProfile", "crypt", "csv", "ctypes", "curses", "dataclasses", "datetime", "dbm",
-    "decimal", "difflib", "dis", "distutils", "doctest", "email", "encodings", "ensurepip", "enum",
-    "errno", "faulthandler", "fcntl", "filecmp", "fileinput", "fnmatch", "formatter", "fractions",
-    "ftplib", "functools", "gc", "getopt", "getpass", "gettext", "glob", "graphlib", "grp", "gzip",
-    "hashlib", "heapq", "hmac", "html", "http", "idlelib", "imaplib", "imghdr", "imp", "importlib",
-    "inspect", "io", "ipaddress", "itertools", "json", "keyword", "lib2to3", "linecache", "locale",
-    "logging", "lzma", "mailbox", "mailcap", "marshal", "math", "mimetypes", "mmap", "modulefinder",
-    "msilib", "msvcrt", "multiprocessing", "netrc", "nis", "nntplib", "ntpath", "numbers", "operator",
-    "optparse", "os", "ossaudiodev", "parser", "pathlib", "pdb", "pickle", "pickletools", "pipes",
-    "pkgutil", "platform", "plistlib", "poplib", "posix", "posixpath", "pprint", "profile", "pstats",
-    "pty", "pwd", "py_compile", "pyclbr", "pydoc", "queue", "quopri", "random", "re", "readline",
-    "reprlib", "resource", "rlcompleter", "runpy", "sched", "secrets", "select", "selectors", "shelve",
-    "shlex", "shutil", "signal", "site", "smtpd", "smtplib", "sndhdr", "socket", "socketserver", "spwd",
-    "sqlite3", "ssl", "stat", "statistics", "string", "stringprep", "struct", "subprocess", "sunau",
-    "symbol", "symtable", "sys", "sysconfig", "syslog", "tabnanny", "tarfile", "telnetlib", "tempfile",
-    "termios", "textwrap", "this", "threading", "time", "timeit", "tkinter", "token", "tokenize",
-    "tomllib", "trace", "traceback", "tracemalloc", "tty", "turtle", "turtledemo", "types", "typing",
-    "unicodedata", "unittest", "urllib", "uu", "uuid", "venv", "warnings", "wave", "weakref",
-    "webbrowser", "winreg", "winsound", "wsgiref", "xdrlib", "xml", "xmlrpc", "zipapp", "zipfile",
-    "zipimport", "zlib", "zoneinfo",
+    "argparse", "ast", "base64", "collections", "csv", "datetime", "ensurepip", "functools",
+    "hashlib", "http", "io", "itertools", "json", "logging", "math", "os", "pathlib", "pdb",
+    "platform", "random", "re", "shutil", "site", "socket", "sqlite3", "string", "subprocess",
+    "sys", "sysconfig", "this", "time", "timeit", "typing", "urllib", "venv", "webbrowser", "xml",
 })
 _HOST_FLAG_PROGS = frozenset({
     "psql", "mysql", "mariadb", "redis-cli", "ssh", "scp", "sftp", "curl",
@@ -421,6 +398,11 @@ _PKG_MGR_VALUE_FLAGS = frozenset({
 _RUNNER_VALUE_FLAGS = frozenset({
     "-p", "--package", "--extra", "--with", "--python", "--directory", "--project",
     "--group", "--env-file", "-C", "--cwd", "--from", "-n", "--name", "-e", "--env",
+})
+_TASK_VALUE_FLAGS = frozenset({
+    "-f", "--file", "--makefile", "--justfile", "--taskfile", "-C", "--directory", "-d", "--dir",
+    "--working-dir", "-p", "--project", "--projects", "-P", "--filter", "-F", "--cwd", "-t", "--target", "--targets",
+    "-chdir", "--package-path", "--manifest-path", "--target-dir", "--config",
 })
 _SYSTEM_BIN_PREFIXES = ("/bin/", "/usr/bin/", "/sbin/", "/usr/sbin/", "/opt/homebrew/bin/", "/usr/local/bin/")
 
@@ -480,7 +462,7 @@ def _strip_code_spans(text: str) -> str:
 def _negated(text: str, start: int) -> bool:
     prefix = text[:start]
     clause = CLAUSE_SPLIT.split(prefix)[-1]
-    if NEGATION_EN.search(" ".join(clause.split()[-5:])) or NEGATION_ZH.search(clause[-3:]):
+    if NEGATION_EN.search(" ".join(clause.split()[-3:])) or NEGATION_ZH.search(clause[-3:]):
         return True
     sent = SENTENCE_SPLIT.split(prefix)[-1]
     return bool(CONDITIONAL_SENTENCE_RE.match(sent))
@@ -577,11 +559,11 @@ def _archive_segment_kind(seg: str) -> str:
 
 
 def _unwrap_transparent_runners(toks: list[str]) -> list[str]:
-    """Strip transparent command runners (`uv run`, `poetry run`, `npx`, `bundle exec`, etc.)."""
+    """Strip common transparent command runners (`uv run`, `poetry run`, `npx`, `bundle exec`, `docker exec`)."""
     u = list(toks)
     sub_runners = {
         "run": frozenset({"uv", "poetry", "pipenv", "rye", "conda", "pipx"}),
-        "exec": frozenset({"bundle", "npm", "pnpm", "yarn", "asdf", "mise"}),
+        "exec": frozenset({"bundle", "npm", "pnpm", "yarn"}),
         "dlx": frozenset({"yarn", "pnpm"}),
     }
     for _ in range(4):
@@ -590,18 +572,7 @@ def _unwrap_transparent_runners(toks: list[str]) -> list[str]:
         p0 = Path(u[0]).name
         if u[1] in sub_runners and p0 in sub_runners[u[1]]:
             idx = 2
-            extra = frozenset({"--package", "-p"}) if u[1] == "dlx" else frozenset()
             while idx < len(u) and (u[idx].startswith("-") or (u[1] == "exec" and u[idx] == "--")):
-                if u[idx] == "--":
-                    idx += 1
-                    break
-                idx += 2 if (u[idx] in _RUNNER_VALUE_FLAGS or u[idx] in extra) else 1
-            if idx < len(u):
-                u = u[idx:]
-                continue
-        if p0 in ("npx", "pnpx", "bunx", "uvx", "dotenv"):
-            idx = 1
-            while idx < len(u) and (u[idx].startswith("-") or (p0 == "dotenv" and u[idx] == "--")):
                 if u[idx] == "--":
                     idx += 1
                     break
@@ -609,10 +580,13 @@ def _unwrap_transparent_runners(toks: list[str]) -> list[str]:
             if idx < len(u):
                 u = u[idx:]
                 continue
-        if p0 == "cross-env":
+        if p0 in ("npx", "pnpx", "bunx", "uvx", "dotenv", "cross-env"):
             idx = 1
-            while idx < len(u) and (re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", u[idx]) or u[idx].startswith("-")):
-                idx += 1
+            while idx < len(u) and (u[idx].startswith("-") or (p0 == "dotenv" and u[idx] == "--") or (p0 == "cross-env" and "=" in u[idx])):
+                if u[idx] == "--":
+                    idx += 1
+                    break
+                idx += 2 if u[idx] in _RUNNER_VALUE_FLAGS else 1
             if idx < len(u):
                 u = u[idx:]
                 continue
@@ -621,15 +595,8 @@ def _unwrap_transparent_runners(toks: list[str]) -> list[str]:
             if idx_c >= 0:
                 u = u[idx_c + 1 :]
                 continue
-        if p0 == "ssh":
-            idx = 1
-            while idx < len(u) and u[idx].startswith("-"):
-                idx += 2 if u[idx] in ("-i", "-p", "-l", "-o", "-F", "-J", "-L", "-R", "-D", "-W") else 1
-            if idx + 1 < len(u):
-                u = u[idx + 1 :]
-                continue
-        if p0 in ("docker", "docker-compose", "podman", "podman-compose", "kubectl"):
-            inner_c = _extract_kubectl_exec_inner(u) if p0 == "kubectl" else _extract_docker_exec_inner(u)
+        if p0 in ("docker", "docker-compose", "podman", "podman-compose"):
+            inner_c = _extract_docker_exec_inner(u)
             if inner_c:
                 inner_toks = _strip_shell_wrappers_and_keywords(_shlex_tokens(inner_c))
                 if inner_toks:
@@ -655,8 +622,16 @@ def _inline_code_arg(prog: str, rest: list[str]) -> str | None:
     return None
 
 
+_JS_LIT_ATOM = r"""(?:'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*"|`(?:\\.|[^`\\])*`|\d+|\w+)"""
+_TRIVIAL_NODE_STMT = (
+    rf"(?:(?:console\.(?:log|info|warn|error)|process\.(?:stdout|stderr)\.write)\s*\(\s*{_JS_LIT_ATOM}(?:\s*,\s*{_JS_LIT_ATOM})*\s*\)"
+    rf"|process\.exit\s*\(\s*0?\s*\)|{_JS_LIT_ATOM})"
+)
+_TRIVIAL_NODE_CODE_RE = re.compile(rf"^\s*(?:{_TRIVIAL_NODE_STMT}(?:\s*[;\n]+\s*{_TRIVIAL_NODE_STMT})*)?\s*;?\s*$")
+
+
 def _is_pure_print_script(prog: str, rest: list[str], stdin_code: str | None = None) -> bool:
-    """True when inline/stdin interpreter code only prints/assigns constants without executing a real check."""
+    """True when inline/stdin interpreter code only prints/exits/asserts constants without running a real check."""
     code = _inline_code_arg(prog, rest)
     if code is None:
         code = stdin_code
@@ -669,75 +644,32 @@ def _is_pure_print_script(prog: str, rest: list[str], stdin_code: str | None = N
             return False
         if not tree.body:
             return True
-        const_vars: set[str] = set()
         for stmt in tree.body:
             if isinstance(stmt, ast.Pass):
                 continue
-            if isinstance(stmt, ast.Import):
-                if any(a.name.split(".", 1)[0] not in _PY_STDLIB_MODS for a in stmt.names):
-                    return False
-            elif isinstance(stmt, ast.ImportFrom):
-                if stmt.level > 0 or ((stmt.module or "").split(".", 1)[0] not in ("", *_PY_STDLIB_MODS)):
-                    return False
-            elif isinstance(stmt, ast.Assign):
-                if any(isinstance(sub, (ast.Call, ast.Attribute, ast.Subscript)) for sub in ast.walk(stmt.value)):
-                    return False
-                if all(isinstance(t, ast.Name) for t in stmt.targets) and all(not isinstance(sub, ast.Name) or sub.id in const_vars for sub in ast.walk(stmt.value)):
-                    const_vars.update(t.id for t in stmt.targets if isinstance(t, ast.Name))
-            elif isinstance(stmt, ast.Assert):
-                if any(isinstance(sub, (ast.Call, ast.Attribute, ast.Subscript)) for sub in ast.walk(stmt.test)) or not all(not isinstance(sub, ast.Name) or sub.id in const_vars for sub in ast.walk(stmt.test)):
-                    return False
-            elif isinstance(stmt, ast.Raise):
-                exc = stmt.exc
-                ok_se = (isinstance(exc, ast.Name) and exc.id == "SystemExit") or (isinstance(exc, ast.Call) and isinstance(exc.func, ast.Name) and exc.func.id == "SystemExit" and not exc.keywords and len(exc.args) <= 1 and (not exc.args or isinstance(exc.args[0], ast.Constant)))
-                if not ok_se:
-                    return False
-            elif isinstance(stmt, ast.Expr) and not any(isinstance(sub, (ast.Call, ast.Attribute)) for sub in ast.walk(stmt.value)):
+            if isinstance(stmt, ast.Import) and all(a.name.split(".", 1)[0] in _PY_STDLIB_MODS for a in stmt.names):
                 continue
-            elif isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Call):
+            if isinstance(stmt, ast.ImportFrom) and stmt.level == 0 and (stmt.module or "").split(".", 1)[0] in ("", *_PY_STDLIB_MODS):
+                continue
+            if isinstance(stmt, ast.Assert) and not any(isinstance(sub, (ast.Call, ast.Attribute, ast.Subscript, ast.Name)) for sub in ast.walk(stmt.test)):
+                continue
+            if isinstance(stmt, ast.Expr) and not any(isinstance(sub, (ast.Call, ast.Attribute)) for sub in ast.walk(stmt.value)):
+                continue
+            if isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Call):
                 fn = stmt.value.func
                 is_trivial = (
                     (isinstance(fn, ast.Name) and fn.id in ("print", "exit", "quit"))
                     or (isinstance(fn, ast.Attribute) and fn.attr in ("exit", "_exit", "write") and isinstance(fn.value, ast.Name) and fn.value.id in ("sys", "os"))
                     or (isinstance(fn, ast.Attribute) and fn.attr in ("write", "writelines", "flush") and isinstance(fn.value, ast.Attribute) and fn.value.attr in ("stdout", "stderr") and isinstance(fn.value.value, ast.Name) and fn.value.value.id == "sys")
                 )
-                if not is_trivial or any(isinstance(sub, (ast.Call, ast.Attribute, ast.Subscript)) for a in (*stmt.value.args, *(kw.value for kw in stmt.value.keywords)) for sub in ast.walk(a)):
-                    return False
-            else:
-                return False
+                if is_trivial and not any(isinstance(sub, (ast.Call, ast.Attribute, ast.Subscript)) for a in stmt.value.args for sub in ast.walk(a)):
+                    continue
+            return False
         return True
     if prog == "node":
-        js_str = r"""(?:'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*"|`(?:\\.|[^`\\])*`)"""
-        js_atom = rf"(?:{js_str}|\d+|\w+)"
-        trivial_js = re.compile(
-            rf"^(?:(?:console\.(?:log|info|warn|error)|process\.(?:stdout|stderr)\.write)\s*\(\s*{js_atom}(?:\s*,\s*{js_atom})*\s*\)|process\.exit\s*\(\s*0?\s*\)|(?:const|let|var)\s+\w+\s*=\s*(?:{js_str}|\d+|true|false|null|undefined)|{js_str}|true|false|null|undefined|\d+(?:\s*[+\-*/]\s*\d+)*)$"
-        )
-        stmts, cur_s, q_js, i_js, n_js = [], [], None, 0, len(code)
-        while i_js < n_js:
-            c_js = code[i_js]
-            if q_js:
-                cur_s.append(c_js)
-                if c_js == "\\" and i_js + 1 < n_js:
-                    cur_s.append(code[i_js + 1])
-                    i_js += 2
-                    continue
-                if c_js == q_js:
-                    q_js = None
-            elif c_js in ("'", '"', "`"):
-                q_js = c_js
-                cur_s.append(c_js)
-            elif c_js in (";", "\n"):
-                if "".join(cur_s).strip():
-                    stmts.append("".join(cur_s).strip())
-                cur_s = []
-            else:
-                cur_s.append(c_js)
-            i_js += 1
-        if "".join(cur_s).strip():
-            stmts.append("".join(cur_s).strip())
-        return not stmts or all(bool(trivial_js.fullmatch(s)) for s in stmts)
+        return bool(_TRIVIAL_NODE_CODE_RE.fullmatch(code))
     if prog in ("ruby", "perl", "php"):
-        return bool(re.fullmatch(r"""\s*(?:(?:puts|print|printf|echo)\s*\(?\s*(?:'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*")\s*\)?\s*;?\s*)+""", code))
+        return bool(re.fullmatch(r"""\s*(?:(?:puts|print|printf|echo)\s*\(?\s*(?:'[^']*'|"[^"]*")\s*\)?\s*;?\s*)+""", code))
     return False
 
 
@@ -784,15 +716,11 @@ def _dual_mode_formatter_is_check_only(prog: str, rest: list[str]) -> bool:
     if prog == "ruff":
         if any(t in ("--fix", "--unsafe-fixes") for t in rest):
             return False
-        if "format" in rest:
-            return any(t in ("--check", "--diff") for t in rest)
-        return True
+        return any(t in ("--check", "--diff") for t in rest) if "format" in rest else True
     if prog == "eslint":
         return "--fix" not in rest
     if prog == "biome":
-        if any(t in ("--write", "--unsafe") for t in rest):
-            return False
-        return any(t in ("check", "lint", "ci") for t in rest)
+        return not any(t in ("--write", "--unsafe") for t in rest) and any(t in ("check", "lint", "ci") for t in rest)
     if prog == "rubocop":
         return not any(t in ("-a", "-A", "--autocorrect", "--autocorrect-all") for t in rest)
     if prog == "sqlfluff":
@@ -800,7 +728,7 @@ def _dual_mode_formatter_is_check_only(prog: str, rest: list[str]) -> bool:
     if prog in ("next", "vite"):
         first_pos = next((t for t in rest if not t.startswith("-")), "")
         return first_pos in ("build", "lint", "typegen")
-    if prog in ("webpack", "esbuild", "rollup", "turbo", "nx", "lerna"):
+    if prog in ("webpack", "esbuild", "rollup", "turbo", "nx"):
         first_pos = next((t for t in rest if not t.startswith("-")), "")
         return first_pos not in ("dev", "start", "init", "create", "telemetry", "info", "login", "logout", "link", "unlink", "prune")
     return True
@@ -812,181 +740,35 @@ def _is_non_verify_task_name(prog: str, task: str) -> bool:
     if not t:
         return True
     if prog in ("mvn", "mvnw"):
-        if t == "install":
-            return False
-        return t in ("clean", "help", "site", "deploy") or t.startswith(_NON_VERIFY_TASK_PREFIXES)
+        return False if t == "install" else (t in ("clean", "help", "site", "deploy") or t.startswith(_NON_VERIFY_TASK_PREFIXES))
     if prog in ("gradle", "gradlew"):
         t = t.lstrip(":").split(":")[-1]
-    elif prog in ("nx", "moon") and ":" in t:
-        parts = t.split(":")
-        t_rest = ":".join(parts[1:])
-        if t_rest.endswith(_NON_VERIFY_TASK_SUFFIXES):
-            return True
-        t = parts[1]
-    return (
-        t in _NON_VERIFY_TASK_EXACT
-        or t.endswith(_NON_VERIFY_TASK_SUFFIXES)
-        or t.startswith(_NON_VERIFY_TASK_PREFIXES)
-    )
+    elif prog == "nx" and ":" in t:
+        t = t.split(":", 1)[1]
+    return t in _NON_VERIFY_TASK_EXACT or t.endswith(_NON_VERIFY_TASK_SUFFIXES) or t.startswith(_NON_VERIFY_TASK_PREFIXES)
 
 
-_RUNNER_VFLAGS: dict[str, frozenset[str]] = {
-    "go": frozenset({"-C"}),
-    "cargo": frozenset({"-C", "-Z", "--config", "--color", "--target-dir", "--manifest-path"}),
-    "terraform": frozenset({"-chdir"}),
-    "tofu": frozenset({"-chdir"}),
-    "composer": frozenset({"-d", "--working-dir"}),
-    "swift": frozenset({"--package-path", "--scratch-path", "--build-path"}),
-    "meson": frozenset({"-C"}),
-    "uv": frozenset({"--directory", "--project", "--python", "--config-file"}),
-    "poetry": frozenset({"-C", "--directory", "-P", "--project"}),
-    "make": frozenset({"-f", "--file", "--makefile", "-C", "--directory", "-I", "--include-dir", "-o", "--old-file", "--assume-old", "-W", "--what-if", "--new-file", "--assume-new", "-E", "--eval"}),
-    "gmake": frozenset({"-f", "--file", "--makefile", "-C", "--directory", "-I", "--include-dir", "-o", "--old-file", "--assume-old", "-W", "--what-if", "--new-file", "--assume-new", "-E", "--eval"}),
-    "gradle": frozenset({"-b", "--build-file", "-c", "--settings-file", "-D", "-P", "-I", "--init-script", "-p", "--project-dir", "-g", "--gradle-user-home", "--max-workers", "--console", "--warning-mode"}),
-    "gradlew": frozenset({"-b", "--build-file", "-c", "--settings-file", "-D", "-P", "-I", "--init-script", "-p", "--project-dir", "-g", "--gradle-user-home", "--max-workers", "--console", "--warning-mode"}),
-    "mvn": frozenset({"-f", "--file", "-pl", "--projects", "-P", "--activate-profiles", "-s", "--settings", "-gs", "--global-settings", "-T", "--threads", "-l", "--log-file", "-rf", "--resume-from", "-t", "--toolchains"}),
-    "mvnw": frozenset({"-f", "--file", "-pl", "--projects", "-P", "--activate-profiles", "-s", "--settings", "-gs", "--global-settings", "-T", "--threads", "-l", "--log-file", "-rf", "--resume-from", "-t", "--toolchains"}),
-    "sbt": frozenset({"-mem", "-java-home", "-sbt-version", "-sbt-dir", "-ivy", "-jvm-debug"}),
-    "nx": frozenset({"-p", "--projects", "--exclude", "--base", "--head", "--configuration", "-c", "--runner", "--parallel"}),
-    "turbo": frozenset({"--filter", "-F", "--cwd", "--concurrency", "--output-logs", "--cache-dir", "--framework-inference", "--token", "--team"}),
-    "lerna": frozenset({"--scope", "--ignore", "--since", "--concurrency"}),
-    "just": frozenset({"-f", "--justfile", "-d", "--working-directory"}),
-    "task": frozenset({"-t", "--taskfile", "-d", "--dir"}),
-    "poe": frozenset({"--root", "--directory"}),
-}
-
-
-def _pos_args_skipping(
-    rest: list[str],
-    vflags: frozenset[str],
-    *,
-    opt_num_flags: frozenset[str] = frozenset(),
-    skip_kv: bool = False,
-    stop_at_dd: bool = False,
-    cargo_plus: bool = False,
-) -> list[str]:
+def _pos_args_skipping_flags(prog: str, rest: list[str], *, skip_kv: bool = False) -> list[str]:
     pos: list[str] = []
     i = 0
     while i < len(rest):
         tok = rest[i]
         if tok == "--":
-            if not stop_at_dd:
-                pos.extend(rest[i + 1 :])
+            pos.extend(rest[i + 1 :])
             break
-        if cargo_plus and not pos and tok.startswith("+"):
+        if prog == "cargo" and not pos and tok.startswith("+"):
             i += 1
             continue
-        if tok in vflags:
+        if tok in _TASK_VALUE_FLAGS:
             i += 2
             continue
-        if tok in opt_num_flags:
-            i += 2 if (i + 1 < len(rest) and re.fullmatch(r"\d+(?:\.\d+)?", rest[i + 1])) else 1
+        if tok in ("-j", "--jobs") and i + 1 < len(rest) and rest[i + 1].isdigit():
+            i += 2
             continue
         if not tok.startswith("-") and (not skip_kv or "=" not in tok):
             pos.append(tok)
         i += 1
     return pos
-
-
-def _subcmd_positional_args(prog: str, rest: list[str]) -> list[str]:
-    """Extract positional subcommand/args while skipping runner-specific global value flags and cargo +toolchain."""
-    return _pos_args_skipping(rest, _RUNNER_VFLAGS.get(prog, frozenset()), cargo_plus=(prog == "cargo"))
-
-
-def _build_runner_accepts(prog: str, rest: list[str], cwd_s: str, repo_s: str) -> bool:
-    """Evaluate generic build/task runners by excluding known maintenance/dry-run invocations."""
-    if any(t in ("-n", "--dry-run", "--dry", "--just-print", "--recon") or t.startswith(("--dry=", "--dry-run=")) for t in rest):
-        return False
-    if prog in ("just", "task", "tox") and any(t in ("-l", "--list") for t in rest):
-        return False
-    vflags = _RUNNER_VFLAGS.get(prog, frozenset())
-    if prog in ("make", "gmake"):
-        for t in rest:
-            if t in ("-q", "--question", "-t", "--touch"):
-                return False
-            if t.startswith("-") and not t.startswith("--") and len(t) > 1:
-                idx_m = 1
-                while idx_m < len(t):
-                    ch_m = t[idx_m]
-                    if ch_m in ("f", "C", "I", "o", "W", "E"):
-                        break
-                    if ch_m in ("j", "l"):
-                        idx_m += 1
-                        while idx_m < len(t) and (t[idx_m].isdigit() or (ch_m == "l" and t[idx_m] == ".")):
-                            idx_m += 1
-                        continue
-                    if ch_m in ("n", "q", "t"):
-                        return False
-                    idx_m += 1
-        targets = _pos_args_skipping(rest, vflags, opt_num_flags=frozenset({"-j", "--jobs", "-l", "--load-average"}), skip_kv=True)
-        return not targets or any(not _is_non_verify_task_name(prog, tgt) for tgt in targets)
-    if prog in ("gradle", "gradlew"):
-        if "-m" in rest:
-            return False
-        excluded: set[str] = set()
-        for idx_g, tok_g in enumerate(rest):
-            if tok_g in ("-x", "--exclude-task") and idx_g + 1 < len(rest):
-                excluded.add(rest[idx_g + 1].lstrip(":").split(":")[-1].lower())
-            elif tok_g.startswith("--exclude-task="):
-                excluded.add(tok_g.split("=", 1)[1].lstrip(":").split(":")[-1].lower())
-        targets = _pos_args_skipping(rest, vflags | frozenset({"-x", "--exclude-task"}))
-        if excluded and targets:
-            targets = [t for t in targets if t.lstrip(":").split(":")[-1].lower() not in excluded]
-            if not targets:
-                return False
-        return not targets or any(not _is_non_verify_task_name(prog, tgt) for tgt in targets)
-    if prog in ("mvn", "mvnw"):
-        targets = _pos_args_skipping(rest, vflags)
-        skip_tests = any(t in ("-DskipTests", "-DskipTests=true", "-Dmaven.test.skip", "-Dmaven.test.skip=true") for t in rest)
-        if skip_tests and targets and all(t.lower() in ("clean", "test", "surefire:test", "failsafe:integration-test") for t in targets):
-            return False
-        return not targets or any(not _is_non_verify_task_name(prog, tgt) for tgt in targets)
-    if prog == "sbt":
-        targets = [w[0] for raw_t in _pos_args_skipping(rest, vflags) for sub_c in raw_t.split(";") for w in [sub_c.strip().split()] if w]
-        return not targets or any(not _is_non_verify_task_name(prog, tgt) for tgt in targets)
-    if prog == "nx":
-        if any(t == "--graph" or t.startswith("--graph=") for t in rest):
-            return False
-        explicit_targets: list[str] = []
-        for idx_n, tok_n in enumerate(rest):
-            if tok_n in ("-t", "--target", "--targets") and idx_n + 1 < len(rest):
-                explicit_targets.extend(x for x in rest[idx_n + 1].split(",") if x)
-            elif tok_n.startswith(("--target=", "--targets=")):
-                explicit_targets.extend(x for x in tok_n.split("=", 1)[1].split(",") if x)
-        pos = _pos_args_skipping(rest, vflags | frozenset({"-t", "--target", "--targets"}))
-        if not pos and not explicit_targets:
-            return False
-        if pos and pos[0].lower() in ("run-many", "affected"):
-            return bool(explicit_targets) and any(not _is_non_verify_task_name(prog, tgt) for tgt in explicit_targets)
-        if pos and pos[0].lower().startswith("affected:"):
-            return not _is_non_verify_task_name(prog, pos[0].split(":", 1)[1])
-        if pos and pos[0].lower() == "run":
-            return len(pos) >= 2 and not _is_non_verify_task_name(prog, pos[1])
-        return bool(pos) and pos[0].lower() not in ("g", "generate", "add") and not _is_non_verify_task_name(prog, pos[0])
-    if prog in ("turbo", "moon"):
-        pos = _pos_args_skipping(rest, vflags)
-        if pos and pos[0].lower() == "run":
-            pos = pos[1:]
-        return bool(pos) and any(not _is_non_verify_task_name(prog, tgt) for tgt in pos)
-    if prog == "lerna":
-        pos = _pos_args_skipping(rest, vflags, stop_at_dd=True)
-        if not pos:
-            return False
-        if pos[0].lower() == "run":
-            return len(pos) >= 2 and not _is_non_verify_task_name(prog, pos[1])
-        if pos[0].lower() == "exec":
-            sub_toks = rest[rest.index("--") + 1 :] if "--" in rest else pos[1:]
-            return bool(sub_toks) and _is_verification_segment(" ".join(sub_toks), tokens=sub_toks, cwd_s=cwd_s, repo_s=repo_s)
-        return not _is_non_verify_task_name(prog, pos[0])
-    if prog in ("just", "task", "poe"):
-        pos = _pos_args_skipping(rest, vflags, skip_kv=True)
-        if not pos:
-            return True
-        if prog == "just" and pos[0].lower() == "clean" and len(pos) >= 2 and "/" not in pos[1] and "." not in pos[1]:
-            return not _is_non_verify_task_name(prog, pos[1])
-        return not _is_non_verify_task_name(prog, pos[0])
-    targets = [t for t in _non_flag_args(rest) if "=" not in t]
-    return not targets or any(not _is_non_verify_task_name(prog, tgt) for tgt in targets)
 
 
 def _is_verification_segment(
@@ -998,7 +780,7 @@ def _is_verification_segment(
     cwd_s: str = "",
     repo_s: str = "",
 ) -> bool:
-    """Positive-evidence verification predicate: only real test/build/lint/typecheck/probe/project-script runs pass."""
+    """Positive-evidence verification predicate: accepts real test/build/lint/typecheck/probe/project-script runs."""
     clean = re.sub(r"<<HEREDOC_\d+", " ", seg).strip()
     if not clean or re.match(r"^\s*<<HEREDOC_\d+", seg):
         return False
@@ -1010,21 +792,19 @@ def _is_verification_segment(
         return False
 
     raw_toks = _strip_shell_wrappers_and_keywords(_shlex_tokens(clean)) if tokens is None else list(tokens)
-    if not raw_toks:
-        return False
-    toks = _unwrap_transparent_runners(raw_toks)
+    toks = _unwrap_transparent_runners(raw_toks) if raw_toks else []
     if not toks:
         return False
     raw_head = toks[0]
     prog = Path(raw_head).name
     rest = toks[1:]
 
-    # Never accept pure metadata/discovery/always-zero flags as verification
+    # Reject pure metadata, discovery, dry-run, and always-zero flags
     non_verif_flags = {
-        "--version", "-version", "--help", "--collect-only", "--co", "--list-tests", "--list",
-        "--show-only", "--exit-zero", "--fixtures", "--markers", "--fixtures-per-test", "--setup-plan",
-        "--clearCache", "--listTests", "--showConfig", "--print-config", "--listenvs",
-        "--init", "--listFilesOnly", "--list-rules", "--list-tags", "--list-profiles",
+        "--version", "-version", "--help", "--dry-run", "--dry", "--just-print", "--recon",
+        "--collect-only", "--co", "--list-tests", "--list", "--show-only", "--exit-zero",
+        "--fixtures", "--markers", "--setup-plan", "--clearCache", "--listTests", "--showConfig",
+        "--print-config", "--listenvs", "--init", "--listFilesOnly",
     }
     if prog not in _HOST_FLAG_PROGS:
         non_verif_flags.add("-h")
@@ -1034,34 +814,38 @@ def _is_verification_segment(
         non_verif_flags.add("-N")
     if prog in _SHORT_V_IS_VERSION_PROGS:
         non_verif_flags.add("-v")
+    if prog in _BUILD_TASK_RUNNERS or prog in ("ninja", "tox", "nox"):
+        non_verif_flags.add("-n")
+    if prog in ("just", "task", "tox", "nox"):
+        non_verif_flags.add("-l")
     if any(t in non_verif_flags for t in rest):
         return False
 
-    # Nested shell (`bash -c`, `sh -c`, `eval`): require positive verification inside
+    # Nested shell (`bash -c`, `sh -c`, `eval`, local script)
     if prog in SHELL_PROGS or prog == "eval":
         nested = _extract_nested_shell_scripts(toks)
         if nested:
             return any(_shell_effect(ns, cwd_s, repo_s)[1] for ns in nested)
-        # Local shell script execution (`bash scripts/verify.sh`)
         pos_sh = [t for t in rest if not t.startswith("-")]
         if pos_sh and Path(pos_sh[0]).name not in ("spec_check.py", "check_indexes.py"):
             return True
-        if heredoc_body:
-            return _shell_effect(heredoc_body, cwd_s, repo_s)[1]
-        return False
+        return bool(heredoc_body) and _shell_effect(heredoc_body, cwd_s, repo_s)[1]
 
-    # Category 1: Dedicated test, lint, typecheck, compiler, build runners
+    # Category 1: Dedicated test, lint, typecheck, compiler, and mainstream build runners
     if prog in _DEDICATED_VERIFY_PROGS:
         if prog in _BUILD_TASK_RUNNERS:
-            if not _build_runner_accepts(prog, rest, cwd_s, repo_s):
+            if prog in ("just", "task") and "-l" in rest:
                 return False
-        elif prog in ("ninja", "tox", "nox"):
-            if any(t in ("-n", "--dry-run", "--just-print", "--recon") for t in rest):
+            targets = _pos_args_skipping_flags(prog, rest, skip_kv=prog in ("make", "gmake", "just", "task"))
+            if prog in ("turbo", "nx") and targets and targets[0].lower() == "run":
+                targets = targets[1:]
+            if prog in ("nx", "just", "task", "poe"):
+                if targets and _is_non_verify_task_name(prog, targets[0]):
+                    return False
+            elif targets and not any(not _is_non_verify_task_name(prog, tgt) for tgt in targets):
                 return False
-            if prog in ("tox", "nox") and any(t in ("-l", "--list") for t in rest):
+            if prog in ("turbo", "nx") and not targets:
                 return False
-        elif prog in ("rspec", "mocha") and "--dry-run" in rest:
-            return False
         if prog in _NON_VERIFY_SUBCMDS:
             pos_sub = _non_flag_args(rest)
             if pos_sub and pos_sub[0].lower() in _NON_VERIFY_SUBCMDS[prog]:
@@ -1069,40 +853,8 @@ def _is_verification_segment(
         return _dual_mode_formatter_is_check_only(prog, rest)
 
     # Category 2: Multi-purpose language, package-manager, and infra CLIs
-    if prog in ("mise", "pixi", "hatch", "pdm"):
-        vflags_tr = frozenset({"-e", "--env", "-p", "--project", "-c", "--config", "-g", "--group"})
-        pos_m: list[str] = []
-        pos_idx: list[int] = []
-        i = 0
-        while i < len(rest):
-            t = rest[i]
-            if t in vflags_tr:
-                i += 2
-                continue
-            if not t.startswith("-"):
-                pos_m.append(t)
-                pos_idx.append(i)
-            i += 1
-        if prog == "hatch" and pos_m and pos_m[0] in ("test", "build"):
-            return True
-        if len(pos_m) < 2 or pos_m[0] != "run":
-            return False
-        sub_toks = rest[pos_idx[1] :]
-        t_head = Path(sub_toks[0]).name
-        if (t_head in _NON_VERIFY_SHELL_UTILS and t_head not in _GENERIC_VERIFY_SUBCMDS) or t_head in ("spec_check.py", "check_indexes.py"):
-            return False
-        if (
-            t_head in _DEDICATED_VERIFY_PROGS
-            or t_head in _SUBCMD_VERIFY_PROGS
-            or t_head in _LIVE_PROBE_PROGS
-            or t_head in SHELL_PROGS
-            or re.match(r"^python(?:\d+(?:\.\d+)*)?$", t_head)
-            or t_head in ("node", "ruby", "perl", "php", "npx", "uv", "poetry", "bundle", "npm", "pnpm", "yarn", "bun", "docker", "podman", "kubectl", "cmake")
-        ):
-            return _is_verification_segment(" ".join(sub_toks), tokens=sub_toks, cwd_s=cwd_s, repo_s=repo_s)
-        return not _is_non_verify_task_name(prog, pos_m[1])
     if prog in _SUBCMD_VERIFY_PROGS:
-        pos = _subcmd_positional_args(prog, rest)
+        pos = _pos_args_skipping_flags(prog, rest)
         if prog == "go" and pos and pos[0] == "test" and any(t in ("-list", "-c") for t in rest):
             return False
         if prog == "cargo" and pos and pos[0] == "fmt":
@@ -1110,8 +862,6 @@ def _is_verification_segment(
         if prog == "cargo" and pos and pos[0] in ("test", "nextest", "bench") and "--no-run" in rest:
             return False
         return bool(pos and pos[0] in _SUBCMD_VERIFY_PROGS[prog])
-    if prog in ("clojure", "clj"):
-        return any(re.match(r"^-[MXAT]:.*(?:test|check|lint|build)", t, re.I) for t in rest)
     if prog in ("npm", "pnpm", "yarn", "bun"):
         pos_pkg: list[str] = []
         i = 0
@@ -1129,18 +879,11 @@ def _is_verification_segment(
         if pos_pkg[0] in ("test", "t", "tst", "build", "lint", "typecheck", "check", "verify", "e2e", "audit", "compile"):
             return True
         if pos_pkg[0] == "run":
-            if len(pos_pkg) < 2:
-                return False
-            return not _is_non_verify_task_name(prog, pos_pkg[1].lower())
+            return len(pos_pkg) >= 2 and not _is_non_verify_task_name(prog, pos_pkg[1].lower())
         if prog in ("yarn", "pnpm", "bun"):
             sn = pos_pkg[0].lower()
             if sn in _DEDICATED_VERIFY_PROGS or sn in _SUBCMD_VERIFY_PROGS:
-                # Preserve all flags after the binary name so e.g. `yarn jest --clearCache` is still rejected
-                try:
-                    bin_idx = rest.index(pos_pkg[0])
-                    sub_toks = rest[bin_idx:]
-                except ValueError:
-                    sub_toks = pos_pkg
+                sub_toks = rest[rest.index(pos_pkg[0]) :] if pos_pkg[0] in rest else pos_pkg
                 return _is_verification_segment(" ".join(sub_toks), tokens=sub_toks, cwd_s=cwd_s, repo_s=repo_s)
             return sn not in ("dlx", "exec", "workspace", "workspaces") and not _is_non_verify_task_name(prog, sn)
         return False
@@ -1149,21 +892,16 @@ def _is_verification_segment(
     if prog in ("docker", "podman"):
         pos = _non_flag_args(rest)
         return bool(pos and (pos[0] == "build" or (pos[0] == "buildx" and len(pos) >= 2 and pos[1] == "build") or (pos[0] == "compose" and len(pos) >= 2 and pos[1] in ("config", "build"))))
-    if prog == "kubectl":
-        pos = _non_flag_args(rest)
-        return bool(pos and (pos[0] == "diff" or (pos[0] == "apply" and any(t.startswith("--dry-run") for t in rest))))
 
     # Category 3: Live endpoint / database probes (reject scratch `sqlite3 :memory:` and schema-only `.tables`/`.schema`)
     if prog in _LIVE_PROBE_PROGS:
         if prog == "sqlite3":
             pos_sq = _non_flag_args(rest)
-            if ":memory:" in pos_sq[:1]:
-                return False
-            if len(pos_sq) >= 2 and pos_sq[1].strip().lower() in (".tables", ".schema", ".databases", ".help", ".dump"):
+            if ":memory:" in pos_sq[:1] or (len(pos_sq) >= 2 and pos_sq[1].strip().lower() in (".tables", ".schema", ".databases", ".help", ".dump")):
                 return False
         return True
 
-    # Category 4: Interpreters (`python -m <mod>`, project test scripts, non-stub inline scripts)
+    # Category 4: Interpreters (`python -m <mod>`, project scripts, non-stub inline scripts)
     if re.match(r"^python(?:\d+(?:\.\d+)*)?$", prog):
         idx = 0
         while idx < len(rest):
@@ -1175,10 +913,7 @@ def _is_verification_segment(
                 if mod_name in _PY_STDLIB_MODS or mod_name in _PY_NON_VERIFY_MODS:
                     return False
                 mod_pos = _non_flag_args(rest[idx + 2 :])
-                if mod_name in _PY_SERVER_MODS and (
-                    not mod_pos
-                    or any(p.lower() in ("run", "dev", "serve", "start", "server", "runserver", "lab", "notebook") for p in mod_pos)
-                ):
+                if mod_name in _PY_SERVER_MODS and (not mod_pos or any(p.lower() in ("run", "dev", "serve", "start", "server", "runserver", "lab", "notebook") for p in mod_pos)):
                     return False
                 return not (mod_pos and _is_non_verify_task_name("python", mod_pos[0]))
             if t == "-c" or (t.startswith("-") and not t.startswith("--") and "c" in t[1:]):
@@ -1191,12 +926,7 @@ def _is_verification_segment(
             if t.startswith("-"):
                 idx += 1
                 continue
-            script_base = Path(t).name
-            if script_base in ("spec_check.py", "check_indexes.py", "wsgi.py", "asgi.py"):
-                return False
-            if script_base == "manage.py":
-                return _is_django_manage_verify(rest[idx + 1 :])
-            return True
+            return Path(t).name not in ("spec_check.py", "check_indexes.py", "wsgi.py", "asgi.py")
         return False
     if prog in ("node", "ruby", "perl", "php"):
         if prog == "node" and ("--test" in rest or any(t.startswith("--test-") for t in rest)):
@@ -1205,41 +935,20 @@ def _is_verification_segment(
             return not _is_pure_print_script(prog, rest)
         if "-" in rest and heredoc_body:
             return not _is_pure_print_script(prog, rest, stdin_code=heredoc_body)
-        pos_i = [t for t in rest if not t.startswith("-")]
-        return bool(pos_i)
+        return any(not t.startswith("-") for t in rest)
 
-    # Category 5: Project-local executable scripts (`./verify.sh`, `scripts/test.sh`), NEVER system utilities (`/usr/bin/seq`)
+    # Category 5: Project-local executable scripts (`./verify.sh`, `scripts/test.sh`), never system utilities
     if raw_head.startswith(("./", "../")) or ("/" in raw_head and not raw_head.startswith(_SYSTEM_BIN_PREFIXES)):
-        head_base = Path(raw_head).name
-        if head_base in ("spec_check.py", "check_indexes.py", "wsgi.py", "asgi.py"):
-            return False
-        if head_base == "manage.py":
-            return _is_django_manage_verify(rest)
-        return True
+        return Path(raw_head).name not in ("spec_check.py", "check_indexes.py", "wsgi.py", "asgi.py")
 
-    # Category 6: Unknown/ecosystem CLIs invoked with an explicit verification subcommand (`ng test`, `dbt test`, `astro check`, `nix flake check`, `ty check`)
-    if (
-        prog not in _NON_VERIFY_SHELL_UTILS
-        and prog not in _GENERIC_NON_VERIFY_PROGS
-        and not any(t in ("-n", "--dry-run", "--dry") for t in rest)
-    ):
+    # Category 6: Generic ecosystem CLIs invoked with an explicit verification subcommand (`ng test`, `dbt test`, `astro check`, `pixi run test`)
+    if prog not in _NON_VERIFY_SHELL_UTILS and prog not in _GENERIC_NON_VERIFY_PROGS:
         pos_u = [p.lower() for p in _non_flag_args(rest)]
         if pos_u and not _is_non_verify_task_name(prog, pos_u[0]):
             if any(p.split(":")[-1] in _GENERIC_VERIFY_SUBCMDS for p in pos_u[:2]):
                 return True
 
     return False
-
-
-def _is_django_manage_verify(sub_rest: list[str]) -> bool:
-    """True only for Django `manage.py` verification subcommands (`test`, `check`, `pytest`, or `makemigrations`/`migrate --check`)."""
-    sub_pos = _pos_args_skipping(sub_rest, frozenset({"--settings", "--pythonpath", "-v", "--verbosity"}))
-    if not sub_pos:
-        return False
-    cmd0 = sub_pos[0].lower()
-    if cmd0 in ("test", "check", "pytest"):
-        return True
-    return cmd0 in ("makemigrations", "migrate") and "--check" in sub_rest
 
 
 def _is_silent_verify_segment(seg: str) -> bool:
@@ -1255,7 +964,7 @@ def _is_silent_verify_segment(seg: str) -> bool:
         return False
     p = Path(u[0]).name
     if p in ("go", "cargo"):
-        args = _subcmd_positional_args(p, u[1:])
+        args = _pos_args_skipping_flags(p, u[1:])
     else:
         args = []
         i = 1
@@ -1428,141 +1137,29 @@ def _entry_writes(entry: dict[str, object]) -> bool:
     return False
 
 
-def _seg_is_always_true(entry: dict[str, object]) -> bool:
-    toks = _unwrap_transparent_runners([str(t) for t in (entry.get("tokens") or [])])
-    seg = str(entry.get("seg") or "").strip()
-    return bool((toks and Path(toks[0]).name in ("true", ":", "echo", "printf")) or re.fullmatch(r"!\s+false(?:\s.*)?", seg))
-
-
-def _compute_unreachable_mask(entries: list[dict[str, object]]) -> list[bool]:
-    """O(N) reachability model across subshell scope paths, dead `if false`/`while false` branches, unconditional `exit`, and `&&`/`||` chains."""
+def _basic_unreachable_mask(entries: list[dict[str, object]]) -> list[bool]:
+    """Reject obvious dead verification patterns (`false && pytest`, unconditional top-level `exit 0; pytest`)."""
     mask: list[bool] = []
-    terminated_scopes: set[int] = set()
-    # Per-`if` state: `(scope_path, branch_dead, already_matched)` where `branch_dead` is True/False/None
-    if_branch_dead: list[tuple[tuple[int, ...], bool | None, bool]] = []
-    # Per-`while`/`until` loop dead state: `(scope_path, loop_dead)`
-    loop_branch_dead: list[tuple[tuple[int, ...], bool]] = []
-    and_chain_false = False
-    or_chain_true = False
-    prev_chain_always_true = False
-    prev_is_always_false = False
-
-    def _static_cond(cond_s: str, sep_a: str) -> bool | None:
-        if sep_a not in (";", "\n"):
-            return None  # compound condition like `if false || true`
-        if re.fullmatch(r"false(?:\s.*)?|!\s+true(?:\s.*)?", cond_s):
-            return True  # branch is dead
-        if re.fullmatch(r"(?:true|:)(?:\s.*)?|!\s+false(?:\s.*)?", cond_s):
-            return False  # branch is alive
-        return None
-
+    top_exited, and_dead, cond_depth = False, False, 0
     for i, entry in enumerate(entries):
-        raw_sp = entry.get("scope_path")
-        scope_path = raw_sp if isinstance(raw_sp, tuple) and raw_sp else (0,)
-        while if_branch_dead and len(scope_path) < len(if_branch_dead[-1][0]):
-            if_branch_dead.pop()
-        while loop_branch_dead and len(scope_path) < len(loop_branch_dead[-1][0]):
-            loop_branch_dead.pop()
         prev_sep = str(entries[i - 1].get("sep_after") or "") if i > 0 else ""
-        branch_kw = str(entry.get("branch_kw") or "")
-        seg_i = str(entry.get("seg") or "").strip()
-        sep_after = str(entry.get("sep_after") or "")
-
-        if branch_kw == "else" and if_branch_dead and if_branch_dead[-1][0] == scope_path:
-            sp_top, top_dead, top_matched = if_branch_dead[-1]
-            if top_matched:
-                if_branch_dead[-1] = (sp_top, True, True)
-            elif top_dead is not None:
-                if_branch_dead[-1] = (sp_top, not top_dead, False)
-        elif branch_kw == "elif" and if_branch_dead and if_branch_dead[-1][0] == scope_path:
-            sp_top, top_dead, top_matched = if_branch_dead[-1]
-            if top_matched:
-                if_branch_dead[-1] = (sp_top, True, True)
-            else:
-                el_dead = _static_cond(seg_i, sep_after)
-                if_branch_dead[-1] = (sp_top, el_dead, el_dead is False)
-
-        unreachable = (
-            any(sid in terminated_scopes for sid in scope_path)
-            or any(d is True for _, d, _ in if_branch_dead)
-            or any(d for _, d in loop_branch_dead)
-        )
-        if prev_sep == "&&" and and_chain_false:
-            unreachable = True
-        if prev_sep == "||" and or_chain_true:
-            unreachable = True
-        mask.append(unreachable)
-
-        if re.match(r"^fi(?:\s|$|>)", seg_i):
-            if if_branch_dead and if_branch_dead[-1][0] == scope_path:
-                if_branch_dead.pop()
-        elif re.match(r"^done(?:\s|$|>)", seg_i):
-            if loop_branch_dead and loop_branch_dead[-1][0] == scope_path:
-                loop_branch_dead.pop()
-
-        toks_i = _unwrap_transparent_runners([str(t) for t in (entry.get("tokens") or [])])
-        prog_i = Path(toks_i[0]).name if toks_i else ""
-        is_always_true = _seg_is_always_true(entry)
-        is_always_false = bool(prog_i == "false" or re.fullmatch(r"!\s+true(?:\s.*)?", seg_i))
-
-        if re.match(r"^if\s+", seg_i):
-            cond_s = re.sub(r"^if\s+", "", seg_i).strip()
-            cd = _static_cond(cond_s, sep_after)
-            if_branch_dead.append((scope_path, cd, cd is False))
-        elif re.match(r"^(?:while|until)\s+", seg_i):
-            is_until = seg_i.startswith("until")
-            cond_l = re.sub(r"^(?:while|until)\s+", "", seg_i).strip()
-            cd_l = _static_cond(cond_l, sep_after)
-            dead_l = (cd_l is False) if is_until else (cd_l is True)
-            loop_branch_dead.append((scope_path, dead_l))
-
-        if (
-            not unreachable
-            and prog_i == "exit"
-            and not entry.get("guarded")
-            and sep_after in (";", "\n", "&&", "||")
-            and (
-                prev_sep not in ("&&", "||", "|")
-                or (prev_sep == "&&" and prev_chain_always_true)
-                or (prev_sep == "||" and prev_is_always_false)
-            )
-        ):
-            terminated_scopes.add(scope_path[-1])
-
-        if sep_after == "&&":
-            and_chain_false = (and_chain_false and prev_sep == "&&") or (is_always_false and prev_sep != "||")
-            prev_chain_always_true = is_always_true and (prev_chain_always_true if prev_sep == "&&" else prev_sep != "||")
-            or_chain_true = False
-            prev_is_always_false = False
-        elif sep_after == "||":
-            cur_always_true = is_always_true and (prev_chain_always_true if prev_sep == "&&" else prev_sep != "||")
-            or_chain_true = (or_chain_true and prev_sep == "||") or cur_always_true
-            prev_is_always_false = is_always_false and prev_sep not in ("&&", "||")
-            and_chain_false = False
-            prev_chain_always_true = False
-        else:
-            and_chain_false = False
-            or_chain_true = False
-            prev_chain_always_true = False
-            prev_is_always_false = False
+        sd = int(entry.get("scope_depth") or 0)
+        bd = int(entry.get("brace_depth") or 0)
+        seg_s = str(entry.get("seg") or "").strip()
+        dead = (top_exited and sd == 0) or (prev_sep == "&&" and and_dead)
+        mask.append(dead)
+        first_w = seg_s.split(None, 1)[0] if seg_s else ""
+        if first_w in ("if", "case", "for", "while", "until"):
+            cond_depth += 1
+        elif first_w in ("fi", "esac", "done"):
+            cond_depth = max(0, cond_depth - 1)
+        toks = _unwrap_transparent_runners([str(t) for t in (entry.get("tokens") or [])])
+        prog = Path(toks[0]).name if toks else ""
+        sep_a = str(entry.get("sep_after") or "")
+        if not dead and prog == "exit" and sd == 0 and bd == 0 and cond_depth == 0 and prev_sep not in ("&&", "||", "|") and sep_a in (";", "\n"):
+            top_exited = True
+        and_dead = (sep_a == "&&") and ((and_dead and prev_sep == "&&") or (bool(entry.get("had_false")) and prev_sep != "||"))
     return mask
-
-
-def _parse_cmdsubst_assignment(seg_c: str) -> tuple[str, str] | None:
-    """Parse `[if] [!] VAR=$(...)`, `VAR="$(...)"`, ``VAR=`...` ``, or ``VAR="`...`"`` into `(var_name, inner_cmd)`."""
-    s = re.sub(r"^(?:(?:if|elif|then|else|do|!)\s+)+", "", seg_c)
-    m_lhs = re.match(r"^(?:(?:export|local|declare(?:\s+-[A-Za-z]+)*|typeset|readonly)\s+)?([A-Za-z_][A-Za-z0-9_]*)=", s)
-    if not m_lhs:
-        return None
-    vname = m_lhs.group(1)
-    rhs = s[m_lhs.end() :].strip()
-    if len(rhs) >= 2 and rhs[0] == '"' and rhs[-1] == '"':
-        rhs = rhs[1:-1].strip()
-    if rhs.startswith("$(") and _skip_cmd_subst(rhs, 0) == len(rhs) and rhs.endswith(")"):
-        return vname, rhs[2:-1].strip()
-    if rhs.startswith("`") and _skip_backtick_subst(rhs, 0) == len(rhs) and rhs.endswith("`"):
-        return vname, rhs[1:-1].strip()
-    return None
 
 
 def _seg_reassigns_var(seg_clean: str, vname: str) -> bool:
@@ -1570,58 +1167,6 @@ def _seg_reassigns_var(seg_clean: str, vname: str) -> bool:
         re.match(rf"^(?:(?:export|local|declare(?:\s+-[A-Za-z]+)*|typeset|readonly)\s+)?{re.escape(vname)}=", seg_clean)
         or re.match(rf"^unset(?:\s+-[fv])*\s+.*\b{re.escape(vname)}\b", seg_clean)
     )
-
-
-def _captured_cmdsubst_verify_var(
-    entry: dict[str, object], later: list[dict[str, object]], cwd_s: str, repo_s: str
-) -> tuple[str, str] | None:
-    """For `OUT=$(pytest -q 2>&1); echo "$OUT"` or `if ! OUT=$(...); then ...; fi; echo "$OUT"`, return `(var_name, inner_cmd)` if `$OUT` is echoed before reassignment."""
-    parsed = _parse_cmdsubst_assignment(str(entry.get("seg_clean") or "").strip())
-    if not parsed:
-        return None
-    vname, inner = parsed
-    if not inner or not _shell_effect(inner, cwd_s, repo_s)[1]:
-        return None
-    echo_pat = re.compile(rf"(?:\${re.escape(vname)}(?![A-Za-z0-9_])|\$\{{{re.escape(vname)}\}})")
-    for e in later:
-        e_clean = str(e.get("seg_clean") or "").strip()
-        if re.match(r"^\s*(?:(?:then|else)\s+)?(?:echo|printf)\b", e_clean) and echo_pat.search(e_clean):
-            return vname, inner
-        if _seg_reassigns_var(e_clean, vname):
-            return None
-    return None
-
-
-def _captured_inner_is_unmasked_silent(inner: str, cwd_s: str, repo_s: str) -> bool:
-    """True when `inner` from `OUT=$(inner)` ends in an unmasked silent verifier (e.g. `cd app && npx tsc --noEmit 2>&1`)."""
-    cwd_p = Path(cwd_s) if cwd_s else None
-    repo_p = Path(repo_s) if repo_s else None
-    in_trace, in_hd = _analyze_cmd_trace(inner, cwd=cwd_p, repo_root=repo_p)
-    in_after = [e for e in in_trace if str(e["seg"]).strip() or e.get("branch_kw")]
-    if not in_after:
-        return False
-    if any(re.match(r"^\s*trap\b", str(e.get("seg_clean") or "")) and re.search(r"\b(?:exit|return)\s+0\b", str(e.get("seg_clean") or "")) for e in in_after):
-        return False
-    in_unreach = _compute_unreachable_mask(in_after)
-    in_v = [
-        i for i, e in enumerate(in_after)
-        if not e.get("is_meta")
-        and not in_unreach[i]
-        and _is_verification_segment(
-            str(e["seg"]), e.get("writes"),
-            tokens=[str(t) for t in (e.get("tokens") or [])],
-            heredoc_body=_seg_heredoc_body(str(e["seg"]), in_hd),
-            cwd_s=cwd_s, repo_s=repo_s,
-        )
-    ]
-    if not in_v:
-        return False
-    last_i = in_v[-1]
-    if any(in_after[j].get("sep_after") == "||" for j in range(in_v[0], len(in_after))):
-        return False
-    if last_i != len(in_after) - 1 or in_after[last_i].get("sep_after") in ("|", "||", "&"):
-        return False
-    return _is_silent_verify_segment(str(in_after[last_i].get("seg_clean") or ""))
 
 
 def _pipefail_enabled_before(trace: list[dict[str, object]]) -> bool:
@@ -1633,19 +1178,14 @@ def _pipefail_enabled_before(trace: list[dict[str, object]]) -> bool:
         i = 1
         while i < len(toks):
             t = toks[i]
-            if t == "-o" and i + 1 < len(toks) and toks[i + 1] == "pipefail":
+            if (t == "-o" or (t.startswith("-") and not t.startswith("--") and "o" in t[1:])) and i + 1 < len(toks) and toks[i + 1] == "pipefail":
                 enabled = True
                 i += 2
-                continue
-            if t == "+o" and i + 1 < len(toks) and toks[i + 1] == "pipefail":
+            elif t == "+o" and i + 1 < len(toks) and toks[i + 1] == "pipefail":
                 enabled = False
                 i += 2
-                continue
-            if t.startswith("-") and not t.startswith("--") and "o" in t[1:] and i + 1 < len(toks) and toks[i + 1] == "pipefail":
-                enabled = True
-                i += 2
-                continue
-            i += 1
+            else:
+                i += 1
     return enabled
 
 
@@ -1653,39 +1193,39 @@ _NONZERO_EXIT_RE = re.compile(r"""^(?:exit|return)\s+["']?(\d+|\$\?|\$\{\?\})["'
 
 
 def _or_rhs_masks_failure(after: list[dict[str, object]], idx: int) -> bool:
-    """True when `||` at `after[idx]` can swallow failure; returns False ONLY for top-level (or terminal subshell) `|| exit <non-zero>` / `|| { ...; exit <non-zero>; }`."""
+    """True when `||` at `after[idx]` masks failure; False only for `|| exit <non-zero>`, `|| { ...; exit <non-zero>; }`, or `|| ( ...; exit <non-zero> )`."""
     if idx + 1 >= len(after):
         return True
-    raw_sp = after[idx].get("scope_path")
-    sp = raw_sp if isinstance(raw_sp, tuple) and raw_sp else (0,)
-    base_cb = int(after[idx].get("cond_brace") or 0)
-    # Find end of RHS: either a single `exit <non-zero>` or a conditional brace block `{ ...; exit <non-zero>; }` in the same scope
+    base_sd = int(after[idx].get("scope_depth") or 0)
+    base_bd = int(after[idx].get("brace_depth") or 0)
     rhs_end = -1
     first_clean = str(after[idx + 1].get("seg_clean") or "").strip()
     m_single = _NONZERO_EXIT_RE.fullmatch(first_clean)
     if m_single and m_single.group(1) != "0" and after[idx + 1].get("sep_after") not in ("||", "|"):
         rhs_end = idx + 1
-    elif int(after[idx + 1].get("cond_brace") or 0) > base_cb and after[idx + 1].get("scope_path") == sp:
-        k = idx + 1
-        while k < len(after) and int(after[k].get("cond_brace") or 0) > base_cb and after[k].get("scope_path") == sp:
-            k += 1
-        last_k = k - 1
-        has_early_zero = any(
-            (m_e := _NONZERO_EXIT_RE.fullmatch(str(after[j].get("seg_clean") or "").strip())) is not None
-            and m_e.group(1) == "0"
-            for j in range(idx + 1, last_k)
-        )
-        prev_sep_ok = last_k == idx + 1 or after[last_k - 1].get("sep_after") in (";", "\n")
-        last_clean = str(after[last_k].get("seg_clean") or "").strip()
-        m_blk = _NONZERO_EXIT_RE.fullmatch(last_clean)
-        # Multi-statement `{ echo failed; exit $?; }` clobbers `$?` to 0 -> require literal non-zero code when `last_k > idx + 1`
-        code_ok = bool(m_blk and m_blk.group(1) != "0" and (last_k == idx + 1 or m_blk.group(1) not in ("$?", "${?}")))
-        if not has_early_zero and prev_sep_ok and code_ok and after[last_k].get("sep_after") not in ("||", "|"):
-            rhs_end = last_k
+    else:
+        in_brace = int(after[idx + 1].get("brace_depth") or 0) > base_bd and int(after[idx + 1].get("scope_depth") or 0) == base_sd
+        in_subsh = int(after[idx + 1].get("scope_depth") or 0) > base_sd
+        if in_brace or in_subsh:
+            k = idx + 1
+            while k < len(after) and (
+                (int(after[k].get("brace_depth") or 0) > base_bd and int(after[k].get("scope_depth") or 0) == base_sd)
+                if in_brace else (int(after[k].get("scope_depth") or 0) > base_sd)
+            ):
+                k += 1
+            last_k = k - 1
+            has_early_zero = any(
+                (m_e := _NONZERO_EXIT_RE.fullmatch(str(after[j].get("seg_clean") or "").strip())) is not None and m_e.group(1) == "0"
+                for j in range(idx + 1, last_k)
+            )
+            prev_sep_ok = last_k == idx + 1 or after[last_k - 1].get("sep_after") in (";", "\n")
+            m_blk = _NONZERO_EXIT_RE.fullmatch(str(after[last_k].get("seg_clean") or "").strip())
+            code_ok = bool(m_blk and m_blk.group(1) != "0" and (last_k == idx + 1 or m_blk.group(1) not in ("$?", "${?}")))
+            if not has_early_zero and prev_sep_ok and code_ok and after[last_k].get("sep_after") not in ("||", "|"):
+                rhs_end = last_k
     if rhs_end < 0:
         return True
-    # Inside a subshell `(cmd || exit 1); echo done`, `exit 1` only exits the subshell; it masks failure if ANY segment follows the subshell!
-    if len(sp) > 1 and rhs_end < len(after) - 1:
+    if base_sd > 0 and rhs_end < len(after) - 1:
         return True
     return False
 
@@ -1706,10 +1246,7 @@ def _build_rc_echo_pattern(
     if prog == "echo":
         interp_esc = False
         while args and args[0] in ("-n", "-e", "-E"):
-            if args[0] == "-e":
-                interp_esc = True
-            elif args[0] == "-E":
-                interp_esc = False
+            interp_esc = True if args[0] == "-e" else (False if args[0] == "-E" else interp_esc)
             args = args[1:]
         template = " ".join(args)
         if interp_esc:
@@ -1760,33 +1297,21 @@ def _verification_run_accepted(
     cwd_p = Path(cwd_s) if cwd_s else None
     repo_p = Path(repo_s) if repo_s else None
     trace, hd_by_idx = _analyze_cmd_trace(cmd, cwd=cwd_p, repo_root=repo_p)
-    last_w = -1
-    for idx, entry in enumerate(trace):
-        if _entry_writes(entry):
-            last_w = idx
-    after = [e for e in trace[last_w + 1 :] if str(e["seg"]).strip() or e.get("branch_kw")]
+    last_w = max((idx for idx, entry in enumerate(trace) if _entry_writes(entry)), default=-1)
+    after = [e for e in trace[last_w + 1 :] if str(e["seg"]).strip()]
     if not after:
         return False
 
     has_trap_mask = any(
-        re.match(r"^\s*trap\b", str(e.get("seg_clean") or ""))
-        and re.search(r"\b(?:exit|return)\s+0\b", str(e.get("seg_clean") or ""))
+        re.match(r"^\s*trap\b", str(e.get("seg_clean") or "")) and re.search(r"\b(?:exit|return)\s+0\b", str(e.get("seg_clean") or ""))
         for e in trace
     )
 
     verif_indices: list[int] = []
-    captured_inners: dict[int, tuple[str, str]] = {}
     inline_masked = False
-    after_unreach = _compute_unreachable_mask(after)
+    after_unreach = _basic_unreachable_mask(after)
     for i, entry in enumerate(after):
-        if after_unreach[i]:
-            continue
-        cap_pair = _captured_cmdsubst_verify_var(entry, after[i + 1 :], cwd_s, repo_s)
-        if cap_pair:
-            verif_indices.append(i)
-            captured_inners[i] = cap_pair
-            continue
-        if entry.get("is_meta"):
+        if after_unreach[i] or entry.get("is_meta"):
             continue
         seg_s = str(entry["seg"])
         toks_s = [str(t) for t in (entry.get("tokens") or [])]
@@ -1799,197 +1324,165 @@ def _verification_run_accepted(
     if not verif_indices:
         return False
 
-    # Reject negated (`! pytest`) or backgrounded (`pytest &`) commands that mask failure exit codes
     for i in verif_indices:
         s_raw = str(after[i]["seg"]).strip()
-        unq_s = _strip_quoted(s_raw).strip()
-        if after[i]["sep_after"] == "&" or re.match(r"^!\s+", s_raw) or re.search(r"(?<![>&])&\s*$", unq_s):
+        if after[i]["sep_after"] == "&" or re.match(r"^!\s+", s_raw) or re.search(r"(?<![>&])&\s*$", _strip_quoted(s_raw).strip()):
             return False
-
-    # Recursively unwrap nested `bash -c` / `sh -c` / `eval` (including wrapped `uv run bash -c ...` / `poetry run sh -c ...`)
-    for i in verif_indices:
         s_toks = _unwrap_transparent_runners([str(t) for t in (after[i].get("tokens") or [])])
         nested_scripts = _extract_nested_shell_scripts(s_toks)
-        if nested_scripts:
-            if not all(_verification_run_accepted(ns, out_s, has_out, _depth=_depth + 1, cwd_s=cwd_s, repo_s=repo_s) for ns in nested_scripts):
-                return False
+        if nested_scripts and not all(_verification_run_accepted(ns, out_s, has_out, _depth=_depth + 1, cwd_s=cwd_s, repo_s=repo_s) for ns in nested_scripts):
+            return False
 
     has_or_mask = any(
         after[j]["sep_after"] == "||" and _or_rhs_masks_failure(after, j)
         for j in range(verif_indices[0], len(after))
     )
     any_masked = inline_masked or has_trap_mask or has_or_mask or any(
-        after[i]["sep_after"] == "|"
-        or (after[i]["sep_after"] in (";", "\n") and i + 1 < len(after))
+        after[i]["sep_after"] == "|" or (after[i]["sep_after"] in (";", "\n") and i + 1 < len(after))
         for i in verif_indices
     )
     if not any_masked:
-        if has_out and norm_out and _UNMASKED_HARD_FAILURE_RE.search(norm_out):
-            return False
-        return True
+        return not (has_out and norm_out and _UNMASKED_HARD_FAILURE_RE.search(norm_out))
 
     if norm_out and MASKED_TEST_FAILURE_RE.search(norm_out):
         return False
     if not has_out:
         return not (inline_masked or has_trap_mask or has_or_mask)
 
-    # Earlier masked verification segment redirecting output to an unread file hides failures -> reject
     for i in verif_indices[:-1]:
         if after[i]["sep_after"] in (";", "\n", "||"):
-            seg_i = str(after[i]["seg_clean"])
-            redirs_i = [r for _, r in _extract_redir_matches(seg_i) if r]
-            if redirs_i:
-                later = after[i + 1 :]
-                if not any(any(Path(r).name in str(e["seg_clean"]) for r in redirs_i if r != "/dev/null") for e in later):
-                    return False
+            redirs_i = [r for _, r in _extract_redir_matches(str(after[i]["seg_clean"])) if r]
+            if redirs_i and not any(any(Path(r).name in str(e["seg_clean"]) for r in redirs_i if r != "/dev/null") for e in after[i + 1 :]):
+                return False
 
-    # Every piped verifier MUST flow exclusively through transparent pipe consumers (`tee`, `cat`, non-zero `tail`, `xcbeautify`)
     for vi in verif_indices:
         if after[vi]["sep_after"] == "|" and not _pipe_consumers_are_transparent("|", after[vi + 1 :]):
             return False
 
-    # Unmasked final verification command in a `;`/`\n` chain (`npm run lint; npm run build`)
-    last_idx = len(after) - 1
-    if (
-        not inline_masked
-        and not has_trap_mask
-        and not has_or_mask
-        and last_idx in verif_indices
-        and after[last_idx]["sep_after"] not in ("|", "||")
-        and (last_idx == 0 or after[last_idx - 1]["sep_after"] != "|")
-    ):
-        return True
-
+    # Unified exit-code provenance pass across ALL verifiers (catches `lint; echo "lint=$?"; test` AND `L=$?; ...; T=$?; echo "lint=$L test=$T"`)
     v_idx = verif_indices[-1]
-    v_seg = str(after[v_idx]["seg_clean"])
-    v_sep = str(after[v_idx]["sep_after"])
-    trailing = after[v_idx + 1 :]
+    v_set = set(verif_indices)
+    post_verif_map: dict[int, tuple[int, bool, bool]] = {}
+    for vi in verif_indices:
+        vi_sep = str(after[vi]["sep_after"])
+        if vi_sep == "|":
+            k = vi + 1
+            while k < len(after) and after[k].get("sep_after") == "|":
+                k += 1
+            p_idx = k + 1
+        elif vi_sep in (";", "\n"):
+            p_idx = vi + 1
+        else:
+            continue
+        post_verif_map[p_idx] = (vi, vi_sep == "|", _pipefail_enabled_before(trace[: last_w + 1] + after[:vi]))
 
-    # Piped verification MUST flow only into transparent consumers (`tee`, `cat`, non-zero `tail`)
-    if not _pipe_consumers_are_transparent(v_sep, trailing):
-        return False
-
-    # Track exact exit-code provenance from the verifier (`$?` only immediately after verifier; `PIPESTATUS` / `pipefail` only immediately after its pipeline)
-    has_pipefail = _pipefail_enabled_before(trace[: last_w + 1] + after[:v_idx])
-    if v_sep == "|":
-        post_pipe_idx = 0
-        while post_pipe_idx < len(trailing) and trailing[post_pipe_idx].get("sep_after") == "|":
-            post_pipe_idx += 1
-        post_pipe_idx += 1  # first segment AFTER the last consumer in the pipeline
-    else:
-        post_pipe_idx = 0 if v_sep in (";", "\n") else -1
-
-    rc_vars: set[str] = set()
+    all_rc_vars: set[str] = set()
+    last_rc_vars: set[str] = set()
     printed_rc_ok: bool | None = None
     printed_rc_failed = False
-    for t_idx, entry in enumerate(trailing):
-        t_clean = str(entry["seg_clean"]).strip()
-        is_direct_post = (t_idx == post_pipe_idx and post_pipe_idx >= 0)
+    for idx in range(verif_indices[0] + 1, len(after)):
+        if idx in v_set:
+            continue
+        t_clean = str(after[idx]["seg_clean"]).strip()
+        pv_info = post_verif_map.get(idx)
         m_rc_assign = re.fullmatch(
             r"(?:(?:export|local|declare(?:\s+-[A-Za-z]+)*|typeset|readonly)\s+)?([A-Za-z_][A-Za-z0-9_]*)=(\$\?|\$\{\?\}|\$\{PIPESTATUS\[0\]\}|\$\{pipestatus\[1\]\})",
             t_clean,
         )
         if m_rc_assign:
             v_lhs, v_rhs = m_rc_assign.group(1), m_rc_assign.group(2)
-            is_pipestatus = "PIPESTATUS" in v_rhs or "pipestatus" in v_rhs
-            if is_direct_post and ((v_sep != "|" and not is_pipestatus) or (v_sep == "|" and (is_pipestatus or has_pipefail))):
-                rc_vars.add(v_lhs)
+            is_ps = "PIPESTATUS" in v_rhs or "pipestatus" in v_rhs
+            valid_cap = bool(pv_info and ((not pv_info[1] and not is_ps) or (pv_info[1] and (is_ps or pv_info[2]))))
+            if valid_cap and pv_info is not None:
+                all_rc_vars.add(v_lhs)
+                if pv_info[0] == v_idx:
+                    last_rc_vars.add(v_lhs)
+                else:
+                    last_rc_vars.discard(v_lhs)
             else:
-                rc_vars.discard(v_lhs)
+                all_rc_vars.discard(v_lhs)
+                last_rc_vars.discard(v_lhs)
             continue
         m_rc_copy = re.fullmatch(
             r"(?:(?:export|local|declare(?:\s+-[A-Za-z]+)*|typeset|readonly)\s+)?([A-Za-z_][A-Za-z0-9_]*)=\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?",
             t_clean,
         )
         if m_rc_copy:
-            if m_rc_copy.group(2) in rc_vars:
-                rc_vars.add(m_rc_copy.group(1))
-            else:
-                rc_vars.discard(m_rc_copy.group(1))
+            dst_v, src_v = m_rc_copy.group(1), m_rc_copy.group(2)
+            (all_rc_vars.add if src_v in all_rc_vars else all_rc_vars.discard)(dst_v)
+            (last_rc_vars.add if src_v in last_rc_vars else last_rc_vars.discard)(dst_v)
             continue
-        for rv in list(rc_vars):
+        for rv in list(all_rc_vars):
             if _seg_reassigns_var(t_clean, rv):
-                rc_vars.discard(rv)
+                all_rc_vars.discard(rv)
+                last_rc_vars.discard(rv)
         if re.match(r"^\s*(?:echo|printf)\b", t_clean):
-            allow_dir = is_direct_post and (v_sep != "|" or has_pipefail)
-            allow_ps = is_direct_post and v_sep == "|"
-            rc_pat, is_bare = _build_rc_echo_pattern(
-                t_clean, rc_vars, allow_direct_rc=allow_dir, allow_pipestatus=allow_ps
-            )
+            allow_dir = bool(pv_info and (not pv_info[1] or pv_info[2]))
+            allow_ps = bool(pv_info and pv_info[1])
+            rc_pat, is_bare = _build_rc_echo_pattern(t_clean, all_rc_vars, allow_direct_rc=allow_dir, allow_pipestatus=allow_ps)
             if rc_pat is not None:
-                other_trailing = [e_o for idx_o, e_o in enumerate(trailing) if idx_o != t_idx]
-                eff_rc_out = _strip_echoed_literals(norm_out, other_trailing) if other_trailing else norm_out
+                other_echoes = [after[j] for j in range(verif_indices[0] + 1, len(after)) if j != idx and j not in v_set]
+                eff_rc_out = _strip_echoed_literals(norm_out, other_echoes) if other_echoes else norm_out
                 non_empty = [ln.strip() for ln in eff_rc_out.splitlines() if ln.strip()]
-                if not non_empty:
-                    printed_rc_ok = False
-                    printed_rc_failed = True
-                elif is_bare and t_idx == len(trailing) - 1:
-                    m_rc = rc_pat.match(non_empty[-1])
-                    ok_v = bool(m_rc and all(int(g) == 0 for g in m_rc.groups()))
-                    printed_rc_ok = ok_v
-                    if not ok_v:
-                        printed_rc_failed = True
-                elif is_bare and t_idx == post_pipe_idx and post_pipe_idx == 0:
-                    m_rc = rc_pat.match(non_empty[0])
-                    ok_v = bool(m_rc and all(int(g) == 0 for g in m_rc.groups()))
-                    printed_rc_ok = ok_v
-                    if not ok_v:
-                        printed_rc_failed = True
+                if idx > v_idx:
+                    if not non_empty:
+                        printed_rc_ok, printed_rc_failed = False, True
+                    elif is_bare and idx == len(after) - 1:
+                        m_rc = rc_pat.match(non_empty[-1])
+                        ok_v = bool(m_rc and all(int(g) == 0 for g in m_rc.groups()))
+                        printed_rc_ok = ok_v
+                        printed_rc_failed = printed_rc_failed or (not ok_v)
+                    elif is_bare and pv_info is not None and pv_info[0] == v_idx and idx == v_idx + 1:
+                        m_rc = rc_pat.match(non_empty[0])
+                        ok_v = bool(m_rc and all(int(g) == 0 for g in m_rc.groups()))
+                        printed_rc_ok = ok_v
+                        printed_rc_failed = printed_rc_failed or (not ok_v)
+                    else:
+                        rc_matches = [m_ln for ln in non_empty for m_ln in [rc_pat.match(ln)] if m_ln]
+                        if rc_matches:
+                            ok_v = all(int(g) == 0 for m_ln in rc_matches for g in m_ln.groups())
+                            printed_rc_ok = ok_v
+                            printed_rc_failed = printed_rc_failed or (not ok_v)
+                        elif idx == len(after) - 1:
+                            printed_rc_ok, printed_rc_failed = False, True
                 else:
                     rc_matches = [m_ln for ln in non_empty for m_ln in [rc_pat.match(ln)] if m_ln]
-                    if rc_matches:
-                        ok_v = all(int(g) == 0 for m_ln in rc_matches for g in m_ln.groups())
-                        printed_rc_ok = ok_v
-                        if not ok_v:
-                            printed_rc_failed = True
-                    elif t_idx == len(trailing) - 1:
-                        printed_rc_ok = False
+                    if rc_matches and any(int(g) != 0 for m_ln in rc_matches for g in m_ln.groups()):
                         printed_rc_failed = True
-
-    # Also fail if ANY earlier verifier in the same command printed a non-zero exit code (`tsc: 2` before `eslint: 0`)
-    if not printed_rc_failed and len(verif_indices) >= 2:
-        for vi_prev, vi_next in zip(verif_indices[:-1], verif_indices[1:]):
-            seg_between = after[vi_prev + 1 : vi_next]
-            for idx_b, ent_b in enumerate(seg_between):
-                tc_b = str(ent_b["seg_clean"]).strip()
-                if re.match(r"^\s*(?:echo|printf)\b", tc_b):
-                    p_b, _ = _build_rc_echo_pattern(tc_b, set(), allow_direct_rc=(idx_b == 0), allow_pipestatus=(idx_b == 0))
-                    if p_b is not None:
-                        ms_b = [m_ln for ln in norm_out.splitlines() for m_ln in [p_b.match(ln.strip())] if m_ln]
-                        if ms_b and any(int(g) != 0 for m_ln in ms_b for g in m_ln.groups()):
-                            printed_rc_failed = True
-                            break
 
     if printed_rc_failed:
         return False
-    if rc_vars and trailing and not inline_masked and not has_trap_mask and not has_or_mask:
+
+    # Unmasked final verification command in a `;`/`\n` chain (`npm run lint; npm run build`)
+    last_idx = len(after) - 1
+    if (
+        not inline_masked and not has_trap_mask and not has_or_mask
+        and last_idx == v_idx
+        and after[last_idx]["sep_after"] not in ("|", "||")
+        and (last_idx == 0 or after[last_idx - 1]["sep_after"] != "|")
+    ):
+        return True
+
+    v_seg = str(after[v_idx]["seg_clean"])
+    v_sep = str(after[v_idx]["sep_after"])
+    trailing = after[v_idx + 1 :]
+    if not _pipe_consumers_are_transparent(v_sep, trailing):
+        return False
+
+    if last_rc_vars and trailing and not inline_masked and not has_trap_mask and not has_or_mask:
         last_t = str(trailing[-1]["seg_clean"]).strip()
         prev_last_sep = str(trailing[-2].get("sep_after") or "") if len(trailing) >= 2 else v_sep
         m_exit_rc = re.fullmatch(r"""exit\s+["']?\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?["']?""", last_t)
-        trail_unreach = _compute_unreachable_mask(trailing)
-        if (
-            m_exit_rc
-            and m_exit_rc.group(1) in rc_vars
-            and prev_last_sep not in ("&&", "||", "|")
-            and not trail_unreach[-1]
-        ):
+        if m_exit_rc and m_exit_rc.group(1) in last_rc_vars and prev_last_sep not in ("&&", "||", "|") and not _basic_unreachable_mask(trailing)[-1]:
             return True
     if printed_rc_ok is not None:
         return printed_rc_ok
 
-    cap_pair_v = captured_inners.get(v_idx)
-    eff_out = _strip_echoed_literals(norm_out, trailing, allowed_vars={cap_pair_v[0]} if cap_pair_v else None)
+    eff_out = _strip_echoed_literals(norm_out, trailing)
     if eff_out.strip() and MASKED_TEST_PASS_RE.search(eff_out):
-        if v_sep != "|" and _trailing_has_selective_filter(trailing, is_pipe=False):
-            return False
-        return True
+        return not (v_sep != "|" and _trailing_has_selective_filter(trailing, is_pipe=False))
 
-    is_silent_v = (
-        _captured_inner_is_unmasked_silent(cap_pair_v[1], cwd_s, repo_s)
-        if cap_pair_v
-        else _is_silent_verify_segment(v_seg)
-    )
-    if not inline_masked and not has_trap_mask and not has_or_mask and is_silent_v and v_sep != "||":
+    if not inline_masked and not has_trap_mask and not has_or_mask and _is_silent_verify_segment(v_seg) and v_sep != "||":
         v_redirs = [r for _, r in _extract_redir_matches(v_seg) if r]
         reads_redir = any(any(Path(r).name in str(e["seg_clean"]) for r in v_redirs if r != "/dev/null") for e in trailing)
         silent_out = eff_out if _trailing_has_selective_filter(trailing, is_pipe=False) else _strip_pkg_mgr_banners(eff_out)
@@ -2005,25 +1498,19 @@ def _shell_effect(cmd: str, cwd_s: str = "", repo_s: str = "") -> tuple[bool, bo
     cwd_p = Path(cwd_s) if cwd_s else None
     repo_p = Path(repo_s) if repo_s else None
     trace, hd_by_idx = _analyze_cmd_trace(cmd, cwd=cwd_p, repo_root=repo_p)
-    write_idx = [i for i, entry in enumerate(trace) if _entry_writes(entry)]
-    last_write = max(write_idx, default=-1)
+    last_write = max((i for i, entry in enumerate(trace) if _entry_writes(entry)), default=-1)
     after = trace[last_write + 1 :] if last_write >= 0 else trace
-    after_unreach = _compute_unreachable_mask(after)
+    after_unreach = _basic_unreachable_mask(after)
     runs = any(
         not after_unreach[i_a]
-        and (
-            (
-                not e.get("is_meta")
-                and _is_verification_segment(
-                    str(e["seg"]),
-                    e.get("writes"),
-                    tokens=[str(t) for t in (e.get("tokens") or [])],
-                    heredoc_body=_seg_heredoc_body(str(e["seg"]), hd_by_idx),
-                    cwd_s=cwd_s,
-                    repo_s=repo_s,
-                )
-            )
-            or bool(_captured_cmdsubst_verify_var(e, after[i_a + 1 :], cwd_s, repo_s))
+        and not e.get("is_meta")
+        and _is_verification_segment(
+            str(e["seg"]),
+            e.get("writes"),
+            tokens=[str(t) for t in (e.get("tokens") or [])],
+            heredoc_body=_seg_heredoc_body(str(e["seg"]), hd_by_idx),
+            cwd_s=cwd_s,
+            repo_s=repo_s,
         )
         for i_a, e in enumerate(after)
     )
@@ -2197,7 +1684,7 @@ def _severe_findings(text: str) -> bool:
 
 
 def _eval_verification_state(
-    entries: list[dict], final_text: str | None = None, cwd: str | Path | None = None
+    entries: list[dict], final_text: str | None = None, cwd: str | Path | None = None, session_id: str = ""
 ) -> tuple[bool, bool, bool]:
     """Return `(has_unverified_edit, blocks_completion_claim, ran_verified_check)` for the current turn."""
     start = max((i for i, e in enumerate(entries) if _is_user_prompt(e)), default=-1)
@@ -2210,7 +1697,22 @@ def _eval_verification_state(
     step, last_edit, last_run, transcript_text = 0, -1.0, -1.0, ""
     edited_file_steps: dict[str, float] = {}
     opaque_edit_step = -1.0
-    last_commit_step = -1.0
+    last_non_revert_shell_step = -1.0
+    committed_paths_cache: dict[str, set[str] | None] = {}
+
+    def _turn_committed_paths(t_repo: Path) -> set[str] | None:
+        key = str(t_repo)
+        if key in committed_paths_cache:
+            return committed_paths_cache[key]
+        turn_head = ""
+        if session_id:
+            srec_h = _read_guard_session_receipt(t_repo, session_id)
+            if isinstance(srec_h, dict):
+                turn_head = str(srec_h.get("last_turn_head") or srec_h.get("baseline_head") or "")
+        cur_head = read_git_head_fast(t_repo)
+        res = _git_paths_changed_between(t_repo, turn_head, cur_head) if (turn_head and cur_head) else None
+        committed_paths_cache[key] = res
+        return res
 
     def _ctx_strs(parsed_obj: object) -> tuple[str, str]:
         t_cwd = _tool_cwd(parsed_obj, base_cwd) or base_cwd
@@ -2253,7 +1755,7 @@ def _eval_verification_state(
         return reverted if reverted else None
 
     def record(name: str, args: object, call_id: str | None = None) -> None:
-        nonlocal last_edit, last_run, opaque_edit_step, last_commit_step
+        nonlocal last_edit, last_run, opaque_edit_step, last_non_revert_shell_step
         if name == "exec":
             for sub_name, sub_args in _extract_codex_exec_calls(args):
                 record(sub_name, sub_args, call_id)
@@ -2321,24 +1823,23 @@ def _eval_verification_state(
                     last_run = step
                 return
             writes, runs = _shell_effect(cmd, cwd_s, repo_s)
-            if not failed and "commit" in cmd:
-                tr_c, _ = _analyze_cmd_trace(cmd, cwd=t_cwd_p, repo_root=t_repo_p)
-                if any(
-                    (g_sub := _git_subcommand_with_cwd([str(t) for t in (ec.get("tokens") or [])])) is not None
-                    and g_sub[0] == "commit"
-                    for ec in tr_c
-                ):
-                    last_commit_step = float(step)
+            is_pure_revert = False
             if writes and (not failed or (bool(call_id and call_id in drift_ok_ids) and not hook_denied)):
                 rev_ps = _pure_head_revert_paths(cmd, t_cwd_p, t_repo_p) if not failed else None
                 if rev_ps and t_repo_p is not None:
+                    is_pure_revert = True
                     cur_d = _git_dirty_files(t_repo_p)
-                    # Only clear a file as reverted if it was edited AFTER the last commit in this turn (never a committed edit!)
+                    # Pure Git ground-truth commit check: never clear files committed this turn (works for unrelated commits & wrapped commits!)
                     if isinstance(cur_d, set) and all(rp not in cur_d for rp in rev_ps):
-                        all_uncommitted = all(
-                            rp not in edited_file_steps or edited_file_steps[rp] > last_commit_step
-                            for rp in rev_ps
-                        )
+                        committed_ps = _turn_committed_paths(t_repo_p)
+                        if committed_ps is not None:
+                            all_uncommitted = all(rp not in committed_ps for rp in rev_ps)
+                        else:
+                            head_ps = _git_head_changed_paths(t_repo_p) if last_non_revert_shell_step >= 0 else set()
+                            all_uncommitted = all(
+                                not (rp in edited_file_steps and last_non_revert_shell_step > edited_file_steps[rp] and rp in head_ps)
+                                for rp in rev_ps
+                            )
                         if all_uncommitted:
                             for rp in rev_ps:
                                 edited_file_steps.pop(rp, None)
@@ -2347,6 +1848,8 @@ def _eval_verification_state(
                 if writes:
                     opaque_edit_step = float(step)
                     _recompute_last_edit()
+            if not failed and not is_pure_revert:
+                last_non_revert_shell_step = float(step)
             if runs and not failed:
                 has_out = bool(call_id and call_id in call_outputs)
                 out_s = call_outputs.get(call_id, "") if has_out else ""
@@ -3822,7 +3325,7 @@ def _scan_turn_harness_events(entries: list[dict], cwd: str | None) -> dict[str,
                 prev_sep, prev_was_false = sep_after, False
                 continue
             if spec_kind is not None:
-                if repo_root is None:
+                if repo_root is None and _ensure_root(".", cur_cwd) is None:
                     spec_toks = _shlex_tokens(seg_clean)
                     for idx_st, st_tok in enumerate(spec_toks):
                         if st_tok in ("--specs", "--root") and idx_st + 1 < len(spec_toks):
@@ -3831,7 +3334,7 @@ def _scan_turn_harness_events(entries: list[dict], cwd: str | None) -> dict[str,
                         elif st_tok.startswith(("--specs=", "--root=")):
                             if _ensure_root(st_tok.split("=", 1)[1], cur_cwd) is not None:
                                 break
-                        elif idx_st >= 2 and not st_tok.startswith("-") and "/" in st_tok and Path(st_tok).name not in ("spec_check.py", "check_indexes.py"):
+                        elif idx_st >= 2 and not st_tok.startswith("-") and Path(st_tok).name not in ("spec_check.py", "check_indexes.py"):
                             if _ensure_root(st_tok, cur_cwd) is not None:
                                 break
                 if spec_kind == "init":
@@ -4209,7 +3712,7 @@ def main() -> int:
             return 0
 
         entries = _entries(path)
-        unverified, sb, ran_verify = _eval_verification_state(entries, final, cwd=cwd)
+        unverified, sb, ran_verify = _eval_verification_state(entries, final, cwd=cwd, session_id=sid)
         tp_has_bytes = bool(entries) or (path.is_file() and path.stat().st_size > 0)
         if not unverified and not ran_verify and tp_has_bytes and not any(_is_user_prompt(e) for e in entries):
             if _has_overflowed_turn_unverified_edit(verif_root, sid):
@@ -4222,6 +3725,14 @@ def main() -> int:
                 sb = True
                 sb_from_pending = True
 
+        def _turn_head_changed() -> bool:
+            if verif_root is None or not sid:
+                return False
+            srec_hc = _read_guard_session_receipt(verif_root, sid)
+            th = str(srec_hc.get("last_turn_head") or "") if isinstance(srec_hc, dict) else ""
+            ch = read_git_head_fast(verif_root)
+            return bool(th and ch and th != ch)
+
         if is_retry:
             active_harness_block_reason(
                 entries, final, cwd=cwd, session_id=sid, persist_on_allow=not unverified,
@@ -4232,7 +3743,7 @@ def main() -> int:
             elif unverified:
                 c_flag: list[bool] = []
                 ed_f = _collect_turn_edited_files(entries, cwd, commit_flag=c_flag)
-                _sync_unverified_edit_receipt(verif_root, sid, unverified_files=ed_f or {"__TURN_EDITED__"}, turn_committed=bool(c_flag and c_flag[0]))
+                _sync_unverified_edit_receipt(verif_root, sid, unverified_files=ed_f or {"__TURN_EDITED__"}, turn_committed=bool(c_flag and c_flag[0]) or _turn_head_changed())
             if is_agy:
                 print(json.dumps({"decision": "allow"}))
             return 0
@@ -4253,9 +3764,14 @@ def main() -> int:
         if unverified:
             c_flag2: list[bool] = []
             ed_f2 = _collect_turn_edited_files(entries, cwd, commit_flag=c_flag2)
-            _sync_unverified_edit_receipt(verif_root, sid, unverified_files=ed_f2 or {"__TURN_EDITED__"}, turn_committed=bool(c_flag2 and c_flag2[0]))
+            _sync_unverified_edit_receipt(verif_root, sid, unverified_files=ed_f2 or {"__TURN_EDITED__"}, turn_committed=bool(c_flag2 and c_flag2[0]) or _turn_head_changed())
         elif ran_verify and not sb and not ah_reason and not review_block:
             _sync_unverified_edit_receipt(verif_root, sid, clear=True)
+        elif not sb and not ah_reason and not review_block and verif_root is not None and sid:
+            srec_done = _read_guard_session_receipt(verif_root, sid)
+            if isinstance(srec_done, dict) and srec_done.get("stop_completed") is not True:
+                srec_done["stop_completed"] = True
+                _write_guard_session_receipt(verif_root, sid, srec_done)
 
         sb_reason = PENDING_UNVERIFIED_REASON if sb_from_pending else REASON
         if sb and ah_reason:
