@@ -427,6 +427,13 @@ class InstallAndUpdateTests(unittest.TestCase):
             )
             self.assertEqual(json.loads(p_g.stdout), {})
 
+            # Single-source digest & HEAD parity between install.sh and _harness_common.py
+            sys.path.insert(0, str(ROOT / "toolkit" / "hooks"))
+            import _harness_common as hc  # noqa: E402
+            vdata_check = json.loads((home / ".claude" / "hooks" / "toolkit" / "version.json").read_text(encoding="utf-8"))
+            self.assertEqual(vdata_check["head_sha"], hc.read_git_head_fast(ROOT))
+            self.assertEqual(vdata_check["core_digest"], hc.compute_core_digest(ROOT))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -2942,6 +2942,88 @@ class GuardCheckTests(unittest.TestCase):
             subprocess.run(["git", "merge", "conflict-br"], cwd=root, check=False, capture_output=True)
             self.assertEqual(_ev("Edit", {"file_path": str(root / "src" / "b.py"), "old_string": "b =", "new_string": "b = 3"}), {})
 
+    def test_normalized_rule1_execution_isolated_home_find_out_of_repo_archive_and_perf(self) -> None:
+        import time
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "repo"
+            root.mkdir()
+            changes = make_managed_repo(root)
+            (root / "src").mkdir(exist_ok=True)
+            (root / "src" / "a.py").write_text("a = 1\n", encoding="utf-8")
+            (root / "specs" / "auth").mkdir(parents=True, exist_ok=True)
+            (root / "specs" / "auth" / "spec.md").write_text(
+                "# Auth\n\n## Purpose\nAuth.\n\n## Requirements\n\n"
+                "### Requirement: [REQ-AUTH-001] Login\nThe system SHALL log in.\n\n"
+                "#### Scenario: ok\n- **WHEN** ok\n- **THEN** ok\n",
+                encoding="utf-8",
+            )
+            (root / "drop.sql").write_text("DROP DATABASE prod;\n", encoding="utf-8")
+            (root / ".env").write_text("SECRET=1\n", encoding="utf-8")
+            ch = add_change(changes, "feat-norm", decisions="- [x] [DEC-01] ok")
+            (ch / ".openspec.yaml").write_text("created: 2026-01-01\n", encoding="utf-8")
+            (ch / "tasks.md").write_text("## File Plan\n- [Modify] `src/a.py`\n\n- [x] 1.1 done\n", encoding="utf-8")
+            subprocess.run(["git", "add", "src", "specs", "drop.sql"], cwd=root, check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-m", "init"], cwd=root, check=True, capture_output=True)
+
+            gdir = Path(tmp) / "gdir"
+            outside = Path(tmp) / "outside"
+            outside.mkdir()
+
+            def _ev(tool_name: str, tool_input: dict, *, cwd_p: Path = root, mode: str = "enforce", sid: str = "s-norm") -> dict:
+                return self._run_hook(
+                    dict(REAL_CLAUDE_SAMPLE, cwd=str(cwd_p), session_id=sid, tool_name=tool_name, tool_input=tool_input),
+                    gdir, mode=mode,
+                )
+
+            # 1) Normalized Rule 1 vectors across pipes, here-strings, docker exec/run, xargs, env -S, arrays, funcs, f-strings, spawnSync
+            for bad_cmd in (
+                'echo "rm -rf /" | sh',
+                'printf "rm -rf ~\\n" | bash',
+                'bash <<< "rm -rf /"',
+                'echo "DROP DATABASE prod;" | docker exec -i pg psql -U postgres',
+                'docker run --rm alpine sh -c "rm -rf /"',
+                "psql -fdrop.sql",
+                'find ~ -name ".DS_Store" -o -name "*.py" -delete',
+                'env -S "rm -rf /"',
+                'printf "/\\n" | xargs rm -rf',
+                'G="add -A"; git $G',
+                'A=(add -A); git "${A[@]}"',
+                "f() { rm -rf /; }; f",
+                'git add "$PWD"',
+                "python3 -c \"d='.'; open(f'{d}/.env', 'w').write('x')\"",
+                "python3 -c \"import subprocess; subprocess.run(args=['git', 'add', '-A'])\"",
+                "node -e \"require('child_process').spawnSync('git', ['add', '-A'])\"",
+                "node -p \"require('fs').writeFileSync('.env', 'X=1')\"",
+                "cp .env .env.prod",
+                "cp .env /tmp/.env.backup",
+            ):
+                res = _ev("Bash", {"command": bad_cmd}, mode="warn")
+                self.assertEqual(res.get("hookSpecificOutput", {}).get("permissionDecision"), "deny", f"Rule 1 escaped: {bad_cmd} -> {res}")
+
+            # 2) Benign ephemeral finds (even under isolated HOME in /tmp), sqlite3 :memory:, in-repo .env.backup, living-spec git restore
+            for safe_cmd in (
+                'find /tmp -name "*.tmp" -delete',
+                'find ~ -maxdepth 2 -name ".DS_Store" -delete',
+                'sqlite3 :memory: "DROP TABLE t;"',
+                "cp .env .env.backup",
+                "git restore specs/auth/spec.md",
+            ):
+                self.assertEqual(_ev("Bash", {"command": safe_cmd}), {}, f"False positive: {safe_cmd}")
+
+            # 3) Out-of-repo `git -C <repo> mv` standard archive move ALLOWED
+            (root / "specs" / "changes" / "archive").mkdir(parents=True, exist_ok=True)
+            self.assertEqual(
+                _ev("Bash", {"command": f"git -C {root} mv specs/changes/feat-norm specs/changes/archive/2026-12-22-feat-norm"}, cwd_p=outside),
+                {},
+            )
+
+            # 4) 1 MB heredoc finishes well under 1s (linear cap)
+            big_cmd = "cat <<'EOF' > /tmp/big_guard_test.txt\n" + ("x" * 1000 + "\n") * 1024 + "EOF\n"
+            t0 = time.monotonic()
+            self.assertEqual(_ev("Bash", {"command": big_cmd}), {})
+            self.assertLess(time.monotonic() - t0, 1.5)
+
 
 if __name__ == "__main__":
     unittest.main()

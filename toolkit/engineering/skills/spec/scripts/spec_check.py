@@ -535,7 +535,7 @@ def is_ephemeral_artifact(rel_path: str, repo_root: Path | None = None) -> bool:
     """True for cache/coverage/test-report/OS artifacts that must never count as production source or UNASKED drift.
 
     Ambiguous build/output names (`dist`, `build`, `out`, `target`, `coverage`) only match at repo/package root
-    (never inside `src/build/...`) and never match structural boundaries or git-tracked source files (Opus P1-1).
+    (never inside `src/build/...`) and never match structural boundaries or git-tracked source files.
     """
     norm_p = _norm_repo_rel(rel_path)
     if is_structural_boundary(norm_p):
@@ -545,7 +545,7 @@ def is_ephemeral_artifact(rel_path: str, repo_root: Path | None = None) -> bool:
         return True
     is_root_build = bool(
         (parts and parts[0] in ROOT_BUILD_ARTIFACT_DIRS)
-        or (len(parts) >= 3 and parts[0] in ("packages", "apps", "services") and parts[2] in ROOT_BUILD_ARTIFACT_DIRS)
+        or (len(parts) >= 3 and parts[0] in ("packages", "apps", "services", "modules", "libs") and parts[2] in ROOT_BUILD_ARTIFACT_DIRS)
     )
     if is_root_build and not _is_git_tracked_rel(repo_root, norm_p):
         return True
@@ -1075,7 +1075,7 @@ def change_capacity_status(
         else:
             age_days = max(0, (ref_today - cdate).days)
     elif base_in:
-        # Fallback to git first-added date ONLY when this active change path exists in baseline_ref (no `--follow` across archive/; Carbon P1-1).
+        # Fallback to git first-added date ONLY when this active change path exists in baseline_ref (no `--follow` across archive/).
         git_added = _git_output(change, ["log", "--diff-filter=A", "--format=%cs", "-1", "--", "proposal.md"])
         if not (git_added and git_added.strip()):
             git_added = _git_output(change, ["log", "--diff-filter=A", "--format=%cs", "-1", "--", "."])
@@ -1282,7 +1282,7 @@ def _archive_dir_names_for_change(change: Path) -> list[str]:
 
 
 def _is_stale_slug_receipt(change: Path, data: dict[str, object]) -> bool:
-    """True when `data` belongs to an older archived incarnation of the same slug (Opus P1-9)."""
+    """True when `data` belongs to an older archived incarnation of the same slug."""
     saved_ino = data.get("change_dir_ino")
     if isinstance(saved_ino, int):
         try:
@@ -1387,7 +1387,7 @@ def _delete_merge_receipt(change: Path, living_path: Path) -> None:
 
 
 def _receipt_matches_known_base(cur_text: str, receipt: dict[str, object]) -> bool:
-    """True when `cur_text` equals any pre-merge baseline recorded in `receipt` (e.g. after `git restore` post-resync; Opus P1-2 & P1-5)."""
+    """True when `cur_text` equals any pre-merge baseline recorded in `receipt` (e.g. after `git restore` post-resync)."""
     cur_sha = _sha256_text(cur_text)
     known = receipt.get("known_base_shas")
     if isinstance(known, list) and cur_sha in known:
@@ -1403,7 +1403,7 @@ def _reconstruct_base_from_receipt(
     """Verify whether `cur_text` can safely rewind using `receipt` WITHOUT clobbering any human edits.
 
     Returns (can_resync, base_exists, base_text_or_None, orphaned_req_names_unused).
-    - Exact match against current or prior merge output SHA of THIS change: safe rewind to true pre-change base (Carbon P2-3a).
+    - Exact match against current or prior merge output SHA of THIS change: safe rewind to true pre-change base.
     - Non-exact match: ONLY safe if human did NOT modify any requirement touched by the prior merge;
       in that case reconstruct a hybrid base from `cur_text` (preserving human's `## Purpose` and
       human's unrelated added/edited requirements!) by reverting ONLY the prior merge's own blocks.
@@ -1746,7 +1746,7 @@ def validate_change(change: Path, require_signoff: bool = False,
         for did in sorted(task_dec_ids - proposal_dec_ids):
             errors.append(f"tasks.md: references unknown decision {did} not present in proposal.md")
 
-    # Carbon P0-3B: Detect capability delta files removed AFTER a prior merge --write (orphaned living spec)
+    # Detect capability delta files removed AFTER a prior merge --write (orphaned living spec)
     cur_delta_caps = {cap for cap, _ in deltas}
     for _rpath, rdata in _list_change_receipts(change):
         rcap = str(rdata.get("capability") or "")
@@ -1961,7 +1961,7 @@ def _plan_capability_with_base(
     if change is not None and base_exists and base_text is not None:
         receipt = _read_merge_receipt(change, living_path)
         if receipt is not None:
-            # Opus P1-2 & P1-5: Living spec reverted back to any recorded pre-merge base (`git restore` / `stash`) -> clean first merge
+            # Living spec reverted back to any recorded pre-merge base (`git restore` / `stash`) -> clean first merge
             if _receipt_matches_known_base(base_text, receipt):
                 receipt = None
             else:
@@ -2023,7 +2023,7 @@ def _plan_capability_with_base(
                              '"<!-- removed scenario: <name> — <reason> -->"')
         blocks[i] = Block(blocks[i].name, mod.without_markers(), blocks[i].line_no)
 
-    # Carbon P0-3A: On first merge (no receipt), refuse to silently clobber uncommitted local edits to targeted blocks
+    # On first merge (no receipt), refuse to silently clobber uncommitted local edits to targeted blocks
     if receipt is None and base_exists and base_text is not None and (delta.modified or delta.removed or delta.renamed):
         head_text = _git_show_head_file(living_path)
         if head_text is not None and head_text != base_text:
@@ -2091,7 +2091,7 @@ def merge_change(change: Path, specs_root: Path, write: bool, retire: set[str], 
     if errors:
         raise MergeError("validation failed; fix these first:\n  " + "\n  ".join(errors))
 
-    # Inline drift check (monorepo-aware & parallel-change-aware; Opus P0-1 fix):
+    # Inline drift check (monorepo-aware and parallel-change-aware):
     # ESCALATE always aborts; UNASKED warns by default (or aborts with --strict-drift) so unrelated hotfixes don't deadlock valid merges.
     managed_root = find_managed_root(change)
     sibling_declared = _approved_sibling_declared_files(change, managed_root)
@@ -2134,7 +2134,7 @@ def merge_change(change: Path, specs_root: Path, write: bool, retire: set[str], 
         plan.append((living, planned_text, delta, base_ex, base_txt, None))
         planned_by_path[living.resolve()] = planned_text
 
-    # Carbon P0-3B: Roll back living specs whose capability delta was deleted after a prior merge --write
+    # Roll back living specs whose capability delta was deleted after a prior merge --write
     for rpath, rdata in _list_change_receipts(change, specs_root=specs_root):
         rcap = str(rdata.get("capability") or "")
         rliv_s = str(rdata.get("living_path") or "")
@@ -2341,7 +2341,7 @@ def _git_output(cwd: Path, args: list[str]) -> str | None:
 
 
 def _change_content_digest(ch: Path) -> str:
-    """Deterministic digest of a change's tracked spec/task/proposal files (deduplicates inherited worktree copies; Opus P2)."""
+    """Deterministic digest of a change's tracked spec/task/proposal files (deduplicates inherited worktree copies)."""
     h = hashlib.sha256()
     files: list[tuple[str, Path]] = []
     for name in ("proposal.md", "design.md", "tasks.md", ".openspec.yaml"):
@@ -2383,7 +2383,7 @@ def _discover_active_changes(changes_root: Path, include_worktrees: bool = True)
                 meta = _parse_simple_yaml(meta_file)
                 if str(meta.get("phase", "")).lower() in ("draft", "parked"):
                     continue
-            # Opus P2: A sibling worktree carrying an untouched inherited copy of the SAME change slug is not a self-conflict
+            # A sibling worktree carrying an untouched inherited copy of the SAME change slug is not a self-conflict
             if prefix and entry.name in primary_digests and _change_content_digest(entry) == primary_digests[entry.name]:
                 continue
             seen_dirs.add(res)
@@ -2602,7 +2602,7 @@ def drift_report(change: Path, specs_root: Path | None = None, git_base: str | N
         except (ValueError, OSError, RuntimeError):
             pkg_prefix = ""
 
-        # Split scope_base (whole change branch for UNASKED) from focus_base (latest slice for backlog folding; Carbon P1-2 / Opus P2-1)
+        # Split scope_base (whole change branch for UNASKED) from focus_base (latest slice for backlog folding)
         focus_base = eff_base
         if git_base is None and auto_git:
             st_cur = _git_output(git_top, ["status", "--porcelain"])
@@ -2679,7 +2679,7 @@ def drift_report(change: Path, specs_root: Path | None = None, git_base: str | N
             for dln in ch_diff.splitlines():
                 if dln.startswith(("+", "-")) and not dln.startswith(("+++", "---")):
                     focus_req_ids.update(REQ_ID_RE.findall(dln))
-        # Match recently touched code paths to capabilities while excluding generic path stop-words (Carbon P2-2)
+        # Match recently touched code paths to capabilities while excluding generic path stop-words
         _drift_stopwords = frozenset({
             "src", "app", "api", "lib", "libs", "pkg", "pkgs", "packages", "service", "services",
             "web", "core", "internal", "common", "shared", "utils", "util", "helpers", "helper",
@@ -2753,20 +2753,35 @@ def drift_report(change: Path, specs_root: Path | None = None, git_base: str | N
             focus_items: list[str] = []
             folded_tasks = 0
             folded_reqs: list[str] = []
-            # Carbon P2-2: derive code_stems from focus_non_spec (not focus_paths) so editing tasks.md still folds unrelated tasks
+            # Derive code_stems from focus_non_spec so editing tasks.md still folds unrelated tasks.
+            # On single-capability changes, fold at task/slice granularity rather than capability granularity.
             code_stems = {Path(fp).stem.lower() for fp in focus_non_spec if len(Path(fp).stem) >= 3}
+            single_cap = len(set(req_to_cap.values())) <= 1
+            matched_task_rids: set[str] = set()
             for f_str, _lbl, line_rids in unfinished_entries:
                 low_body = f_str.partition("): ")[2].lower() if "): " in f_str else f_str.lower()
-                is_rel = bool(line_rids & focus_req_ids) or any(req_to_cap.get(r) in focus_caps for r in line_rids) or any(st in low_body for st in code_stems)
+                cap_match = (not single_cap) and any(req_to_cap.get(r) in focus_caps for r in line_rids)
+                path_match = any(fp.lower() in low_body for fp in focus_non_spec) or any(st in low_body for st in code_stems)
+                is_rel = bool(line_rids & focus_req_ids) or cap_match or path_match
                 if is_rel:
                     focus_items.append(f_str)
+                    matched_task_rids.update(line_rids)
                 else:
                     folded_tasks += 1
             for f_str, rid, cap_of in uncovered_entries:
-                if rid in focus_req_ids or cap_of in focus_caps:
+                cap_match = (not single_cap) and (cap_of in focus_caps)
+                if rid in focus_req_ids or rid in matched_task_rids or cap_match:
                     focus_items.append(f_str)
                 else:
                     folded_reqs.append(rid)
+            if not focus_items and single_cap and total_backlog_candidates > 10:
+                # Surface the next 3 upcoming items when no task explicitly names the edited path
+                for f_str, _, _ in unfinished_entries[:3]:
+                    focus_items.append(f_str)
+                folded_tasks = max(0, len(unfinished_entries) - 3)
+                for f_str, _, _ in uncovered_entries[:3]:
+                    focus_items.append(f_str)
+                folded_reqs = [rid for _, rid, _ in uncovered_entries[3:]]
             if focus_items:
                 diff_lbl = ", ".join(f"`{p}`" for p in focus_paths[:4])
                 lines.append("")
@@ -2803,7 +2818,7 @@ def _has_root_proposal(cand: Path) -> bool:
 
 
 def _is_change_package_dir(cand: Path) -> bool:
-    """True when `cand` is a `.../changes/<slug>/`, `.../changes/archive`, or `.../changes/archive/<slug>/` dir (Carbon P1-1 / Opus P1-6)."""
+    """True when `cand` is a `.../changes/<slug>/`, `.../changes/archive`, or `.../changes/archive/<slug>/` dir."""
     is_active_pkg = cand.parent.name == "changes"
     is_archived_pkg = cand.parent.name == "archive" and cand.parent.parent.name == "changes"
     is_archive_dir = cand.name == "archive" and cand.parent.name == "changes"

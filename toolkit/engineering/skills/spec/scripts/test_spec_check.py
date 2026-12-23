@@ -2354,6 +2354,48 @@ class ActiveHarnessKernelTests(unittest.TestCase):
             self.assertIn("REQ-C1-001", rep_c)
             self.assertNotIn("REQ-C6-005", rep_c)
 
+    def test_single_capability_drift_folding_and_subpackage_ephemeral_artifacts(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            subprocess.run(["git", "init", "-b", "main"], cwd=repo, check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=repo, check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.name", "T"], cwd=repo, check=True, capture_output=True)
+            (repo / "src" / "billing").mkdir(parents=True)
+            (repo / "src" / "billing" / "invoice.py").write_text("x = 1\n", encoding="utf-8")
+            (repo / "src" / "build").mkdir(parents=True)
+            (repo / "src" / "build" / "compiler.py").write_text("c = 1\n", encoding="utf-8")
+            ch = repo / "specs" / "changes" / "single-cap-large"
+            (ch / "specs" / "billing").mkdir(parents=True)
+            (ch / "proposal.md").write_text(
+                "# Billing\n\n## Why\n" + "B" * 60 + "\n\n## What changes\n- Billing\n\n## Non-goals\n- None\n\n## Decisions needing sign-off\n- [x] [DEC-01] Ok\n",
+                encoding="utf-8",
+            )
+            blks = ["# Billing (Delta)\n\n## Purpose\nBilling.\n\n## ADDED Requirements\n"]
+            t_rows = ["## File Plan", "- [Modify] `src/billing/invoice.py`", ""]
+            for i in range(1, 21):
+                rid = f"REQ-BIL-{i:03d}"
+                blks.append(f"### Requirement: [{rid}] bill {i}\nThe system SHALL handle {i}.\n\n#### Scenario: ok\n- **WHEN** ok\n- **THEN** ok\n")
+                t_rows.append(f"- [ ] 1.{i} implement item {i} [{rid}]")
+            (ch / "specs" / "billing" / "spec.md").write_text("\n".join(blks), encoding="utf-8")
+            (ch / "tasks.md").write_text("\n".join(t_rows) + "\n", encoding="utf-8")
+            subprocess.run(["git", "add", "."], cwd=repo, check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-m", "init"], cwd=repo, check=True, capture_output=True)
+
+            # Touch only src/billing/invoice.py: default single-cap drift folds 20-item backlog; --full shows all 20
+            (repo / "src" / "billing" / "invoice.py").write_text("x = 2\n", encoding="utf-8")
+            _, rep_folded = spec_check.drift_report(ch, specs_root=repo / "specs", repo_root=repo, auto_git=True, full=False)
+            _, rep_full = spec_check.drift_report(ch, specs_root=repo / "specs", repo_root=repo, auto_git=True, full=True)
+            self.assertIn("BACKLOG_SUMMARY:", rep_folded, rep_folded)
+            self.assertLess(len(rep_folded.splitlines()), len(rep_full.splitlines()) - 10)
+            self.assertIn("REQ-BIL-020", rep_full)
+            self.assertNotIn("REQ-BIL-020", rep_folded)
+
+            # All 5 monorepo subpackage roots recognize untracked build dirs while tracked src/build stays protected
+            for root_dir in ("packages", "apps", "services", "modules", "libs"):
+                self.assertTrue(spec_check.is_ephemeral_artifact(f"{root_dir}/web/dist/app.js", repo_root=repo))
+                self.assertTrue(spec_check.is_ephemeral_artifact(f"{root_dir}/web/build/out.js", repo_root=repo))
+            self.assertFalse(spec_check.is_ephemeral_artifact("src/build/compiler.py", repo_root=repo))
+
 
 if __name__ == "__main__":
     unittest.main()

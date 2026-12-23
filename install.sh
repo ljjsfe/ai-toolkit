@@ -566,61 +566,29 @@ def _upsert_guard_entry(entries: list, guard_dst: Path, gcmd: str, matcher: str)
     return True
 
 
-def _repo_head_sha() -> str:
-    git_entry = root / ".git"
-    if git_entry.is_file():
-        txt = git_entry.read_text(encoding="utf-8", errors="ignore").strip()
-        if txt.startswith("gitdir:"):
-            gd = Path(txt.split(":", 1)[1].strip())
-            git_entry = gd if gd.is_absolute() else (root / gd)
-    if not git_entry.is_dir():
-        return ""
-    try:
-        head = (git_entry / "HEAD").read_text(encoding="utf-8", errors="ignore").strip()
-    except OSError:
-        return ""
-    if not head.startswith("ref:"):
-        return head
-    ref_name = head.split(":", 1)[1].strip()
-    ref_file = git_entry / ref_name
-    if ref_file.is_file():
-        return ref_file.read_text(encoding="utf-8", errors="ignore").strip()
-    packed = git_entry / "packed-refs"
-    if packed.is_file():
-        for ln in packed.read_text(encoding="utf-8", errors="ignore").splitlines():
-            if ln and not ln.startswith(("#", "^")):
-                parts = ln.split()
-                if len(parts) >= 2 and parts[1] == ref_name:
-                    return parts[0]
-    return ""
-
-
-def _core_digest() -> str:
-    rel_files = (
-        "install.sh",
-        "toolkit/rules/core.md",
-        "toolkit/engineering/skills/spec/scripts/spec_check.py",
-        "toolkit/hooks/_harness_common.py",
-        "toolkit/hooks/guard-check/guard_check.py",
-        "toolkit/hooks/claim-check/claim_check.py",
-    )
-    h = hashlib.sha256()
-    for rel in rel_files:
-        p = root / rel
-        if p.is_file():
-            h.update(rel.encode("utf-8"))
-            h.update(b"\x00")
-            h.update(p.read_bytes())
-    return h.hexdigest()[:16]
+def _load_harness_common():
+    common_py = toolkit / "hooks" / "_harness_common.py"
+    if not common_py.is_file():
+        return None
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("_install_harness_common", common_py)
+    if spec is None or spec.loader is None:
+        return None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
 
 
 def _write_version_manifest(target_name: str, hook_dir: Path, guard_mode_val: str = "enforce") -> None:
     if not apply:
         return
+    hc = _load_harness_common()
+    head_sha = hc.read_git_head_fast(root) if (hc and hasattr(hc, "read_git_head_fast")) else ""
+    digest = hc.compute_core_digest(root) if (hc and hasattr(hc, "compute_core_digest")) else ""
     payload = {
         "source_repo": str(root.resolve()),
-        "head_sha": _repo_head_sha(),
-        "core_digest": _core_digest(),
+        "head_sha": head_sha,
+        "core_digest": digest,
         "target": target_name,
         "guard_mode": guard_mode_val,
         "installed_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),

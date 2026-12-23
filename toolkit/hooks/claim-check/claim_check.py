@@ -1,21 +1,19 @@
 #!/usr/bin/env python3
-"""Stop hook: block completion claims made after editing files without running verification,
+"""Stop hook: block completion claims made after editing files without running real verification,
 and enforce Active Harness spec/audit/sync/ground-truth git reconciliation.
 
-Fires when, in the current turn, the assistant edited or wrote workspace files, ran no
-real verification command (or browser tool) after the last edit, and its final message claims
-success. Also reconciles disk & session commits against File Plan, living specs, metadata,
-and [DRAIN-ONLY] ratchets. Blocks once per stop and fails open on malformed input.
+Uses positive-evidence verification detection (rejecting non-verification utilities, format-writes,
+print-only stubs, masked failures, and selective pipe filters), single-source Shell write analysis
+from `_harness_common.py`, and pre-session `baseline_refs` commit-graph reconciliation.
+Blocks once per stop and fails open on malformed input.
 
 Supports Claude Code, Antigravity (agy), and Codex Stop hook payloads and transcripts.
 """
 from __future__ import annotations
 
 import ast
-import glob
 import hashlib
 import json
-import os
 import posixpath
 import re
 import subprocess
@@ -32,23 +30,16 @@ for _mod_dir in (str(_HOOK_DIR), str(_HOOK_DIR.parent)):
 import _harness_common as _hc  # noqa: E402
 from _harness_common import (  # noqa: E402
     BACKUP_SUFFIXES,
-    CAPTURE_SUFFIXES,
     DOC_SUFFIXES,
     EDIT_TOOLS,
     EPHEMERAL_ARTIFACT_BASENAME_RE,
     EPHEMERAL_CLEANUP_DIRS,
     EXEC_TOOLS as RUN_TOOLS,
-    FAILED_OUTPUT_RE,
-    HEREDOC_INTERPRETER_RE,
     HOOK_DENY_OUTPUT_RE,
-    INPUT_REDIRECT_RE,
-    INTERPRETER_PROGS_RE,
     LIVING_SPEC_PATH_RE,
     PATCH_FILE_RE,
     REDIRECT_RE,
-    ROOT_BUILD_ARTIFACT_DIRS,
     RUN_TOOL_PREFIXES,
-    SCRATCH_TARGET_RE,
     SHELL_PROGS,
     UNCHECKED_DEC_RE,
     _change_declared_files,
@@ -58,8 +49,7 @@ from _harness_common import (  # noqa: E402
     _discover_active_change_dirs,
     _effective_capture_prog,
     _emergency_active,
-    _entry_is_failed as _result_failed,
-    _expand_braces,
+    _expand_shell_vars_rich,
     _expand_tilde,
     _extract_codex_exec_calls,
     _extract_git_head_revert_paths_from_tokens,
@@ -69,6 +59,7 @@ from _harness_common import (  # noqa: E402
     _find_managed_root_for_path as _find_managed_root,
     _git_dir_path,
     _git_dirty_files,
+    _git_fetched_remote_shas,
     _git_in_progress_op,
     _git_ls_tree_ref,
     _git_show_ref,
@@ -79,7 +70,6 @@ from _harness_common import (  # noqa: E402
     _is_managed_repo_dir as _is_managed_repo,
     _is_mcp_apply_edits,
     _is_mcp_run_checks,
-    _is_output_capture_redirect,
     _is_production_source,
     _is_structural_boundary,
     _is_truthy_flag,
@@ -97,21 +87,19 @@ from _harness_common import (  # noqa: E402
     _resolve_codex_transcript,
     _safe_resolve,
     _shlex_tokens,
-    _split_segments as split_segments,
-    _split_segments_with_scopes as split_segments_with_scopes,
     _strip_dot_slash,
     _strip_markdown_fences,
     _strip_quoted_text as _strip_quoted,
     _strip_shell_wrappers as _strip_shell_wrappers_and_keywords,
-    _targets_from_patch_file,
     _tool_cwd,
     _write_receipt,
-    extract_python_ast_info,
+    extract_shell_write_targets,
     log_guard_warning,
+    read_git_head_fast,
     read_guard_mode,
 )
 
-# ---- Stop-specific declarative regexes & policy messages -----------------------------------
+# ---- Stop-specific declarative patterns & policy messages ----------------------------------
 
 FIXED_ADJECTIVE_NOUNS = (
     r"width|height|size|header|footer|nav|navbar|sidebar|position|positioning|"
@@ -136,6 +124,18 @@ NEGATION_EN = re.compile(
 )
 NEGATION_ZH = re.compile(r"[没未不尚若如]")
 CLAUSE_SPLIT = re.compile(r"[.!?;:,\n—–。！？；：，、]")
+SENTENCE_SPLIT = re.compile(r"[.!?\n。！？]")
+CONDITIONAL_SENTENCE_RE = re.compile(
+    r"^\s*(?:if|once|when|unless|assuming|provided|should|whether)\b|^\s*(?:如果|若|一旦|只要|等)",
+    re.IGNORECASE,
+)
+UNVERIFIED_DISCLAIMER_RE = re.compile(
+    r"\b(?:unverified|not\s+(?:yet\s+)?verified|could\s+not\s+run|couldn't\s+run|"
+    r"unable\s+to\s+run|did\s+not\s+run|didn't\s+run|haven't\s+run|have\s+not\s+run|"
+    r"cannot\s+run|can't\s+run|not\s+run\s+(?:yet|here)|without\s+running)\b"
+    r"|未验证|尚未验证|未能运行|无法运行|没跑测试|未运行测试",
+    re.IGNORECASE,
+)
 
 SUBAGENT_TOOLS = frozenset({
     "Agent", "Task", "SendMessage",
@@ -167,29 +167,7 @@ SPEC_SYNC_EXEMPT_RE = re.compile(
     re.I,
 )
 
-# Non-Python inline-script fallback (Python always uses exact stdlib `ast.parse` via `_harness_common`)
-SCRIPT_WRITE_RE = re.compile(
-    r"""\b(?:writeFileSync|writeFile|appendFileSync|appendFile|unlinkSync|rmSync|renameSync|copyFileSync|cpSync)\s*\(|"""
-    r"""\bfs\.(?:write|rm|unlink|rename|copyFile|cp)\s*\("""
-)
-SCRIPT_LITERAL_WRITE_PATTERNS = (
-    re.compile(r"""\b(?:writeFileSync|writeFile|appendFileSync|appendFile|unlinkSync|rmSync)\s*\(\s*['"]([^'"]+)['"]"""),
-    re.compile(r"""\bfs\.(?:writeFileSync|writeFile|rmSync|rm|unlinkSync|unlink)\s*\(\s*['"]([^'"]+)['"]"""),
-)
-SCRIPT_TWO_ARG_DEST_PATTERNS = (
-    re.compile(r"""\bfs\.(?:renameSync|rename|copyFileSync|copyFile|cpSync|cp)\s*\(\s*['"]([^'"]+)['"]\s*,\s*['"]([^'"]+)['"]"""),
-)
-DYNAMIC_SCRIPT_WRITE_RE = re.compile(
-    r"""\b(?:writeFileSync|writeFile|appendFileSync|appendFile|unlinkSync|rmSync|fs\.(?:rm|unlink))\s*\(\s*(?!['"])|"""
-    r"""\bfs\.(?:renameSync|rename|copyFileSync|copyFile|cpSync|cp)\s*\([^)]*,\s*(?!['"])"""
-)
-INTERPRETER_SEG_RE = re.compile(
-    r"^\s*(?:(?:[A-Za-z_][A-Za-z0-9_]*=\S*\s+)*)(?:(?:sudo|env|command|nohup|time|nice)\s+)*"
-    r"(?:python(?:\d+(?:\.\d+)*)?|node|perl|ruby|php|osascript)\b.*\s-(?:[A-Za-z]*[ceE]|r|-)\b",
-    re.S,
-)
-
-# Universal structural pass/failure markers ONLY used when a command masks its real exit code (`| tail`, `|| true`, `; ...`)
+# Pass/failure markers used when a command masks exit status (`| tail`, `|| true`, `; ...`, inline subprocess)
 MASKED_TEST_FAILURE_RE = re.compile(
     r"(?m)(?:^FAILED(?:\s|\(|:|$)|^FAIL(?:\s|:|$)|\b[1-9]\d*\s+failed\b|\b[1-9]\d*\s+failing\b|"
     r"\b[1-9]\d*\s+errors?\b|^\s*#\s*fail\s+[1-9]\d*\b|^\s*[1-9]\d*\s+fail\b|^\s*not ok\s+\d+\b|"
@@ -207,7 +185,7 @@ MASKED_TEST_PASS_RE = re.compile(
     r"\bbuilt in \d|\bCompiled successfully\b|\bSuccessfully compiled\b|"
     r"\bBUILD SUCCESS(?:FUL)?\b|\b(?:TEST|BUILD)\s+SUCCEEDED\b|"
     r"\bApply\s+complete!|\bNo\s+changes\.|"
-    r"\bFinished\s+`?(?:dev|release|test|bench)\b|\bDone in \d|\bRoute \(app\)\b)"
+    r"\bFinished\s+`?(?:dev|release|test|bench)\b|\bDone in \d|\bRoute \((?:app|pages)\)(?=\s|$))"
 )
 _EMPTY_OUTPUT_PLACEHOLDERS = frozenset({
     "(bash completed with no output)",
@@ -215,30 +193,61 @@ _EMPTY_OUTPUT_PLACEHOLDERS = frozenset({
     "(no output)",
 })
 SILENT_VERIFY_PROGS = frozenset({
-    "tsc", "eslint", "ruff", "mypy", "pyright", "flake8", "pylint", "biome", "oxlint", "stylelint",
-    "shellcheck", "hadolint", "black", "isort", "gofmt", "prettier",
+    "tsc", "vue-tsc", "svelte-check", "eslint", "ruff", "mypy", "pyright", "basedpyright",
+    "flake8", "pylint", "pyflakes", "biome", "oxlint", "stylelint", "shellcheck", "hadolint",
+    "black", "isort", "gofmt", "prettier", "golangci-lint", "staticcheck",
 })
-_NON_VERIF_PROGS = frozenset({
-    "ls", "ll", "cat", "head", "tail", "less", "more", "grep", "rg", "ag", "find", "fd",
-    "pwd", "echo", "printf", "wc", "which", "type", "file", "stat", "tree", "du", "df",
-    "env", "printenv", "date", "whoami", "id", "groups", "uname", "hostname", "cd", "pushd", "popd",
-    "true", "false", ":", "mkdir", "chmod", "chown", "sleep", "[", "[[", "test",
-    "export", "unset", "alias", "unalias", "set", "history", "clear", "tput",
-    "basename", "dirname", "realpath", "readlink", "ps", "top", "uptime", "free", "nproc", "lsof",
+
+# Positive-evidence verification runner classification
+_DEDICATED_VERIFY_PROGS = frozenset({
+    "pytest", "py.test", "jest", "vitest", "mocha", "ava", "tap", "uvu", "karma",
+    "jasmine", "qunit", "playwright", "cypress", "maestro", "rspec", "minitest",
+    "phpunit", "ctest", "bats", "k6", "locust", "tox", "nox", "coverage", "nyc", "c8",
+    "behave", "cucumber", "newman", "hurl", "venom", "stryker", "mutmut", "storybook",
+    "tsc", "vue-tsc", "svelte-check", "mypy", "pyright", "basedpyright", "flake8",
+    "pylint", "pyflakes", "bandit", "vulture", "shellcheck", "hadolint", "stylelint",
+    "oxlint", "golangci-lint", "staticcheck", "phpstan", "psalm", "ktlint", "detekt",
+    "swiftlint", "clang-tidy", "cppcheck", "yamllint", "markdownlint", "actionlint",
+    "tflint", "trivy", "semgrep", "gitleaks", "checkov", "xcodebuild",
+    "make", "gmake", "just", "task", "ninja", "buck2", "gradle", "gradlew", "mvn",
+    "mvnw", "ant", "sbt", "lein", "rebar3", "stack", "cabal", "rake", "tsx", "ts-node",
+    "pre-commit", "next", "vite", "webpack", "esbuild", "rollup", "turbo", "nx", "lerna",
+    "biome", "eslint", "ruff", "black", "isort", "prettier", "gofmt", "rubocop", "sqlfluff",
+    "gcc", "g++", "clang", "clang++", "rustc", "javac",
 })
-_NON_VERIF_GIT_SUBS = frozenset({
-    "status", "diff", "log", "show", "branch", "remote", "rev-parse", "ls-files", "blame",
-    "add", "stage", "commit", "switch", "reset", "tag", "stash", "config", "fetch", "pull", "push",
+_SUBCMD_VERIFY_PROGS: dict[str, frozenset[str]] = {
+    "go": frozenset({"test", "vet", "build", "run", "generate"}),
+    "cargo": frozenset({"test", "nextest", "check", "build", "clippy", "bench", "doc", "run", "miri", "audit"}),
+    "dotnet": frozenset({"test", "build", "run", "vstest", "msbuild"}),
+    "swift": frozenset({"test", "build", "run"}),
+    "flutter": frozenset({"test", "analyze", "build", "drive"}),
+    "dart": frozenset({"test", "analyze", "compile", "run"}),
+    "deno": frozenset({"test", "check", "lint", "compile", "run", "task", "bench"}),
+    "zig": frozenset({"test", "build", "run"}),
+    "mix": frozenset({"test", "compile", "credo", "dialyzer", "escript.build"}),
+    "meson": frozenset({"test", "compile"}),
+    "bazel": frozenset({"test", "build", "run"}),
+    "composer": frozenset({"test", "validate", "run-script", "exec"}),
+    "terraform": frozenset({"validate", "plan", "test", "apply"}),
+    "tofu": frozenset({"validate", "plan", "test", "apply"}),
+    "helm": frozenset({"lint", "template", "test"}),
+}
+_LIVE_PROBE_PROGS = frozenset({
+    "curl", "http", "xh", "wget", "grpcurl", "websocat",
+    "psql", "mysql", "mariadb", "sqlite3", "redis-cli", "pg_isready", "mongosh", "mongo",
+    "nc", "dig", "nslookup",
+})
+_PY_VERIFY_MODULES = frozenset({
+    "pytest", "unittest", "mypy", "pyright", "basedpyright", "ruff", "flake8", "pylint",
+    "pyflakes", "coverage", "doctest", "py_compile", "compileall", "build", "tox", "nox",
+    "behave", "nose", "nose2", "bandit", "vulture", "black", "isort", "pre_commit",
 })
 _JS_PKG_NON_VERIF_SUBS = frozenset({
     "install", "i", "add", "remove", "rm", "uninstall", "ci", "update", "up", "upgrade",
-    "init", "link", "unlink", "config", "login", "logout", "whoami", "cache", "prune", "list", "ls", "outdated",
+    "init", "link", "unlink", "config", "login", "logout", "whoami", "cache", "prune",
+    "list", "ls", "outdated", "why", "info", "view", "search", "help", "version", "create",
 })
-_PY_PKG_NON_VERIF_SUBS = frozenset({
-    "install", "uninstall", "download", "wheel", "list", "show", "freeze", "cache", "config",
-    "add", "remove", "sync", "lock", "venv", "pip", "self", "env", "update",
-})
-_SYS_PKG_MGRS = frozenset({"brew", "apt", "apt-get", "apk", "yum", "dnf", "pacman"})
+_JS_SCRIPT_NON_VERIF_NAMES = frozenset({"format", "fmt", "clean", "start", "dev", "serve"})
 _HOST_FLAG_PROGS = frozenset({
     "psql", "mysql", "mariadb", "redis-cli", "ssh", "scp", "sftp", "curl",
     "pg_isready", "mongosh", "mongo", "nc", "telnet", "ping", "rsync", "sqlite3",
@@ -246,6 +255,12 @@ _HOST_FLAG_PROGS = frozenset({
 _PKG_MGR_VALUE_FLAGS = frozenset({
     "-C", "--dir", "--prefix", "--filter", "-F", "--workspace", "-w", "--cwd",
 })
+_RUNNER_VALUE_FLAGS = frozenset({
+    "-p", "--package", "--extra", "--with", "--python", "--directory", "--project",
+    "--group", "--env-file", "-C", "--cwd",
+})
+_SELECTIVE_PIPE_FILTERS = frozenset({"grep", "egrep", "fgrep", "rg", "ag", "head", "awk", "gawk", "cut"})
+_SYSTEM_BIN_PREFIXES = ("/bin/", "/usr/bin/", "/sbin/", "/usr/sbin/", "/opt/homebrew/bin/", "/usr/local/bin/")
 
 SPEC_VALIDATE_REASON = (
     "You edited change spec artifact(s) under `changes/<slug>/` this turn without running "
@@ -290,28 +305,27 @@ REASON = (
 # ---- Completion claim & tool classification ------------------------------------------------
 
 def _negated(text: str, start: int) -> bool:
-    before = CLAUSE_SPLIT.split(text[:start])[-1]
-    return bool(
-        NEGATION_EN.search(" ".join(before.split()[-3:]))
-        or NEGATION_ZH.search(before[-3:])
-    )
+    prefix = text[:start]
+    clause = CLAUSE_SPLIT.split(prefix)[-1]
+    if NEGATION_EN.search(" ".join(clause.split()[-3:])) or NEGATION_ZH.search(clause[-3:]):
+        return True
+    sent = SENTENCE_SPLIT.split(prefix)[-1]
+    return bool(CONDITIONAL_SENTENCE_RE.match(sent))
 
 
 def claims_success(text: str) -> bool:
-    return bool(text) and any(not _negated(text, m.start()) for m in CLAIM.finditer(text))
+    if not text or UNVERIFIED_DISCLAIMER_RE.search(text):
+        return False
+    return any(not _negated(text, m.start()) for m in CLAIM.finditer(text))
 
 
 def _is_edit_tool(name: str, args: object = None) -> bool:
     parsed = _parse_args(args)
     if _is_mcp_apply_edits(name):
-        if isinstance(parsed, dict) and _is_truthy_flag(parsed.get("dryRun")):
-            return False
-        return True
+        return not (isinstance(parsed, dict) and _is_truthy_flag(parsed.get("dryRun")))
     if name not in EDIT_TOOLS:
         return False
-    if isinstance(parsed, dict) and parsed.get("ArtifactMetadata"):
-        return False
-    return True
+    return not (isinstance(parsed, dict) and parsed.get("ArtifactMetadata"))
 
 
 def _is_run_tool(name: str) -> bool:
@@ -324,7 +338,7 @@ def _is_run_tool(name: str) -> bool:
     )
 
 
-# ---- Shell write / verification analysis ---------------------------------------------------
+# ---- Positive-evidence shell verification & shared-IR write analysis -----------------------
 
 def _archive_segment_kind(seg: str) -> str:
     """Return 'mv' for `mv`/`git mv` into `changes/archive/`, 'mkdir' for `mkdir -p .../changes/archive`, else ''."""
@@ -356,237 +370,249 @@ def _archive_segment_kind(seg: str) -> str:
     return ""
 
 
-def _extract_inline_script_info(text: str, is_python: bool = False) -> tuple[bool, list[str]]:
-    """Return (writes_workspace, extracted_paths) using exact stdlib AST for Python, compact fallback for JS."""
-    if is_python:
-        res = extract_python_ast_info(text)
-        if res is not None:
-            py_writes, py_sub_cmds, _ = res
-            paths = [p for _, p in py_writes if p != "<inline-script-write>"]
-            sub_writes = any(_shell_effect(c)[0] for c, _ in py_sub_cmds)
-            return bool(py_writes or sub_writes), paths
-    if not SCRIPT_WRITE_RE.search(text):
-        return False, []
-    paths: list[str] = []
-    matched_spans: list[tuple[int, int]] = []
-    for pat in SCRIPT_TWO_ARG_DEST_PATTERNS:
-        for m in pat.finditer(text):
-            matched_spans.append(m.span())
-            dst_p = m.group(2)
-            if dst_p and not SCRATCH_TARGET_RE.match(_expand_tilde(dst_p)):
-                paths.append(dst_p)
-    for pat in SCRIPT_LITERAL_WRITE_PATTERNS:
-        for m in pat.finditer(text):
-            if any(a <= m.start() < b for a, b in matched_spans):
+def _unwrap_transparent_runners(toks: list[str]) -> list[str]:
+    """Strip transparent command runners (`uv run`, `poetry run`, `npx`, `bundle exec`, etc.)."""
+    u = list(toks)
+    for _ in range(4):
+        if len(u) < 2:
+            break
+        p0 = Path(u[0]).name
+        if p0 in ("uv", "poetry", "pipenv", "pdm", "hatch", "rye", "conda") and u[1] == "run":
+            idx = 2
+            while idx < len(u) and u[idx].startswith("-"):
+                idx += 2 if u[idx] in _RUNNER_VALUE_FLAGS else 1
+            if idx < len(u):
+                u = u[idx:]
                 continue
-            p = m.group(1)
-            if p and not SCRATCH_TARGET_RE.match(_expand_tilde(p)):
-                paths.append(p)
-    if paths:
-        return True, paths
-    return bool(DYNAMIC_SCRIPT_WRITE_RE.search(text)), []
-
-
-def _inline_script_writes_workspace(text: str, require_interpreter: bool = False) -> bool:
-    if require_interpreter:
-        if not INTERPRETER_SEG_RE.search(text):
-            return False
-        toks = _strip_shell_wrappers_and_keywords(_shlex_tokens(text))
-        is_py = bool(toks and Path(toks[0]).name.startswith("python"))
-        if is_py:
-            for idx_c, tok in enumerate(toks[1:], 1):
-                if (tok == "-c" or (tok.startswith("-") and not tok.startswith("--") and "c" in tok[1:])) and idx_c + 1 < len(toks):
-                    w, _ = _extract_inline_script_info(toks[idx_c + 1], is_python=True)
-                    return w
-        w, _ = _extract_inline_script_info(text, is_python=is_py)
-        return w
-    w, _ = _extract_inline_script_info(text, is_python=False)
-    return w
-
-
-def _scratch_script_of_segment(
-    toks: list[str],
-    scratch_scripts: dict[str, str],
-    created_scratch: set[str],
-) -> tuple[str, str | None, bool] | None:
-    if not toks:
-        return None
-    prog = Path(toks[0]).name
-    if not (INTERPRETER_PROGS_RE.match(prog) or prog in SHELL_PROGS):
-        return None
-    rest = toks[1:]
-    script_arg: str | None = None
-    idx = 0
-    while idx < len(rest):
-        tok = rest[idx]
-        if tok in ("-m", "-c", "-e", "-E", "-r", "-W", "-X", "-O", "-I"):
-            if tok in ("-m", "-c", "-e", "-E", "-r"):
-                return None
-            idx += 2
+        if p0 in ("bundle", "pnpm", "yarn", "asdf", "mise") and u[1] == "exec":
+            idx = 2
+            while idx < len(u) and (u[idx] == "--" or u[idx].startswith("-")):
+                if u[idx] == "--":
+                    idx += 1
+                    break
+                idx += 2 if u[idx] in _RUNNER_VALUE_FLAGS else 1
+            if idx < len(u):
+                u = u[idx:]
+                continue
+        if p0 in ("npx", "pnpx", "bunx"):
+            idx = 1
+            while idx < len(u) and u[idx].startswith("-"):
+                idx += 2 if u[idx] in _RUNNER_VALUE_FLAGS else 1
+            if idx < len(u):
+                u = u[idx:]
+                continue
+        if p0 == "yarn" and u[1] == "dlx" and len(u) >= 3:
+            u = u[2:]
             continue
-        if tok.startswith("-"):
-            idx += 1
-            continue
-        script_arg = tok
         break
-    if not script_arg:
-        return None
-    sa = _expand_tilde(script_arg)
-    if Path(sa).name in ("spec_check.py", "check_indexes.py") or not SCRATCH_TARGET_RE.match(sa):
-        return None
-    body: str | None = scratch_scripts.get(sa)
-    if body is None:
-        p = Path(sa)
-        try:
-            if p.is_file() and p.stat().st_size <= 2_000_000:
-                body = p.read_text(encoding="utf-8", errors="replace")
-        except OSError:
-            body = None
-    return prog, body, sa in created_scratch
+    return u
 
 
-def _is_benign_rm_target(raw_p: str) -> bool:
-    exp = _expand_tilde(raw_p).replace("\\", "/")
-    if SCRATCH_TARGET_RE.match(exp):
+def _inline_code_arg(prog: str, rest: list[str]) -> str | None:
+    if prog.startswith("python"):
+        for idx, tok in enumerate(rest):
+            if (tok == "-c" or (tok.startswith("-") and not tok.startswith("--") and "c" in tok[1:])) and idx + 1 < len(rest):
+                return rest[idx + 1]
+    elif prog == "node":
+        for idx, tok in enumerate(rest):
+            if tok in ("-e", "--eval", "-p", "--print") and idx + 1 < len(rest):
+                return rest[idx + 1]
+    elif prog in ("ruby", "perl", "php"):
+        for idx, tok in enumerate(rest):
+            if tok in ("-e", "-E", "-r") and idx + 1 < len(rest):
+                return rest[idx + 1]
+    return None
+
+
+def _is_pure_print_python(code: str) -> bool:
+    """True when Python code only imports stdlib IO/os/sys and prints/writes literal output without testing or asserting."""
+    try:
+        tree = ast.parse(code)
+    except SyntaxError:
+        return False
+    if not tree.body:
         return True
-    low = exp.lower()
-    if any(s in f"/{low}/" for s in ("/specs/", "/openspec/", "/changes/", "/.harness/")):
-        return False
-    if low.endswith(CAPTURE_SUFFIXES) or low.endswith((".pyc", ".pyo", ".tmp", ".bak", ".orig")):
-        return True
-    parts = [p for p in exp.split("/") if p]
-    base = parts[-1] if parts else exp
-    if exp.startswith("/"):
-        if base in EPHEMERAL_CLEANUP_DIRS or base.endswith(".egg-info"):
-            return True
-    else:
-        if any(p in EPHEMERAL_CLEANUP_DIRS or p.endswith(".egg-info") for p in parts):
-            return True
-        if (parts and parts[0] in ROOT_BUILD_ARTIFACT_DIRS) or (
-            len(parts) >= 3 and parts[0] in ("packages", "apps", "services") and parts[2] in ROOT_BUILD_ARTIFACT_DIRS
-        ):
-            return True
-    return bool(EPHEMERAL_ARTIFACT_BASENAME_RE.match(base))
-
-
-def _file_op_mutates_workspace(seg: str, toks: list[str] | None = None) -> bool:
-    tlist = _strip_shell_wrappers_and_keywords(_shlex_tokens(seg)) if toks is None else toks
-    if not tlist:
-        return False
-    prog = Path(tlist[0]).name
-    if prog not in ("rm", "cp", "mv", "touch", "rmdir", "ln", "install", "truncate", "shred"):
-        return False
-    pos = _non_flag_args(tlist[1:])
-    if not pos:
-        return True
-    if prog == "rm":
-        return any(not _is_benign_rm_target(p) for p in pos)
-    if prog in ("cp", "ln", "install") and len(pos) >= 2:
-        return not SCRATCH_TARGET_RE.match(pos[-1])
-    return any(not SCRATCH_TARGET_RE.match(p) for p in pos)
-
-
-def _git_seg_mutates_workspace(seg: str, toks: list[str] | None = None) -> bool:
-    if "git" not in seg:
-        return False
-    tlist = _strip_shell_wrappers_and_keywords(_shlex_tokens(seg)) if toks is None else toks
-    sub = _git_subcommand_with_cwd(tlist, None)
-    if not sub:
-        return False
-    sub_name, rest, _ = sub
-    if sub_name not in ("apply", "am", "checkout", "restore", "reset", "clean", "mv", "rm"):
-        return False
-    if sub_name == "checkout":
-        return not any(t in ("-b", "-B", "--orphan") for t in rest)
-    if sub_name == "reset":
-        return "--hard" in rest or "--merge" in rest
+    for stmt in tree.body:
+        if isinstance(stmt, (ast.Pass, ast.Import, ast.ImportFrom)):
+            if isinstance(stmt, ast.Import) and any(a.name not in ("sys", "os", "builtins") for a in stmt.names):
+                return False
+            if isinstance(stmt, ast.ImportFrom) and stmt.module not in ("sys", "os", "builtins"):
+                return False
+            continue
+        if isinstance(stmt, ast.Assign):
+            if all(isinstance(v, (ast.Constant, ast.List, ast.Tuple)) for v in ast.walk(stmt.value) if isinstance(v, (ast.Call, ast.Attribute))):
+                if not any(isinstance(sub, (ast.Call, ast.Attribute)) for sub in ast.walk(stmt.value)):
+                    continue
+            return False
+        if not (isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Call)):
+            return False
+        fn = stmt.value.func
+        is_print_call = (
+            (isinstance(fn, ast.Name) and fn.id == "print")
+            or (
+                isinstance(fn, ast.Attribute)
+                and fn.attr in ("write", "writelines", "flush")
+                and isinstance(fn.value, ast.Attribute)
+                and fn.value.attr in ("stdout", "stderr")
+                and isinstance(fn.value.value, ast.Name)
+                and fn.value.value.id == "sys"
+            )
+            or (
+                isinstance(fn, ast.Attribute)
+                and fn.attr == "write"
+                and isinstance(fn.value, ast.Name)
+                and fn.value.id == "os"
+            )
+        )
+        if not is_print_call:
+            return False
+        for arg in list(stmt.value.args) + [kw.value for kw in stmt.value.keywords]:
+            if any(isinstance(sub, (ast.Call, ast.Attribute, ast.Subscript)) for sub in ast.walk(arg)):
+                return False
     return True
 
 
-def _is_pure_print_script(prog: str, rest: list[str]) -> bool:
-    """True when `python -c "print('12 passed')"` / `node -e "console.log('OK')"` is a pure print stub with no test/import/assert."""
+def _is_pure_print_script(prog: str, rest: list[str], stdin_code: str | None = None) -> bool:
+    """True when inline/stdin interpreter code is only printing/writing static output (no real verification)."""
+    code = _inline_code_arg(prog, rest)
+    if code is None:
+        code = stdin_code
+    if code is None:
+        return False
     if prog.startswith("python"):
-        code = None
-        for idx, tok in enumerate(rest):
-            if (tok == "-c" or (tok.startswith("-") and not tok.startswith("--") and "c" in tok[1:])) and idx + 1 < len(rest):
-                code = rest[idx + 1]
-                break
-        if code is None:
-            return False
+        return _is_pure_print_python(code)
+    if prog == "node":
+        return bool(
+            re.fullmatch(
+                r"""\s*(?:(?:console\.(?:log|info|warn|error)|process\.(?:stdout|stderr)\.write)\s*\(\s*(?:['"`][^'"`]*['"`]|\d+)\s*\)\s*;?\s*)+""",
+                code,
+            )
+        )
+    if prog in ("ruby", "perl", "php"):
+        return bool(re.fullmatch(r"""\s*(?:(?:puts|print|printf|echo)\s*\(?\s*['"][^'"]*['"]\s*\)?\s*;?\s*)+""", code))
+    return False
+
+
+def _inline_script_masks_subprocess(prog: str, rest: list[str], stdin_code: str | None = None) -> bool:
+    """True when inline python/node spawns a subprocess without enforcing its exit code (e.g. `subprocess.run(['pytest'])`)."""
+    code = _inline_code_arg(prog, rest) or stdin_code
+    if not code:
+        return False
+    if prog.startswith("python"):
         try:
             tree = ast.parse(code)
         except SyntaxError:
             return False
-        if not tree.body:
-            return True
-        for stmt in tree.body:
-            if isinstance(stmt, ast.Pass):
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call):
                 continue
-            if not (isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Call)):
-                return False
-            fn = stmt.value.func
-            if not (isinstance(fn, ast.Name) and fn.id == "print"):
-                return False
-            for arg in list(stmt.value.args) + [kw.value for kw in stmt.value.keywords]:
-                if any(isinstance(sub, (ast.Call, ast.Attribute, ast.Subscript)) for sub in ast.walk(arg)):
-                    return False
-        return True
-    if prog == "node":
-        code = None
-        for idx, tok in enumerate(rest):
-            if tok in ("-e", "--eval") and idx + 1 < len(rest):
-                code = rest[idx + 1]
-                break
-        if code is None:
-            return False
-        return bool(re.fullmatch(r"""\s*(?:console\.(?:log|info|warn|error)\s*\(\s*(?:['"`][^'"`]*['"`]|\d+)\s*\)\s*;?\s*)+""", code))
+            fn = node.func
+            attr = fn.attr if isinstance(fn, ast.Attribute) else (fn.id if isinstance(fn, ast.Name) else "")
+            if attr in ("run", "call", "Popen", "system", "popen"):
+                if attr == "run":
+                    has_check = any(
+                        kw.arg == "check" and isinstance(kw.value, ast.Constant) and kw.value.value is True
+                        for kw in node.keywords
+                    )
+                    if not has_check:
+                        return True
+                else:
+                    return True
+    elif prog == "node":
+        if re.search(r"\b(?:spawnSync|spawn|exec|execFile)\s*\(", code):
+            return True
     return False
 
 
-@lru_cache(maxsize=2048)
-def _is_non_verification_segment(seg: str) -> bool:
-    """Structured token check replacing `READ_ONLY_RE`: rejects read-only commands, no-ops, pkg installs, print stubs, & spec metadata tools."""
+def _dual_mode_formatter_is_check_only(prog: str, rest: list[str]) -> bool:
+    if prog == "black":
+        return any(t in ("--check", "--diff") for t in rest)
+    if prog == "isort":
+        return any(t in ("--check", "--check-only", "--diff", "-c") for t in rest)
+    if prog == "prettier":
+        return any(t in ("--check", "-c", "--list-different", "-l") for t in rest)
+    if prog == "gofmt":
+        return any(t in ("-l", "-d") for t in rest) and "-w" not in rest
+    if prog == "ruff":
+        if any(t in ("--fix", "--unsafe-fixes") for t in rest):
+            return False
+        if "format" in rest:
+            return any(t in ("--check", "--diff") for t in rest)
+        return True
+    if prog == "eslint":
+        return "--fix" not in rest
+    if prog == "biome":
+        if any(t in ("--write", "--unsafe") for t in rest):
+            return False
+        return any(t in ("check", "lint", "ci") for t in rest)
+    if prog == "rubocop":
+        return not any(t in ("-a", "-A", "--autocorrect", "--autocorrect-all") for t in rest)
+    if prog == "sqlfluff":
+        return "lint" in rest
+    if prog in ("next", "vite", "webpack", "esbuild", "rollup", "turbo", "nx", "lerna"):
+        first_pos = next((t for t in rest if not t.startswith("-")), "")
+        return first_pos not in ("dev", "start", "init", "create", "telemetry", "info")
+    return True
+
+
+def _is_verification_segment(
+    seg: str,
+    seg_writes: list[tuple[str, str]] | None = None,
+    *,
+    tokens: list[str] | None = None,
+    heredoc_body: str | None = None,
+) -> bool:
+    """Positive-evidence verification predicate: only real test/build/lint/typecheck/probe/project-script runs pass."""
     clean = re.sub(r"<<HEREDOC_\d+", " ", seg).strip()
     if not clean or re.match(r"^\s*<<HEREDOC_\d+", seg):
-        return True
+        return False
+    if seg_writes and any(m != "archive" for m, _ in seg_writes):
+        return False
     if "archive" in clean and _archive_segment_kind(clean):
-        return True
+        return False
     if ("spec_check.py" in clean or "check_indexes.py" in clean) and _match_spec_tool_segment(clean) is not None:
-        return True
-    toks = _strip_shell_wrappers_and_keywords(_shlex_tokens(clean))
+        return False
+
+    raw_toks = _strip_shell_wrappers_and_keywords(_shlex_tokens(clean)) if tokens is None else list(tokens)
+    if not raw_toks:
+        return False
+    toks = _unwrap_transparent_runners(raw_toks)
     if not toks:
-        return True
-    prog = Path(toks[0]).name
+        return False
+    raw_head = toks[0]
+    prog = Path(raw_head).name
     rest = toks[1:]
-    if prog in _NON_VERIF_PROGS:
-        return True
-    if prog in ("sed", "gsed"):
-        is_inplace = any(t == "--in-place" or (t.startswith("-") and not t.startswith("--") and "i" in t[1:]) for t in rest)
-        if not is_inplace and any(t == "-n" or t == "--quiet" or t == "--silent" for t in rest):
-            return True
-    if prog in ("awk", "gawk"):
-        if not any(t == "-iinplace" or t == "-i" for t in rest) and "system(" not in clean:
-            return True
-    # Opus P2: `--version`, `--help`, `--collect-only`, `--co`, `--list-tests` never execute tests
+
+    # Never accept pure metadata/discovery flags as verification
     non_verif_flags = {"--version", "--help", "--collect-only", "--co", "--list-tests"}
     if prog not in _HOST_FLAG_PROGS:
         non_verif_flags.add("-h")
     if prog != "ctest":
         non_verif_flags.add("-V")
     if any(t in non_verif_flags for t in rest):
-        return True
-    if prog == "rm":
-        pos = _non_flag_args(rest)
-        if pos and all(_is_benign_rm_target(p) for p in pos):
+        return False
+
+    # Nested shell (`bash -c`, `sh -c`, `eval`): require positive verification inside
+    if prog in SHELL_PROGS or prog == "eval":
+        nested = _extract_nested_shell_scripts(toks)
+        if nested:
+            return any(_shell_effect(ns)[1] for ns in nested)
+        # Local shell script execution (`bash scripts/verify.sh`)
+        pos_sh = [t for t in rest if not t.startswith("-")]
+        if pos_sh and Path(pos_sh[0]).name not in ("spec_check.py", "check_indexes.py"):
             return True
-    if prog == "git":
-        sub = _git_subcommand_with_cwd(toks, None)
-        if sub:
-            g_sub, g_args, _ = sub
-            if g_sub in _NON_VERIF_GIT_SUBS:
-                return True
-            if g_sub == "checkout" and any(t in ("-b", "-B") for t in g_args):
-                return True
+        if heredoc_body:
+            return _shell_effect(heredoc_body)[1]
+        return False
+
+    # Category 1: Dedicated test, lint, typecheck, compiler, build runners
+    if prog in _DEDICATED_VERIFY_PROGS:
+        return _dual_mode_formatter_is_check_only(prog, rest)
+
+    # Category 2: Multi-purpose language, package-manager, and infra CLIs
+    if prog in _SUBCMD_VERIFY_PROGS:
+        pos = _non_flag_args(rest)
+        return bool(pos and pos[0] in _SUBCMD_VERIFY_PROGS[prog])
     if prog in ("npm", "pnpm", "yarn", "bun"):
         pos_pkg: list[str] = []
         i = 0
@@ -597,40 +623,76 @@ def _is_non_verification_segment(seg: str) -> bool:
             if not rest[i].startswith("-"):
                 pos_pkg.append(rest[i])
             i += 1
-        if pos_pkg and pos_pkg[0] in _JS_PKG_NON_VERIF_SUBS:
+        if not pos_pkg or pos_pkg[0] in _JS_PKG_NON_VERIF_SUBS:
+            return False
+        if pos_pkg[0] in ("test", "t", "tst", "build", "lint", "typecheck", "check", "verify", "e2e", "audit", "compile"):
             return True
-    if prog in ("pip", "pip3", "pipx", "uv", "poetry"):
-        first_sub = next((t for t in rest if not t.startswith("-")), "")
-        if first_sub in _PY_PKG_NON_VERIF_SUBS:
+        if pos_pkg[0] == "run":
+            return len(pos_pkg) >= 2 and pos_pkg[1] not in _JS_PKG_NON_VERIF_SUBS and pos_pkg[1] not in _JS_SCRIPT_NON_VERIF_NAMES
+        if prog in ("yarn", "pnpm", "bun"):
+            return pos_pkg[0] not in _JS_SCRIPT_NON_VERIF_NAMES and pos_pkg[0] not in ("dlx", "exec")
+        return False
+    if prog == "cmake":
+        return "--build" in rest
+    if prog in ("docker", "podman"):
+        pos = _non_flag_args(rest)
+        return bool(pos and (pos[0] == "build" or (pos[0] == "buildx" and len(pos) >= 2 and pos[1] == "build") or (pos[0] == "compose" and len(pos) >= 2 and pos[1] in ("config", "build", "run"))))
+    if prog == "kubectl":
+        pos = _non_flag_args(rest)
+        return bool(pos and (pos[0] == "diff" or (pos[0] == "apply" and any(t.startswith("--dry-run") for t in rest))))
+
+    # Category 3: Live endpoint / database probes
+    if prog in _LIVE_PROBE_PROGS:
+        return True
+
+    # Category 4: Interpreters (`python -m <mod>`, project test scripts, non-stub inline scripts)
+    if re.match(r"^python(?:\d+(?:\.\d+)*)?$", prog):
+        idx = 0
+        while idx < len(rest):
+            t = rest[idx]
+            if t == "-m" and idx + 1 < len(rest):
+                mod_name = rest[idx + 1].split(".", 1)[0]
+                if mod_name not in _PY_VERIFY_MODULES:
+                    return False
+                return _dual_mode_formatter_is_check_only(mod_name, rest[idx + 2 :])
+            if t == "-c" or (t.startswith("-") and not t.startswith("--") and "c" in t[1:]):
+                return not _is_pure_print_script(prog, rest)
+            if t == "-":
+                return bool(heredoc_body) and not _is_pure_print_script(prog, rest, stdin_code=heredoc_body)
+            if t in ("-W", "-X"):
+                idx += 2
+                continue
+            if t.startswith("-"):
+                idx += 1
+                continue
+            return Path(t).name not in ("spec_check.py", "check_indexes.py")
+        return False
+    if prog in ("node", "ruby", "perl", "php"):
+        if prog == "node" and ("--test" in rest or any(t.startswith("--test-") for t in rest)):
             return True
-    if prog in _SYS_PKG_MGRS:
-        return True
-    if _is_pure_print_script(prog, rest):
-        return True
+        if _inline_code_arg(prog, rest) is not None:
+            return not _is_pure_print_script(prog, rest)
+        if "-" in rest and heredoc_body:
+            return not _is_pure_print_script(prog, rest, stdin_code=heredoc_body)
+        pos_i = [t for t in rest if not t.startswith("-")]
+        return bool(pos_i)
+
+    # Category 5: Project-local executable scripts (`./verify.sh`, `scripts/test.sh`), NEVER system utilities (`/usr/bin/seq`)
+    if raw_head.startswith(("./", "../")) or ("/" in raw_head and not raw_head.startswith(_SYSTEM_BIN_PREFIXES)):
+        return Path(raw_head).name not in ("spec_check.py", "check_indexes.py")
+
     return False
 
 
 def _is_silent_verify_segment(seg: str) -> bool:
-    """True for compilers/linters (`tsc`, `go vet`, `go build`, `eslint`, `ruff`, `mypy`, `cargo check`) that print empty stdout on pass."""
+    """True for compilers/linters (`tsc`, `go vet`, `go build`, `eslint`, `ruff`, `mypy`, `cargo check`) silent on pass."""
     clean = re.sub(r"<<HEREDOC_\d+", " ", seg).strip()
     toks = _strip_shell_wrappers_and_keywords(_shlex_tokens(clean))
     if not toks:
         return False
     if _effective_capture_prog(toks) in SILENT_VERIFY_PROGS:
         return True
-    u = list(toks)
-    while len(u) >= 2:
-        p0 = Path(u[0]).name
-        if p0 in ("uv", "poetry", "pipenv", "pdm", "hatch", "rye") and u[1] == "run":
-            u = u[2:]
-            continue
-        if p0 in ("bundle", "pnpm", "yarn") and u[1] == "exec":
-            u = u[2:]
-            continue
-        if p0 == "npx":
-            u = u[1:]
-            continue
-        break
+    u = _unwrap_transparent_runners(toks)
     if not u:
         return False
     p = Path(u[0]).name
@@ -656,14 +718,16 @@ def _is_silent_verify_segment(seg: str) -> bool:
     return False
 
 
-def _trailing_truncates_tail(trailing: list[tuple[str, int, int, str]]) -> bool:
-    for t_seg, _, _, _ in trailing:
-        clean = re.sub(r"<<HEREDOC_\d+", " ", t_seg).strip()
-        toks = _strip_shell_wrappers_and_keywords(_shlex_tokens(clean))
+def _trailing_has_selective_filter(trailing: list[dict[str, object]], is_pipe: bool) -> bool:
+    """True when a trailing pipe stage filters/truncates lines in a way that can hide failing test lines."""
+    for entry in trailing:
+        toks = _strip_shell_wrappers_and_keywords(_shlex_tokens(str(entry["seg_clean"]).strip()))
         if not toks:
             continue
         p = Path(toks[0]).name
-        if p in ("head", "awk") or (p == "sed" and "-n" in toks[1:]):
+        if p in ("head", "awk", "gawk") or (p in ("sed", "gsed") and "-n" in toks[1:]):
+            return True
+        if is_pipe and p in _SELECTIVE_PIPE_FILTERS:
             return True
     return False
 
@@ -720,24 +784,32 @@ def _format_printf_args(args: list[str]) -> str | None:
     return "".join(out_parts)
 
 
-def _strip_echoed_literals(out_s: str, trailing_segs: list[tuple[str, int, int, str]]) -> str:
+def _strip_echoed_literals(out_s: str, trailing_entries: list[dict[str, object]]) -> str:
+    """Strip literal or variable-expanded `echo`/`printf` text emitted by trailing segments."""
     lines = out_s.splitlines()
-    for t_seg, _, _, _ in trailing_segs:
-        clean = re.sub(r"<<HEREDOC_\d+", " ", t_seg).strip()
+    for entry in trailing_entries:
+        clean = str(entry["seg_clean"]).strip()
         toks = _strip_shell_wrappers_and_keywords(_shlex_tokens(clean))
         if not toks or Path(toks[0]).name not in ("echo", "printf"):
             continue
         if "$?" in clean or "${?}" in clean:
             continue
+        env_vars = entry.get("env_vars") if isinstance(entry.get("env_vars"), dict) else {}
         prog_e = Path(toks[0]).name
-        args = [a for a in toks[1:] if not (prog_e == "echo" and a in ("-n", "-e", "-E"))]
+        raw_args = [a for a in toks[1:] if not (prog_e == "echo" and a in ("-n", "-e", "-E"))]
+        exp_args: list[str] = []
+        for a in raw_args:
+            exp_vals = _expand_shell_vars_rich(a, env_vars)
+            if not exp_vals or exp_vals[0] == "__DYNAMIC__" or "$" in exp_vals[0]:
+                return ""
+            exp_args.append(exp_vals[0])
         if prog_e == "printf":
-            rendered = _format_printf_args(args)
+            rendered = _format_printf_args(exp_args)
             if rendered is None:
                 return ""
             emitted = rendered.strip()
         else:
-            emitted = " ".join(args).strip()
+            emitted = " ".join(exp_args).strip()
         if not emitted:
             continue
         emitted_lines = [ln.strip() for ln in emitted.replace("\\n", "\n").splitlines() if ln.strip()]
@@ -749,43 +821,86 @@ def _strip_echoed_literals(out_s: str, trailing_segs: list[tuple[str, int, int, 
     return "\n".join(lines)
 
 
+def _analyze_cmd_trace(cmd: str, cwd: Path | None = None, repo_root: Path | None = None) -> tuple[list[dict[str, object]], dict[str, dict[str, str]]]:
+    """Run single-source `_harness_common.extract_shell_write_targets` and return per-segment trace + heredoc map."""
+    _, heredocs = _parse_heredocs(cmd)
+    hd_by_idx = {hd["idx"]: hd for hd in heredocs}
+    trace: list[dict[str, object]] = []
+    extract_shell_write_targets(cmd, cwd=cwd, repo_root=repo_root, segment_sink=trace)
+    return trace, hd_by_idx
+
+
+def _seg_heredoc_body(seg: str, hd_by_idx: dict[str, dict[str, str]]) -> str | None:
+    ids = re.findall(r"<<HEREDOC_(\d+)", seg) if "<<HEREDOC_" in seg else []
+    if not ids:
+        return None
+    bodies = [hd_by_idx[i]["body"] for i in ids if i in hd_by_idx]
+    return "\n".join(bodies) if bodies else None
+
+
+def _entry_writes(entry: dict[str, object]) -> bool:
+    seg_c = str(entry.get("seg_clean") or "")
+    if "archive" in seg_c and _archive_segment_kind(seg_c):
+        return False
+    writes = entry.get("writes")
+    if isinstance(writes, list) and any(m != "archive" for m, _ in writes):
+        return True
+    toks = entry.get("tokens") if isinstance(entry.get("tokens"), list) else []
+    if toks and Path(str(toks[0])).name == "git":
+        sub = _git_subcommand_with_cwd([str(t) for t in toks], None)
+        if sub and sub[0] in ("reset", "clean"):
+            if sub[0] == "clean" or "--hard" in sub[1] or "--merge" in sub[1]:
+                return True
+    return False
+
+
 def _verification_run_accepted(cmd: str, out_s: str, has_out: bool, _depth: int = 0) -> bool:
-    """Verify a shell verification command was not masked into hiding a failure (recursively unwraps `bash -c`/`sh -c`)."""
+    """Verify a shell verification command was not masked into hiding a failure."""
     if _depth > 3:
         return False
     norm_out = _normalize_tool_output(out_s)
-    marked, _ = _parse_heredocs(cmd)
-    segs = split_segments_with_scopes(marked)
+    trace, hd_by_idx = _analyze_cmd_trace(cmd)
     last_w = -1
-    for idx, (seg, _, _, _) in enumerate(segs):
-        seg_clean = re.sub(r"<<HEREDOC_\d+", " ", seg)
-        if seg_clean.strip() and _segment_writes(seg_clean):
+    for idx, entry in enumerate(trace):
+        if _entry_writes(entry):
             last_w = idx
-    after = [s for s in segs[last_w + 1 :] if s[0].strip()]
+    after = [e for e in trace[last_w + 1 :] if str(e["seg"]).strip()]
     if not after:
         return False
-    verif_indices = [i for i, (s, _, _, _) in enumerate(after) if not _is_non_verification_segment(s)]
+
+    verif_indices: list[int] = []
+    inline_masked = False
+    for i, entry in enumerate(after):
+        if entry.get("is_meta"):
+            continue
+        seg_s = str(entry["seg"])
+        toks_s = [str(t) for t in (entry.get("tokens") or [])]
+        hd_body = _seg_heredoc_body(seg_s, hd_by_idx)
+        if _is_verification_segment(seg_s, entry.get("writes"), tokens=toks_s, heredoc_body=hd_body):
+            verif_indices.append(i)
+            u_toks = _unwrap_transparent_runners(toks_s)
+            if u_toks and _inline_script_masks_subprocess(Path(u_toks[0]).name, u_toks[1:], stdin_code=hd_body):
+                inline_masked = True
     if not verif_indices:
         return False
 
     # Reject negated (`! pytest`) or backgrounded (`pytest &`) commands that mask failure exit codes
     for i in verif_indices:
-        s_raw = after[i][0].strip()
+        s_raw = str(after[i]["seg"]).strip()
         unq_s = _strip_quoted(s_raw).strip()
-        if after[i][3] == "&" or re.match(r"^!\s+", s_raw) or re.search(r"(?<![>&])&\s*$", unq_s):
+        if after[i]["sep_after"] == "&" or re.match(r"^!\s+", s_raw) or re.search(r"(?<![>&])&\s*$", unq_s):
             return False
 
-    # Opus P1-4: Recursively unwrap nested `bash -c` / `sh -c` / `bash -lc` / `eval` inside verification segments!
+    # Recursively unwrap nested `bash -c` / `sh -c` / `eval`
     for i in verif_indices:
-        s_clean = re.sub(r"<<HEREDOC_\d+", " ", after[i][0]).strip()
-        s_toks = _strip_shell_wrappers_and_keywords(_shlex_tokens(s_clean))
+        s_toks = [str(t) for t in (after[i].get("tokens") or [])]
         nested_scripts = _extract_nested_shell_scripts(s_toks)
         if nested_scripts:
             if not all(_verification_run_accepted(ns, out_s, has_out, _depth=_depth + 1) for ns in nested_scripts):
                 return False
 
-    any_masked = any(
-        after[i][3] in ("|", "||") or (after[i][3] in (";", "\n") and i + 1 < len(after))
+    any_masked = inline_masked or any(
+        after[i]["sep_after"] in ("|", "||") or (after[i]["sep_after"] in (";", "\n") and i + 1 < len(after))
         for i in verif_indices
     )
     if not any_masked:
@@ -794,12 +909,12 @@ def _verification_run_accepted(cmd: str, out_s: str, has_out: bool, _depth: int 
     if norm_out and MASKED_TEST_FAILURE_RE.search(norm_out):
         return False
     if not has_out:
-        return True
+        return not inline_masked
 
     # Earlier masked verification segment redirecting output to an unread file hides failures -> reject
     for i in verif_indices[:-1]:
-        if after[i][3] in (";", "\n", "||"):
-            seg_i = after[i][0]
+        if after[i]["sep_after"] in (";", "\n", "||"):
+            seg_i = str(after[i]["seg_clean"])
             unq_i = _strip_quoted(seg_i)
             redirs_i = [
                 (m.group(1) or m.group(2) or m.group(3) or "").strip("'\"")
@@ -809,25 +924,31 @@ def _verification_run_accepted(cmd: str, out_s: str, has_out: bool, _depth: int 
             redirs_i = [r for r in redirs_i if r]
             if redirs_i:
                 later = after[i + 1 :]
-                if not any(any(Path(r).name in t_seg for r in redirs_i if r != "/dev/null") for t_seg, _, _, _ in later):
+                if not any(any(Path(r).name in str(e["seg_clean"]) for r in redirs_i if r != "/dev/null") for e in later):
                     return False
 
     # Unmasked final verification command in a `;`/`\n` chain (`npm run lint; npm run build`)
     last_idx = len(after) - 1
     if (
-        last_idx in verif_indices
-        and after[last_idx][3] not in ("|", "||")
-        and not any(after[i][3] == "||" for i in verif_indices)
+        not inline_masked
+        and last_idx in verif_indices
+        and after[last_idx]["sep_after"] not in ("|", "||")
+        and not any(after[i]["sep_after"] == "||" for i in verif_indices)
     ):
         return True
 
     v_idx = verif_indices[-1]
-    v_seg, _, _, v_sep = after[v_idx]
+    v_seg = str(after[v_idx]["seg_clean"])
+    v_sep = str(after[v_idx]["sep_after"])
     trailing = after[v_idx + 1 :]
 
+    # Selective pipe filter (`| grep "^ok"`, `| head`, `| sed -n`) can strip failing lines while keeping passing ones
+    if v_sep == "|" and _trailing_has_selective_filter(trailing, is_pipe=True):
+        return False
+
     # Trailing `echo`/`printf` printing real `$?`: check ONLY last non-empty line
-    for t_seg, _, _, _ in trailing:
-        t_clean = re.sub(r"<<HEREDOC_\d+", " ", t_seg).strip()
+    for entry in trailing:
+        t_clean = str(entry["seg_clean"]).strip()
         if re.match(r"^\s*(?:echo|printf)\b", t_clean) and ("$?" in t_clean or "${?}" in t_clean):
             non_empty = [ln.strip() for ln in norm_out.splitlines() if ln.strip()]
             if not non_empty:
@@ -839,7 +960,7 @@ def _verification_run_accepted(cmd: str, out_s: str, has_out: bool, _depth: int 
     if eff_out.strip() and MASKED_TEST_PASS_RE.search(eff_out):
         return True
 
-    if _is_silent_verify_segment(v_seg) and v_sep != "||":
+    if not inline_masked and _is_silent_verify_segment(v_seg) and v_sep != "||":
         unq_v = _strip_quoted(v_seg)
         v_redirs = [
             (m.group(1) or m.group(2) or m.group(3) or "").strip("'\"")
@@ -847,176 +968,81 @@ def _verification_run_accepted(cmd: str, out_s: str, has_out: bool, _depth: int 
             if not (m.start() < len(unq_v) and unq_v[m.start()] == " ")
         ]
         v_redirs = [r for r in v_redirs if r]
-        reads_redir = any(any(Path(r).name in t_seg for r in v_redirs if r != "/dev/null") for t_seg, _, _, _ in trailing)
-        silent_out = eff_out if _trailing_truncates_tail(trailing) else _strip_pkg_mgr_banners(eff_out)
+        reads_redir = any(any(Path(r).name in str(e["seg_clean"]) for r in v_redirs if r != "/dev/null") for e in trailing)
+        silent_out = eff_out if _trailing_has_selective_filter(trailing, is_pipe=False) else _strip_pkg_mgr_banners(eff_out)
         if silent_out.strip() == "" and (not v_redirs or reads_redir):
             return True
 
     return False
 
 
-def _segment_writes(
-    seg: str,
-    scratch_scripts: dict[str, str] | None = None,
-    created_scratch: set[str] | None = None,
-    _depth: int = 0,
-) -> bool:
-    if _depth > 3 or ("archive" in seg and _archive_segment_kind(seg)):
-        return False
-    toks = _strip_shell_wrappers_and_keywords(_shlex_tokens(seg))
-    if re.search(r"\bsed\s+(-[a-zA-Z]*i\b|--in-place)|\bperl\s+-[a-zA-Z]*i|\bpatch\s", seg) or _git_seg_mutates_workspace(seg, toks):
-        return True
-    if _file_op_mutates_workspace(seg, toks):
-        return True
-    if _inline_script_writes_workspace(seg, require_interpreter=True):
-        return True
-    for nested in _extract_nested_shell_scripts(toks):
-        w, _ = _shell_effect(nested, _depth=_depth + 1, _scratch_scripts=scratch_scripts)
-        if w:
-            return True
-    s_info = _scratch_script_of_segment(toks, scratch_scripts or {}, created_scratch or set())
-    if s_info is not None:
-        s_prog, s_body, s_created = s_info
-        if s_body is not None:
-            if s_prog in SHELL_PROGS:
-                w, _ = _shell_effect(s_body, _depth=_depth + 1, _scratch_scripts=scratch_scripts)
-                if w:
-                    return True
-            else:
-                w, _ = _extract_inline_script_info(s_body, is_python=s_prog.startswith("python"))
-                if w:
-                    return True
-        elif s_created:
-            return True
-    if toks and Path(toks[0]).name == "tee":
-        for t in _non_flag_args(toks[1:]):
-            if t != "-" and not SCRATCH_TARGET_RE.match(_expand_tilde(t)):
-                return True
-    if ">" in seg:
-        unquoted = _strip_quoted(seg)
-        for m in REDIRECT_RE.finditer(seg):
-            if m.start() < len(unquoted) and unquoted[m.start()] == " ":
-                continue
-            target = m.group(1) or m.group(2) or m.group(3) or ""
-            if not target or SCRATCH_TARGET_RE.match(_expand_tilde(target)):
-                continue
-            if _is_output_capture_redirect(seg, toks, target):
-                continue
-            return True
-    return False
-
-
 @lru_cache(maxsize=2048)
-def _shell_effect_pure(cmd: str) -> tuple[bool, bool]:
-    return _shell_effect_impl(cmd, _depth=0, _scratch_scripts=None)
-
-
-def _shell_effect(
-    cmd: str, _depth: int = 0, _scratch_scripts: dict[str, str] | None = None
-) -> tuple[bool, bool]:
-    if _depth == 0 and not _scratch_scripts:
-        return _shell_effect_pure(cmd)
-    return _shell_effect_impl(cmd, _depth=_depth, _scratch_scripts=_scratch_scripts)
-
-
-def _shell_effect_impl(
-    cmd: str, _depth: int = 0, _scratch_scripts: dict[str, str] | None = None
-) -> tuple[bool, bool]:
-    """(writes files, runs something non-read-only after its last write) for one shell command."""
-    if _depth > 3:
-        return False, False
-    marked, heredocs = _parse_heredocs(cmd)
-    hd_by_idx = {hd["idx"]: hd for hd in heredocs}
-    scratch_scripts: dict[str, str] = dict(_scratch_scripts) if _scratch_scripts else {}
-    created_scratch: set[str] = set()
-    segments = split_segments(marked)
-    write_idx: list[int] = []
-    for idx, seg in enumerate(segments):
-        seg_hd_ids = re.findall(r"<<HEREDOC_(\d+)", seg) if "<<HEREDOC_" in seg else []
-        seg_clean = re.sub(r"<<HEREDOC_\d+", " ", seg) if seg_hd_ids else seg
-        redirs: list[str] = []
-        if ">" in seg_clean:
-            unq = _strip_quoted(seg_clean)
-            for m in REDIRECT_RE.finditer(seg_clean):
-                if m.start() < len(unq) and unq[m.start()] == " ":
-                    continue
-                t = m.group(1) or m.group(2) or m.group(3) or ""
-                if t:
-                    redirs.append(t)
-        toks = _strip_shell_wrappers_and_keywords(_shlex_tokens(seg_clean))
-        prog = Path(toks[0]).name if toks else ""
-        for rt in redirs:
-            rt_exp = _expand_tilde(rt)
-            if SCRATCH_TARGET_RE.match(rt_exp):
-                created_scratch.add(rt_exp)
-                if seg_hd_ids:
-                    scratch_scripts[rt_exp] = "\n".join(hd_by_idx[h]["body"] for h in seg_hd_ids if h in hd_by_idx)
-                elif prog in ("echo", "printf") and len(toks) > 1:
-                    scratch_scripts[rt_exp] = " ".join(toks[1:])
-        seg_writes = _segment_writes(seg_clean, scratch_scripts=scratch_scripts, created_scratch=created_scratch, _depth=_depth)
-        if not seg_writes and seg_hd_ids:
-            if redirs and any(not SCRATCH_TARGET_RE.match(_expand_tilde(t)) for t in redirs):
-                seg_writes = True
-            for hid in seg_hd_ids:
-                hd = hd_by_idx.get(hid)
-                if hd and HEREDOC_INTERPRETER_RE.match(hd["opener"]):
-                    if prog in SHELL_PROGS:
-                        w_sub, _ = _shell_effect(hd["body"], _depth=_depth + 1, _scratch_scripts=scratch_scripts)
-                        if w_sub:
-                            seg_writes = True
-                    else:
-                        is_py = prog.startswith("python") or bool(re.search(r"\bpython(?:\d+(?:\.\d+)*)?\b", hd["opener"]))
-                        w_sub, _ = _extract_inline_script_info(hd["body"], is_python=is_py)
-                        if w_sub:
-                            seg_writes = True
-        if seg_writes:
-            write_idx.append(idx)
+def _shell_effect(cmd: str) -> tuple[bool, bool]:
+    """(writes workspace files, runs positive verification after the last write) via shared Shell IR."""
+    trace, hd_by_idx = _analyze_cmd_trace(cmd)
+    write_idx = [i for i, entry in enumerate(trace) if _entry_writes(entry)]
     last_write = max(write_idx, default=-1)
-    after = segments[last_write + 1 :] if last_write >= 0 else segments
-    runs = any(not _is_non_verification_segment(seg) for seg in after)
+    after = trace[last_write + 1 :] if last_write >= 0 else trace
+    runs = any(
+        not e.get("is_meta")
+        and _is_verification_segment(
+            str(e["seg"]),
+            e.get("writes"),
+            tokens=[str(t) for t in (e.get("tokens") or [])],
+            heredoc_body=_seg_heredoc_body(str(e["seg"]), hd_by_idx),
+        )
+        for e in after
+    )
     return last_write >= 0, runs
 
 
 # ---- Transcript parsing & core Stop verification gate --------------------------------------
 
-def review_needs_refutation(entries: list[dict], final_text: str | None = None) -> bool:
-    start = max((i for i, e in enumerate(entries) if _is_user_prompt(e)), default=-1)
-    turn = entries[start + 1 :]
-    has_asst, dispatched, text = False, False, ""
-    for e in turn:
+def _iter_turn_events(turn: list[dict]):
+    """Yield unified `('tool', name, args, call_id)` and `('text', text, None, None)` events across Claude/AGY/Codex."""
+    for row_idx, e in enumerate(turn):
         etype = e.get("type")
         if etype == "assistant":
-            has_asst = True
             msg = e.get("message")
             for c in (msg.get("content", []) if isinstance(msg, dict) else []) or []:
-                if isinstance(c, dict) and c.get("type") == "tool_use" and c.get("name") in SUBAGENT_TOOLS:
-                    dispatched = True
-                elif isinstance(c, dict) and c.get("type") == "text":
-                    text = c.get("text", "")
+                if not isinstance(c, dict):
+                    continue
+                if c.get("type") == "tool_use":
+                    yield ("tool", c.get("name", ""), c.get("input"), c.get("id"))
+                elif c.get("type") == "text":
+                    yield ("text", c.get("text", ""), None, None)
         elif etype == "PLANNER_RESPONSE":
-            has_asst = True
             content = e.get("content")
             if isinstance(content, str) and content:
-                text = content
-            for tc in e.get("tool_calls") or []:
-                if isinstance(tc, dict) and tc.get("name") in SUBAGENT_TOOLS:
-                    dispatched = True
+                yield ("text", content, None, None)
+            for tc_idx, tc in enumerate(e.get("tool_calls") or []):
+                if isinstance(tc, dict):
+                    cid = tc.get("id") or tc.get("call_id") or f"agy:{row_idx}:{tc_idx}"
+                    yield ("tool", tc.get("name", ""), tc.get("args"), str(cid))
         elif etype == "response_item":
             p = e.get("payload", {})
             if not isinstance(p, dict):
                 continue
             ptype = p.get("type")
             if ptype in ("function_call", "custom_tool_call"):
-                has_asst = True
-                if p.get("name") in SUBAGENT_TOOLS:
-                    dispatched = True
+                yield ("tool", p.get("name", ""), p.get("arguments", p.get("input")), p.get("call_id") or p.get("id"))
             elif ptype == "message" and p.get("role") == "assistant":
-                has_asst = True
                 parts = p.get("content", [])
                 if isinstance(parts, list):
                     texts = [c.get("text", "") for c in parts if isinstance(c, dict) and c.get("type") in ("output_text", "text")]
                     if texts:
-                        text = "".join(texts)
+                        yield ("text", "".join(texts), None, None)
+
+
+def review_needs_refutation(entries: list[dict], final_text: str | None = None) -> bool:
+    start = max((i for i, e in enumerate(entries) if _is_user_prompt(e)), default=-1)
+    has_asst, dispatched, text = False, False, ""
+    for kind, a, _, _ in _iter_turn_events(entries[start + 1 :]):
+        has_asst = True
+        if kind == "tool" and a in SUBAGENT_TOOLS:
+            dispatched = True
+        elif kind == "text":
+            text = str(a)
     text = final_text if final_text is not None else text
     return (
         has_asst
@@ -1136,8 +1162,8 @@ def _severe_findings(text: str) -> bool:
     return False
 
 
-def _eval_verification_state(entries: list[dict], final_text: str | None = None) -> tuple[bool, bool]:
-    """Return (has_unverified_edit, blocks_completion_claim) in a single pass over the current turn."""
+def _eval_verification_state(entries: list[dict], final_text: str | None = None) -> tuple[bool, bool, bool]:
+    """Return `(has_unverified_edit, blocks_completion_claim, ran_verified_check)` for the current turn."""
     start = max((i for i, e in enumerate(entries) if _is_user_prompt(e)), default=-1)
     turn = entries[start + 1 :]
     failed_ids = _collect_failed_call_ids(turn)
@@ -1206,46 +1232,16 @@ def _eval_verification_state(entries: list[dict], final_text: str | None = None)
                     return
                 last_run = step + 0.5 if writes else step
 
-    for row_idx, e in enumerate(turn):
-        etype = e.get("type")
-        if etype == "assistant":
-            msg = e.get("message")
-            for c in (msg.get("content", []) if isinstance(msg, dict) else []) or []:
-                if not isinstance(c, dict):
-                    continue
-                step += 1
-                if c.get("type") == "tool_use":
-                    record(c.get("name", ""), c.get("input"), c.get("id"))
-                elif c.get("type") == "text":
-                    transcript_text = c.get("text", "")
-        elif etype == "PLANNER_RESPONSE":
-            content = e.get("content")
-            if isinstance(content, str) and content:
-                transcript_text = content
-            for tc_idx, tc in enumerate(e.get("tool_calls") or []):
-                if not isinstance(tc, dict):
-                    continue
-                step += 1
-                cid = tc.get("id") or tc.get("call_id") or f"agy:{row_idx}:{tc_idx}"
-                record(tc.get("name", ""), tc.get("args"), str(cid))
-        elif etype == "response_item":
-            p = e.get("payload", {})
-            if not isinstance(p, dict):
-                continue
-            ptype = p.get("type")
-            if ptype in ("function_call", "custom_tool_call"):
-                step += 1
-                record(p.get("name", ""), p.get("arguments", p.get("input")), p.get("call_id") or p.get("id"))
-            elif ptype == "message" and p.get("role") == "assistant":
-                parts = p.get("content", [])
-                if isinstance(parts, list):
-                    texts = [c.get("text", "") for c in parts if isinstance(c, dict) and c.get("type") in ("output_text", "text")]
-                    if texts:
-                        transcript_text = "".join(texts)
+    for kind, a, b, cid in _iter_turn_events(turn):
+        step += 1
+        if kind == "tool":
+            record(str(a), b, cid)
+        else:
+            transcript_text = str(a)
 
     text = final_text if final_text is not None else transcript_text
     unverified = last_edit >= 0 and last_run < last_edit
-    return unverified, unverified and claims_success(text)
+    return unverified, unverified and claims_success(text), last_run >= 0
 
 
 def should_block(entries: list[dict], final_text: str | None = None) -> bool:
@@ -1276,10 +1272,6 @@ def _write_guard_session_receipt(repo_root: Path, session_id: str, data: dict) -
     _write_receipt(_receipt_dir(), _session_receipt_key(repo_root, session_id), data)
 
 
-def _change_is_parked(change: Path) -> bool:
-    return _change_phase(change) in ("parked", "draft")
-
-
 def _norm_rel_path(
     raw: str,
     repo_root: Path | None,
@@ -1287,12 +1279,11 @@ def _norm_rel_path(
     *,
     repo_root_res: Path | None = None,
 ) -> str:
-    """Resolve `raw` to a repo-relative POSIX path (ELOOP-safe via `_safe_resolve` across Py3.9–3.15)."""
     s = unicodedata.normalize("NFC", _expand_tilde(raw.strip().strip("'\"")).replace("\\", "/"))
-    if not s:
+    if not s or s == "<inline-script-write>":
         return ""
     if repo_root is not None:
-        if s.startswith("$") and SCRATCH_TARGET_RE.match(s):
+        if s.startswith("$") and _hc.SCRATCH_TARGET_RE.match(s):
             return ""
         p = Path(s)
         if not p.is_absolute():
@@ -1307,7 +1298,7 @@ def _norm_rel_path(
             return ""
         norm = posixpath.normpath(unicodedata.normalize("NFC", rel))
     else:
-        if SCRATCH_TARGET_RE.match(s):
+        if _hc.SCRATCH_TARGET_RE.match(s):
             return ""
         norm = posixpath.normpath(s)
     while norm.startswith("./"):
@@ -1335,17 +1326,7 @@ def _is_prod_source_path(rel: str, repo_root: Path | None = None) -> bool:
 
 
 def _proposal_has_open_decisions(prop: Path) -> bool:
-    mod = _load_spec_check()
-    if mod is not None and hasattr(mod, "_unchecked_signoff_items"):
-        try:
-            return bool(mod._unchecked_signoff_items(prop))
-        except Exception:
-            pass
-    try:
-        txt = _strip_markdown_fences(prop.read_text(encoding="utf-8", errors="replace"))
-    except OSError:
-        return False
-    return bool(UNCHECKED_DEC_RE.search(txt))
+    return bool(_hc._proposal_unchecked_decisions(prop))
 
 
 def _has_active_spec_bearing_change(repo_root: Path, agent_created_emergencies: set[str] | None = None) -> bool:
@@ -1372,10 +1353,7 @@ def _has_active_spec_bearing_change(repo_root: Path, agent_created_emergencies: 
                 ptxt = prop.read_text(encoding="utf-8", errors="replace").lower()
             except OSError:
                 ptxt = ""
-            if (
-                "no spec delta: observable behaviour unchanged" in ptxt
-                or "no spec delta: observable behavior unchanged" in ptxt
-            ):
+            if "no spec delta: observable behaviour unchanged" in ptxt or "no spec delta: observable behavior unchanged" in ptxt:
                 continue
         return True
     return False
@@ -1426,30 +1404,6 @@ def _has_open_active_decisions(
     return True
 
 
-def _expand_loop_target(tok: str, loop_vars: dict[str, list[str]]) -> list[str]:
-    m = re.fullmatch(r"\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?", tok)
-    if m and m.group(1) in loop_vars:
-        return list(loop_vars[m.group(1)])
-    return [tok]
-
-
-def _expand_target_globs(raw: str, cwd_path: Path | None) -> list[str]:
-    out: list[str] = []
-    expanded = _expand_braces(_expand_tilde(raw))
-    items = expanded if expanded is not None else [_expand_tilde(raw)]
-    for item in items:
-        if any(ch in item for ch in ("*", "?", "[")):
-            full = item if os.path.isabs(item) else (os.path.join(str(cwd_path), item) if cwd_path is not None else item)
-            try:
-                ms = sorted(glob.glob(full, recursive=True))
-            except OSError:
-                ms = []
-            out.extend(ms if ms else [item])
-        else:
-            out.append(item)
-    return out
-
-
 def _match_spec_tool_segment(seg: str) -> str | None:
     if "spec_check.py" not in seg and "check_indexes.py" not in seg:
         return None
@@ -1459,11 +1413,7 @@ def _match_spec_tool_segment(seg: str) -> str | None:
         if rm.start() < len(unq) and unq[rm.start()] == " ":
             continue
         seg_no_redir = seg_no_redir[: rm.start()] + " " + seg_no_redir[rm.end() :]
-    toks = _strip_shell_wrappers_and_keywords(_shlex_tokens(seg_no_redir))
-    if not toks:
-        return None
-    if Path(toks[0]).name in ("uv", "poetry") and len(toks) >= 3 and toks[1] == "run":
-        toks = toks[2:]
+    toks = _unwrap_transparent_runners(_strip_shell_wrappers_and_keywords(_shlex_tokens(seg_no_redir)))
     if not toks:
         return None
     prog = Path(toks[0]).name
@@ -1525,181 +1475,6 @@ def _spec_output_satisfies(kind: str, out_txt: str | None, masked_exit: bool) ->
     return True
 
 
-def _shell_write_target_paths(
-    seg: str,
-    cwd_path: Path | None = None,
-    loop_vars: dict[str, list[str]] | None = None,
-    scratch_scripts: dict[str, str] | None = None,
-    created_scratch: set[str] | None = None,
-) -> list[str]:
-    targets: list[str] = []
-    lvars = loop_vars or {}
-    unquoted = _strip_quoted(seg)
-    seg_no_redir = seg
-    redir_targets: list[str] = []
-    for m in REDIRECT_RE.finditer(seg):
-        if m.start() < len(unquoted) and unquoted[m.start()] == " ":
-            continue
-        t = (m.group(1) or m.group(2) or m.group(3) or "").strip("'\"")
-        if t:
-            redir_targets.append(t)
-    input_redirs: list[str] = []
-    for m_in in INPUT_REDIRECT_RE.finditer(seg):
-        if m_in.start() < len(unquoted) and unquoted[m_in.start()] == " ":
-            continue
-        in_t = m_in.group(1) or m_in.group(2) or m_in.group(3) or ""
-        if in_t:
-            input_redirs.append(in_t)
-    for rm in reversed(list(ALL_REDIR_STRIP_RE.finditer(seg))):
-        if rm.start() < len(unquoted) and unquoted[rm.start()] == " ":
-            continue
-        seg_no_redir = seg_no_redir[: rm.start()] + " " + seg_no_redir[rm.end() :]
-
-    toks = _strip_shell_wrappers_and_keywords(_shlex_tokens(seg_no_redir))
-    cmd = Path(toks[0]).name if toks else ""
-    args = toks[1:] if toks else []
-
-    for t in redir_targets:
-        for exp in _expand_loop_target(t, lvars):
-            exp_t = _expand_tilde(exp)
-            if not exp_t or SCRATCH_TARGET_RE.match(exp_t) or _is_output_capture_redirect(seg, toks, exp_t):
-                continue
-            targets.extend(_expand_target_globs(exp_t, cwd_path))
-
-    if INTERPRETER_SEG_RE.search(seg):
-        code_str = seg
-        is_py = cmd.startswith("python")
-        if is_py:
-            for idx_c, tok in enumerate(args):
-                if (tok == "-c" or (tok.startswith("-") and not tok.startswith("--") and "c" in tok[1:])) and idx_c + 1 < len(args):
-                    code_str = args[idx_c + 1]
-                    break
-        _, inline_paths = _extract_inline_script_info(code_str, is_python=is_py)
-        targets.extend(inline_paths)
-    else:
-        s_info = _scratch_script_of_segment(toks, scratch_scripts or {}, created_scratch or set())
-        if s_info is not None and s_info[1] is not None and s_info[0] not in SHELL_PROGS:
-            _, sc_paths = _extract_inline_script_info(s_info[1], is_python=s_info[0].startswith("python"))
-            targets.extend(sc_paths)
-
-    if toks:
-        if cmd in ("tee", "rm", "unlink", "truncate", "shred"):
-            for a in _non_flag_args(args):
-                if SCRATCH_TARGET_RE.match(_expand_tilde(a)):
-                    continue
-                for exp in _expand_loop_target(a, lvars):
-                    targets.extend(_expand_target_globs(exp, cwd_path))
-        elif cmd in ("cp", "mv", "ln", "install"):
-            non_flags = _non_flag_args(args)
-            if len(non_flags) >= 2:
-                srcs, dest = non_flags[:-1], non_flags[-1]
-                if cmd == "mv":
-                    for s in srcs:
-                        if not SCRATCH_TARGET_RE.match(_expand_tilde(s)):
-                            for exp in _expand_loop_target(s, lvars):
-                                targets.extend(_expand_target_globs(exp, cwd_path))
-                if not SCRATCH_TARGET_RE.match(_expand_tilde(dest)):
-                    for exp_d in _expand_loop_target(dest, lvars):
-                        d_abs = Path(_expand_tilde(exp_d))
-                        if not d_abs.is_absolute() and cwd_path is not None:
-                            d_abs = cwd_path / d_abs
-                        if exp_d.endswith("/") or exp_d in (".", "..") or len(srcs) > 1 or d_abs.is_dir():
-                            for s in srcs:
-                                s_name = Path(s).name
-                                if s_name and s_name not in (".", ".."):
-                                    targets.append(str(d_abs / s_name))
-                        else:
-                            targets.append(exp_d)
-        elif cmd in ("sed", "gsed"):
-            has_ef = any(a in ("-e", "-f") or a.startswith(("-e", "-f")) for a in args)
-            files: list[str] = []
-            i = 0
-            while i < len(args):
-                a = args[i]
-                if a in ("-e", "-f"):
-                    i += 2
-                    continue
-                if a == "-i" or (a.startswith("-") and not a.startswith("--") and a.endswith("i") and len(a) <= 4):
-                    i += 1
-                    if i < len(args) and (args[i] == "" or (args[i].startswith(".") and "/" not in args[i])):
-                        i += 1
-                    continue
-                if a.startswith("-"):
-                    i += 1
-                    continue
-                files.append(a)
-                i += 1
-            if not has_ef and files:
-                files = files[1:]
-            for f in files:
-                for exp in _expand_loop_target(f, lvars):
-                    if exp and not SCRATCH_TARGET_RE.match(_expand_tilde(exp)):
-                        targets.extend(_expand_target_globs(exp, cwd_path))
-        elif cmd == "perl":
-            has_e = any(a in ("-e", "-E") or a.startswith(("-e", "-E")) for a in args)
-            files = []
-            i = 0
-            while i < len(args):
-                a = args[i]
-                if a in ("-e", "-E"):
-                    i += 2
-                    continue
-                if a.startswith("-"):
-                    i += 1
-                    continue
-                files.append(a)
-                i += 1
-            if not has_e and files:
-                files = files[1:]
-            for f in files:
-                for exp in _expand_loop_target(f, lvars):
-                    if exp and not SCRATCH_TARGET_RE.match(_expand_tilde(exp)):
-                        targets.extend(_expand_target_globs(exp, cwd_path))
-        elif cmd == "git":
-            gsub = _git_subcommand_with_cwd(toks, cwd_path)
-            if gsub:
-                sub_name, sub_args, g_cwd = gsub
-                if sub_name == "apply":
-                    for pf in (*_non_flag_args(sub_args), *input_redirs):
-                        targets.extend(_targets_from_patch_file(pf, g_cwd))
-                elif sub_name == "rm":
-                    for a in _non_flag_args(sub_args):
-                        for exp in _expand_loop_target(a, lvars):
-                            for gp in _expand_target_globs(exp, g_cwd):
-                                p_obj = Path(gp)
-                                targets.append(str(g_cwd / p_obj) if (g_cwd is not None and not p_obj.is_absolute()) else gp)
-                elif sub_name == "mv":
-                    for p_mv in _non_flag_args(sub_args):
-                        p_obj = Path(_expand_tilde(p_mv))
-                        targets.append(str(g_cwd / p_obj) if (g_cwd is not None and not p_obj.is_absolute()) else p_mv)
-        elif cmd == "patch":
-            patch_inputs = list(input_redirs)
-            pos_files: list[str] = []
-            skip_next = False
-            for idx_t, t in enumerate(args):
-                if skip_next:
-                    skip_next = False
-                    continue
-                if t in ("-i", "--input") and idx_t + 1 < len(args):
-                    patch_inputs.append(args[idx_t + 1])
-                    skip_next = True
-                    continue
-                if t.startswith("--input="):
-                    patch_inputs.append(t.split("=", 1)[1])
-                    continue
-                if t in ("-p", "-d", "-o", "-r", "-F", "-b", "-B", "-Y", "-z", "-g", "-V"):
-                    skip_next = True
-                    continue
-                if t.startswith("-"):
-                    continue
-                pos_files.append(t)
-            if pos_files:
-                targets.extend(pos_files[:1])
-            for pf in patch_inputs:
-                targets.extend(_targets_from_patch_file(pf, cwd_path))
-    return targets
-
-
 def _extract_git_head_revert_paths_from_seg(seg: str, cur_cwd: Path | None) -> list[str]:
     if "git" not in seg:
         return []
@@ -1735,10 +1510,9 @@ def _is_reconcile_noise(rel: str, repo_root: Path | None = None) -> bool:
     return rel.lower().endswith((".pyc", ".pyo"))
 
 
-# ---- Ground-truth git reconciliation -------------------------------------------------------
+# ---- Ground-truth git commit-graph reconciliation ------------------------------------------
 
 def _git_blob_sha1(path: Path) -> str:
-    """Compute exact Git blob SHA-1 in pure Python (0 subprocesses)."""
     try:
         if not path.is_file():
             return ""
@@ -1773,190 +1547,129 @@ def _ls_blob_oids(repo_root: Path, treeish: str, paths: list[str], prefix: str) 
         parts = meta_s.split()
         if len(parts) < 3:
             continue
-        oid = parts[2]
         norm_p = _strip_dot_slash(posixpath.normpath(unicodedata.normalize("NFC", p_s.replace("\\", "/"))))
         if prefix_slash:
             if not norm_p.startswith(prefix_slash):
                 continue
             norm_p = norm_p[len(prefix_slash):]
-        res[norm_p] = oid
+        res[norm_p] = parts[2]
     return res
 
 
-def _git_is_real_commit(repo_root: Path, sha: str) -> bool:
+def _filter_valid_commits(repo_root: Path, shas: set[str]) -> list[str]:
+    cand = sorted(s for s in shas if re.fullmatch(r"[0-9a-f]{40}", s))
+    if not cand:
+        return []
     try:
-        r = subprocess.run(["git", "cat-file", "-t", sha], cwd=repo_root, capture_output=True, text=True, check=False, timeout=1)
-        return r.returncode == 0 and r.stdout.strip() == "commit"
+        r = subprocess.run(
+            ["git", "cat-file", "--batch-check=%(objecttype) %(objectname)"],
+            input="\n".join(cand) + "\n",
+            cwd=repo_root, capture_output=True, text=True, check=False, timeout=2,
+        )
+        if r.returncode != 0:
+            return []
+        return [
+            ln.split()[1]
+            for ln in r.stdout.splitlines()
+            if ln.startswith("commit ") and len(ln.split()) >= 2
+        ]
     except (OSError, subprocess.SubprocessError):
-        return False
+        return []
 
 
-def _extract_external_squash_shas(repo_root: Path, text: str, excluded: set[str]) -> list[str]:
-    """Extract verified external commit SHAs referenced by git squash/cherry-pick messages (never session-created SHAs)."""
-    cands = re.findall(r"(?m)^commit ([0-9a-f]{40})\b|cherry picked from commit ([0-9a-f]{40})\b", text)
-    out: list[str] = []
-    seen: set[str] = set()
-    for a, b in cands:
-        sha = a or b
-        if not sha or sha in excluded or sha in seen:
+def _parse_git_z_paths(raw_bytes: bytes, prefix_slash: str) -> set[str]:
+    res: set[str] = set()
+    for raw_p in raw_bytes.decode("utf-8", errors="replace").split("\x00"):
+        raw_p = raw_p.strip("\r\n")
+        if not raw_p:
             continue
-        if _git_is_real_commit(repo_root, sha):
-            seen.add(sha)
-            out.append(sha)
-            if len(out) >= 10:
-                break
-    return out
+        norm_p = _strip_dot_slash(posixpath.normpath(unicodedata.normalize("NFC", raw_p.replace("\\", "/"))))
+        if prefix_slash:
+            if norm_p.startswith(prefix_slash):
+                res.add(norm_p[len(prefix_slash):])
+        else:
+            res.add(norm_p)
+    return res
 
 
 def _git_committed_files_since(
     repo_root: Path,
     baseline_head: str,
+    *,
+    baseline_refs: dict[str, str] | None = None,
     baseline_reflog_len: int | None = None,
 ) -> tuple[set[str], set[str]]:
-    """Return (workspace_paths_modified_by_session_commits, session_created_shas) since `baseline_head`.
+    """Return `(workspace_paths_changed_by_session_commits, session_created_shas)` using Git commit-graph algebra.
 
-    Chronological reflog pass ensures `temp branch -> commit -> switch main -> merge --no-ff -> git push/branch`
-    cannot launder session commits (Carbon P1-3), while external worktree `merge --squash` (even after `branch -d`),
-    `cherry-pick`, `git pull`, and `git reset --hard`/`revert` remain zero-FP.
+    Computes `git rev-list HEAD --not <pre_session_refs + fetched_remote_shas>`:
+    - Catches normal commits, linked `git worktree` fast-forward merges, `git am`, `git commit-tree`,
+      and `temp-branch -> merge --no-ff -> git push` (since `update by push` is excluded from fetched refs).
+    - Zero-FP on `git pull`, `git fetch && merge`, `git merge --squash topic && commit -m sq && branch -D topic`
+      (via pre-session ref blob-OID matching even after branch deletion), and `git reset --hard`/`revert`.
     """
     if not baseline_head:
+        return set(), set()
+    cur_head = read_git_head_fast(repo_root)
+    if cur_head and cur_head == baseline_head:
         return set(), set()
     try:
         prefix = _git_toplevel_prefix(repo_root)
         prefix_slash = f"{prefix}/" if prefix else ""
 
-        def _parse_z_paths(raw_bytes: bytes) -> set[str]:
-            res: set[str] = set()
-            for raw_p in raw_bytes.decode("utf-8", errors="replace").split("\x00"):
-                raw_p = raw_p.strip("\r\n")
-                if not raw_p:
-                    continue
-                norm_p = _strip_dot_slash(posixpath.normpath(unicodedata.normalize("NFC", raw_p.replace("\\", "/"))))
-                if prefix_slash:
-                    if norm_p.startswith(prefix_slash):
-                        res.add(norm_p[len(prefix_slash):])
-                else:
-                    res.add(norm_p)
-            return res
+        if isinstance(baseline_refs, dict):
+            fetched_shas = _git_fetched_remote_shas(repo_root, baseline_refs)
+            pre_shas = _filter_valid_commits(repo_root, {baseline_head} | set(baseline_refs.values()) | fetched_shas)
+            if not pre_shas:
+                return set(), set()
+            rl = subprocess.run(
+                ["git", "rev-list", "HEAD", "--not", *pre_shas],
+                cwd=repo_root, capture_output=True, text=True, check=False, timeout=2,
+            )
+            if rl.returncode != 0:
+                return set(), set()
+            session_created_shas = {ln.strip() for ln in rl.stdout.splitlines() if ln.strip()}
+            if not session_created_shas:
+                return set(), set()
 
-        rf = subprocess.run(
-            ["git", "log", "-g", "--format=%H\t%gs", "HEAD"],
-            cwd=repo_root, capture_output=True, text=True, check=False, timeout=2,
-        )
-        rows: list[tuple[str, str]] = []
-        if rf.returncode == 0:
-            for ln in rf.stdout.splitlines():
-                if "\t" in ln:
-                    sha, gs = ln.split("\t", 1)
-                    rows.append((sha.strip(), gs.strip()))
-
-        n_new = -1
-        if isinstance(baseline_reflog_len, int) and baseline_reflog_len >= 0 and len(rows) >= baseline_reflog_len:
-            n_new = len(rows) - baseline_reflog_len
-        elif rows:
-            matches = [i for i, (sha, _) in enumerate(rows[:200]) if sha == baseline_head]
-            if matches:
-                n_new = matches[-1]
-
-        if n_new == 0:
-            return set(), set()
-
-        if n_new > 0:
-            out: set[str] = set()
-            session_created_shas: set[str] = set()
-            # Chronological pass (oldest -> newest) so merges/rebases/pulls absorbing session commits join `session_created_shas` (Carbon P1-3!)
-            for i in range(n_new - 1, -1, -1):
-                cur_sha, gs = rows[i]
-                prev_sha = rows[i + 1][0] if (i + 1) < len(rows) else ""
-                if gs.startswith(("commit:", "commit (", "cherry-pick:")):
-                    session_created_shas.add(cur_sha)
-                    if gs.startswith("commit (initial):") or not prev_sha:
-                        r = subprocess.run(
-                            ["git", "-c", "core.quotepath=false", "diff-tree", "--no-commit-id", "--name-only", "-r", "-z", "--root", cur_sha],
-                            cwd=repo_root, capture_output=True, check=False, timeout=2,
-                        )
-                    else:
-                        r = subprocess.run(
-                            ["git", "-c", "core.quotepath=false", "diff", "--name-only", "-z", prev_sha, cur_sha],
-                            cwd=repo_root, capture_output=True, check=False, timeout=2,
-                        )
-                    if r.returncode == 0:
-                        out.update(_parse_z_paths(r.stdout))
-                elif session_created_shas and gs.startswith(("merge ", "merge:", "rebase", "pull")):
-                    pr = subprocess.run(
-                        ["git", "rev-list", "--parents", "-n", "1", cur_sha],
-                        cwd=repo_root, capture_output=True, text=True, check=False, timeout=2,
-                    )
-                    parents = pr.stdout.strip().split()[1:] if pr.returncode == 0 else []
-                    if prev_sha in session_created_shas or any(p in session_created_shas for p in parents):
-                        session_created_shas.add(cur_sha)
-
-            if not out:
-                return set(), session_created_shas
-
+            r_log = subprocess.run(
+                ["git", "-c", "core.quotepath=false", "log", "--format=", "--name-only", "-z", "-m", "--first-parent", "HEAD", "--not", *pre_shas],
+                cwd=repo_root, capture_output=True, check=False, timeout=2,
+            )
             r_net = subprocess.run(
                 ["git", "-c", "core.quotepath=false", "diff", "--name-only", "-z", baseline_head, "HEAD"],
                 cwd=repo_root, capture_output=True, check=False, timeout=2,
             )
-            if r_net.returncode == 0:
-                out &= _parse_z_paths(r_net.stdout)
+            if r_log.returncode != 0 or r_net.returncode != 0:
+                return set(), session_created_shas
+            out = _parse_git_z_paths(r_log.stdout, prefix_slash) & _parse_git_z_paths(r_net.stdout, prefix_slash)
             if not out:
                 return set(), session_created_shas
 
-            head_ref_r = subprocess.run(
-                ["git", "symbolic-ref", "-q", "HEAD"],
-                cwd=repo_root, capture_output=True, text=True, check=False, timeout=2,
-            )
-            cur_ref = head_ref_r.stdout.strip() if head_ref_r.returncode == 0 else ""
-            refs_r = subprocess.run(
-                ["git", "for-each-ref", "--sort=-committerdate", "--format=%(objectname)\t%(refname)", "refs/heads", "refs/remotes"],
-                cwd=repo_root, capture_output=True, text=True, check=False, timeout=2,
-            )
-            ext_tips: list[str] = []
-            seen_tips: set[str] = set()
-            if refs_r.returncode == 0:
-                for ln in refs_r.stdout.splitlines():
-                    if "\t" not in ln:
-                        continue
-                    r_sha, r_name = ln.split("\t", 1)
-                    r_sha, r_name = r_sha.strip(), r_name.strip()
-                    if not r_sha or r_name == cur_ref or r_sha == baseline_head or r_sha in session_created_shas or r_sha in seen_tips:
-                        continue
-                    seen_tips.add(r_sha)
-                    ext_tips.append(r_sha)
-                    if len(ext_tips) >= 20:
-                        break
-
-            # Opus P2: Handle `git merge --squash <ext-branch> && git commit && git branch -d <ext-branch>`
-            # by checking verified external commit SHAs embedded in the squash commit's own message (never session SHAs).
-            excluded_shas = session_created_shas | {baseline_head}
-            for s_sha in list(session_created_shas)[:5]:
-                mr = subprocess.run(
-                    ["git", "log", "-n", "1", "--format=%B", s_sha],
-                    cwd=repo_root, capture_output=True, text=True, check=False, timeout=1,
-                )
-                if mr.returncode == 0 and ("Squashed commit" in mr.stdout or "cherry picked from commit" in mr.stdout):
-                    for ext_s in _extract_external_squash_shas(repo_root, mr.stdout, excluded_shas):
-                        if ext_s not in seen_tips:
-                            seen_tips.add(ext_s)
-                            ext_tips.append(ext_s)
-
+            # Subtract files whose HEAD blob state matches any pre-session or fetched-remote ref (handles squash + branch -D & clean merges)
+            ext_tips = [s for s in pre_shas if s != baseline_head and s not in session_created_shas]
             if ext_tips:
                 head_oids = _ls_blob_oids(repo_root, "HEAD", sorted(out), prefix)
+                base_oids = _ls_blob_oids(repo_root, baseline_head, sorted(out), prefix)
                 matched_ext: set[str] = set()
-                if head_oids:
-                    rem = set(head_oids.keys())
-                    for tip in ext_tips:
-                        if not rem:
-                            break
-                        tip_oids = _ls_blob_oids(repo_root, tip, sorted(rem), prefix)
-                        for p in list(rem):
-                            if tip_oids.get(p) == head_oids[p]:
+                rem = set(out)
+                for tip in ext_tips[:30]:
+                    if not rem:
+                        break
+                    tip_oids = _ls_blob_oids(repo_root, tip, sorted(rem), prefix)
+                    for p in list(rem):
+                        h_oid = head_oids.get(p)
+                        t_oid = tip_oids.get(p)
+                        if h_oid is not None:
+                            if t_oid == h_oid:
                                 matched_ext.add(p)
                                 rem.discard(p)
+                        elif base_oids.get(p) is not None and t_oid is None:
+                            matched_ext.add(p)
+                            rem.discard(p)
                 out -= matched_ext
             return out, session_created_shas
 
+        # Legacy receipt fallback (receipts created before `baseline_refs` snapshot existed)
         anc = subprocess.run(
             ["git", "merge-base", "--is-ancestor", baseline_head, "HEAD"],
             cwd=repo_root, capture_output=True, check=False, timeout=2,
@@ -1967,7 +1680,7 @@ def _git_committed_files_since(
             ["git", "-c", "core.quotepath=false", "log", "--format=", "--name-only", "-z", f"{baseline_head}..HEAD", "--not", "--remotes"],
             cwd=repo_root, capture_output=True, check=False, timeout=2,
         )
-        return (_parse_z_paths(r.stdout) if r.returncode == 0 else set()), set()
+        return (_parse_git_z_paths(r.stdout, prefix_slash) if r.returncode == 0 else set()), set()
     except (OSError, subprocess.SubprocessError):
         return set(), set()
 
@@ -1978,19 +1691,17 @@ def _filter_external_working_tree_files(
     srec: dict,
     session_created_shas: set[str],
 ) -> set[str]:
-    """Exclude dirty working-tree files whose exact blob SHA-1 matches a pre-session stash, `.git/SQUASH_MSG`, or active MERGE/REBASE/CHERRY_PICK."""
+    """Exclude dirty working-tree files whose exact blob SHA-1 matches a pre-session stash or active MERGE/REBASE/CHERRY_PICK/SQUASH."""
     if not newly_dirty:
         return newly_dirty
     baseline_head = str(srec.get("baseline_head") or "").strip()
     excluded = session_created_shas | ({baseline_head} if baseline_head else set())
     ext_treeishes: list[str] = []
-    # 1. Pre-session stashes (Opus P2: `git stash pop`)
     raw_stashes = srec.get("baseline_stash_oids")
     if isinstance(raw_stashes, list):
         for st_oid in raw_stashes[:5]:
             if isinstance(st_oid, str) and st_oid and st_oid not in excluded:
                 ext_treeishes.append(st_oid)
-    # 2. Active in-progress git operation (`MERGE_HEAD`, `CHERRY_PICK_HEAD`, `REBASE_HEAD`, uncommitted `SQUASH_MSG`)
     gdir = _git_dir_path(repo_root)
     if gdir is not None:
         for ref_name in ("MERGE_HEAD", "CHERRY_PICK_HEAD", "REBASE_HEAD"):
@@ -2002,13 +1713,10 @@ def _filter_external_working_tree_files(
                         ext_treeishes.append(sha)
                 except (OSError, IndexError):
                     pass
-        sq_p = gdir / "SQUASH_MSG"
-        if sq_p.is_file():
-            try:
-                sq_txt = sq_p.read_text(encoding="utf-8", errors="replace")
-                ext_treeishes.extend(_extract_external_squash_shas(repo_root, sq_txt, excluded))
-            except OSError:
-                pass
+        if (gdir / "SQUASH_MSG").is_file():
+            b_refs = srec.get("baseline_refs")
+            if isinstance(b_refs, dict):
+                ext_treeishes.extend(s for s in b_refs.values() if isinstance(s, str) and s not in excluded)
     if not ext_treeishes:
         return newly_dirty
     prefix = _git_toplevel_prefix(repo_root)
@@ -2018,7 +1726,7 @@ def _filter_external_working_tree_files(
         return newly_dirty
     rem = set(wt_oids.keys())
     matched: set[str] = set()
-    for treeish in ext_treeishes:
+    for treeish in list(dict.fromkeys(ext_treeishes))[:25]:
         if not rem:
             break
         tip_oids = _ls_blob_oids(repo_root, treeish, sorted(rem), prefix)
@@ -2026,7 +1734,6 @@ def _filter_external_working_tree_files(
             if tip_oids.get(p) == wt_oids[p]:
                 matched.add(p)
                 rem.discard(p)
-    # Also exclude currently unmerged conflict files during an active merge/rebase/cherry-pick
     if _git_in_progress_op(repo_root) in ("merge", "rebase", "cherry-pick"):
         matched.update(_git_unmerged_files(repo_root))
     return newly_dirty - matched
@@ -2092,8 +1799,7 @@ def _verified_archived_change_info(
             orig_rel = f"{ch_root}/{slug}"
             if (repo_root / orig_rel).exists():
                 continue
-            base_prop = _git_show_ref(repo_root, baseline_head, f"{orig_rel}/proposal.md")
-            if base_prop is None:
+            if _git_show_ref(repo_root, baseline_head, f"{orig_rel}/proposal.md") is None:
                 continue
             with tempfile.TemporaryDirectory() as td:
                 tmp_ch = Path(td) / slug
@@ -2127,9 +1833,7 @@ def _verified_archived_change_info(
                 len(re.findall(r"(?m)^\s*###\s+Requirement\s*:", _strip_markdown_fences(_git_show_ref(repo_root, baseline_head, sf) or "")))
                 for sf in spec_files
             )
-            if base_reqs > max_lim or len(spec_files) > 4:
-                return True, set(), True
-            return True, set(), False
+            return True, set(), (base_reqs > max_lim or len(spec_files) > 4)
 
     for slug in cand_slugs:
         orig_rel = f"{ch_root}/{slug}"
@@ -2139,11 +1843,7 @@ def _verified_archived_change_info(
             declared = _change_declared_files(arch_ch)
             if declared:
                 return True, declared, False
-            fp_mode = (
-                mod.file_plan_status(arch_ch, repo_root=repo_root)
-                if (mod is not None and hasattr(mod, "file_plan_status"))
-                else "degraded_single_file"
-            )
+            fp_mode = mod.file_plan_status(arch_ch, repo_root=repo_root) if (mod and hasattr(mod, "file_plan_status")) else "degraded_single_file"
             return True, set(), fp_mode == "disabled_legacy"
 
     if from_turn_mv:
@@ -2155,7 +1855,6 @@ def _verified_archived_change_info(
             has_delta = (arch_ch / "specs").is_dir() and any((arch_ch / "specs").rglob("spec.md"))
             meta_p = arch_ch / ".openspec.yaml"
             meta = _parse_yaml_simple_exact(meta_p.read_text(encoding="utf-8", errors="replace")) if meta_p.is_file() else {}
-            skip_ok = meta.get("skip_specs") is True
             tasks_p = arch_ch / "tasks.md"
             has_done_task = False
             if tasks_p.is_file():
@@ -2164,7 +1863,7 @@ def _verified_archived_change_info(
                     has_done_task = any(re.match(r"^\s*(?:[-*+]|\d{1,9}[.)])\s*\[[xX]\]", ln) for ln in t_body.splitlines())
                 except OSError:
                     has_done_task = False
-            if has_delta or (skip_ok and has_done_task):
+            if has_delta or (meta.get("skip_specs") is True and has_done_task):
                 return True, _change_declared_files(arch_ch), False
     return False, set(), False
 
@@ -2196,6 +1895,164 @@ def _archived_meta_matches(repo_root: Path, rel: str, before: dict[str, object])
     return False
 
 
+def _check_reconciled_meta_and_ratchet(
+    repo_root: Path, newly_dirty: set[str], active_changes: list[Path], baseline_head: str, mod: object | None
+) -> str | None:
+    ref_for_meta = baseline_head or "HEAD"
+    for rel in sorted(newly_dirty):
+        if not re.search(r"(?:^|/)(?:openspec/|specs/)?changes/(?!archive(?:/|$))[^/]+/\.openspec\.yaml$", rel, re.I):
+            continue
+        cur_file = repo_root / rel
+        head_txt = _git_show_ref(repo_root, ref_for_meta, rel) or ""
+        before = _parse_yaml_simple_exact(head_txt)
+        if not cur_file.is_file() and _archived_meta_matches(repo_root, rel, before):
+            continue
+        cur_txt = cur_file.read_text(encoding="utf-8", errors="replace") if cur_file.is_file() else ""
+        after = _parse_yaml_simple_exact(cur_txt)
+        seen_pk: set[str] = set()
+        for raw_ln in cur_txt.splitlines():
+            ln = raw_ln.strip()
+            if not ln or ln.startswith("#") or ":" not in ln:
+                continue
+            k = ln.partition(":")[0].strip()
+            low = k.lower()
+            if low in ("legacy_unscoped", "max_deltas", "created"):
+                if k != low or low in seen_pk:
+                    return f"Ground-truth git check blocked: invalid/duplicate protected key `{k}` in `{rel}`."
+                seen_pk.add(low)
+        if after.get("legacy_unscoped") != before.get("legacy_unscoped") or after.get("max_deltas") != before.get("max_deltas"):
+            return (
+                f"Ground-truth git check blocked: `{rel}` modified protected metadata (`legacy_unscoped`/`max_deltas`) "
+                "during this session. Revert that change; only a human may grant overrides."
+            )
+        if before.get("created") not in (None, "") and after.get("created") != before.get("created"):
+            return f"Ground-truth git check blocked: `{rel}` altered or removed an existing `created:` date during this session."
+
+    if mod is not None and hasattr(mod, "change_capacity_status"):
+        for ch in active_changes:
+            try:
+                cap_st = mod.change_capacity_status(ch, baseline_ref=ref_for_meta)
+                if cap_st.get("ratchet_exceeded_reasons"):
+                    return (
+                        f"Ground-truth git check blocked: `changes/{ch.name}/` exceeded [DRAIN-ONLY] ratchet "
+                        f"({cap_st['ratchet_exceeded_reasons'][0]}). Revert additions or split into a new change."
+                    )
+            except Exception:
+                pass
+    return None
+
+
+def _check_reconciled_file_plan_and_tier0(
+    repo_root: Path,
+    newly_dirty: set[str],
+    active_changes: list[Path],
+    baseline_head: str,
+    reconciled_prod: dict[str, str],
+    archived_approved_fp: set[str],
+    archived_brownfield_ok: bool,
+    archive_mv_dests: list[Path] | None,
+    mod: object | None,
+) -> str | None:
+    approved_fp_union: set[str] = set()
+    in_progress_fp_slugs: list[str] = []
+    has_unbounded_legacy = False
+    degraded_undeclared_slugs: list[str] = []
+
+    for ch in active_changes:
+        prop = ch / "proposal.md"
+        if not prop.is_file() or _proposal_has_open_decisions(prop):
+            continue
+        declared = _change_declared_files(ch)
+        has_open_tasks = False
+        tfs = [ch / "tasks.md"] if (ch / "tasks.md").is_file() else []
+        td = ch / "ai-hero" / "tickets"
+        if td.is_dir():
+            tfs.extend(sorted(td.glob("*.md")))
+        for tf in tfs:
+            try:
+                if any(
+                    re.match(r"^\s*(?:[-*+]|\d{1,9}[.)])\s*\[[^xX\]]\]", ln)
+                    for ln in _strip_markdown_fences(tf.read_text(encoding="utf-8", errors="replace")).splitlines()
+                ):
+                    has_open_tasks = True
+                    break
+            except OSError:
+                continue
+        if declared:
+            approved_fp_union.update(declared)
+            if has_open_tasks:
+                in_progress_fp_slugs.append(ch.name)
+        elif has_open_tasks:
+            fp_mode = mod.file_plan_status(ch, repo_root=repo_root) if (mod and hasattr(mod, "file_plan_status")) else "degraded_single_file"
+            if fp_mode == "disabled_legacy":
+                has_unbounded_legacy = True
+            else:
+                degraded_undeclared_slugs.append(ch.name)
+
+    def _is_already_reconciled(rel: str) -> bool:
+        h = _file_sha256(repo_root / rel)
+        return bool(reconciled_prod.get(rel) and h == reconciled_prod.get(rel))
+
+    if in_progress_fp_slugs:
+        unlisted: list[str] = []
+        for rel in sorted(newly_dirty):
+            if _is_already_reconciled(rel):
+                continue
+            if not (_is_prod_source_path(rel, repo_root=repo_root) or _is_structural_boundary(rel)):
+                continue
+            if archived_approved_fp and _file_plan_matches(rel, archived_approved_fp):
+                continue
+            if not _file_plan_matches(rel, approved_fp_union):
+                unlisted.append(rel)
+        if unlisted:
+            slugs = ", ".join(f"`changes/{s}/`" for s in in_progress_fp_slugs)
+            return (
+                f"Ground-truth git check blocked: {', '.join(unlisted)} changed outside the "
+                f"approved File Plan of in-progress {slugs}. Revert out-of-scope edits or update the File Plan."
+            )
+    elif (not active_changes or degraded_undeclared_slugs) and not has_unbounded_legacy:
+        unreconciled_struct: list[str] = []
+        unreconciled_prod: list[str] = []
+        for rel in sorted(newly_dirty):
+            if _is_already_reconciled(rel):
+                continue
+            if archived_approved_fp and _file_plan_matches(rel, archived_approved_fp):
+                continue
+            if _is_structural_boundary(rel):
+                unreconciled_struct.append(rel)
+            elif _is_prod_source_path(rel, repo_root=repo_root):
+                unreconciled_prod.append(rel)
+        if unreconciled_struct:
+            return (
+                f"Ground-truth git check blocked: structural boundary file(s) {', '.join(unreconciled_struct)} "
+                "changed without an approved File Plan declaration. Create/update a change package with explicit paths."
+            )
+        eff_count = len(unreconciled_prod)
+        if eff_count == 2:
+            deleted_p = [p for p in unreconciled_prod if not (repo_root / p).exists()]
+            existing_p = [p for p in unreconciled_prod if (repo_root / p).exists()]
+            if len(deleted_p) == 1 and len(existing_p) == 1:
+                old_txt = _git_show_ref(repo_root, baseline_head or "HEAD", deleted_p[0])
+                try:
+                    new_txt = (repo_root / existing_p[0]).read_text(encoding="utf-8", errors="replace")
+                except OSError:
+                    new_txt = None
+                if old_txt is not None and new_txt is not None and old_txt == new_txt:
+                    eff_count = 1
+        max_unreconciled = 0 if (archive_mv_dests and archived_approved_fp and not archived_brownfield_ok) else 1
+        if eff_count > max_unreconciled and not (archived_brownfield_ok and not active_changes):
+            ctx_lbl = (
+                f"active {', '.join(f'`changes/{s}/`' for s in degraded_undeclared_slugs)} has no `## File Plan`"
+                if degraded_undeclared_slugs
+                else "no approved `changes/<slug>/` covers this edit (Tier 0 single-file boundary)"
+            )
+            return (
+                f"Ground-truth git check blocked: {len(unreconciled_prod)} production files changed "
+                f"({', '.join(unreconciled_prod[:5])}) while {ctx_lbl}. Declare a `## File Plan` or revert extra edits."
+            )
+    return None
+
+
 def _git_reconcile_block_reason(
     repo_root: Path,
     session_id: str,
@@ -2216,6 +2073,7 @@ def _git_reconcile_block_reason(
         return None, False, {}
     baseline = {str(x) for x in srec["baseline_dirty"] if isinstance(x, str)}
     baseline_head = str(srec.get("baseline_head") or "").strip()
+    baseline_refs = srec.get("baseline_refs") if isinstance(srec.get("baseline_refs"), dict) else None
     raw_rlen = srec.get("baseline_reflog_len")
     baseline_reflog_len = raw_rlen if isinstance(raw_rlen, int) else None
     captured_outs = {str(x) for x in (srec.get("captured_output_files") or []) if isinstance(x, str)}
@@ -2239,7 +2097,9 @@ def _git_reconcile_block_reason(
     if cur_dirty is None:
         return None, False, {}
     committed_since, session_created_shas = (
-        _git_committed_files_since(repo_root, baseline_head, baseline_reflog_len=baseline_reflog_len)
+        _git_committed_files_since(
+            repo_root, baseline_head, baseline_refs=baseline_refs, baseline_reflog_len=baseline_reflog_len
+        )
         if baseline_head
         else (set(), set())
     )
@@ -2252,60 +2112,12 @@ def _git_reconcile_block_reason(
         return None, False, {}
 
     mod = _load_spec_check()
-    # 1. Protected `.openspec.yaml` tampering check vs session baseline_head
-    ref_for_meta = baseline_head or "HEAD"
-    for rel in sorted(newly_dirty):
-        if re.search(r"(?:^|/)(?:openspec/|specs/)?changes/(?!archive(?:/|$))[^/]+/\.openspec\.yaml$", rel, re.I):
-            cur_file = repo_root / rel
-            head_txt = _git_show_ref(repo_root, ref_for_meta, rel) or ""
-            before = _parse_yaml_simple_exact(head_txt)
-            if not cur_file.is_file() and _archived_meta_matches(repo_root, rel, before):
-                continue
-            cur_txt = cur_file.read_text(encoding="utf-8", errors="replace") if cur_file.is_file() else ""
-            after = _parse_yaml_simple_exact(cur_txt)
-            seen_pk: set[str] = set()
-            for raw_ln in cur_txt.splitlines():
-                ln = raw_ln.strip()
-                if not ln or ln.startswith("#") or ":" not in ln:
-                    continue
-                k = ln.partition(":")[0].strip()
-                low = k.lower()
-                if low in ("legacy_unscoped", "max_deltas", "created"):
-                    if k != low or low in seen_pk:
-                        return f"Ground-truth git check blocked: invalid/duplicate protected key `{k}` in `{rel}`.", False, {}
-                    seen_pk.add(low)
-            if after.get("legacy_unscoped") != before.get("legacy_unscoped") or after.get("max_deltas") != before.get("max_deltas"):
-                return (
-                    f"Ground-truth git check blocked: `{rel}` modified protected metadata (`legacy_unscoped`/`max_deltas`) "
-                    "during this session. Revert that change; only a human may grant overrides.",
-                    False,
-                    {},
-                )
-            if before.get("created") not in (None, "") and after.get("created") != before.get("created"):
-                return (
-                    f"Ground-truth git check blocked: `{rel}` altered or removed an existing `created:` date during this session.",
-                    False,
-                    {},
-                )
-
     active_changes = _discover_active_change_dirs(repo_root)
 
-    # 1b. [DRAIN-ONLY] ratchet check vs session baseline_head
-    if mod is not None and hasattr(mod, "change_capacity_status"):
-        for ch in active_changes:
-            try:
-                cap_st = mod.change_capacity_status(ch, baseline_ref=baseline_head or "HEAD")
-                if cap_st.get("ratchet_exceeded_reasons"):
-                    return (
-                        f"Ground-truth git check blocked: `changes/{ch.name}/` exceeded [DRAIN-ONLY] ratchet "
-                        f"({cap_st['ratchet_exceeded_reasons'][0]}). Revert additions or split into a new change.",
-                        False,
-                        {},
-                    )
-            except Exception:
-                pass
+    meta_err = _check_reconciled_meta_and_ratchet(repo_root, newly_dirty, active_changes, baseline_head, mod)
+    if meta_err:
+        return meta_err, False, {}
 
-    # 2. Direct living-spec edits caught on disk or in session commits
     dirty_living = [
         r for r in sorted(newly_dirty)
         if LIVING_SPEC_PATH_RE.match(r)
@@ -2323,15 +2135,10 @@ def _git_reconcile_block_reason(
         if require_living_audit and (last_audit < 0 or (_has_spec_index(repo_root) and last_index_check < 0)):
             return LIVING_SPEC_AUDIT_REASON, False, {}
 
-    # 3. Approved in-progress & verified archived File Plan reconciliation
-    approved_fp_union: set[str] = set()
+    # Verify any newly created archive directories
     archived_approved_fp: set[str] = set()
     archived_brownfield_ok = False
     verified_archive_digests: dict[str, str] = {}
-    in_progress_fp_slugs: list[str] = []
-    has_unbounded_legacy = False
-    degraded_undeclared_slugs: list[str] = []
-
     seen_arch: set[Path] = set()
     recently_archived: list[tuple[Path, bool]] = []
     for ad in (archive_mv_dests or []):
@@ -2356,10 +2163,8 @@ def _git_reconcile_block_reason(
             same_turn_created_proposals=same_turn_created_proposals,
         )
         if v_ok:
-            if v_fp:
-                archived_approved_fp.update(v_fp)
-            if v_bf:
-                archived_brownfield_ok = True
+            archived_approved_fp.update(v_fp)
+            archived_brownfield_ok = archived_brownfield_ok or v_bf
             ra = _safe_resolve(arch_ch)
             if ra is not None and rr_res is not None:
                 try:
@@ -2382,110 +2187,17 @@ def _git_reconcile_block_reason(
                 {},
             )
 
-    for ch in active_changes:
-        prop = ch / "proposal.md"
-        if not prop.is_file() or _proposal_has_open_decisions(prop):
-            continue
-        declared = _change_declared_files(ch)
-        has_open_tasks = False
-        tfs = [ch / "tasks.md"] if (ch / "tasks.md").is_file() else []
-        td = ch / "ai-hero" / "tickets"
-        if td.is_dir():
-            tfs.extend(sorted(td.glob("*.md")))
-        for tf in tfs:
-            try:
-                if any(re.match(r"^\s*(?:[-*+]|\d{1,9}[.)])\s*\[[^xX\]]\]", ln) for ln in _strip_markdown_fences(tf.read_text(encoding="utf-8", errors="replace")).splitlines()):
-                    has_open_tasks = True
-                    break
-            except OSError:
-                continue
-        if declared:
-            approved_fp_union.update(declared)
-            if has_open_tasks:
-                in_progress_fp_slugs.append(ch.name)
-        elif has_open_tasks:
-            fp_mode = (
-                mod.file_plan_status(ch, repo_root=repo_root)
-                if (mod is not None and hasattr(mod, "file_plan_status"))
-                else "degraded_single_file"
-            )
-            if fp_mode == "disabled_legacy":
-                has_unbounded_legacy = True
-            else:
-                degraded_undeclared_slugs.append(ch.name)
-
-    def _is_already_reconciled_prod(rel: str) -> bool:
-        h = _file_sha256(repo_root / rel)
-        return bool(reconciled_prod.get(rel) and h == reconciled_prod.get(rel))
-
-    if in_progress_fp_slugs:
-        unlisted_dirty: list[str] = []
-        for rel in sorted(newly_dirty):
-            if _is_already_reconciled_prod(rel):
-                continue
-            is_struct = _is_structural_boundary(rel)
-            if not (_is_prod_source_path(rel, repo_root=repo_root) or is_struct):
-                continue
-            if archived_approved_fp and _file_plan_matches(rel, archived_approved_fp):
-                continue
-            if not _file_plan_matches(rel, approved_fp_union):
-                unlisted_dirty.append(rel)
-        if unlisted_dirty:
-            slugs = ", ".join(f"`changes/{s}/`" for s in in_progress_fp_slugs)
-            return (
-                f"Ground-truth git check blocked: {', '.join(unlisted_dirty)} changed outside the "
-                f"approved File Plan of in-progress {slugs}. Revert out-of-scope edits or update the File Plan.",
-                False,
-                {},
-            )
-    elif (not active_changes or degraded_undeclared_slugs) and not has_unbounded_legacy:
-        unreconciled_struct: list[str] = []
-        unreconciled_prod: list[str] = []
-        for rel in sorted(newly_dirty):
-            if _is_already_reconciled_prod(rel):
-                continue
-            if archived_approved_fp and _file_plan_matches(rel, archived_approved_fp):
-                continue
-            if _is_structural_boundary(rel):
-                unreconciled_struct.append(rel)
-            elif _is_prod_source_path(rel, repo_root=repo_root):
-                unreconciled_prod.append(rel)
-        if unreconciled_struct:
-            return (
-                f"Ground-truth git check blocked: structural boundary file(s) {', '.join(unreconciled_struct)} "
-                "changed without an approved File Plan declaration. Create/update a change package with explicit paths.",
-                False,
-                {},
-            )
-        eff_unreconciled_count = len(unreconciled_prod)
-        if eff_unreconciled_count == 2:
-            deleted_p = [p for p in unreconciled_prod if not (repo_root / p).exists()]
-            existing_p = [p for p in unreconciled_prod if (repo_root / p).exists()]
-            if len(deleted_p) == 1 and len(existing_p) == 1:
-                old_txt = _git_show_ref(repo_root, baseline_head or "HEAD", deleted_p[0])
-                try:
-                    new_txt = (repo_root / existing_p[0]).read_text(encoding="utf-8", errors="replace")
-                except OSError:
-                    new_txt = None
-                if old_txt is not None and new_txt is not None and old_txt == new_txt:
-                    eff_unreconciled_count = 1
-        max_unreconciled = 0 if (archive_mv_dests and archived_approved_fp and not archived_brownfield_ok) else 1
-        if eff_unreconciled_count > max_unreconciled and not (archived_brownfield_ok and not active_changes):
-            ctx_lbl = (
-                f"active {', '.join(f'`changes/{s}/`' for s in degraded_undeclared_slugs)} has no `## File Plan`"
-                if degraded_undeclared_slugs
-                else "no approved `changes/<slug>/` covers this edit (Tier 0 single-file boundary)"
-            )
-            return (
-                f"Ground-truth git check blocked: {len(unreconciled_prod)} production files changed "
-                f"({', '.join(unreconciled_prod[:5])}) while {ctx_lbl}. Declare a `## File Plan` or revert extra edits.",
-                False,
-                {},
-            )
+    fp_err = _check_reconciled_file_plan_and_tier0(
+        repo_root, newly_dirty, active_changes, baseline_head,
+        reconciled_prod, archived_approved_fp, archived_brownfield_ok, archive_mv_dests, mod,
+    )
+    if fp_err:
+        return fp_err, False, {}
 
     added_any = False
     for rel in sorted(newly_dirty):
-        if _is_already_reconciled_prod(rel):
+        h = _file_sha256(repo_root / rel)
+        if reconciled_prod.get(rel) and h == reconciled_prod.get(rel):
             continue
         if _is_high_signal_sync_path(rel) and rel not in edited_signal_files:
             edited_signal_files.add(rel)
@@ -2522,28 +2234,33 @@ def _persist_reconciled_git_state(
     audited_living: bool,
     include_prod: bool = True,
     verified_archives: dict[str, str] | None = None,
+    unverified_prod_files: set[str] | None = None,
+    clear_unverified_prod: bool = False,
 ) -> None:
     srec = _read_guard_session_receipt(repo_root, session_id)
     if srec is None or not isinstance(srec.get("baseline_dirty"), list):
         return
     baseline = {str(x) for x in srec["baseline_dirty"] if isinstance(x, str)}
     baseline_head = str(srec.get("baseline_head") or "").strip()
+    baseline_refs = srec.get("baseline_refs") if isinstance(srec.get("baseline_refs"), dict) else None
     raw_rlen = srec.get("baseline_reflog_len")
     baseline_reflog_len = raw_rlen if isinstance(raw_rlen, int) else None
     cur_dirty = _git_dirty_files(repo_root)
     if cur_dirty is None:
         return
     committed_since, _ = (
-        _git_committed_files_since(repo_root, baseline_head, baseline_reflog_len=baseline_reflog_len)
+        _git_committed_files_since(
+            repo_root, baseline_head, baseline_refs=baseline_refs, baseline_reflog_len=baseline_reflog_len
+        )
         if baseline_head
         else (set(), set())
     )
-    newly_dirty = {r for r in ((cur_dirty - baseline) | committed_since) if not _is_reconcile_noise(r, repo_root=repo_root)}
     rec_liv = dict(srec.get("reconciled_living_hashes") or {}) if isinstance(srec.get("reconciled_living_hashes"), dict) else {}
     rec_prod = dict(srec.get("reconciled_prod_hashes") or {}) if isinstance(srec.get("reconciled_prod_hashes"), dict) else {}
     rec_arch = dict(srec.get("reconciled_archives") or {}) if isinstance(srec.get("reconciled_archives"), dict) else {}
+    unver_prod = dict(srec.get("unverified_prod_hashes") or {}) if isinstance(srec.get("unverified_prod_hashes"), dict) else {}
     changed = False
-    for rel in newly_dirty:
+    for rel in (cur_dirty - baseline) | committed_since:
         h = _file_sha256(repo_root / rel)
         if audited_living and LIVING_SPEC_PATH_RE.match(rel):
             liv_h = h or "__DELETED__"
@@ -2559,15 +2276,41 @@ def _persist_reconciled_git_state(
             if arch_rel and dig and rec_arch.get(arch_rel) != dig:
                 rec_arch[arch_rel] = dig
                 changed = True
+    if clear_unverified_prod and unver_prod:
+        unver_prod = {}
+        changed = True
+    elif unverified_prod_files:
+        for rel in sorted(unverified_prod_files):
+            h = _file_sha256(repo_root / rel)
+            if h and unver_prod.get(rel) != h:
+                unver_prod[rel] = h
+                changed = True
     if changed:
         srec["reconciled_living_hashes"] = rec_liv
         srec["reconciled_prod_hashes"] = rec_prod
         srec["reconciled_archives"] = rec_arch
+        srec["unverified_prod_hashes"] = unver_prod
         _write_guard_session_receipt(repo_root, session_id, srec)
 
 
+def _has_pending_unverified_edit(repo_root: Path | None, session_id: str) -> bool:
+    """True when a prior neutral turn left an unverified code edit still present on disk with the same hash."""
+    if repo_root is None or not session_id:
+        return False
+    srec = _read_guard_session_receipt(repo_root, session_id)
+    if not isinstance(srec, dict):
+        return False
+    unver = srec.get("unverified_prod_hashes")
+    if not isinstance(unver, dict) or not unver:
+        return False
+    for rel, saved_h in unver.items():
+        if isinstance(rel, str) and isinstance(saved_h, str) and saved_h and _file_sha256(repo_root / rel) == saved_h:
+            return True
+    return False
+
+
 def _extract_archive_mv_dest(seg: str, cur_cwd: Path | None) -> Path | None:
-    """Resolve archive destination directory for `mv`, `git mv`, and `git -C <dir> mv` (Opus P0-2)."""
+    """Resolve archive destination directory for `mv`, `git mv`, and `git -C <dir> mv`."""
     toks = _strip_shell_wrappers_and_keywords(_shlex_tokens(seg))
     if not toks:
         return None
@@ -2628,17 +2371,10 @@ def _check_archived_change_completeness(arch_dirs: list[Path], repo_root: Path |
     return None
 
 
-def active_harness_block_reason(
-    entries: list[dict],
-    final_text: str | None = None,
-    cwd: str | None = None,
-    session_id: str = "",
-    persist_on_allow: bool = True,
-    *,
-    unverified_edit: bool = False,
-    retry_pass: bool = False,
-) -> str | None:
-    """Check Active Harness Stop-hook gates & persist reconciled git state uniformly across claiming, neutral, and retry turns."""
+# ---- Active Harness turn scanner & gate evaluator ------------------------------------------
+
+def _scan_turn_harness_events(entries: list[dict], cwd: str | None) -> dict[str, object]:
+    """Scan the current turn's tool calls using shared `_harness_common.extract_shell_write_targets`."""
     start = max((i for i, e in enumerate(entries) if _is_user_prompt(e)), default=-1)
     turn = entries[start + 1 :]
     failed_ids = _collect_failed_call_ids(turn)
@@ -2648,29 +2384,33 @@ def active_harness_block_reason(
     repo_root = _find_managed_root(cwd_path) if cwd_path is not None else None
     repo_root_res = _safe_resolve(repo_root) if repo_root is not None else None
     norm_cache: dict[tuple[str, Path | None], str] = {}
-    step = 0
-    last_spec_edit = -1.0
-    last_spec_check = -1.0
-    last_living_spec_edit = -1.0
-    last_code_edit = -1.0
-    last_merge_write = -1.0
-    last_archive_mv = -1.0
-    archive_mv_dests: list[Path] = []
-    last_audit = -1.0
-    last_index_check = -1.0
-    last_spec_drift = -1.0
-    last_sync_edit = -1.0
-    edited_delta_spec = False
-    transcript_text = ""
-    agent_emergencies: set[str] = set()
-    edited_code_paths: set[str] = set()
-    edited_prod_files: set[str] = set()
-    edited_signal_files: set[str] = set()
-    turn_created_proposals: set[str] = set()
+
+    st: dict[str, object] = {
+        "start": start,
+        "step": 0,
+        "last_spec_edit": -1.0,
+        "last_spec_check": -1.0,
+        "last_living_spec_edit": -1.0,
+        "last_code_edit": -1.0,
+        "last_merge_write": -1.0,
+        "last_archive_mv": -1.0,
+        "archive_mv_dests": [],
+        "last_audit": -1.0,
+        "last_index_check": -1.0,
+        "last_spec_drift": -1.0,
+        "last_sync_edit": -1.0,
+        "edited_delta_spec": False,
+        "transcript_text": "",
+        "agent_emergencies": set(),
+        "edited_code_paths": set(),
+        "edited_prod_files": set(),
+        "edited_signal_files": set(),
+        "turn_created_proposals": set(),
+    }
     pty_session_cwds: dict[str, Path] = {}
     persistent_cwd: list[Path | None] = [cwd_path]
 
-    def _ensure_repo_root_for_path(raw_p: str, active_cwd: Path | None) -> Path | None:
+    def _ensure_root(raw_p: str, active_cwd: Path | None) -> Path | None:
         nonlocal repo_root, repo_root_res
         if repo_root is not None:
             return repo_root
@@ -2684,16 +2424,15 @@ def active_harness_block_reason(
             norm_cache.clear()
         return repo_root
 
-    def _cached_norm_rel(raw_p: str, rr: Path | None, eff_cwd: Path | None) -> str:
+    def _cached_rel(raw_p: str, rr: Path | None, eff_cwd: Path | None) -> str:
         key = (raw_p, eff_cwd)
         if key not in norm_cache:
             norm_cache[key] = _norm_rel_path(raw_p, rr, eff_cwd, repo_root_res=repo_root_res)
         return norm_cache[key]
 
     def _record_path_edit(raw_p: str, at_step: float, active_cwd: Path | None) -> bool:
-        nonlocal last_spec_edit, last_living_spec_edit, last_code_edit, last_sync_edit, edited_delta_spec
         norm_p = raw_p.strip("<>'\"").replace("\\", "/")
-        if not norm_p:
+        if not norm_p or norm_p == "<inline-script-write>":
             return False
         eff_cwd = active_cwd
         if (
@@ -2705,10 +2444,10 @@ def active_harness_block_reason(
             and (cwd_path / norm_p).exists()
         ):
             eff_cwd = cwd_path
-        rr = _ensure_repo_root_for_path(norm_p, eff_cwd)
-        rel_p = _cached_norm_rel(norm_p, rr, eff_cwd)
+        rr = _ensure_root(norm_p, eff_cwd)
+        rel_p = _cached_rel(norm_p, rr, eff_cwd)
         if ".harness/emergency" in norm_p:
-            agent_emergencies.add(rel_p or _strip_dot_slash(norm_p))
+            st["agent_emergencies"].add(rel_p or _strip_dot_slash(norm_p))
         if rr is not None:
             if not rel_p:
                 return False
@@ -2721,245 +2460,133 @@ def active_harness_block_reason(
             is_chg_delta = bool(CHANGE_DELTA_SPEC_PATH_RE.search(norm_p))
         if is_chg_spec:
             if not is_chg_mem:
-                last_spec_edit = max(last_spec_edit, at_step)
+                st["last_spec_edit"] = max(st["last_spec_edit"], at_step)
             if is_chg_delta:
-                edited_delta_spec = True
+                st["edited_delta_spec"] = True
             return True
         if _is_living_spec_path(norm_p, rr, active_cwd, repo_root_res=repo_root_res):
-            last_living_spec_edit = max(last_living_spec_edit, at_step)
+            st["last_living_spec_edit"] = max(st["last_living_spec_edit"], at_step)
             return True
         if _is_high_signal_sync_path(rel_p):
-            edited_signal_files.add(rel_p)
-            last_sync_edit = max(last_sync_edit, at_step)
+            st["edited_signal_files"].add(rel_p)
+            st["last_sync_edit"] = max(st["last_sync_edit"], at_step)
         if _is_prod_source_path(rel_p, repo_root=rr):
-            edited_prod_files.add(rel_p)
-            last_sync_edit = max(last_sync_edit, at_step)
+            st["edited_prod_files"].add(rel_p)
+            st["last_sync_edit"] = max(st["last_sync_edit"], at_step)
         if not rel_p.lower().endswith(DOC_SUFFIXES) and not rel_p.lower().endswith(BACKUP_SUFFIXES):
-            last_code_edit = max(last_code_edit, at_step)
-            edited_code_paths.add(rel_p)
+            st["last_code_edit"] = max(st["last_code_edit"], at_step)
+            st["edited_code_paths"].add(rel_p)
         return False
 
     def inspect_cmd(
-        cmd: str,
-        failed: bool,
-        call_id: str | None = None,
-        base_cwd: Path | None = None,
-        pty_sid: str | None = None,
-        _depth: int = 0,
-        _scratch_scripts: dict[str, str] | None = None,
+        cmd: str, failed: bool, call_id: str | None = None, base_cwd: Path | None = None,
+        pty_sid: str | None = None, _depth: int = 0,
     ) -> None:
-        nonlocal last_spec_edit, last_spec_check, last_living_spec_edit, last_code_edit
-        nonlocal last_merge_write, last_archive_mv, last_audit, last_index_check
-        nonlocal last_spec_drift, last_sync_edit, edited_delta_spec
         if _depth > 3:
             return
         hook_denied = bool(call_id and call_id in call_outputs and HOOK_DENY_OUTPUT_RE.search(call_outputs[call_id]))
         allow_drift_only = failed and bool(call_id and call_id in drift_ok_ids) and not hook_denied
         if failed and not allow_drift_only:
             return
-
-        if pty_sid and pty_sid in pty_session_cwds:
-            cur_cwd: Path | None = pty_session_cwds[pty_sid]
-        elif base_cwd is not None:
-            cur_cwd = base_cwd
-        else:
-            cur_cwd = cwd_path
-        dir_stack: list[Path | None] = []
-        loop_vars: dict[str, list[str]] = {}
-        scope_stack: list[tuple[Path | None, list[Path | None], dict[str, list[str]]]] = []
-        scratch_scripts: dict[str, str] = dict(_scratch_scripts) if _scratch_scripts else {}
-        created_scratch: set[str] = set()
-
-        marked, heredocs = _parse_heredocs(cmd)
-        hd_by_idx = {hd["idx"]: hd for hd in heredocs}
+        start_cwd = pty_session_cwds[pty_sid] if (pty_sid and pty_sid in pty_session_cwds) else (base_cwd if base_cwd is not None else cwd_path)
+        trace, _ = _analyze_cmd_trace(cmd, cwd=start_cwd, repo_root=repo_root)
         out_txt = call_outputs.get(call_id) if (call_id and call_id in call_outputs) else None
-
+        last_cwd = start_cwd
         prev_sep = ""
         prev_was_false = False
-        for seg_idx, (seg, enters, exits, sep_after) in enumerate(split_segments_with_scopes(marked)):
-            for _ in range(enters):
-                scope_stack.append((cur_cwd, list(dir_stack), dict(loop_vars)))
-            try:
-                seg_step = step + seg_idx * 0.001
-                if not seg:
-                    continue
-                if prev_sep == "&&" and prev_was_false:
-                    prev_sep = sep_after
-                    continue
 
-                seg_hd_ids = re.findall(r"<<HEREDOC_(\d+)", seg) if "<<HEREDOC_" in seg else []
-                seg_clean = re.sub(r"<<HEREDOC_\d+", " ", seg) if seg_hd_ids else seg
-                stripped_toks = _strip_shell_wrappers_and_keywords(_shlex_tokens(seg_clean))
-                prog = Path(stripped_toks[0]).name if stripped_toks else ""
-
-                if ">" in seg_clean:
-                    unq = _strip_quoted(seg_clean)
-                    for mr in REDIRECT_RE.finditer(seg_clean):
-                        if mr.start() < len(unq) and unq[mr.start()] == " ":
-                            continue
-                        rt = _expand_tilde((mr.group(1) or mr.group(2) or mr.group(3) or "").strip("'\""))
-                        if SCRATCH_TARGET_RE.match(rt):
-                            created_scratch.add(rt)
-                            if seg_hd_ids:
-                                scratch_scripts[rt] = "\n".join(hd_by_idx[h]["body"] for h in seg_hd_ids if h in hd_by_idx)
-                            elif prog in ("echo", "printf") and len(stripped_toks) > 1:
-                                scratch_scripts[rt] = " ".join(stripped_toks[1:])
-
-                for hm_idx in seg_hd_ids:
-                    hd = hd_by_idx.get(hm_idx)
-                    if hd and HEREDOC_INTERPRETER_RE.match(hd["opener"]):
-                        if prog in SHELL_PROGS:
-                            inspect_cmd(hd["body"], False, call_id=None, base_cwd=cur_cwd, _depth=_depth + 1, _scratch_scripts=scratch_scripts)
-                        else:
-                            is_py = prog.startswith("python") or bool(re.search(r"\bpython(?:\d+(?:\.\d+)*)?\b", hd["opener"]))
-                            _, hd_paths = _extract_inline_script_info(hd["body"], is_python=is_py)
-                            for hp in hd_paths:
-                                _record_path_edit(hp, seg_step, cur_cwd)
-
-                m_for = re.match(r"^\s*for\s+([A-Za-z_][A-Za-z0-9_]*)\s+in\s+(.+)$", seg_clean)
-                if m_for:
-                    loop_vars[m_for.group(1)] = _shlex_tokens(m_for.group(2))
-                    prev_sep = sep_after
-                    prev_was_false = False
-                    continue
-
-                if prog == "false":
-                    prev_sep = sep_after
-                    prev_was_false = True
-                    continue
-
-                if prog == "cd" and len(stripped_toks) >= 2:
-                    target_dir = _expand_tilde(stripped_toks[1])
-                    base = cur_cwd if cur_cwd is not None else repo_root
-                    if base is not None and target_dir != "-" and "$" not in target_dir:
-                        nd = Path(target_dir)
-                        res_d = _safe_resolve(nd if nd.is_absolute() else (base / nd))
-                        if res_d is not None:
-                            cur_cwd = res_d
-                    prev_sep = sep_after
-                    prev_was_false = False
-                    continue
-                if prog == "pushd" and len(stripped_toks) >= 2:
-                    dir_stack.append(cur_cwd)
-                    target_dir = _expand_tilde(stripped_toks[1])
-                    base = cur_cwd if cur_cwd is not None else repo_root
-                    if base is not None and "$" not in target_dir:
-                        nd = Path(target_dir)
-                        res_d = _safe_resolve(nd if nd.is_absolute() else (base / nd))
-                        if res_d is not None:
-                            cur_cwd = res_d
-                    prev_sep = sep_after
-                    prev_was_false = False
-                    continue
-                if prog == "popd":
-                    if dir_stack:
-                        cur_cwd = dir_stack.pop()
-                    prev_sep = sep_after
-                    prev_was_false = False
-                    continue
-
-                nested_scripts = _extract_nested_shell_scripts(stripped_toks)
-                if nested_scripts:
-                    for ns in nested_scripts:
-                        inspect_cmd(ns, False, call_id=None, base_cwd=cur_cwd, _depth=_depth + 1, _scratch_scripts=scratch_scripts)
-                    prev_sep = sep_after
-                    prev_was_false = False
-                    continue
-                s_info = _scratch_script_of_segment(stripped_toks, scratch_scripts, created_scratch)
-                if s_info is not None and s_info[0] in SHELL_PROGS and s_info[1] is not None:
-                    inspect_cmd(s_info[1], False, call_id=None, base_cwd=cur_cwd, _depth=_depth + 1, _scratch_scripts=scratch_scripts)
-                    prev_sep = sep_after
-                    prev_was_false = False
-                    continue
-
-                spec_kind = _match_spec_tool_segment(seg_clean)
-                masked_exit = sep_after in ("|", "||")
-                if allow_drift_only:
-                    if spec_kind == "drift" and _spec_output_satisfies("drift", out_txt, masked_exit):
-                        last_spec_drift = max(last_spec_drift, seg_step)
-                        prev_sep = sep_after
-                        prev_was_false = False
-                        continue
-                    if prev_sep == "&&":
-                        prev_sep = sep_after
-                        continue
-                else:
-                    kind = _archive_segment_kind(seg_clean)
-                    if kind == "mv":
-                        last_archive_mv = max(last_archive_mv, seg_step)
-                        dest_p = _extract_archive_mv_dest(seg_clean, cur_cwd)
-                        if dest_p is not None and dest_p not in archive_mv_dests:
-                            archive_mv_dests.append(dest_p)
-                        prev_sep = sep_after
-                        prev_was_false = False
-                        continue
-                    if kind == "mkdir":
-                        prev_sep = sep_after
-                        prev_was_false = False
-                        continue
-                    if spec_kind is not None:
-                        if spec_kind == "init":
-                            m_init = re.search(r"\binit\s+([^\s'\";&|]+)", seg_clean)
-                            if m_init and not m_init.group(1).startswith("-"):
-                                turn_created_proposals.add(m_init.group(1))
-                        elif _spec_output_satisfies(spec_kind, out_txt, masked_exit):
-                            if spec_kind == "merge_write":
-                                last_merge_write = max(last_merge_write, seg_step)
-                            elif spec_kind == "validate":
-                                last_spec_check = max(last_spec_check, seg_step)
-                            elif spec_kind == "drift":
-                                last_spec_drift = max(last_spec_drift, seg_step)
-                            elif spec_kind == "audit":
-                                last_audit = max(last_audit, seg_step)
-                            elif spec_kind == "check_indexes":
-                                last_index_check = max(last_index_check, seg_step)
-                        prev_sep = sep_after
-                        prev_was_false = False
-                        continue
-
-                reverted_raw = _extract_git_head_revert_paths_from_seg(seg_clean, cur_cwd)
-                if reverted_raw:
-                    for rv in reverted_raw:
-                        rr = _ensure_repo_root_for_path(rv, cur_cwd)
-                        r_rel = _cached_norm_rel(rv, rr, cur_cwd)
-                        if r_rel:
-                            edited_prod_files.discard(r_rel)
-                            edited_signal_files.discard(r_rel)
-                            edited_code_paths.discard(r_rel)
-                    prev_sep = sep_after
-                    prev_was_false = False
-                    continue
-
-                if _segment_writes(seg_clean, scratch_scripts=scratch_scripts, created_scratch=created_scratch):
-                    write_targets = _shell_write_target_paths(
-                        seg_clean, cwd_path=cur_cwd, loop_vars=loop_vars,
-                        scratch_scripts=scratch_scripts, created_scratch=created_scratch,
-                    )
-                    is_in_place_edit = bool(re.match(r"^\s*(?:sed|gsed|perl|patch)\b", seg_clean))
-                    matched_spec = False
-                    for raw_t in write_targets:
-                        if _record_path_edit(raw_t, seg_step, cur_cwd):
-                            matched_spec = True
-                        if not is_in_place_edit:
-                            rr_t = repo_root or _find_managed_root(cur_cwd)
-                            rel_t = _cached_norm_rel(raw_t, rr_t, cur_cwd)
-                            m_pt = re.match(r"^((?:openspec/|specs/)?changes/([^/]+))/proposal\.md$", rel_t or "", re.I)
-                            if m_pt and m_pt.group(2).lower() != "archive":
-                                turn_created_proposals.add(m_pt.group(1))
-                                turn_created_proposals.add(m_pt.group(2))
-                    if not matched_spec:
-                        last_code_edit = max(last_code_edit, seg_step)
+        for seg_idx, entry in enumerate(trace):
+            seg_step = st["step"] + seg_idx * 0.001
+            seg_clean = str(entry["seg_clean"])
+            sep_after = str(entry["sep_after"])
+            cur_cwd = entry["cwd"] if isinstance(entry.get("cwd"), Path) else last_cwd
+            last_cwd = cur_cwd
+            if not seg_clean.strip():
                 prev_sep = sep_after
-                prev_was_false = False
-            finally:
-                for _ in range(exits):
-                    if scope_stack:
-                        cur_cwd, dir_stack, loop_vars = scope_stack.pop()
+                continue
+            if prev_sep == "&&" and prev_was_false:
+                prev_sep = sep_after
+                continue
+            if entry.get("had_false"):
+                prev_sep = sep_after
+                prev_was_false = True
+                continue
 
-        if pty_sid and cur_cwd is not None:
-            pty_session_cwds[pty_sid] = cur_cwd
-        if cur_cwd is not None and _depth == 0:
-            persistent_cwd[0] = cur_cwd
+            toks_s = [str(t) for t in (entry.get("tokens") or [])]
+            nested_scripts = _extract_nested_shell_scripts(toks_s)
+            if nested_scripts:
+                for ns in nested_scripts:
+                    inspect_cmd(ns, False, call_id=None, base_cwd=cur_cwd, _depth=_depth + 1)
+
+            spec_kind = _match_spec_tool_segment(seg_clean)
+            masked_exit = sep_after in ("|", "||")
+            if allow_drift_only:
+                if spec_kind == "drift" and _spec_output_satisfies("drift", out_txt, masked_exit):
+                    st["last_spec_drift"] = max(st["last_spec_drift"], seg_step)
+                prev_sep, prev_was_false = sep_after, False
+                continue
+
+            arch_kind = _archive_segment_kind(seg_clean)
+            if arch_kind == "mv":
+                st["last_archive_mv"] = max(st["last_archive_mv"], seg_step)
+                dest_p = _extract_archive_mv_dest(seg_clean, cur_cwd)
+                if dest_p is not None and dest_p not in st["archive_mv_dests"]:
+                    st["archive_mv_dests"].append(dest_p)
+                prev_sep, prev_was_false = sep_after, False
+                continue
+            if arch_kind == "mkdir":
+                prev_sep, prev_was_false = sep_after, False
+                continue
+            if spec_kind is not None:
+                if spec_kind == "init":
+                    m_init = re.search(r"\binit\s+([^\s'\";&|]+)", seg_clean)
+                    if m_init and not m_init.group(1).startswith("-"):
+                        st["turn_created_proposals"].add(m_init.group(1))
+                elif _spec_output_satisfies(spec_kind, out_txt, masked_exit):
+                    key_map = {
+                        "merge_write": "last_merge_write", "validate": "last_spec_check",
+                        "drift": "last_spec_drift", "audit": "last_audit", "check_indexes": "last_index_check",
+                    }
+                    if spec_kind in key_map:
+                        k = key_map[spec_kind]
+                        st[k] = max(st[k], seg_step)
+                prev_sep, prev_was_false = sep_after, False
+                continue
+
+            reverted_raw = _extract_git_head_revert_paths_from_seg(seg_clean, cur_cwd)
+            if reverted_raw:
+                for rv in reverted_raw:
+                    rr = _ensure_root(rv, cur_cwd)
+                    r_rel = _cached_rel(rv, rr, cur_cwd)
+                    if r_rel:
+                        st["edited_prod_files"].discard(r_rel)
+                        st["edited_signal_files"].discard(r_rel)
+                        st["edited_code_paths"].discard(r_rel)
+                prev_sep, prev_was_false = sep_after, False
+                continue
+
+            writes = [w for w in (entry.get("writes") or []) if isinstance(w, tuple) and w[0] != "archive"]
+            if writes:
+                is_in_place = bool(re.match(r"^\s*(?:sed|gsed|perl|patch)\b", seg_clean))
+                matched_spec = False
+                for _, raw_t in writes:
+                    if _record_path_edit(str(raw_t), seg_step, cur_cwd):
+                        matched_spec = True
+                    if not is_in_place:
+                        rr_t = repo_root or _find_managed_root(cur_cwd)
+                        rel_t = _cached_rel(str(raw_t), rr_t, cur_cwd)
+                        m_pt = re.match(r"^((?:openspec/|specs/)?changes/([^/]+))/proposal\.md$", rel_t or "", re.I)
+                        if m_pt and m_pt.group(2).lower() != "archive":
+                            st["turn_created_proposals"].add(m_pt.group(1))
+                            st["turn_created_proposals"].add(m_pt.group(2))
+                if not matched_spec:
+                    st["last_code_edit"] = max(st["last_code_edit"], seg_step)
+            prev_sep, prev_was_false = sep_after, False
+
+        if pty_sid and last_cwd is not None:
+            pty_session_cwds[pty_sid] = last_cwd
+        if last_cwd is not None and _depth == 0:
+            persistent_cwd[0] = last_cwd
 
     def record(name: str, args: object, call_id: str | None = None) -> None:
         if name == "exec":
@@ -2969,24 +2596,22 @@ def active_harness_block_reason(
         failed = bool(call_id and call_id in failed_ids)
         parsed = _parse_args(args)
         has_explicit_cwd = isinstance(parsed, dict) and any(
-            isinstance(parsed.get(k), str) and str(parsed.get(k)).strip()
-            for k in ("workdir", "Cwd", "cwd")
+            isinstance(parsed.get(k), str) and str(parsed.get(k)).strip() for k in ("workdir", "Cwd", "cwd")
         )
         eff_cwd = _tool_cwd(parsed, cwd_path) if has_explicit_cwd else (persistent_cwd[0] if name == "Bash" else cwd_path)
         pty_sid = str(parsed.get("session_id") or "") if isinstance(parsed, dict) and name in ("exec_command", "write_stdin") else ""
         if _is_edit_tool(name, parsed):
             if not failed:
-                paths = _extract_edited_paths(name, parsed)
-                is_create_tool = name in ("Write", "write_file", "write_to_file", "create_file")
-                for p in paths:
-                    _record_path_edit(p, step, eff_cwd)
-                    if is_create_tool:
+                is_create = name in ("Write", "write_file", "write_to_file", "create_file")
+                for p in _extract_edited_paths(name, parsed):
+                    _record_path_edit(p, st["step"], eff_cwd)
+                    if is_create:
                         rr_p = repo_root or _find_managed_root(eff_cwd)
-                        rel_pr = _cached_norm_rel(p, rr_p, eff_cwd)
+                        rel_pr = _cached_rel(p, rr_p, eff_cwd)
                         m_pr = re.match(r"^((?:openspec/|specs/)?changes/([^/]+))/proposal\.md$", rel_pr or "", re.I)
                         if m_pr and m_pr.group(2).lower() != "archive":
-                            turn_created_proposals.add(m_pr.group(1))
-                            turn_created_proposals.add(m_pr.group(2))
+                            st["turn_created_proposals"].add(m_pr.group(1))
+                            st["turn_created_proposals"].add(m_pr.group(2))
             if _is_mcp_apply_edits(name) and isinstance(parsed, dict):
                 vcmd = parsed.get("verify")
                 if isinstance(vcmd, str) and vcmd.strip():
@@ -2999,14 +2624,8 @@ def active_harness_block_reason(
                 except json.JSONDecodeError:
                     raw_cmds = []
             for item in raw_cmds or []:
-                if isinstance(item, dict):
-                    cstr = item.get("command")
-                    c_cwd = _tool_cwd(item, eff_cwd)
-                elif isinstance(item, str):
-                    cstr = item
-                    c_cwd = eff_cwd
-                else:
-                    continue
+                cstr = item.get("command") if isinstance(item, dict) else (item if isinstance(item, str) else None)
+                c_cwd = _tool_cwd(item, eff_cwd) if isinstance(item, dict) else eff_cwd
                 if isinstance(cstr, str) and cstr.strip():
                     inspect_cmd(cstr, failed, call_id=call_id, base_cwd=c_cwd)
         elif name in RUN_TOOLS:
@@ -3014,41 +2633,47 @@ def active_harness_block_reason(
             if cmd:
                 inspect_cmd(cmd, failed, call_id=call_id, base_cwd=eff_cwd, pty_sid=pty_sid or None)
 
-    for row_idx, e in enumerate(turn):
-        etype = e.get("type")
-        if etype == "assistant":
-            msg = e.get("message")
-            for c in (msg.get("content", []) if isinstance(msg, dict) else []) or []:
-                if not isinstance(c, dict):
-                    continue
-                step += 1
-                if c.get("type") == "tool_use":
-                    record(c.get("name", ""), c.get("input"), c.get("id"))
-                elif c.get("type") == "text":
-                    transcript_text = c.get("text", "")
-        elif etype == "PLANNER_RESPONSE":
-            content = e.get("content")
-            if isinstance(content, str) and content:
-                transcript_text = content
-            for tc_idx, tc in enumerate(e.get("tool_calls") or []):
-                if isinstance(tc, dict):
-                    step += 1
-                    cid = tc.get("id") or tc.get("call_id") or f"agy:{row_idx}:{tc_idx}"
-                    record(tc.get("name", ""), tc.get("args"), str(cid))
-        elif etype == "response_item":
-            p = e.get("payload", {})
-            if not isinstance(p, dict):
-                continue
-            ptype = p.get("type")
-            if ptype in ("function_call", "custom_tool_call"):
-                step += 1
-                record(p.get("name", ""), p.get("arguments", p.get("input")), p.get("call_id") or p.get("id"))
-            elif ptype == "message" and p.get("role") == "assistant":
-                parts = p.get("content", [])
-                if isinstance(parts, list):
-                    texts = [c.get("text", "") for c in parts if isinstance(c, dict) and c.get("type") in ("output_text", "text")]
-                    if texts:
-                        transcript_text = "".join(texts)
+    for kind, a, b, cid in _iter_turn_events(turn):
+        st["step"] += 1
+        if kind == "tool":
+            record(str(a), b, cid)
+        else:
+            st["transcript_text"] = str(a)
+
+    st["repo_root"] = repo_root
+    return st
+
+
+def active_harness_block_reason(
+    entries: list[dict],
+    final_text: str | None = None,
+    cwd: str | None = None,
+    session_id: str = "",
+    persist_on_allow: bool = True,
+    *,
+    unverified_edit: bool = False,
+    ran_verify: bool = False,
+    retry_pass: bool = False,
+) -> str | None:
+    """Check Active Harness Stop-hook gates & persist reconciled git state uniformly across turns."""
+    st = _scan_turn_harness_events(entries, cwd)
+    repo_root: Path | None = st["repo_root"]
+    last_spec_edit = float(st["last_spec_edit"])
+    last_spec_check = float(st["last_spec_check"])
+    last_living_spec_edit = float(st["last_living_spec_edit"])
+    last_code_edit = float(st["last_code_edit"])
+    last_merge_write = float(st["last_merge_write"])
+    last_archive_mv = float(st["last_archive_mv"])
+    archive_mv_dests: list[Path] = st["archive_mv_dests"]
+    last_audit = float(st["last_audit"])
+    last_index_check = float(st["last_index_check"])
+    last_spec_drift = float(st["last_spec_drift"])
+    last_sync_edit = float(st["last_sync_edit"])
+    edited_delta_spec = bool(st["edited_delta_spec"])
+    agent_emergencies: set[str] = st["agent_emergencies"]
+    edited_code_paths: set[str] = st["edited_code_paths"]
+    edited_prod_files: set[str] = st["edited_prod_files"]
+    edited_signal_files: set[str] = st["edited_signal_files"]
 
     idx_ok = (not _has_spec_index(repo_root)) or (last_index_check >= max(last_merge_write, last_living_spec_edit))
     audited_living = (
@@ -3063,25 +2688,23 @@ def active_harness_block_reason(
             return arch_err
 
     same_turn_created_proposals: set[str] = set()
-    if turn_created_proposals and archive_mv_dests:
+    if st["turn_created_proposals"] and archive_mv_dests:
         pre_props: set[str] = set()
         if repo_root is not None and session_id:
             srec_pre = _read_guard_session_receipt(repo_root, session_id)
             if isinstance(srec_pre, dict) and isinstance(srec_pre.get("preexisting_proposals"), list):
                 pre_props = {str(x) for x in srec_pre["preexisting_proposals"]}
+        start = int(st["start"])
         prior_blob = json.dumps(entries[:start], ensure_ascii=False) if start > 0 else ""
-        for item in turn_created_proposals:
+        for item in st["turn_created_proposals"]:
             if item in pre_props or (prior_blob and item in prior_blob):
                 continue
             same_turn_created_proposals.add(item)
 
-    text = final_text if final_text is not None else transcript_text
+    text = final_text if final_text is not None else str(st["transcript_text"])
     claiming = claims_success(text)
     turn_had_sync_edits = last_sync_edit >= 0
 
-    # Unified ground-truth git reconciliation choke-point (Opus P0-1 & Carbon P1-2):
-    # Runs on claiming, neutral, AND retry turns so legitimate work is ALWAYS reconciled into hashes,
-    # while out-of-plan/tampering violations are NEVER silently laundered into reconciled state.
     git_block: str | None = None
     added_dirty_prod = False
     verified_archive_digests: dict[str, str] = {}
@@ -3095,8 +2718,8 @@ def active_harness_block_reason(
             require_living_audit=claiming,
         )
 
-    is_pure_merge_or_archive_turn = (last_merge_write >= 0 or last_archive_mv >= 0) and not turn_had_sync_edits
-    synced_this_turn = edited_delta_spec or is_pure_merge_or_archive_turn or (last_spec_drift >= last_sync_edit and last_spec_drift >= 0)
+    is_pure_merge_or_archive = (last_merge_write >= 0 or last_archive_mv >= 0) and not turn_had_sync_edits
+    synced_this_turn = edited_delta_spec or is_pure_merge_or_archive or (last_spec_drift >= last_sync_edit and last_spec_drift >= 0)
 
     def _update_unsynced_watermark() -> None:
         if not (persist_on_allow and repo_root is not None and session_id):
@@ -3116,30 +2739,25 @@ def active_harness_block_reason(
             srec_u["unsynced_code_turns"] = prev_t + 1
             _write_guard_session_receipt(repo_root, session_id, srec_u)
 
-    # Retry pass (`stop_hook_active` / AGY continuation): NEVER re-block, but DO reconcile clean disk state!
     if retry_pass:
         if repo_root is not None and session_id and git_block is None and arch_err is None:
             _persist_reconciled_git_state(
-                repo_root, session_id,
-                audited_living=audited_living,
-                include_prod=not unverified_edit,
-                verified_archives=verified_archive_digests,
+                repo_root, session_id, audited_living=audited_living,
+                include_prod=not unverified_edit, verified_archives=verified_archive_digests,
+                clear_unverified_prod=ran_verify and not unverified_edit,
             )
             _update_unsynced_watermark()
         return None
 
-    # Neutral non-claiming turn (Opus P0-1 & Carbon P1-2):
-    # - Hard ground-truth git violations still block (cannot launder out-of-plan edits via neutral summary).
-    # - Clean turns reconcile prod hashes (iff verified!) + living/archive hashes + spec-sync watermark so Turn N+1 never false-blocks!
     if not claiming:
         if git_block is not None:
             return git_block
         if persist_on_allow and repo_root is not None and session_id:
             _persist_reconciled_git_state(
-                repo_root, session_id,
-                audited_living=audited_living,
-                include_prod=not unverified_edit,
-                verified_archives=verified_archive_digests,
+                repo_root, session_id, audited_living=audited_living,
+                include_prod=not unverified_edit, verified_archives=verified_archive_digests,
+                unverified_prod_files=(edited_prod_files | edited_code_paths) if unverified_edit else None,
+                clear_unverified_prod=ran_verify and not unverified_edit,
             )
             _update_unsynced_watermark()
         return None
@@ -3152,50 +2770,38 @@ def active_harness_block_reason(
             verified_archives=verified_archive_digests,
         )
     if added_dirty_prod and not turn_had_sync_edits and last_merge_write < 0 and last_archive_mv < 0:
-        last_sync_edit = float(step)
-        synced_this_turn = edited_delta_spec or is_pure_merge_or_archive_turn or (last_spec_drift >= last_sync_edit and last_spec_drift >= 0)
+        last_sync_edit = float(st["step"])
+        synced_this_turn = edited_delta_spec or is_pure_merge_or_archive or (last_spec_drift >= last_sync_edit and last_spec_drift >= 0)
 
     if last_spec_edit >= 0 and last_spec_check < last_spec_edit:
-        archived_after_edit = last_archive_mv >= last_spec_edit
-        merged_and_audited = last_merge_write >= last_spec_edit and last_audit >= last_merge_write
-        if not (archived_after_edit or merged_and_audited):
+        if not (last_archive_mv >= last_spec_edit or (last_merge_write >= last_spec_edit and last_audit >= last_merge_write)):
             return SPEC_VALIDATE_REASON
 
     if last_living_spec_edit >= 0:
-        if last_audit < last_living_spec_edit:
-            return LIVING_SPEC_AUDIT_REASON
-        if _has_spec_index(repo_root) and last_index_check < last_living_spec_edit:
+        if last_audit < last_living_spec_edit or (_has_spec_index(repo_root) and last_index_check < last_living_spec_edit):
             return LIVING_SPEC_AUDIT_REASON
 
     if last_code_edit >= 0 and repo_root is not None and _has_open_active_decisions(repo_root, agent_emergencies, edited_code_paths):
         return OPEN_DEC_REASON
 
     if last_merge_write >= 0:
-        if last_audit < last_merge_write:
+        if last_audit < last_merge_write or (_has_spec_index(repo_root) and last_index_check < last_merge_write):
             return ARCHIVE_AUDIT_REASON
-        if _has_spec_index(repo_root) and last_index_check < last_merge_write:
+    elif last_archive_mv >= 0 and not _living_specs_already_reconciled(repo_root, session_id):
+        if last_audit < 0 or (_has_spec_index(repo_root) and last_index_check < 0):
             return ARCHIVE_AUDIT_REASON
-    elif last_archive_mv >= 0:
-        if not _living_specs_already_reconciled(repo_root, session_id):
-            if last_audit < 0:
-                return ARCHIVE_AUDIT_REASON
-            if _has_spec_index(repo_root) and last_index_check < 0:
-                return ARCHIVE_AUDIT_REASON
 
-    # [DEC-04] High-SNR + cross-turn cumulative Vibe Spec sync Stop gate
+    # Cross-turn cumulative Vibe Spec sync gate
     srec_sync = _read_guard_session_receipt(repo_root, session_id) if (repo_root is not None and session_id) else None
     prev_unsynced_prod = set(srec_sync.get("unsynced_prod_files", [])) if isinstance(srec_sync, dict) else set()
     prev_unsynced_turns = int(srec_sync.get("unsynced_code_turns", 0)) if isinstance(srec_sync, dict) else 0
-
-    if repo_root is not None and not synced_this_turn and (last_sync_edit >= 0 or bool(edited_prod_files) or bool(edited_signal_files)):
+    if repo_root is not None and not synced_this_turn and (last_sync_edit >= 0 or edited_prod_files or edited_signal_files):
         cum_prod = prev_unsynced_prod | set(edited_prod_files)
         cum_turns = prev_unsynced_turns + (1 if (edited_prod_files or edited_signal_files) else 0)
         hard_sync = bool(edited_signal_files and (edited_prod_files or cum_prod))
         multi_file_sync = len(cum_prod) >= 2 or (cum_turns >= 3 and bool(cum_prod))
         if _has_active_spec_bearing_change(repo_root, agent_emergencies):
-            if hard_sync:
-                return SPEC_SYNC_REASON
-            if multi_file_sync and not SPEC_SYNC_EXEMPT_RE.search(text):
+            if hard_sync or (multi_file_sync and not SPEC_SYNC_EXEMPT_RE.search(text)):
                 return SPEC_SYNC_REASON
         if persist_on_allow and isinstance(srec_sync, dict) and session_id:
             srec_sync["unsynced_prod_files"] = sorted(cum_prod)
@@ -3210,9 +2816,20 @@ def active_harness_block_reason(
     if persist_on_allow and repo_root is not None and session_id:
         _persist_reconciled_git_state(
             repo_root, session_id, audited_living=audited_living, include_prod=True,
-            verified_archives=verified_archive_digests,
+            verified_archives=verified_archive_digests, clear_unverified_prod=True,
         )
     return None
+
+
+def _last_turn_text(entries: list[dict], override: str | None = None) -> str:
+    if isinstance(override, str):
+        return override
+    start_i = max((i for i, e in enumerate(entries) if _is_user_prompt(e)), default=-1)
+    txt = ""
+    for kind, a, _, _ in _iter_turn_events(entries[start_i + 1 :]):
+        if kind == "text":
+            txt = str(a)
+    return txt
 
 
 def main() -> int:
@@ -3224,70 +2841,66 @@ def main() -> int:
         is_agy = _is_antigravity(payload)
         cwd = payload.get("cwd") or (payload.get("workspacePaths") or [None])[0]
         guard_mode = read_guard_mode(__file__)
+        cwd_root = _find_managed_root(Path(cwd)) if cwd else None
+        block_decision = "continue" if is_agy else "block"
 
         if is_agy:
-            reason = payload.get("terminationReason")
+            term_reason = payload.get("terminationReason")
             exec_num = payload.get("executionNum", 0)
-            is_retry = bool(
-                payload.get("continuationActive") is True
-                or (isinstance(exec_num, int) and exec_num > 0)
-            )
-            if reason and reason != "NO_TOOL_CALL" and not is_retry:
+            is_retry = bool(payload.get("continuationActive") is True or (isinstance(exec_num, int) and exec_num > 0))
+            if term_reason and term_reason != "NO_TOOL_CALL" and not is_retry:
                 print(json.dumps({"decision": "allow"}))
                 return 0
             raw_tp = _resolve_agy_transcript(payload)
-            path = Path(raw_tp) if raw_tp else Path("")
-            if path.is_file():
-                entries = _entries(path)
-                sid = str(payload.get("conversationId") or "")
-                unverified, sb = _eval_verification_state(entries)
-                if is_retry:
-                    active_harness_block_reason(entries, cwd=cwd, session_id=sid, persist_on_allow=not unverified, unverified_edit=unverified, retry_pass=True)
-                    print(json.dumps({"decision": "allow"}))
-                    return 0
-                ah_reason = active_harness_block_reason(entries, cwd=cwd, session_id=sid, persist_on_allow=not sb, unverified_edit=unverified)
-                if ah_reason and guard_mode == "warn":
-                    log_guard_warning(f"[claim-check] {ah_reason}")
-                    ah_reason = None
-                if sb and ah_reason:
-                    print(json.dumps({"decision": "continue", "reason": f"{REASON}\n\nAlso required: {ah_reason}"}))
-                elif sb:
-                    print(json.dumps({"decision": "continue", "reason": REASON}))
-                elif ah_reason:
-                    print(json.dumps({"decision": "continue", "reason": ah_reason}))
-                elif review_needs_refutation(entries):
-                    print(json.dumps({"decision": "continue", "reason": REVIEW_REASON}))
-                else:
-                    print(json.dumps({"decision": "allow"}))
-            else:
+            final = None
+            sid = str(payload.get("conversationId") or "")
+        else:
+            is_retry = bool(payload.get("stop_hook_active"))
+            raw_tp = payload.get("transcript_path")
+            if (not isinstance(raw_tp, str) or not raw_tp.strip()) and payload.get("session_id"):
+                raw_tp = _resolve_codex_transcript(str(payload.get("session_id")))
+            final = payload.get("last_assistant_message")
+            sid = str(payload.get("session_id") or "")
+
+        path = Path(raw_tp) if isinstance(raw_tp, str) and raw_tp.strip() else Path("")
+        if not str(path) or not path.is_file():
+            if is_agy:
                 print(json.dumps({"decision": "allow"}))
             return 0
 
-        raw_tp = payload.get("transcript_path")
-        if (not isinstance(raw_tp, str) or not raw_tp.strip()) and payload.get("session_id"):
-            raw_tp = _resolve_codex_transcript(str(payload.get("session_id")))
-        path = Path(raw_tp) if isinstance(raw_tp, str) and raw_tp.strip() else Path("")
-        if not str(path) or not path.is_file():
-            return 0
         entries = _entries(path)
-        final = payload.get("last_assistant_message")
-        sid = str(payload.get("session_id") or "")
-        unverified, sb = _eval_verification_state(entries, final)
-        if payload.get("stop_hook_active"):
-            active_harness_block_reason(entries, final, cwd=cwd, session_id=sid, persist_on_allow=not unverified, unverified_edit=unverified, retry_pass=True)
+        unverified, sb, ran_verify = _eval_verification_state(entries, final)
+        if not sb and not ran_verify and _has_pending_unverified_edit(cwd_root, sid):
+            if claims_success(_last_turn_text(entries, final)):
+                sb = True
+
+        if is_retry:
+            active_harness_block_reason(
+                entries, final, cwd=cwd, session_id=sid, persist_on_allow=not unverified,
+                unverified_edit=unverified, ran_verify=ran_verify, retry_pass=True,
+            )
+            if is_agy:
+                print(json.dumps({"decision": "allow"}))
             return 0
-        ah_reason = active_harness_block_reason(entries, final, cwd=cwd, session_id=sid, persist_on_allow=not sb, unverified_edit=unverified)
+
+        ah_reason = active_harness_block_reason(
+            entries, final, cwd=cwd, session_id=sid, persist_on_allow=not sb,
+            unverified_edit=unverified, ran_verify=ran_verify,
+        )
         if ah_reason and guard_mode == "warn":
-            log_guard_warning(f"[claim-check] {ah_reason}")
+            log_guard_warning("claim-check", ah_reason, mode="warn", hard=False)
             ah_reason = None
+
         if sb and ah_reason:
-            print(json.dumps({"decision": "block", "reason": f"{REASON}\n\nAlso required: {ah_reason}"}))
+            print(json.dumps({"decision": block_decision, "reason": f"{REASON}\n\nAlso required: {ah_reason}"}))
         elif sb:
-            print(json.dumps({"decision": "block", "reason": REASON}))
+            print(json.dumps({"decision": block_decision, "reason": REASON}))
         elif ah_reason:
-            print(json.dumps({"decision": "block", "reason": ah_reason}))
+            print(json.dumps({"decision": block_decision, "reason": ah_reason}))
         elif review_needs_refutation(entries, final):
-            print(json.dumps({"decision": "block", "reason": REVIEW_REASON}))
+            print(json.dumps({"decision": block_decision, "reason": REVIEW_REASON}))
+        elif is_agy:
+            print(json.dumps({"decision": "allow"}))
     except Exception:
         if is_agy:
             print(json.dumps({"decision": "allow"}))
