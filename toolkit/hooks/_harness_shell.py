@@ -1189,6 +1189,8 @@ def _extract_codex_exec_calls(raw_code: object) -> list[tuple[str, object]]:
 @lru_cache(maxsize=4096)
 def _strip_quoted_text(seg: str) -> str:
     """Replace quoted string contents with spaces 1:1 (preserving exact length) so operators inside quotes are ignored."""
+    if "'" not in seg and '"' not in seg and "\\" not in seg:
+        return seg
     out: list[str] = []
     quote: str | None = None
     i, n = 0, len(seg)
@@ -1338,12 +1340,12 @@ def _decode_ansi_c_quotes(seg: str) -> str:
     return "".join(out)
 
 
-_FAST_SHLEX_WORD_RE = re.compile(r"""(?:[^\s'"\\]|\\.|'[^']*'|"[^"\\]*(?:\\.[^"\\]*)*")+""")
-_FAST_SHLEX_ATOM_RE = re.compile(r"""'([^']*)'|"([^"\\]*(?:\\.[^"\\]*)*)"|\\(.)|([^\s'"\\]+)""")
+_FAST_SHLEX_WORD_RE = re.compile(r"""(?:[^\s'"\\]|\\.|'[^']*'|"[^"\\]*(?:\\.[^"\\]*)*")+""", re.S)
+_FAST_SHLEX_ATOM_RE = re.compile(r"""'([^']*)'|"([^"\\]*(?:\\.[^"\\]*)*)"|\\(.)|([^\s'"\\]+)""", re.S)
 
 
 def _fast_large_shlex_split(norm_seg: str) -> tuple[str, ...]:
-    """O(N) C-regex POSIX tokenizer for >32KB segments (avoids slow char-by-char stdlib `shlex.split`)."""
+    """O(N) C-regex POSIX tokenizer for >32KB segments (preserves `\\\n` continuations and avoids slow stdlib `shlex.split`)."""
     out: list[str] = []
     for m in _FAST_SHLEX_WORD_RE.finditer(norm_seg):
         word = m.group(0)
@@ -1352,9 +1354,11 @@ def _fast_large_shlex_split(norm_seg: str) -> tuple[str, ...]:
             if am.group(1) is not None:
                 parts.append(am.group(1))
             elif am.group(2) is not None:
-                parts.append(re.sub(r'\\(["\\$`\n])', r"\1", am.group(2)))
+                dq = am.group(2).replace("\\\n", "")
+                parts.append(re.sub(r'\\(["\\$`])', r"\1", dq))
             elif am.group(3) is not None:
-                parts.append(am.group(3))
+                if am.group(3) != "\n":
+                    parts.append(am.group(3))
             elif am.group(4) is not None:
                 parts.append(am.group(4))
         out.append("".join(parts))
@@ -1448,8 +1452,8 @@ def _parse_heredocs(cmd: str) -> tuple[str, list[dict[str, str]]]:
     return "".join(out_lines), heredocs
 
 
-def _iter_shell_segments_with_scopes(cmd: str, *, folded: bool = False) -> list[tuple[str, int, int, str, bool, tuple[int, ...]]]:
-    """Split shell command into `(segment, enter_subshells, exit_subshells, sep_after, guarded, scope_path)` preserving scopes and reachability."""
+def _iter_shell_segments_with_scopes(cmd: str, *, folded: bool = False) -> list[tuple[str, int, int, str, bool, tuple[int, ...], str, int]]:
+    """Split shell command into `(segment, enter_subshells, exit_subshells, sep_after, guarded, scope_path, branch_kw, cond_brace_count)` preserving scopes and reachability."""
     if not folded:
         cmd = _fold_large_shell_literals(cmd)
     raw_items: list[tuple[str, str]] = []
@@ -1530,7 +1534,7 @@ def _iter_shell_segments_with_scopes(cmd: str, *, folded: bool = False) -> list[
         i += 1
     raw_items.append(("".join(cur), ""))
 
-    out: list[tuple[str, int, int, str, bool, tuple[int, ...]]] = []
+    out: list[tuple[str, int, int, str, bool, tuple[int, ...], str, int]] = []
     scope_id_seq = 0
     cur_scope_id = 0
     if_depth = 0
@@ -1541,7 +1545,7 @@ def _iter_shell_segments_with_scopes(cmd: str, *, folded: bool = False) -> list[
     scope_frame_stack: list[tuple[int, int, int, int, list[bool], int]] = []
     prev_raw_sep = ""
     case_in_rx = re.compile(r"""case\s+(?:'[^']*'|"[^"]*"|\S+)\s+in(?:\s+|$)""")
-    branch_kw_rx = re.compile(r"(?:then|else|elif)(?:\s+|$)")
+    branch_kw_rx = re.compile(r"(then|else|elif)(?:\s+|$)")
     do_kw_rx = re.compile(r"do(?:\s+|$)")
     if_kw_rx = re.compile(r"if(?:\s+|$)")
     case_arm_rx = re.compile(r"""(?:\(\s*)?(?:[^\s()'`;|&]|'[^']*'|"[^"]*")+\s*\)\s+""")
@@ -1558,6 +1562,7 @@ def _iter_shell_segments_with_scopes(cmd: str, *, folded: bool = False) -> list[
             continue
         enters, exits = 0, 0
         closed_braces = 0
+        branch_kw = ""
         lo, hi = 0, len(s)
         while lo < hi:
             while lo < hi and s[lo].isspace():
@@ -1599,6 +1604,8 @@ def _iter_shell_segments_with_scopes(cmd: str, *, folded: bool = False) -> list[
                 continue
             m_bk = branch_kw_rx.match(s, lo)
             if m_bk:
+                if not branch_kw:
+                    branch_kw = m_bk.group(1)
                 lo = m_bk.end()
                 continue
             m_dk = do_kw_rx.match(s, lo)
@@ -1661,8 +1668,8 @@ def _iter_shell_segments_with_scopes(cmd: str, *, folded: bool = False) -> list[
 
         cond_guarded = bool(if_depth > 0 or case_depth > 0 or loop_depth > 0 or cond_brace_count > 0)
         scope_path = tuple(f[0] for f in scope_frame_stack) + (cur_scope_id,)
-        if body or enters or exits:
-            out.append((body, enters, exits, sep, cond_guarded, scope_path))
+        if body or enters or exits or branch_kw:
+            out.append((body, enters, exits, sep, cond_guarded, scope_path, branch_kw, cond_brace_count))
         if closed_case:
             case_depth = max(0, case_depth - 1)
         if closed_if:
@@ -1682,7 +1689,7 @@ def _iter_shell_segments_with_scopes(cmd: str, *, folded: bool = False) -> list[
 
 def _split_segments_with_scopes(cmd: str, *, folded: bool = False) -> list[tuple[str, int, int, str]]:
     """Split shell command into `(segment, enter_subshells, exit_subshells, sep_after)` preserving subshell scopes."""
-    return [(s, en, ex, sep) for s, en, ex, sep, _, _ in _iter_shell_segments_with_scopes(cmd, folded=folded)]
+    return [(s, en, ex, sep) for s, en, ex, sep, _, _, _, _ in _iter_shell_segments_with_scopes(cmd, folded=folded)]
 
 
 def _split_segments(cmd: str) -> list[str]:
@@ -1837,7 +1844,55 @@ def _expand_shell_vars_rich(
     return [expanded]
 
 
-_SAFE_METADATA_ARG_RE = re.compile(r"^(?:-[A-Za-z0-9-]+|\+[A-Za-z0-9_%:T-]+)$")
+_SAFE_METADATA_ARG_RE = re.compile(r"^(?:-[A-Za-z0-9-]+|\+[A-Za-z0-9_%:T.-]+)$")
+
+
+def _subst_known_dir_cmdsubsts(seg_str: str, shell_vars: dict[str, str]) -> str:
+    """Expand `$(pwd)` / `$(git rev-parse --show-toplevel)` outside single quotes BEFORE tokenization so unquoted paths like `cd $(git rev-parse --show-toplevel)/src` stay intact."""
+    has_pwd = "PWD" in shell_vars and ("$(pwd" in seg_str or "`pwd`" in seg_str or "$( pwd" in seg_str)
+    has_top = "GIT_TOPLEVEL" in shell_vars and "git rev-parse" in seg_str and "--show-toplevel" in seg_str
+    if not has_pwd and not has_top:
+        return seg_str
+    out: list[str] = []
+    in_sq, in_dq, i, n = False, False, 0, len(seg_str)
+    while i < n:
+        ch = seg_str[i]
+        if in_sq:
+            out.append(ch)
+            if ch == "'":
+                in_sq = False
+            i += 1
+            continue
+        if ch == "\\" and i + 1 < n:
+            out.append(ch)
+            out.append(seg_str[i + 1])
+            i += 2
+            continue
+        if ch == "'" and not in_dq:
+            in_sq = True
+            out.append(ch)
+            i += 1
+            continue
+        if ch == '"':
+            in_dq = not in_dq
+            out.append(ch)
+            i += 1
+            continue
+        if (ch == "$" and i + 1 < n and seg_str[i + 1] == "(") or ch == "`":
+            j = _skip_cmd_subst(seg_str, i) if ch == "$" else _skip_backtick_subst(seg_str, i)
+            inner = seg_str[i + 2 : j - 1].strip() if ch == "$" else seg_str[i + 1 : j - 1].strip()
+            repl: str | None = None
+            if has_pwd and inner == "pwd":
+                repl = shell_vars["PWD"]
+            elif has_top and re.fullmatch(r"git\s+rev-parse\s+--show-toplevel", inner):
+                repl = shell_vars["GIT_TOPLEVEL"]
+            if repl is not None:
+                out.append(repl if in_dq else shlex.quote(repl))
+                i = j
+                continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
 
 
 def _eval_cmdsubst_for_var(inner: str, shell_vars: dict[str, str]) -> str:
@@ -1852,7 +1907,7 @@ def _eval_cmdsubst_for_var(inner: str, shell_vars: dict[str, str]) -> str:
         return shell_vars["PWD"]
     if re.fullmatch(r"git\s+rev-parse\s+--show-toplevel", s) and "GIT_TOPLEVEL" in shell_vars:
         return shell_vars["GIT_TOPLEVEL"]
-    if re.fullmatch(r"git\s+rev-parse\s+(?:--short(?:=\d+)?\s+)?HEAD", s):
+    if re.fullmatch(r"git\s+(?:rev-parse\s+(?:--short(?:=\d+)?\s+)?HEAD|branch\s+--show-current)", s):
         return "__SAFE_TOKEN__"
     mk_toks = _shlex_tokens(s)
     if not mk_toks:
@@ -1891,8 +1946,22 @@ def _eval_cmdsubst_for_var(inner: str, shell_vars: dict[str, str]) -> str:
         if isinstance(lit_out, str) and lit_out.strip() and "\n" not in lit_out.strip():
             return lit_out.strip()
         return "__DYNAMIC__"
-    if p0 in ("date", "uuidgen", "whoami", "hostname", "uname", "id") and "$" not in s and "`" not in s:
-        if all(_SAFE_METADATA_ARG_RE.fullmatch(arg) for arg in mk_toks[1:]):
+    if p0 == "date" and "$" not in s and "`" not in s:
+        fmt_args = [arg for arg in mk_toks[1:] if arg.startswith("+")]
+        if len(fmt_args) == 1 and "%" not in fmt_args[0] and all(arg.startswith("-") or arg == fmt_args[0] for arg in mk_toks[1:]):
+            lit_d = fmt_args[0][1:].strip()
+            if lit_d and "\n" not in lit_d:
+                return lit_d
+        if all(
+            _SAFE_METADATA_ARG_RE.fullmatch(arg)
+            and ".." not in arg
+            and not arg.startswith("+.")
+            for arg in mk_toks[1:]
+        ):
+            return "__SAFE_TOKEN__"
+        return "__DYNAMIC__"
+    if p0 in ("uuidgen", "whoami", "hostname", "uname", "id") and "$" not in s and "`" not in s:
+        if all(_SAFE_METADATA_ARG_RE.fullmatch(arg) and ".." not in arg for arg in mk_toks[1:]):
             return "__SAFE_TOKEN__"
     return "__DYNAMIC__"
 
@@ -1954,6 +2023,8 @@ def _consume_var_assignments(
             array_vars[m_arr.group(1)] = items
             return True
     if raw_seg:
+        if "=" not in raw_seg:
+            return False
         raw_words = _split_raw_shell_words(raw_seg)
         if not raw_words:
             return False
@@ -2023,6 +2094,8 @@ def _extract_herestring_texts(
 
 
 def _strip_single_quoted(seg: str) -> str:
+    if "'" not in seg and "\\" not in seg:
+        return seg
     out: list[str] = []
     in_sq, in_dq, i, n = False, False, 0, len(seg)
     while i < n:
@@ -2642,6 +2715,8 @@ def _walk_dir_files(dir_path: Path, limit: int = 200) -> list[Path] | None:
 
 
 def _extract_cmd_substitutions(seg: str) -> list[str]:
+    if "$(" not in seg and "`" not in seg:
+        return []
     out: list[str] = []
     i, n = 0, len(seg)
     in_sq, in_dq = False, False
@@ -3218,8 +3293,7 @@ def _extract_quoted_bracket_vals(
     return quoted_vals - unquoted_vals
 
 
-def _is_literal_bracket_route(raw_token: str, base_cwd: Path | None, quoted: bool = False) -> bool:
-    _ = base_cwd
+def _is_literal_bracket_route(raw_token: str, quoted: bool = False) -> bool:
     if not raw_token or "*" in raw_token or "?" in raw_token or "[" not in raw_token:
         return False
     return bool(quoted)
@@ -3737,7 +3811,7 @@ def _emit_copy_or_move_target(
         return
     dest_exp = _expand_tilde(dest_cands[0])
     dest_quoted = (dest_raw in qv) or (dest_exp in qv)
-    if _has_glob_meta(dest_exp) and not _is_literal_bracket_route(dest_exp, base_cwd, quoted=dest_quoted):
+    if _has_glob_meta(dest_exp) and not _is_literal_bracket_route(dest_exp, quoted=dest_quoted):
         d_matches = _expand_shell_glob(dest_exp, base_cwd)
         if d_matches:
             dest_exp = d_matches[-1]
@@ -3755,7 +3829,7 @@ def _emit_copy_or_move_target(
                 return
             for bi in b_list:
                 src_quoted = (s_raw in qv) or (bi in qv)
-                if _has_glob_meta(bi) and not _is_literal_bracket_route(bi, base_cwd, quoted=src_quoted):
+                if _has_glob_meta(bi) and not _is_literal_bracket_route(bi, quoted=src_quoted):
                     ms = _expand_shell_glob(bi, base_cwd)
                     expanded_srcs.extend(ms if ms else [bi])
                 else:
@@ -3918,7 +3992,7 @@ def extract_shell_write_targets(
             for item in b_list:
                 if _has_glob_meta(item):
                     is_q = quoted or (raw_target in cur_quoted_vals) or (item in cur_quoted_vals)
-                    if _is_literal_bracket_route(item, base_cwd, quoted=is_q):
+                    if _is_literal_bracket_route(item, quoted=is_q):
                         _emit_concrete(mode, item, base_cwd, recurse_delete=recurse_delete, allow_secret_outside=allow_secret_outside)
                         continue
                     matches = _expand_shell_glob(item, base_cwd)
@@ -3950,7 +4024,7 @@ def extract_shell_write_targets(
 
     prev_pipe_text: str | None = None
     prev_sep = ""
-    for seg, enters, exits, sep_after, guarded, scope_path in _iter_shell_segments_with_scopes(cleaned_cmd, folded=True):
+    for seg, enters, exits, sep_after, guarded, scope_path, branch_kw, cond_brace in _iter_shell_segments_with_scopes(cleaned_cmd, folded=True):
         for _ in range(enters):
             scope_stack.append((cur_cwd, cwd_unknown, list(dir_stack), dict(shell_vars), dict(loop_vars), dict(array_vars)))
         has_env_cwd = False
@@ -3959,6 +4033,8 @@ def extract_shell_write_targets(
         out_start = len(out)
         try:
             if not seg:
+                if branch_kw and segment_sink is not None and _depth == 0:
+                    segment_sink.append({"seg": "", "seg_clean": "", "sep_after": sep_after, "cwd": cur_cwd, "tokens": [], "writes": [], "env_vars": dict(shell_vars), "is_meta": True, "had_false": False, "guarded": guarded, "scope_path": scope_path, "branch_kw": branch_kw, "cond_brace": cond_brace})
                 prev_pipe_text, prev_sep = None, sep_after
                 continue
             m_for = re.match(r"^\s*for\s+([A-Za-z_][A-Za-z0-9_]*)\s+in\s+(.+)$", seg)
@@ -3972,14 +4048,14 @@ def extract_shell_write_targets(
                             exp_items.append("<inline-script-write>")
                         else:
                             for bi in bl:
-                                if _has_glob_meta(bi) and not _is_literal_bracket_route(bi, cur_cwd, quoted=(it in for_quoted or bi in for_quoted)):
+                                if _has_glob_meta(bi) and not _is_literal_bracket_route(bi, quoted=(it in for_quoted or bi in for_quoted)):
                                     ms = _expand_shell_glob(bi, cur_cwd)
                                     exp_items.extend(ms if ms else [bi])
                                 else:
                                     exp_items.append(bi)
                 loop_vars[m_for.group(1)] = exp_items
                 if segment_sink is not None and _depth == 0:
-                    segment_sink.append({"seg": seg, "seg_clean": seg, "sep_after": sep_after, "cwd": cur_cwd, "tokens": [], "writes": [], "env_vars": dict(shell_vars), "is_meta": True, "had_false": False, "guarded": guarded, "scope_path": scope_path})
+                    segment_sink.append({"seg": seg, "seg_clean": seg, "sep_after": sep_after, "cwd": cur_cwd, "tokens": [], "writes": [], "env_vars": dict(shell_vars), "is_meta": True, "had_false": False, "guarded": guarded, "scope_path": scope_path, "branch_kw": branch_kw, "cond_brace": cond_brace})
                 prev_pipe_text, prev_sep = None, sep_after
                 continue
 
@@ -3999,7 +4075,7 @@ def extract_shell_write_targets(
                 if _consume_var_assignments(assign_toks, shell_vars, array_vars=array_vars, raw_seg=seg):
                     if segment_sink is not None and _depth == 0:
                         sink_a_toks = [_unfold_literals(t, folded_map) for t in assign_toks] if folded_map else assign_toks
-                        segment_sink.append({"seg": seg, "seg_clean": seg, "sep_after": sep_after, "cwd": cur_cwd, "tokens": sink_a_toks, "writes": out[out_start:], "env_vars": dict(shell_vars), "is_meta": True, "had_false": False, "guarded": guarded, "scope_path": scope_path})
+                        segment_sink.append({"seg": seg, "seg_clean": seg, "sep_after": sep_after, "cwd": cur_cwd, "tokens": sink_a_toks, "writes": out[out_start:], "env_vars": dict(shell_vars), "is_meta": True, "had_false": False, "guarded": guarded, "scope_path": scope_path, "branch_kw": branch_kw, "cond_brace": cond_brace})
                     prev_pipe_text, prev_sep = None, sep_after
                     continue
 
@@ -4026,6 +4102,7 @@ def extract_shell_write_targets(
                     continue
                 seg_no_redir = seg_no_redir[: m_fd.start(1)] + " " + seg_no_redir[m_fd.end(1) :]
 
+            seg_no_redir = _subst_known_dir_cmdsubsts(seg_no_redir, shell_vars)
             raw_seg_toks = _shlex_tokens(seg_no_redir)
             if prev_sep == "|" and prev_pipe_text:
                 raw_seg_toks = _apply_xargs_stdin(raw_seg_toks, prev_pipe_text)
@@ -4146,7 +4223,7 @@ def extract_shell_write_targets(
                         or "$" in d
                         or "$(" in d
                         or "`" in d
-                        or (_has_glob_meta(d) and not _is_literal_bracket_route(d, cur_cwd, quoted=(d in cur_quoted_vals)))
+                        or (_has_glob_meta(d) and not _is_literal_bracket_route(d, quoted=(d in cur_quoted_vals)))
                     ):
                         cwd_unknown = True
                     else:
@@ -4154,7 +4231,7 @@ def extract_shell_write_targets(
                 if cur_cwd is not None and not cwd_unknown:
                     shell_vars["PWD"] = str(cur_cwd)
                 if segment_sink is not None and _depth == 0:
-                    segment_sink.append({"seg": seg, "seg_clean": seg_clean_hd, "sep_after": sep_after, "cwd": cur_cwd, "tokens": tokens, "writes": out[out_start:], "env_vars": dict(seg_env_vars), "is_meta": True, "had_false": False, "guarded": guarded, "scope_path": scope_path})
+                    segment_sink.append({"seg": seg, "seg_clean": seg_clean_hd, "sep_after": sep_after, "cwd": cur_cwd, "tokens": tokens, "writes": out[out_start:], "env_vars": dict(seg_env_vars), "is_meta": True, "had_false": False, "guarded": guarded, "scope_path": scope_path, "branch_kw": branch_kw, "cond_brace": cond_brace})
                 prev_pipe_text, prev_sep = None, sep_after
                 continue
             if prog == "popd":
@@ -4165,7 +4242,7 @@ def extract_shell_write_targets(
                 else:
                     cwd_unknown = True
                 if segment_sink is not None and _depth == 0:
-                    segment_sink.append({"seg": seg, "seg_clean": seg_clean_hd, "sep_after": sep_after, "cwd": cur_cwd, "tokens": tokens, "writes": out[out_start:], "env_vars": dict(seg_env_vars), "is_meta": True, "had_false": False, "guarded": guarded, "scope_path": scope_path})
+                    segment_sink.append({"seg": seg, "seg_clean": seg_clean_hd, "sep_after": sep_after, "cwd": cur_cwd, "tokens": tokens, "writes": out[out_start:], "env_vars": dict(seg_env_vars), "is_meta": True, "had_false": False, "guarded": guarded, "scope_path": scope_path, "branch_kw": branch_kw, "cond_brace": cond_brace})
                 prev_pipe_text, prev_sep = None, sep_after
                 continue
 
@@ -4248,6 +4325,8 @@ def extract_shell_write_targets(
                     "had_false": prog == "false",
                     "guarded": guarded,
                     "scope_path": scope_path,
+                    "branch_kw": branch_kw,
+                    "cond_brace": cond_brace,
                 })
             raw_pipe_out = _eval_pipe_producer(seg_clean_hd, seg_env_vars, loop_vars, seg_cwd, stdin_texts=all_stdin_for_pipe) if sep_after == "|" else None
             prev_pipe_text = _unfold_literals(raw_pipe_out, folded_map) if raw_pipe_out is not None else None

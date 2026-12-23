@@ -3497,10 +3497,13 @@ class GuardCheckTests(unittest.TestCase):
                 'LOG=/tmp/$(basename $PWD).log; npm test > "$LOG" 2>&1',
                 'LOG="/tmp/run-$(uuidgen).log"; pytest > "$LOG" 2>&1',
                 'LOG="/tmp/t-$(git rev-parse --short HEAD).log"; pytest > "$LOG"',
+                'LOG="/tmp/t-$(date +%Y%m%d.%H%M%S).log"; npm test > "$LOG" 2>&1',
+                'LOG="/tmp/$(git branch --show-current).log"; pytest > "$LOG"',
                 'LOG="results-$(date +%Y%m%d).log"; pytest > "$LOG"',
                 "cd 'app/[id]' && echo x > page.tsx",
                 "mkdir -p 'app/[new]' && cd 'app/[new]' && echo x > page.tsx",
                 'cd "$(git rev-parse --show-toplevel)" && echo x > src/a.py',
+                "cd $(git rev-parse --show-toplevel)/src && echo x > a.py",
             ):
                 self.assertEqual(_ev("Bash", {"command": ok_ergo}), {}, f"False deny on daily ergonomics: {ok_ergo}")
             (root / "app" / "i").mkdir(parents=True, exist_ok=True)
@@ -3514,6 +3517,7 @@ class GuardCheckTests(unittest.TestCase):
                 "cd 'app/[other]' && echo x > page.tsx",
                 "cd app/[id] && echo x > page.tsx",
                 "cd app/[ab] && echo x > page.tsx",
+                "cd $(git rev-parse --show-toplevel)/src && echo x > b.py",
                 'git add "$(pwd)"',
                 'git add -- "$(git rev-parse --show-toplevel)"',
             ):
@@ -3522,17 +3526,34 @@ class GuardCheckTests(unittest.TestCase):
                     "deny",
                     f"Dynamic/undeclared/bulk write escaped: {bad_ergo}",
                 )
-            # Bulk staging via $(pwd) / $(git rev-parse --show-toplevel) and basename .env stay denied even in warn mode
+            # Bulk staging via $(pwd) / $(git rev-parse --show-toplevel), literal date '+.env', basename .env,
+            # and >32KB double-quoted backslash-newline continuations stay denied even in warn mode
+            big_cont_cmd = 'python3 -c "x = 1;\\\nimport os; os.remove(\'.env\')" ' + ('"$A" ' * 11_000)
             for warn_bad in (
                 'git add "$(pwd)"',
                 'git add -- "$(git rev-parse --show-toplevel)"',
+                "F=$(date '+.env'); echo PWNED > \"$F\"",
                 'F=$(basename /etc/.env); echo PWNED > "$F"',
+                big_cont_cmd,
             ):
                 self.assertEqual(
                     _ev("Bash", {"command": warn_bad}, mode="warn").get("hookSpecificOutput", {}).get("permissionDecision"),
                     "deny",
-                    f"Rule 1 warn-mode escaped: {warn_bad}",
+                    f"Rule 1 warn-mode escaped: {warn_bad[:80]}",
                 )
+            # Rule 1 also catches literal `date '+.env'` in unmanaged directories
+            unm_dir = Path(tmp) / "unmanaged_date"
+            unm_dir.mkdir()
+            (unm_dir / ".env").write_text("SECRET=1\n", encoding="utf-8")
+            p_unm_date = dict(
+                REAL_CLAUDE_SAMPLE, cwd=str(unm_dir), session_id="s-unm-date",
+                tool_name="Bash", tool_input={"command": "F=$(date '+.env'); echo PWNED > \"$F\""},
+            )
+            self.assertEqual(
+                self._run_hook(p_unm_date, gdir, mode="enforce").get("hookSpecificOutput", {}).get("permissionDecision"),
+                "deny",
+                "Rule 1 missed literal date '+.env' in unmanaged directory",
+            )
 
             # 200KB nested `{ ` must remain O(N) well under 1.5s
             import time

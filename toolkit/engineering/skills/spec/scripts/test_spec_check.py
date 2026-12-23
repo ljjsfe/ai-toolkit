@@ -2542,6 +2542,14 @@ class ActiveHarnessKernelTests(unittest.TestCase):
             self.assertIn("Auth service v2.", final_liv)
             self.assertIn("log structured audit events.", final_liv)
 
+            # 5) Archived change inside a monorepo subpackage resolves its sibling living spec even when repo_root=None
+            arch_dir = repo / "specs" / "changes" / "archive" / "2026-12-23-c1"
+            arch_dir.parent.mkdir(parents=True, exist_ok=True)
+            ch.rename(arch_dir)
+            resolved_liv = spec_check._find_living_spec_for_change(arch_dir, "auth", repo_root=None)
+            self.assertEqual(resolved_liv.resolve(), living.resolve())
+            self.assertEqual(spec_check.change_deltas_merged(arch_dir, repo_root=None), [])
+
 
 if __name__ == "__main__":
     unittest.main()

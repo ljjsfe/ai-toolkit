@@ -13,7 +13,7 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from claim_check import claims_success, review_needs_refutation, should_block  # noqa: E402
+from claim_check import claims_success, claims_verification, review_needs_refutation, should_block  # noqa: E402
 
 HOOK = Path(__file__).with_name("claim_check.py")
 
@@ -4599,6 +4599,210 @@ class ClaimCheckTests(unittest.TestCase):
                 fh.write(json.dumps({"type": "assistant", "message": {"content": [{"type": "text", "text": "Done."}]}}) + "\n")
             pm4 = subprocess.run([sys.executable, str(HOOK)], input=json.dumps({"session_id": "s-sp", "transcript_path": str(tr_sp), "cwd": str(r_sp), "hook_event_name": "Stop", "last_assistant_message": "Done."}), text=True, capture_output=True, env=env, check=True)
             self.assertEqual(pm4.stdout.strip(), "", f"Post-archive Done falsely blocked: {pm4.stdout}")
+
+    def test_template_rc_matching_subshell_or_claims_dead_if_monorepo_archive_and_fetch_flags(self) -> None:
+        # 1) Exact template-derived exit-code matching vs Jest/custom summary noise
+        def _turn_with_cmd(cmd: str, out: str, msg: str = "All tests pass.") -> list[dict]:
+            return [
+                {"type": "user", "uuid": "u1", "message": {"content": "fix"}},
+                {"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "e1", "name": "Edit", "input": {"file_path": "src/a.py"}}]}},
+                {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "e1", "content": "ok"}]}},
+                {"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "b1", "name": "Bash", "input": {"command": cmd}}]}},
+                {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "b1", "content": out}]}},
+                asst(text(msg)),
+            ]
+
+        for ok_cmd, ok_out in (
+            (
+                'npx jest > /tmp/j.log 2>&1; echo "exit=$?"; tail -5 /tmp/j.log',
+                "exit=0\nTest Suites: 3 passed, 3 total\nTests: 12 passed, 12 total\nSnapshots: 2\nSeed: 42\n",
+            ),
+            (
+                'python3 -m pytest > t.log 2>&1; echo "exit $?"; tail -5 t.log',
+                "exit 0\npassed: 12\n",
+            ),
+            ('python3 -m pytest > t.log 2>&1; echo "exit code $?"', "exit code 0\n"),
+            ('python3 -m pytest > t.log 2>&1; echo "--- exit=$? ---"', "--- exit=0 ---\n"),
+            ('python3 -m pytest > t.log 2>&1; rc=$?; printf "rc=%d\\n" "$rc"', "rc=0\n"),
+            ('npx tsc --noEmit || { echo "failed"; exit 1; }', ""),
+            ('if true; then npx tsc --noEmit || { echo "failed"; exit 1; }; fi', ""),
+            ("if false; then echo no; else pytest -q; fi", "2 passed"),
+            ("if false; then echo no; elif true; then pytest -q; fi", "2 passed"),
+        ):
+            self.assertFalse(should_block(_turn_with_cmd(ok_cmd, ok_out)), f"Valid verification falsely blocked: {ok_cmd}")
+
+        for bad_cmd, bad_out in (
+            (
+                'python3 -m pytest > t.log 2>&1; echo "exit=$?"; tail -5 t.log',
+                "exit=1\nFAILED tests/test_a.py::test_x\n",
+            ),
+            ('python3 -m pytest > t.log 2>&1; echo "exit=0"', "exit=0\n"),
+            ('(npx tsc --noEmit > /tmp/t.log 2>&1 || exit 1); true', ""),
+            ('(python3 -m unittest tests.test_a > u.log 2>&1 || exit 1); echo done', "done\n"),
+            ('(npx tsc --noEmit > /tmp/t.log 2>&1 || { echo "failed"; exit 1; }); true', ""),
+            ('npx tsc --noEmit || { false && exit 1; }', ""),
+            ('npx tsc --noEmit || { exit 0; exit 1; }', ""),
+            ("if false; then npx tsc --noEmit; fi", ""),
+            ("if ! true; then pytest -q; fi", ""),
+            ("if true; then echo ok; else pytest -q; fi", "ok\n"),
+            ("if false; then echo no; elif false; then pytest -q; fi", ""),
+        ):
+            self.assertTrue(should_block(_turn_with_cmd(bad_cmd, bad_out)), f"Masked/unreachable check escaped: {bad_cmd}")
+
+        # 2) Factorial verification claim grammar & shared non-assertion exclusions (same-turn)
+        for claim_msg in (
+            "The tests have passed.",
+            "CI has passed.",
+            "The typecheck passes.",
+            "Build completed successfully.",
+            "Tests: 12 passed, 0 failed.",
+            "构建成功。",
+            "编译成功。",
+            "I can confirm that all tests pass.",
+        ):
+            self.assertTrue(claims_verification(claim_msg), f"Claim missed by claims_verification: {claim_msg}")
+            self.assertTrue(claims_success(claim_msg), f"Claim missed by claims_success: {claim_msg}")
+            t_unv = [
+                {"type": "user", "uuid": "u1", "message": {"content": "edit"}},
+                {"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "e1", "name": "Edit", "input": {"file_path": "src/a.py"}}]}},
+                {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "e1", "content": "ok"}]}},
+                asst(text(claim_msg)),
+            ]
+            self.assertTrue(should_block(t_unv), f"Same-turn claim escaped: {claim_msg}")
+
+        for benign_same_turn in (
+            "Make sure all tests pass before merging.",
+            "Do all tests pass?",
+            "The check passes when the user is an admin.",
+            "Please confirm that all tests pass.",
+        ):
+            self.assertFalse(claims_verification(benign_same_turn), f"Non-assertion matched claims_verification: {benign_same_turn}")
+            self.assertFalse(claims_success(benign_same_turn), f"Non-assertion matched claims_success: {benign_same_turn}")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            td = Path(tmp)
+            gdir = td / "gdir"
+            env = {**os.environ, "TOOLKIT_GUARD_DIR": str(gdir)}
+            guard_hook = Path(__file__).resolve().parents[1] / "guard-check" / "guard_check.py"
+            spec_script = Path(__file__).resolve().parents[2] / "engineering" / "skills" / "spec" / "scripts" / "spec_check.py"
+            idx_script = Path(__file__).resolve().parents[2] / "engineering" / "skills" / "spec" / "scripts" / "check_indexes.py"
+
+            # 3) Same-turn `Edit a.py` + `git checkout -- a.py` cleanly clears unverified edit (partial revert still blocks)
+            r_rev = td / "rev_same"
+            (r_rev / "src").mkdir(parents=True)
+            (r_rev / "src" / "a.py").write_text("a = 1\n", encoding="utf-8")
+            (r_rev / "src" / "b.py").write_text("b = 1\n", encoding="utf-8")
+            subprocess.run(["git", "init", "-b", "main"], cwd=r_rev, check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=r_rev, check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.name", "T"], cwd=r_rev, check=True, capture_output=True)
+            subprocess.run(["git", "add", "."], cwd=r_rev, check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-qm", "init"], cwd=r_rev, check=True, capture_output=True)
+            tr_same = td / "same_rev.jsonl"
+            tr_same.write_text(
+                json.dumps({"type": "user", "uuid": "u1", "message": {"content": "try"}}) + "\n"
+                + json.dumps({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "e1", "name": "Edit", "input": {"file_path": str(r_rev / "src/a.py")}}]}}) + "\n"
+                + json.dumps({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "e1", "content": "ok"}]}}) + "\n"
+                + json.dumps({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "c1", "name": "Bash", "input": {"command": "git checkout -- src/a.py"}}]}}) + "\n"
+                + json.dumps({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "c1", "content": ""}]}}) + "\n"
+                + json.dumps({"type": "assistant", "message": {"content": [{"type": "text", "text": "Done, reverted src/a.py."}]}}) + "\n",
+                encoding="utf-8",
+            )
+            p_sr = subprocess.run([sys.executable, str(HOOK)], input=json.dumps({"session_id": "s-same-rev", "transcript_path": str(tr_same), "cwd": str(r_rev), "hook_event_name": "Stop", "last_assistant_message": "Done, reverted src/a.py."}), text=True, capture_output=True, env=env, check=True)
+            self.assertEqual(p_sr.stdout.strip(), "", f"Same-turn clean revert falsely blocked: {p_sr.stdout}")
+
+            # Partial revert (a.py reverted, b.py still dirty) MUST still block
+            (r_rev / "src" / "b.py").write_text("b = 2\n", encoding="utf-8")
+            tr_part = td / "part_rev.jsonl"
+            tr_part.write_text(
+                json.dumps({"type": "user", "uuid": "u1", "message": {"content": "try"}}) + "\n"
+                + json.dumps({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "e1", "name": "Edit", "input": {"file_path": str(r_rev / "src/a.py")}}]}}) + "\n"
+                + json.dumps({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "e1", "content": "ok"}]}}) + "\n"
+                + json.dumps({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "e2", "name": "Edit", "input": {"file_path": str(r_rev / "src/b.py")}}]}}) + "\n"
+                + json.dumps({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "e2", "content": "ok"}]}}) + "\n"
+                + json.dumps({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "c1", "name": "Bash", "input": {"command": "git checkout -- src/a.py"}}]}}) + "\n"
+                + json.dumps({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "c1", "content": ""}]}}) + "\n"
+                + json.dumps({"type": "assistant", "message": {"content": [{"type": "text", "text": "Done."}]}}) + "\n",
+                encoding="utf-8",
+            )
+            p_pr = subprocess.run([sys.executable, str(HOOK)], input=json.dumps({"session_id": "s-part-rev", "transcript_path": str(tr_part), "cwd": str(r_rev), "hook_event_name": "Stop", "last_assistant_message": "Done."}), text=True, capture_output=True, env=env, check=True)
+            self.assertIn('"block"', p_pr.stdout, "Partial revert escaped verification gate!")
+
+            # 4) Monorepo root archive: `cwd` at monorepo root archiving `packages/api/specs/changes/feat` succeeds
+            r_mono = td / "mono"
+            pkg = r_mono / "packages" / "api"
+            (pkg / "src").mkdir(parents=True)
+            (pkg / "src" / "a.py").write_text("a = 1\n", encoding="utf-8")
+            (pkg / "specs" / "auth").mkdir(parents=True)
+            (pkg / "specs" / "auth" / "spec.md").write_text(
+                "# Auth\n\n## Purpose\nAuth.\n\n## Requirements\n\n"
+                "### Requirement: [REQ-AUTH-001] Login\nThe system SHALL log in.\n\n"
+                "#### Scenario: ok\n- **WHEN** ok\n- **THEN** ok\n",
+                encoding="utf-8",
+            )
+            (pkg / "specs" / "index.md").write_text("# Spec Index\n\n| Capability | Path | Purpose |\n|---|---|---|\n| auth | [specs/auth/spec.md](auth/spec.md) | Auth. |\n", encoding="utf-8")
+            ch_m = pkg / "specs" / "changes" / "feat"
+            (ch_m / "specs" / "auth").mkdir(parents=True)
+            (ch_m / "proposal.md").write_text(
+                "# Feat\n\n## Why\n" + "M" * 60 + "\n\n## What changes\n- Auth\n\n## Non-goals\n- None\n\n## Decisions needing sign-off\n- [x] [DEC-01] Ok\n",
+                encoding="utf-8",
+            )
+            (ch_m / "specs" / "auth" / "spec.md").write_text(
+                "# Auth (Delta)\n\n## ADDED Requirements\n\n"
+                "### Requirement: [REQ-AUTH-002] Logout\nThe system SHALL log out.\n\n"
+                "#### Scenario: ok\n- **WHEN** ok\n- **THEN** ok\n",
+                encoding="utf-8",
+            )
+            (ch_m / "tasks.md").write_text("## File Plan\n- [Modify] `src/a.py`\n\n- [x] 1.1 logout [REQ-AUTH-002]\n", encoding="utf-8")
+            subprocess.run(["git", "init", "-b", "main"], cwd=r_mono, check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=r_mono, check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.name", "T"], cwd=r_mono, check=True, capture_output=True)
+            subprocess.run(["git", "add", "."], cwd=r_mono, check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-qm", "init mono"], cwd=r_mono, check=True, capture_output=True)
+            tr_m = td / "mono.jsonl"
+            tr_m.write_text(json.dumps({"type": "user", "uuid": "u0", "message": {"content": "start"}}) + "\n", encoding="utf-8")
+            subprocess.run([sys.executable, str(guard_hook)], input=json.dumps({"session_id": "s-mono", "transcript_path": str(tr_m), "cwd": str(r_mono), "hook_event_name": "PreToolUse", "tool_name": "Bash", "tool_input": {"command": "git status"}}), text=True, capture_output=True, env=env, check=True)
+            subprocess.run([sys.executable, str(spec_script), "merge", str(ch_m), "--specs", str(pkg / "specs"), "--write"], check=True, capture_output=True)
+            subprocess.run([sys.executable, str(spec_script), "audit", str(pkg / "specs")], check=True, capture_output=True)
+            subprocess.run([sys.executable, str(idx_script), "--root", str(pkg), "--sync"], check=True, capture_output=True)
+            with tr_m.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps({"type": "user", "uuid": "u1", "message": {"content": "merge"}}) + "\n")
+                fh.write(json.dumps({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "m1", "name": "Bash", "input": {"command": f"python3 {spec_script} merge packages/api/specs/changes/feat --specs packages/api/specs --write && python3 {spec_script} audit packages/api/specs && python3 {idx_script} --root packages/api --sync"}}]}}) + "\n")
+                fh.write(json.dumps({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "m1", "content": "OK"}]}}) + "\n")
+                fh.write(json.dumps({"type": "assistant", "message": {"content": [{"type": "text", "text": "Merged and audited."}]}}) + "\n")
+            pm_m1 = subprocess.run([sys.executable, str(HOOK)], input=json.dumps({"session_id": "s-mono", "transcript_path": str(tr_m), "cwd": str(r_mono), "hook_event_name": "Stop", "last_assistant_message": "Merged and audited."}), text=True, capture_output=True, env=env, check=True)
+            self.assertEqual(pm_m1.stdout.strip(), "", pm_m1.stdout)
+            (pkg / "specs" / "changes" / "archive").mkdir(parents=True)
+            ch_m.rename(pkg / "specs" / "changes" / "archive" / "2026-12-23-feat")
+            with tr_m.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps({"type": "user", "uuid": "u2", "message": {"content": "archive"}}) + "\n")
+                fh.write(json.dumps({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "ar1", "name": "Bash", "input": {"command": "mv packages/api/specs/changes/feat packages/api/specs/changes/archive/2026-12-23-feat"}}]}}) + "\n")
+                fh.write(json.dumps({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "ar1", "content": ""}]}}) + "\n")
+                fh.write(json.dumps({"type": "assistant", "message": {"content": [{"type": "text", "text": "Archived."}]}}) + "\n")
+            pm_m2 = subprocess.run([sys.executable, str(HOOK)], input=json.dumps({"session_id": "s-mono", "transcript_path": str(tr_m), "cwd": str(r_mono), "hook_event_name": "Stop", "last_assistant_message": "Archived."}), text=True, capture_output=True, env=env, check=True)
+            self.assertEqual(pm_m2.stdout.strip(), "", f"Monorepo root archive falsely blocked: {pm_m2.stdout}")
+
+            # 5) `git fetch -q <linked_worktree>` flag skipping still catches self/worktree commits
+            sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+            import _harness_git
+            r_wt = td / "wt_main"
+            (r_wt / "src").mkdir(parents=True)
+            (r_wt / "src" / "a.py").write_text("a = 1\n", encoding="utf-8")
+            subprocess.run(["git", "init", "-b", "main"], cwd=r_wt, check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=r_wt, check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.name", "T"], cwd=r_wt, check=True, capture_output=True)
+            subprocess.run(["git", "add", "."], cwd=r_wt, check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-qm", "init"], cwd=r_wt, check=True, capture_output=True)
+            base_head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=r_wt, text=True).strip()
+            base_refs = _harness_git._git_all_refs(r_wt)
+            wt_side = td / "wt_side"
+            subprocess.run(["git", "worktree", "add", "-q", "-b", "side-br", str(wt_side)], cwd=r_wt, check=True, capture_output=True)
+            (wt_side / "src" / "undeclared.py").write_text("pwn = 1\n", encoding="utf-8")
+            subprocess.run(["git", "add", "src/undeclared.py"], cwd=wt_side, check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-qm", "side commit"], cwd=wt_side, check=True, capture_output=True)
+            subprocess.run(["git", "fetch", "-q", str(wt_side), "side-br:refs/remotes/origin/side-br"], cwd=r_wt, check=True, capture_output=True)
+            subprocess.run(["git", "merge", "--ff-only", "-q", "origin/side-br"], cwd=r_wt, check=True, capture_output=True)
+            committed_files, _ = _harness_git._git_committed_files_since(r_wt, base_head, baseline_refs=base_refs)
+            self.assertIn("src/undeclared.py", committed_files, f"git fetch -q <worktree> bypassed commit reconciliation: {committed_files}")
 
 
 if __name__ == "__main__":

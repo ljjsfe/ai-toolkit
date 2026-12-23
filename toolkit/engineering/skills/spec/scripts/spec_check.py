@@ -1878,8 +1878,9 @@ def _find_living_spec_for_change(change: Path, cap: str, repo_root: Path | None 
             repo_root / "specs" / cap / "spec.md",
         ])
     resolved = change.resolve()
-    # changes/<slug> under openspec/changes/<slug>, specs/changes/<slug>, or <repo>/changes/<slug>
-    parent_root = resolved.parent.parent
+    # changes/<slug> or changes/archive/<slug> under openspec/changes/, specs/changes/, or <repo>/changes/
+    changes_dir = resolved.parent.parent if resolved.parent.name == "archive" else resolved.parent
+    parent_root = changes_dir.parent
     candidates.extend([
         parent_root / "specs" / cap / "spec.md",
         parent_root / "openspec" / "specs" / cap / "spec.md",

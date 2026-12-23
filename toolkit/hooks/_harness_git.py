@@ -18,6 +18,7 @@ import hashlib
 import os
 import posixpath
 import re
+import shlex
 import subprocess
 import unicodedata
 from pathlib import Path
@@ -460,6 +461,40 @@ def _is_self_fetch_source(src_s: str, repo_root: Path, self_dirs: set[Path]) -> 
     return src_res is not None and src_res in self_dirs
 
 
+_GIT_FETCH_VALUE_FLAGS = frozenset({
+    "--depth", "--deepen", "--shallow-since", "--shallow-exclude", "--negotiation-tip",
+    "--refmap", "-o", "--server-option", "--upload-pack", "-j", "--jobs", "--filter",
+    "--recurse-submodules-default", "-C", "--git-dir", "--work-tree",
+})
+
+
+def _extract_fetch_source_from_reflog(gs_raw: str) -> str:
+    """Extract the remote/path source argument from a git reflog `fetch ...` message, skipping CLI flags like `-q`."""
+    head = gs_raw.rsplit(": ", 1)[0].strip()
+    try:
+        toks = shlex.split(head)
+    except ValueError:
+        toks = head.split()
+    if not toks or toks[0] != "fetch":
+        return ""
+    i = 1
+    after_dd = False
+    while i < len(toks):
+        t = toks[i]
+        if not after_dd and t == "--":
+            after_dd = True
+            i += 1
+            continue
+        if not after_dd and t.startswith("-"):
+            if t in _GIT_FETCH_VALUE_FLAGS and i + 1 < len(toks):
+                i += 2
+                continue
+            i += 1
+            continue
+        return t
+    return ""
+
+
 def _git_fetched_remote_shas(
     repo_root: Path,
     baseline_refs: dict[str, str],
@@ -485,8 +520,8 @@ def _git_fetched_remote_shas(
             gs = gs_raw.lower()
             if not gs or gs.startswith("update by push") or "push" in gs.split(":", 1)[0]:
                 continue
-            m_f = re.match(r"^fetch\s+(\S+)", gs_raw)
-            if m_f and _is_self_fetch_source(m_f.group(1), repo_root, self_dirs):
+            fetch_src = _extract_fetch_source_from_reflog(gs_raw)
+            if fetch_src and _is_self_fetch_source(fetch_src, repo_root, self_dirs):
                 continue
             fetched.add(sha)
         except (OSError, subprocess.SubprocessError):

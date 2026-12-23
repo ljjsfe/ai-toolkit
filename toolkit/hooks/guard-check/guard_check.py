@@ -139,6 +139,7 @@ from _harness_shell import (  # noqa: E402
     _split_segments_with_scopes,
     _strip_quoted_text,
     _strip_shell_wrappers as _strip_env_and_sudo,
+    _subst_known_dir_cmdsubsts,
     _strip_sql_literals_and_comments,
     _strip_subshell_parens,
     _unfold_literals,
@@ -1222,6 +1223,7 @@ def _check_global_cmd(
 
             seg_vars = dict(global_vars)
             seg_vars["PWD"] = str(cur_cwd)
+            seg_no_in = _subst_known_dir_cmdsubsts(seg_no_in, seg_vars)
             raw_toks_in = [_unfold_small_literals(t, folded_map) for t in _shlex_tokens(seg_no_in)] if folded_map else _shlex_tokens(seg_no_in)
             if prev_sep == "|" and prev_pipe_text:
                 raw_toks_in = _apply_xargs_stdin(raw_toks_in, prev_pipe_text)
@@ -1574,7 +1576,7 @@ def _extract_git_head_revert_paths(
             if rev_paths:
                 seg_qv = _extract_quoted_bracket_vals(seg)
                 for raw_p in rev_paths:
-                    if raw_p and "$" not in raw_p and (not _has_glob_meta(raw_p) or _is_literal_bracket_route(raw_p, g_cwd or cur_cwd, quoted=(raw_p in seg_qv))):
+                    if raw_p and "$" not in raw_p and (not _has_glob_meta(raw_p) or _is_literal_bracket_route(raw_p, quoted=(raw_p in seg_qv))):
                         r = _resolve_rel(raw_p, g_cwd or cur_cwd or Path.cwd(), repo_root, case_insensitive=ci) if repo_root else _norm_repo_rel(raw_p)
                         if r and r != "<inline-script-write>":
                             reverted.add(r)
