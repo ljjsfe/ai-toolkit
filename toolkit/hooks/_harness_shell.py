@@ -75,6 +75,9 @@ _WRAPPER_SPEC: dict[str, tuple[bool, frozenset[str], bool]] = {
 _FOLD_DELIM_RE = re.compile(r"""['"#\\]""")
 _FOLD_PLACEHOLDER_RE = re.compile(r"__FOLD_(\d+)__")
 _BARE_LONG_ALNUM_RE = re.compile(r"(?<![A-Za-z0-9_./-])[A-Za-z0-9_]{4096,}(?![A-Za-z0-9_./-])")
+_DQ_SPECIAL_RE = re.compile(r'(?:\\.)+|["`]|\$\(', re.DOTALL)
+_DQ_INNER_RE = re.compile(r'(?:\\.)+|\$\(|\$\{[^}]*\}|\$[A-Za-z_][A-Za-z0-9_]*|`', re.DOTALL)
+_DQ_UNESC_RE = re.compile(r'\\(["\\$`])')
 
 
 # ---- Single-pass O(N) lossless literal folder & SQL sanitizer ------------------------------
@@ -86,74 +89,130 @@ def _unfold_literals(text: str, folded_map: dict[str, str] | None) -> str:
     return _FOLD_PLACEHOLDER_RE.sub(lambda m: folded_map.get(m.group(0), m.group(0)), text)
 
 
+def _skip_backtick_subst(text: str, start: int, _depth: int = 0) -> int:
+    """Return index immediately after the closing backtick starting at `start` (or `len(text)` if unclosed)."""
+    n = len(text)
+    j = start + 1
+    while j < n:
+        ch = text[j]
+        if ch == "\\":
+            j += 2
+            continue
+        if ch == "'":
+            end_sq = text.find("'", j + 1)
+            j = (end_sq + 1) if end_sq != -1 else n
+            continue
+        if ch == "`":
+            return j + 1
+        j += 1
+    return n
+
+
+def _skip_cmd_subst(text: str, start: int, _depth: int = 0) -> int:
+    """Return index immediately after balanced `$(...)` starting at `start` (or `len(text)` if unclosed)."""
+    n = len(text)
+    j = start + 2
+    paren = 1
+    while j < n and paren > 0:
+        ch = text[j]
+        if ch == "\\":
+            j += 2
+            continue
+        if ch == "'":
+            end_sq = text.find("'", j + 1)
+            j = (end_sq + 1) if end_sq != -1 else n
+            continue
+        if ch == '"':
+            end_dq = _skip_dquote_end(text, j, _depth=_depth + 1) if _depth < 8 else text.find('"', j + 1)
+            j = (end_dq + 1) if end_dq != -1 else n
+            continue
+        if ch == "`" and _depth < 8:
+            j = _skip_backtick_subst(text, j, _depth=_depth + 1)
+            continue
+        if ch == "$" and j + 1 < n and text[j + 1] == "(" and _depth < 8:
+            j = _skip_cmd_subst(text, j, _depth=_depth + 1)
+            continue
+        if ch == "(":
+            paren += 1
+        elif ch == ")":
+            paren -= 1
+        j += 1
+    return j
+
+
+def _skip_dquote_end(text: str, start: int, _depth: int = 0) -> int:
+    """Return index of matching closing `"` for double-quoted string at `start` (or `-1` if unclosed), O(N)."""
+    n = len(text)
+    j = start + 1
+    while j < n:
+        m = _DQ_SPECIAL_RE.search(text, j)
+        if m is None:
+            return -1
+        c = text[m.start()]
+        if c == '"':
+            return m.start()
+        if c == "\\":
+            j = m.end()
+            continue
+        if c == "$":
+            j = _skip_cmd_subst(text, m.start(), _depth=_depth + 1) if _depth < 8 else m.end()
+            continue
+        j = _skip_backtick_subst(text, m.start(), _depth=_depth + 1) if _depth < 8 else m.end()
+    return -1
+
+
 def _fold_dquote_preserving_substs(
     inner_s: str, max_lit: int = 2048, folded_map: dict[str, str] | None = None
 ) -> str:
-    """Fold plain-text spans >max_lit inside a double-quoted string into `folded_map` while preserving `$(...)` and `` `...` ``."""
+    """Fold plain-text spans >max_lit inside double quotes into `folded_map` while preserving `$(...)`, `` `...` ``, and `$VAR`."""
     out: list[str] = []
-    i, n = 0, len(inner_s)
+    plain_start = 0
+    pos, n = 0, len(inner_s)
 
     def _store(span: str) -> str:
         if len(span) <= max_lit:
             return span
         if folded_map is not None:
             key = f"__FOLD_{len(folded_map)}__"
-            folded_map[key] = span[:2_097_152]
+            folded_map[key] = _DQ_UNESC_RE.sub(r"\1", span[:2_097_152])
             return key
         return "__LONG_LITERAL__"
 
-    while i < n:
-        p_dp = inner_s.find("$(", i)
-        p_bt = inner_s.find("`", i)
-        if p_dp == -1 and p_bt == -1:
-            out.append(_store(inner_s[i:]))
+    while pos < n:
+        m = _DQ_INNER_RE.search(inner_s, pos)
+        if m is None:
+            out.append(_store(inner_s[plain_start:]))
+            plain_start = n
             break
-        nxt = p_dp if (p_bt == -1 or (p_dp != -1 and p_dp < p_bt)) else p_bt
-        out.append(_store(inner_s[i:nxt]))
-        if nxt == p_dp:
-            j, depth, q = nxt + 2, 1, None
-            while j < n and depth > 0:
-                c = inner_s[j]
-                if q:
-                    if c == "\\" and q == '"' and j + 1 < n:
-                        j += 2
-                        continue
-                    if c == q:
-                        q = None
-                elif c in ("'", '"'):
-                    q = c
-                elif c == "\\" and j + 1 < n:
-                    j += 2
-                    continue
-                elif c == "(":
-                    depth += 1
-                elif c == ")":
-                    depth -= 1
-                j += 1
-            sub_chunk = inner_s[nxt:j]
+        ms = m.start()
+        ch = inner_s[ms]
+        if ch == "\\":
+            pos = m.end()
+            continue
+        out.append(_store(inner_s[plain_start:ms]))
+        if ch == "$" and ms + 1 < n and inner_s[ms + 1] == "(":
+            j = _skip_cmd_subst(inner_s, ms)
+            sub_chunk = inner_s[ms:j]
             if len(sub_chunk) > max_lit:
                 sub_f, _ = _fold_large_shell_literals_with_map(sub_chunk, max_lit=max_lit, _out_map=folded_map)
                 out.append(sub_f)
             else:
                 out.append(sub_chunk)
-            i = j
+            pos = plain_start = j
+        elif ch == "`":
+            j = _skip_backtick_subst(inner_s, ms)
+            sub_chunk = inner_s[ms:j]
+            if len(sub_chunk) > max_lit:
+                sub_f, _ = _fold_large_shell_literals_with_map(sub_chunk, max_lit=max_lit, _out_map=folded_map)
+                out.append(sub_f)
+            else:
+                out.append(sub_chunk)
+            pos = plain_start = j
         else:
-            j = nxt + 1
-            while j < n:
-                if inner_s[j] == "\\" and j + 1 < n:
-                    j += 2
-                    continue
-                if inner_s[j] == "`":
-                    j += 1
-                    break
-                j += 1
-            sub_chunk = inner_s[nxt:j]
-            if len(sub_chunk) > max_lit:
-                sub_f, _ = _fold_large_shell_literals_with_map(sub_chunk, max_lit=max_lit, _out_map=folded_map)
-                out.append(sub_f)
-            else:
-                out.append(sub_chunk)
-            i = j
+            out.append(m.group(0))
+            pos = plain_start = m.end()
+    if plain_start < n:
+        out.append(_store(inner_s[plain_start:]))
     return "".join(out)
 
 
@@ -221,30 +280,24 @@ def _fold_large_shell_literals_with_map(
                 out.append(cmd[i : end + 1])
             i = end + 1
             continue
-        # Double-quoted string: scan with C-speed `find` skipping `\\.`
-        j = i + 1
-        found_end = -1
-        while j < n:
-            dq = cmd.find('"', j)
-            if dq == -1:
-                break
-            bs = cmd.find("\\", j, dq)
-            if bs == -1:
-                found_end = dq
-                break
-            j = bs + 2
+        # Double-quoted string: true O(N) POSIX scanner skipping `\.`, `$(...)`, and `` `...` ``
+        found_end = _skip_dquote_end(cmd, i)
         if found_end == -1:
             if n - i > max_lit:
-                out.append('"__LONG_UNCLOSED__"')
+                tail_s = cmd[i + 1 :]
+                if "$(" in tail_s or "`" in tail_s:
+                    out.append('"' + _fold_dquote_preserving_substs(tail_s, max_lit=max_lit, folded_map=folded_map))
+                else:
+                    out.append('"__LONG_UNCLOSED__"')
                 break
             out.append(cmd[i:])
             break
         inner_len = found_end - i - 1
         if inner_len > max_lit:
             inner_s = cmd[i + 1 : found_end]
-            if "$(" not in inner_s and "`" not in inner_s:
+            if "$" not in inner_s and "`" not in inner_s:
                 key = f"__FOLD_{len(folded_map)}__"
-                raw_val = inner_s[:2_097_152].replace('\\"', '"').replace("\\\\", "\\")
+                raw_val = _DQ_UNESC_RE.sub(r"\1", inner_s[:2_097_152])
                 folded_map[key] = raw_val
                 out.append(f'"{key}"')
             else:
@@ -259,13 +312,24 @@ def _fold_large_shell_literals(cmd: str, max_lit: int = 2048) -> str:
     return _fold_large_shell_literals_with_map(cmd, max_lit=max_lit)[0]
 
 
-def _strip_sql_literals_and_comments(sql: str) -> str:
-    """Replace SQL string literals (`'...'`) and comments (`--`, `/*...*/`) with spaces before matching DDL."""
+def _strip_sql_literals_and_comments(sql: str, *, backslash_escapes: bool = False) -> str:
+    """Replace SQL string literals (`'...'`), quoted identifiers (`"..."`), and comments (`--`, `/*...*/`) before DDL checks.
+
+    Respects dialect escaping: `\\'` escapes quotes only when `backslash_escapes=True` (MySQL/MariaDB/ClickHouse)
+    or inside PostgreSQL `E'...'` escape strings, never in standard-conforming single-quoted SQL strings.
+    """
     out: list[str] = []
     i, n = 0, len(sql)
     while i < n:
         ch = sql[i]
         if ch == "'":
+            pg_esc_str = (
+                not backslash_escapes
+                and i > 0
+                and sql[i - 1] in ("E", "e")
+                and (i == 1 or not (sql[i - 2].isalnum() or sql[i - 2] == "_"))
+            )
+            allow_bs = backslash_escapes or pg_esc_str
             out.append(" ")
             i += 1
             while i < n:
@@ -275,9 +339,36 @@ def _strip_sql_literals_and_comments(sql: str) -> str:
                         continue
                     i += 1
                     break
-                if sql[i] == "\\" and i + 1 < n:
+                if allow_bs and sql[i] == "\\" and i + 1 < n:
                     i += 2
                     continue
+                i += 1
+            continue
+        if ch == '"':
+            out.append(" __IDENT__ ")
+            i += 1
+            while i < n:
+                if sql[i] == '"':
+                    if i + 1 < n and sql[i + 1] == '"':
+                        i += 2
+                        continue
+                    i += 1
+                    break
+                if backslash_escapes and sql[i] == "\\" and i + 1 < n:
+                    i += 2
+                    continue
+                i += 1
+            continue
+        if ch == "`" and backslash_escapes:
+            out.append(" __IDENT__ ")
+            i += 1
+            while i < n:
+                if sql[i] == "`":
+                    if i + 1 < n and sql[i + 1] == "`":
+                        i += 2
+                        continue
+                    i += 1
+                    break
                 i += 1
             continue
         if ch == "-" and i + 1 < n and sql[i + 1] == "-":
@@ -809,14 +900,24 @@ def _strip_quoted_text(seg: str) -> str:
     """Replace quoted string contents with spaces 1:1 (preserving exact length) so operators inside quotes are ignored."""
     out: list[str] = []
     quote: str | None = None
-    i = 0
-    while i < len(seg):
+    i, n = 0, len(seg)
+    while i < n:
         ch = seg[i]
         if quote:
+            if quote == '"' and ch == "$" and i + 1 < n and seg[i + 1] == "(":
+                j = _skip_cmd_subst(seg, i)
+                out.append(" " * (j - i))
+                i = j
+                continue
+            if quote == '"' and ch == "`":
+                j = _skip_backtick_subst(seg, i)
+                out.append(" " * (j - i))
+                i = j
+                continue
             if ch == quote:
                 quote = None
                 out.append(" ")
-            elif ch == "\\" and quote == '"' and i + 1 < len(seg):
+            elif ch == "\\" and quote == '"' and i + 1 < n:
                 out.append("  ")
                 i += 1
             else:
@@ -824,7 +925,7 @@ def _strip_quoted_text(seg: str) -> str:
         elif ch in ("'", '"'):
             quote = ch
             out.append(" ")
-        elif ch == "\\" and i + 1 < len(seg):
+        elif ch == "\\" and i + 1 < n:
             out.append("  ")
             i += 1
         else:
@@ -932,6 +1033,16 @@ def _split_segments_with_scopes(cmd: str, *, folded: bool = False) -> list[tuple
     while i < n:
         ch = cmd[i]
         if quote:
+            if quote == '"' and ch == "$" and i + 1 < n and cmd[i + 1] == "(":
+                j = _skip_cmd_subst(cmd, i)
+                cur.append(cmd[i:j])
+                i = j
+                continue
+            if quote == '"' and ch == "`":
+                j = _skip_backtick_subst(cmd, i)
+                cur.append(cmd[i:j])
+                i = j
+                continue
             cur.append(ch)
             if ch == quote:
                 quote = None
@@ -1096,7 +1207,15 @@ def _expand_shell_vars_rich(
         return [raw]
     if "PWD" in shell_vars and ("$(pwd" in raw or "`pwd`" in raw or "$( pwd" in raw):
         raw = re.sub(r"\$\(\s*pwd\s*\)|`\s*pwd\s*`", lambda _: shell_vars["PWD"], raw)
-        if "$" not in raw:
+        if "$" not in raw and "`" not in raw:
+            return [raw]
+    if "GIT_TOPLEVEL" in shell_vars and "git rev-parse" in raw and "--show-toplevel" in raw:
+        raw = re.sub(
+            r"\$\(\s*git\s+rev-parse\s+--show-toplevel\s*\)|`\s*git\s+rev-parse\s+--show-toplevel\s*`",
+            lambda _: shell_vars["GIT_TOPLEVEL"],
+            raw,
+        )
+        if "$" not in raw and "`" not in raw:
             return [raw]
     lv = loop_vars or {}
     arrs = array_vars or {}
@@ -1296,6 +1415,45 @@ def _expand_tokens_with_wordsplit(
     return out
 
 
+def _format_printf_args(args: list[str]) -> str | None:
+    """Format POSIX `printf` with cyclic format-string reuse across multiple operands."""
+    if not args:
+        return ""
+    fmt = args[0].replace("\\n", "\n").replace("\\t", "\t")
+    if len(args) == 1:
+        return fmt
+    if "%" not in fmt:
+        return " ".join(args)
+    specs = re.findall(r"%(?:%|[-+#0 ]*\d*(?:\.\d+)?([diuoxXfFeEgGcsp]))", fmt)
+    conv_specs = [sp for sp in specs if sp]
+    if not conv_specs:
+        return fmt.replace("%%", "%")
+    raw_vals = args[1:]
+    out_parts: list[str] = []
+    idx = 0
+    while idx < len(raw_vals) or idx == 0:
+        chunk: list[object] = []
+        for sp in conv_specs:
+            val_s = raw_vals[idx] if idx < len(raw_vals) else ("0" if sp in "diuoxXfFeEgG" else "")
+            idx += 1
+            try:
+                if sp in "diuoxX":
+                    chunk.append(int(val_s, 0))
+                elif sp in "fFeEgG":
+                    chunk.append(float(val_s))
+                else:
+                    chunk.append(val_s)
+            except ValueError:
+                return None
+        try:
+            out_parts.append(fmt % tuple(chunk))
+        except (TypeError, ValueError):
+            return None
+        if idx >= len(raw_vals):
+            break
+    return "".join(out_parts)
+
+
 def _eval_pipe_producer(
     seg_clean: str,
     shell_vars: dict[str, str],
@@ -1313,15 +1471,8 @@ def _eval_pipe_producer(
         args = [a for a in rest if a not in ("-n", "-e", "-E")]
         return " ".join(args).replace("\\n", "\n")
     if prog == "printf" and rest:
-        fmt = rest[0].replace("\\n", "\n").replace("\\t", "\t")
-        if len(rest) == 1:
-            return fmt
-        if "%s" in fmt:
-            try:
-                return fmt % tuple(rest[1 : 1 + fmt.count("%s")])
-            except TypeError:
-                return " ".join(rest)
-        return " ".join(rest)
+        rendered = _format_printf_args(rest)
+        return rendered if rendered is not None else " ".join(rest)
     if prog == "cat":
         files = _non_flag_args(rest)
         chunks: list[str] = []
@@ -1505,7 +1656,12 @@ def _extract_docker_exec_inner(tokens: list[str]) -> str | None:
     return " ".join(shlex.quote(x) for x in rest[i:])
 
 
-def _extract_nested_shell_scripts(tokens: list[str]) -> list[str]:
+def _extract_nested_shell_scripts(
+    tokens: list[str],
+    *,
+    folded_map: dict[str, str] | None = None,
+    include_ssh: bool = False,
+) -> list[str]:
     if not tokens:
         return []
     prog = Path(tokens[0]).name
@@ -1514,14 +1670,23 @@ def _extract_nested_shell_scripts(tokens: list[str]) -> list[str]:
     if prog in SHELL_PROGS:
         for idx, t in enumerate(rest):
             if t.startswith("-") and not t.startswith("--") and "c" in t[1:] and idx + 1 < len(rest):
-                scripts.append(rest[idx + 1])
+                body = _unfold_literals(rest[idx + 1], folded_map)
+                if idx + 3 < len(rest):
+                    body = _instantiate_shell_func(body, rest[idx + 3 :])
+                scripts.append(body)
                 break
     elif prog == "eval" and rest:
-        scripts.append(" ".join(rest))
+        scripts.append(_unfold_literals(" ".join(rest), folded_map))
     elif prog in ("docker", "docker-compose", "podman", "podman-compose"):
         inner_dk = _extract_docker_exec_inner(tokens)
         if inner_dk:
             scripts.append(inner_dk)
+    elif include_ssh and prog == "ssh":
+        idx = 0
+        while idx < len(rest) and rest[idx].startswith("-"):
+            idx += 2 if rest[idx] in ("-b", "-c", "-D", "-E", "-e", "-F", "-I", "-i", "-J", "-L", "-l", "-m", "-O", "-o", "-p", "-Q", "-R", "-S", "-W", "-w") else 1
+        if idx + 1 < len(rest):
+            scripts.append(_unfold_literals(" ".join(rest[idx + 1 :]), folded_map))
     elif prog == "find":
         ephem_ok = _find_targets_only_ephemeral(rest)
         f_roots = _find_roots_before_predicates(rest)
@@ -1815,17 +1980,12 @@ def _extract_cmd_substitutions(seg: str) -> list[str]:
                 i = j
                 continue
         if ch == "`":
-            j = i + 1
-            while j < n and seg[j] != "`":
-                if seg[j] == "\\" and j + 1 < n:
-                    j += 2
-                    continue
-                j += 1
-            if j < n:
-                inner = seg[i + 1 : j].strip()
+            j = _skip_backtick_subst(seg, i)
+            if j <= n and j > i + 1 and seg[j - 1] == "`":
+                inner = seg[i + 1 : j - 1].strip()
                 if inner and not inner.startswith("mktemp"):
                     out.append(inner)
-                i = j + 1
+                i = j
                 continue
         i += 1
     return out
@@ -2424,6 +2584,10 @@ def _extract_git_write_ops(
             if len(pos_co) >= 2:
                 for t in pos_co[1:]:
                     emit_fn("update", t, git_cwd)
+    elif sub_name in ("update-index", "read-tree", "update-ref", "commit-tree"):
+        out.append(("update", "<inline-script-write>"))
+    elif sub_name == "reset" and any(t in ("--hard", "--merge", "--keep") for t in sub_args):
+        out.append(("update", "<inline-script-write>"))
     elif sub_name == "restore":
         pos_rs, idx_rs, after_dd = [], 0, False
         while idx_rs < len(sub_args):
@@ -2835,6 +2999,7 @@ def extract_shell_write_targets(
     _depth: int = 0,
     _scratch_scripts: dict[str, str] | None = None,
     segment_sink: list[dict[str, object]] | None = None,
+    _folded_map: dict[str, str] | None = None,
 ) -> list[tuple[str, str]]:
     """Single-source Shell write-effect extractor shared by Guard & Stop."""
     if _depth > 3 or not cmd or not cmd.strip():
@@ -2842,7 +3007,8 @@ def extract_shell_write_targets(
     out: list[tuple[str, str]] = []
     marked, heredocs = _parse_heredocs(cmd)
     hd_by_idx = {hd["idx"]: hd for hd in heredocs}
-    marked_folded, folded_map = _fold_large_shell_literals_with_map(marked)
+    folded_map: dict[str, str] = dict(_folded_map) if _folded_map else {}
+    marked_folded, folded_map = _fold_large_shell_literals_with_map(marked, _out_map=folded_map)
     cleaned_cmd, shell_funcs = _extract_shell_functions(marked_folded)
     cur_cwd = cwd
     cwd_unknown = False
@@ -2850,6 +3016,8 @@ def extract_shell_write_targets(
     shell_vars: dict[str, str] = {"HOME": str(Path.home())}
     if cur_cwd is not None:
         shell_vars["PWD"] = str(cur_cwd)
+    if repo_root is not None and _safe_exists(repo_root / ".git"):
+        shell_vars["GIT_TOPLEVEL"] = str(repo_root)
     loop_vars: dict[str, list[str]] = {}
     array_vars: dict[str, list[str]] = {}
     scope_stack: list[tuple[Path | None, bool, list[tuple[Path | None, bool]], dict[str, str], dict[str, list[str]], dict[str, list[str]]]] = []
@@ -2963,22 +3131,29 @@ def extract_shell_write_targets(
                 prev_pipe_text, prev_sep = None, sep_after
                 continue
 
+            seg_hd_ids = re.findall(r"<<HEREDOC_(\d+)", seg) if "<<HEREDOC_" in seg else []
+            seg_clean_hd = re.sub(r"<<HEREDOC_\d+", " ", seg) if seg_hd_ids else seg
+
+            for sub_cmd in _extract_cmd_substitutions(seg_clean_hd):
+                out.extend(
+                    extract_shell_write_targets(
+                        sub_cmd, cwd=cur_cwd, repo_root=repo_root,
+                        _depth=_depth + 1, _scratch_scripts=scratch_scripts, _folded_map=folded_map,
+                    )
+                )
+
             if not REDIRECT_RE.search(_strip_quoted_text(seg)):
-                assign_toks = _shlex_tokens(re.sub(r"<<HEREDOC_\d+", " ", seg))
+                assign_toks = _shlex_tokens(seg_clean_hd)
                 if _consume_var_assignments(assign_toks, shell_vars, array_vars=array_vars, raw_seg=seg):
                     if segment_sink is not None and _depth == 0:
-                        segment_sink.append({"seg": seg, "seg_clean": seg, "sep_after": sep_after, "cwd": cur_cwd, "tokens": assign_toks, "writes": [], "env_vars": dict(shell_vars), "is_meta": True, "had_false": False})
+                        sink_a_toks = [_unfold_literals(t, folded_map) for t in assign_toks] if folded_map else assign_toks
+                        segment_sink.append({"seg": seg, "seg_clean": seg, "sep_after": sep_after, "cwd": cur_cwd, "tokens": sink_a_toks, "writes": out[out_start:], "env_vars": dict(shell_vars), "is_meta": True, "had_false": False})
                     prev_pipe_text, prev_sep = None, sep_after
                     continue
 
-            seg_hd_ids = re.findall(r"<<HEREDOC_(\d+)", seg) if "<<HEREDOC_" in seg else []
-            seg_clean_hd = re.sub(r"<<HEREDOC_\d+", " ", seg) if seg_hd_ids else seg
             seg_clean_hd, hs_texts = _extract_herestring_texts(seg_clean_hd, shell_vars, loop_vars)
             if folded_map and hs_texts:
                 hs_texts = [_unfold_literals(h, folded_map) for h in hs_texts]
-
-            for sub_cmd in _extract_cmd_substitutions(seg_clean_hd):
-                out.extend(extract_shell_write_targets(sub_cmd, cwd=cur_cwd, repo_root=repo_root, _depth=_depth + 1, _scratch_scripts=scratch_scripts))
 
             unquoted = _strip_quoted_text(seg_clean_hd)
             seg_no_redir = seg_clean_hd
@@ -3092,7 +3267,12 @@ def extract_shell_write_targets(
             # 3. Shell function invocation (with `$1`..`$9` & `$@` substitution)
             if prog in shell_funcs:
                 fn_body = _instantiate_shell_func(shell_funcs[prog], rest)
-                out.extend(extract_shell_write_targets(fn_body, cwd=seg_cwd, repo_root=repo_root, _depth=_depth + 1, _scratch_scripts=scratch_scripts))
+                out.extend(
+                    extract_shell_write_targets(
+                        fn_body, cwd=seg_cwd, repo_root=repo_root,
+                        _depth=_depth + 1, _scratch_scripts=scratch_scripts, _folded_map=folded_map,
+                    )
+                )
 
             # 4. CWD tracking (`cd`, `pushd`, `popd`)
             if prog in ("cd", "pushd"):
@@ -3126,8 +3306,13 @@ def extract_shell_write_targets(
                 continue
 
             # 5. Nested shell scripts (`bash -c`, `eval`, `docker [compose] exec|run`, `find -exec`)
-            for nested in _extract_nested_shell_scripts(tokens):
-                out.extend(extract_shell_write_targets(_unfold_literals(nested, folded_map), cwd=seg_cwd, repo_root=repo_root, _depth=_depth + 1, _scratch_scripts=scratch_scripts))
+            for nested in _extract_nested_shell_scripts(tokens, folded_map=folded_map):
+                out.extend(
+                    extract_shell_write_targets(
+                        nested, cwd=seg_cwd, repo_root=repo_root,
+                        _depth=_depth + 1, _scratch_scripts=scratch_scripts, _folded_map=folded_map,
+                    )
+                )
 
             # 6. Command-specific write targets
             if tokens:
@@ -3186,12 +3371,13 @@ def extract_shell_write_targets(
                                 out.append(("update", "<inline-script-write>"))
 
             if segment_sink is not None and _depth == 0:
+                sink_toks = [_unfold_literals(t, folded_map) for t in tokens] if folded_map else tokens
                 segment_sink.append({
                     "seg": seg,
                     "seg_clean": seg_clean_hd,
                     "sep_after": sep_after,
                     "cwd": seg_cwd,
-                    "tokens": tokens,
+                    "tokens": sink_toks,
                     "writes": out[out_start:],
                     "env_vars": dict(seg_env_vars),
                     "is_meta": False,

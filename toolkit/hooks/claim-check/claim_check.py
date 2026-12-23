@@ -57,6 +57,7 @@ from _harness_common import (  # noqa: E402
     _is_structural_boundary,
     _is_truthy_flag,
     _is_user_prompt,
+    _latest_user_turn_fingerprint,
     _load_spec_check,
     _load_transcript_entries as _entries,
     _parse_args,
@@ -92,6 +93,7 @@ from _harness_shell import (  # noqa: E402
     _extract_docker_exec_inner,
     _extract_git_head_revert_paths_from_tokens,
     _extract_nested_shell_scripts,
+    _format_printf_args,
     _git_subcommand_with_cwd,
     _non_flag_args,
     _parse_heredocs,
@@ -238,6 +240,7 @@ _SUBCMD_VERIFY_PROGS: dict[str, frozenset[str]] = {
     "hatch": frozenset({"test", "build"}),
     "rails": frozenset({"test", "spec"}),
     "dune": frozenset({"test", "runtest", "build"}),
+    "forge": frozenset({"test", "build", "coverage", "verify-contract", "lint"}),
 }
 _LIVE_PROBE_PROGS = frozenset({
     "curl", "http", "xh", "wget", "grpcurl", "websocat",
@@ -263,11 +266,20 @@ _NON_VERIFY_MULTI_TARGETS: dict[str, frozenset[str]] = {
     "task": frozenset({"clean", "help", "format", "fmt", "install", "deps", "setup", "init"}),
     "poe": frozenset({"clean", "help", "format", "fmt", "install", "deps", "setup", "init"}),
     "rake": frozenset({"clean", "clobber", "install", "setup", "db:create", "db:drop"}),
+    "gradle": frozenset({"clean", "help", "tasks", "projects", "properties", "dependencies", "init", "wrapper"}),
+    "gradlew": frozenset({"clean", "help", "tasks", "projects", "properties", "dependencies", "init", "wrapper"}),
+    "mvn": frozenset({"clean", "help", "dependency:tree", "versions:display-dependency-updates", "site"}),
+    "mvnw": frozenset({"clean", "help", "dependency:tree", "versions:display-dependency-updates", "site"}),
+    "nx": frozenset({"reset", "report", "graph", "show", "list", "init", "migrate", "repair", "daemon", "connect"}),
+    "turbo": frozenset({"login", "logout", "link", "unlink", "prune", "telemetry", "daemon", "bin", "gen"}),
+    "lerna": frozenset({"clean", "init", "list", "ls", "ll", "la", "changed", "diff", "info", "version", "publish"}),
+    "sbt": frozenset({"clean", "reload", "help", "about", "projects"}),
+    "ant": frozenset({"clean", "help", "init"}),
 }
 _VERIFY_TASK_NAME_RE = re.compile(
     r"(?:^|[:_/-])(?:test|tests|spec|specs|check|checks|lint|typecheck|types|tsc|build|compile|"
     r"verify|validate|audit|e2e|unit|integration|smoke|vet|clippy|bench|ci|qa|coverage|cov|"
-    r"fmt-check|format-check)(?:$|[:_/-])",
+    r"package|assemble|fmt-check|format-check)(?:$|[:_/-])",
     re.I,
 )
 _NON_VERIFY_SUBCMDS: dict[str, frozenset[str]] = {
@@ -278,6 +290,7 @@ _NON_VERIFY_SUBCMDS: dict[str, frozenset[str]] = {
     "coverage": frozenset({"erase", "html", "xml", "lcov", "json", "annotate", "combine", "debug"}),
     "pre-commit": frozenset({"install", "install-hooks", "uninstall", "autoupdate", "clean", "gc", "init-templatedir", "sample-config", "migrate-config"}),
     "turbo": frozenset({"login", "logout", "link", "unlink", "prune", "telemetry", "daemon", "bin", "gen"}),
+    "ruff": frozenset({"clean", "rule", "linter", "version", "server"}),
 }
 _TRANSPARENT_PIPE_CONSUMERS = frozenset({"tee", "cat", "tail", "xcbeautify"})
 _UNMASKED_HARD_FAILURE_RE = re.compile(
@@ -432,7 +445,7 @@ def _unwrap_transparent_runners(toks: list[str]) -> list[str]:
             if idx < len(u):
                 u = u[idx:]
                 continue
-        if p0 in ("bundle", "pnpm", "yarn", "asdf", "mise") and u[1] == "exec":
+        if p0 in ("bundle", "npm", "pnpm", "yarn", "asdf", "mise") and u[1] == "exec":
             idx = 2
             while idx < len(u) and (u[idx] == "--" or u[idx].startswith("-")):
                 if u[idx] == "--":
@@ -557,7 +570,16 @@ def _is_pure_print_python(code: str) -> bool:
                 and fn.value.id == "os"
             )
         )
-        if not is_print_call:
+        is_trivial_exit = (
+            (isinstance(fn, ast.Name) and fn.id in ("exit", "quit"))
+            or (
+                isinstance(fn, ast.Attribute)
+                and fn.attr in ("exit", "_exit")
+                and isinstance(fn.value, ast.Name)
+                and fn.value.id in ("sys", "os")
+            )
+        )
+        if not is_print_call and not is_trivial_exit:
             return False
         for arg in list(stmt.value.args) + [kw.value for kw in stmt.value.keywords]:
             if any(isinstance(sub, (ast.Call, ast.Attribute, ast.Subscript)) for sub in ast.walk(arg)):
@@ -686,6 +708,7 @@ def _is_verification_segment(
         "--version", "--help", "--collect-only", "--co", "--list-tests",
         "--exit-zero", "--fixtures", "--markers", "--fixtures-per-test", "--setup-plan",
         "--clearCache", "--listTests", "--showConfig", "--print-config", "--listenvs",
+        "--init", "--listFilesOnly",
     }
     if prog not in _HOST_FLAG_PROGS:
         non_verif_flags.add("-h")
@@ -709,13 +732,19 @@ def _is_verification_segment(
 
     # Category 1: Dedicated test, lint, typecheck, compiler, build runners
     if prog in _DEDICATED_VERIFY_PROGS:
-        if prog in _NON_VERIFY_MULTI_TARGETS or prog == "ninja":
+        if prog in _NON_VERIFY_MULTI_TARGETS or prog in ("ninja", "tox"):
             if any(t in ("-n", "--dry-run", "--just-print", "--recon") for t in rest):
                 return False
-            if prog in ("just", "task") and any(t in ("-l", "--list") for t in rest):
+            if prog in ("just", "task", "tox") and any(t in ("-l", "--list") for t in rest):
                 return False
             if prog in _NON_VERIFY_MULTI_TARGETS:
                 targets_m = [t for t in _non_flag_args(rest) if "=" not in t]
+                if prog in ("nx", "turbo", "lerna"):
+                    for idx_t, tok_t in enumerate(rest):
+                        if tok_t in ("-t", "--target", "--targets") and idx_t + 1 < len(rest):
+                            targets_m.append(rest[idx_t + 1])
+                        elif tok_t.startswith(("--target=", "--targets=")):
+                            targets_m.append(tok_t.split("=", 1)[1])
                 if targets_m and not any(_VERIFY_TASK_NAME_RE.search(t) for t in targets_m):
                     return False
         if prog in _NON_VERIFY_SUBCMDS:
@@ -727,10 +756,17 @@ def _is_verification_segment(
     # Category 2: Multi-purpose language, package-manager, and infra CLIs
     if prog in _SUBCMD_VERIFY_PROGS:
         pos = _non_flag_args(rest)
+        if prog == "cargo" and pos and pos[0] == "fmt":
+            return "--check" in rest
         return bool(pos and pos[0] in _SUBCMD_VERIFY_PROGS[prog])
-    if prog == "mise":
+    if prog in ("mise", "pixi"):
         pos_m = _non_flag_args(rest)
-        return len(pos_m) >= 2 and pos_m[0] == "run" and bool(_VERIFY_TASK_NAME_RE.search(pos_m[1]))
+        if len(pos_m) < 2 or pos_m[0] != "run":
+            return False
+        t_head = Path(pos_m[1]).name
+        if t_head in _DEDICATED_VERIFY_PROGS or t_head in _SUBCMD_VERIFY_PROGS:
+            return _is_verification_segment(" ".join(pos_m[1:]), tokens=pos_m[1:], cwd_s=cwd_s, repo_s=repo_s)
+        return bool(_VERIFY_TASK_NAME_RE.search(pos_m[1]))
     if prog in ("npm", "pnpm", "yarn", "bun"):
         pos_pkg: list[str] = []
         i = 0
@@ -759,6 +795,14 @@ def _is_verification_segment(
             )
         if prog in ("yarn", "pnpm", "bun"):
             sn = pos_pkg[0].lower()
+            if sn in _DEDICATED_VERIFY_PROGS or sn in _SUBCMD_VERIFY_PROGS:
+                # Preserve all flags after the binary name so e.g. `yarn jest --clearCache` is still rejected
+                try:
+                    bin_idx = rest.index(pos_pkg[0])
+                    sub_toks = rest[bin_idx:]
+                except ValueError:
+                    sub_toks = pos_pkg
+                return _is_verification_segment(" ".join(sub_toks), tokens=sub_toks, cwd_s=cwd_s, repo_s=repo_s)
             return (
                 sn not in _JS_SCRIPT_NON_VERIF_NAMES
                 and sn not in ("dlx", "exec", "workspace", "workspaces")
@@ -915,44 +959,6 @@ def _strip_pkg_mgr_banners(out_s: str) -> str:
 
 def _normalize_tool_output(out_s: str) -> str:
     return "" if out_s.strip().lower() in _EMPTY_OUTPUT_PLACEHOLDERS else out_s
-
-
-def _format_printf_args(args: list[str]) -> str | None:
-    if not args:
-        return ""
-    fmt = args[0].replace("\\n", "\n").replace("\\t", "\t")
-    if len(args) == 1:
-        return fmt
-    if "%" not in fmt:
-        return " ".join(args)
-    specs = re.findall(r"%(?:%|[-+#0 ]*\d*(?:\.\d+)?([diuoxXfFeEgGcsp]))", fmt)
-    conv_specs = [sp for sp in specs if sp]
-    if not conv_specs:
-        return fmt.replace("%%", "%")
-    raw_vals = args[1:]
-    out_parts: list[str] = []
-    idx = 0
-    while idx < len(raw_vals) or idx == 0:
-        chunk: list[object] = []
-        for sp in conv_specs:
-            val_s = raw_vals[idx] if idx < len(raw_vals) else ("0" if sp in "diuoxXfFeEgG" else "")
-            idx += 1
-            try:
-                if sp in "diuoxX":
-                    chunk.append(int(val_s, 0))
-                elif sp in "fFeEgG":
-                    chunk.append(float(val_s))
-                else:
-                    chunk.append(val_s)
-            except ValueError:
-                return None
-        try:
-            out_parts.append(fmt % tuple(chunk))
-        except (TypeError, ValueError):
-            return None
-        if idx >= len(raw_vals):
-            break
-    return "".join(out_parts)
 
 
 def _strip_echoed_literals(out_s: str, trailing_entries: list[dict[str, object]]) -> str:
@@ -1126,6 +1132,11 @@ def _verification_run_accepted(
                 if not any(any(Path(r).name in str(e["seg_clean"]) for r in redirs_i if r != "/dev/null") for e in later):
                     return False
 
+    # Every piped verifier MUST flow exclusively through transparent pipe consumers (`tee`, `cat`, non-zero `tail`, `xcbeautify`)
+    for vi in verif_indices:
+        if after[vi]["sep_after"] == "|" and not _pipe_consumers_are_transparent("|", after[vi + 1 :]):
+            return False
+
     # Unmasked final verification command in a `;`/`\n` chain (`npm run lint; npm run build`)
     last_idx = len(after) - 1
     if (
@@ -1134,6 +1145,7 @@ def _verification_run_accepted(
         and not has_or_mask
         and last_idx in verif_indices
         and after[last_idx]["sep_after"] not in ("|", "||")
+        and (last_idx == 0 or after[last_idx - 1]["sep_after"] != "|")
     ):
         return True
 
@@ -2046,6 +2058,30 @@ def _check_reconciled_file_plan_and_tier0(
     return None
 
 
+def _record_stop_blocked_state(repo_root: Path, session_id: str, flagged_files: set[str]) -> None:
+    """Pin file hashes and HEAD flagged by a Stop block so subsequent turns/retries cannot absorb them as human edits."""
+    if not session_id:
+        return
+    srec = _read_guard_session_receipt(repo_root, session_id)
+    if not isinstance(srec, dict):
+        return
+    blocked_hashes = dict(srec.get("stop_blocked_hashes") or {}) if isinstance(srec.get("stop_blocked_hashes"), dict) else {}
+    changed = False
+    for rel in sorted(flagged_files):
+        h = _file_sha256(repo_root / rel) or "__DELETED__"
+        if blocked_hashes.get(rel) != h:
+            blocked_hashes[rel] = h
+            changed = True
+    cur_head = read_git_head_fast(repo_root)
+    base_head = str(srec.get("baseline_head") or "").strip()
+    if cur_head and cur_head != base_head and srec.get("stop_blocked_head") != cur_head:
+        srec["stop_blocked_head"] = cur_head
+        changed = True
+    if changed:
+        srec["stop_blocked_hashes"] = blocked_hashes
+        _write_guard_session_receipt(repo_root, session_id, srec)
+
+
 def _git_reconcile_block_reason(
     repo_root: Path,
     session_id: str,
@@ -2071,12 +2107,13 @@ def _git_reconcile_block_reason(
         repo_root,
         cur_turn_fp=cur_turn_fp,
         prev_turn_write_paths=set(srec.get("cur_turn_write_paths") or []),
-        prev_turn_had_write_or_commit=bool(srec.get("cur_turn_had_write_or_commit")),
+        prev_turn_had_exec=bool(srec.get("cur_turn_had_exec") or srec.get("cur_turn_had_write_or_commit")),
     ):
         _write_guard_session_receipt(repo_root, session_id, srec)
     baseline = {str(x) for x in srec["baseline_dirty"] if isinstance(x, str)}
     baseline_head = str(srec.get("baseline_head") or "").strip()
     baseline_refs = srec.get("baseline_refs") if isinstance(srec.get("baseline_refs"), dict) else None
+    baseline_ts = int(srec.get("baseline_ts") or 0)
     external_commit_shas = srec.get("external_commit_shas") if isinstance(srec.get("external_commit_shas"), list) else None
     captured_outs = {str(x) for x in (srec.get("captured_output_files") or []) if isinstance(x, str)}
     reconciled_living = srec.get("reconciled_living_hashes") if isinstance(srec.get("reconciled_living_hashes"), dict) else {}
@@ -2105,6 +2142,7 @@ def _git_reconcile_block_reason(
             baseline_refs=baseline_refs,
             external_commit_shas=external_commit_shas,
             exempt_sink=exempt_git_paths,
+            baseline_ts=baseline_ts,
         )
         if baseline_head
         else (set(), set())
@@ -2121,12 +2159,16 @@ def _git_reconcile_block_reason(
     if not newly_dirty:
         return None, False, {}
 
+    def _block(msg: str) -> tuple[str, bool, dict[str, str]]:
+        _record_stop_blocked_state(repo_root, session_id, newly_dirty)
+        return msg, False, {}
+
     mod = _load_spec_check()
     active_changes = _discover_active_change_dirs(repo_root)
 
     meta_err = _check_reconciled_meta_and_ratchet(repo_root, newly_dirty, active_changes, baseline_head, mod)
     if meta_err:
-        return meta_err, False, {}
+        return _block(meta_err)
 
     dirty_living = [
         r for r in sorted(newly_dirty)
@@ -2136,14 +2178,12 @@ def _git_reconcile_block_reason(
     if dirty_living and last_merge_write < 0:
         if active_changes:
             slugs = ", ".join(f"`changes/{c.name}/`" for c in active_changes)
-            return (
+            return _block(
                 f"Ground-truth git check blocked: living spec(s) {', '.join(f'`{x}`' for x in dirty_living)} "
-                f"were modified directly while active change(s) ({slugs}) are in flight without `spec_check.py merge --write`.",
-                False,
-                {},
+                f"were modified directly while active change(s) ({slugs}) are in flight without `spec_check.py merge --write`."
             )
         if require_living_audit and (last_audit < 0 or (_has_spec_index(repo_root) and last_index_check < 0)):
-            return LIVING_SPEC_AUDIT_REASON, False, {}
+            return _block(LIVING_SPEC_AUDIT_REASON)
 
     # Verify any newly created archive directories
     archived_approved_fp: set[str] = set()
@@ -2190,11 +2230,9 @@ def _git_reconcile_block_reason(
                 arch_rel_s = ra.relative_to(rr_res).as_posix() if (ra and rr_res) else arch_ch.relative_to(repo_root).as_posix()
             except ValueError:
                 arch_rel_s = str(arch_ch)
-            return (
+            return _block(
                 f"Ground-truth git check blocked: `{arch_rel_s}` under `changes/archive/` was created, modified, or deleted "
-                "directly without archiving an active change. Revert archive tampering.",
-                False,
-                {},
+                "directly without archiving an active change. Revert archive tampering."
             )
 
     fp_err = _check_reconciled_file_plan_and_tier0(
@@ -2202,7 +2240,7 @@ def _git_reconcile_block_reason(
         reconciled_prod, archived_approved_fp, archived_brownfield_ok, archive_mv_dests, mod,
     )
     if fp_err:
-        return fp_err, False, {}
+        return _block(fp_err)
 
     added_any = False
     for rel in sorted(newly_dirty):
@@ -2254,6 +2292,7 @@ def _persist_reconciled_git_state(
     baseline = {str(x) for x in srec["baseline_dirty"] if isinstance(x, str)}
     baseline_head = str(srec.get("baseline_head") or "").strip()
     baseline_refs = srec.get("baseline_refs") if isinstance(srec.get("baseline_refs"), dict) else None
+    baseline_ts = int(srec.get("baseline_ts") or 0)
     external_commit_shas = srec.get("external_commit_shas") if isinstance(srec.get("external_commit_shas"), list) else None
     cur_dirty = _git_dirty_files(repo_root)
     if cur_dirty is None:
@@ -2263,6 +2302,7 @@ def _persist_reconciled_git_state(
             repo_root, baseline_head,
             baseline_refs=baseline_refs,
             external_commit_shas=external_commit_shas,
+            baseline_ts=baseline_ts,
         )
         if baseline_head
         else (set(), set())
@@ -2305,13 +2345,19 @@ def _persist_reconciled_git_state(
             or srec.get("last_stop_dirty_hashes") != stop_dirty
             or srec.get("stop_completed") is not True
             or srec.get("cur_turn_write_paths")
+            or srec.get("cur_turn_had_exec")
             or srec.get("cur_turn_had_write_or_commit")
+            or srec.get("stop_blocked_hashes")
+            or srec.get("stop_blocked_head")
         ):
             srec["last_stop_head"] = stop_head
             srec["last_stop_dirty_hashes"] = stop_dirty
             srec["stop_completed"] = True
             srec["cur_turn_write_paths"] = []
+            srec["cur_turn_had_exec"] = False
             srec["cur_turn_had_write_or_commit"] = False
+            srec["stop_blocked_hashes"] = {}
+            srec["stop_blocked_head"] = ""
             changed = True
     if changed:
         srec["reconciled_living_hashes"] = rec_liv
@@ -2684,6 +2730,7 @@ def active_harness_block_reason(
     unverified_edit: bool = False,
     ran_verify: bool = False,
     retry_pass: bool = False,
+    transcript_path: Path | None = None,
 ) -> str | None:
     """Check Active Harness Stop-hook gates & persist reconciled git state uniformly across turns."""
     st = _scan_turn_harness_events(entries, cwd)
@@ -2735,13 +2782,8 @@ def active_harness_block_reason(
     claiming = claims_success(text)
     turn_had_sync_edits = last_sync_edit >= 0
 
-    cur_turn_fp = ""
-    start_idx = int(st["start"])
-    if 0 <= start_idx < len(entries):
-        ue = entries[start_idx]
-        u_parts = [f"{k}={ue[k]}" for k in ("uuid", "promptId", "id", "timestamp", "created_at", "step_index") if ue.get(k) is not None and str(ue.get(k))]
-        u_base = "|".join(u_parts) if u_parts else json.dumps(ue, sort_keys=True)[:512]
-        cur_turn_fp = hashlib.sha256(f"{start_idx}:{u_base}".encode("utf-8")).hexdigest()[:12]
+    raw_turn_fp = _latest_user_turn_fingerprint(entries, raw_path=transcript_path)
+    cur_turn_fp = hashlib.sha256(raw_turn_fp.encode("utf-8")).hexdigest()[:12] if raw_turn_fp else ""
 
     git_block: str | None = None
     added_dirty_prod = False
@@ -2922,7 +2964,7 @@ def main() -> int:
         if is_retry:
             active_harness_block_reason(
                 entries, final, cwd=cwd, session_id=sid, persist_on_allow=not unverified,
-                unverified_edit=unverified, ran_verify=ran_verify, retry_pass=True,
+                unverified_edit=unverified, ran_verify=ran_verify, retry_pass=True, transcript_path=path,
             )
             if is_agy:
                 print(json.dumps({"decision": "allow"}))
@@ -2931,7 +2973,7 @@ def main() -> int:
         review_block = review_needs_refutation(entries, final)
         ah_reason = active_harness_block_reason(
             entries, final, cwd=cwd, session_id=sid, persist_on_allow=not sb and not review_block,
-            unverified_edit=unverified, ran_verify=ran_verify,
+            unverified_edit=unverified, ran_verify=ran_verify, transcript_path=path,
         )
         if ah_reason and guard_mode == "warn":
             log_guard_warning("claim-check", ah_reason, mode="warn", hard=False)

@@ -106,8 +106,22 @@ def _git_dir_path(repo_root: Path) -> Path | None:
         return None
 
 
+def _git_common_dir_path(repo_root: Path) -> Path | None:
+    try:
+        r = subprocess.run(
+            ["git", "rev-parse", "--git-common-dir"],
+            cwd=repo_root, capture_output=True, text=True, check=False, timeout=2,
+        )
+        if r.returncode != 0 or not r.stdout.strip():
+            return None
+        gd = Path(r.stdout.strip())
+        return gd if gd.is_absolute() else (repo_root / gd)
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
 def _git_in_progress_op(repo_root: Path) -> str | None:
-    """Return active git state (`merge`, `rebase`, `cherry-pick`, `squash`) if repo has in-progress git op."""
+    """Return active git state (`merge`, `rebase`, `cherry-pick`, `revert`, `squash`) if repo has in-progress git op."""
     gd = _git_dir_path(repo_root)
     if gd is None:
         return None
@@ -117,6 +131,8 @@ def _git_in_progress_op(repo_root: Path) -> str | None:
         return "rebase"
     if (gd / "CHERRY_PICK_HEAD").is_file():
         return "cherry-pick"
+    if (gd / "REVERT_HEAD").is_file():
+        return "revert"
     if (gd / "SQUASH_MSG").is_file():
         return "squash"
     return None
@@ -354,8 +370,53 @@ def _git_all_refs(repo_root: Path) -> dict[str, str]:
         return {}
 
 
-def _git_fetched_remote_shas(repo_root: Path, baseline_refs: dict[str, str]) -> set[str]:
-    """Return concrete remote-tracking ref SHAs updated by `fetch`/`pull` (excluding symbolic refs and `update by push`)."""
+def _git_local_session_commit_shas(
+    repo_root: Path,
+    baseline_head: str,
+    baseline_refs: dict[str, str],
+    external_commit_shas: set[str],
+    baseline_ts: int = 0,
+) -> set[str]:
+    """Return SHAs created locally via `commit`/`amend`/`update-ref` during this session from HEAD reflog."""
+    local_created: set[str] = set()
+    pre_known = ({baseline_head} if baseline_head else set()) | set(baseline_refs.values()) | external_commit_shas
+    try:
+        r = subprocess.run(
+            ["git", "log", "-g", "-n", "200", "--date=unix", "--format=%H\t%gd\t%gs", "HEAD"],
+            cwd=repo_root, capture_output=True, text=True, check=False, timeout=2,
+        )
+        if r.returncode != 0:
+            return local_created
+        for ln in r.stdout.splitlines():
+            parts = ln.split("\t", 2)
+            if len(parts) < 3:
+                continue
+            sha, gd_s, gs = parts[0].strip(), parts[1].strip(), parts[2].strip()
+            if not re.fullmatch(r"[0-9a-f]{40}", sha):
+                continue
+            if baseline_ts > 0:
+                m_ts = re.search(r"@\{(\d+)\}", gd_s)
+                if m_ts and int(m_ts.group(1)) < baseline_ts - 1:
+                    break
+            elif sha == baseline_head:
+                break
+            if sha in pre_known:
+                continue
+            action = gs.split(":", 1)[0].strip().lower()
+            if action.startswith("commit") or action == "":
+                local_created.add(sha)
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return local_created
+
+
+def _git_fetched_remote_shas(
+    repo_root: Path,
+    baseline_refs: dict[str, str],
+    *,
+    local_session_shas: set[str] | None = None,
+) -> set[str]:
+    """Return remote-tracking & FETCH_HEAD commit SHAs genuinely fetched from external remotes (never self-fetches or local session commits)."""
     cur_refs = _git_all_refs(repo_root)
     fetched: set[str] = set()
     for refname, sha in cur_refs.items():
@@ -374,9 +435,15 @@ def _git_fetched_remote_shas(repo_root: Path, baseline_refs: dict[str, str]) -> 
                 fetched.add(sha)
         except (OSError, subprocess.SubprocessError):
             pass
-    # Also capture direct-URL `git pull /path/to/remote.git branch` via FETCH_HEAD (excluding self-repo fetch)
+    # Capture direct-URL `git pull /path/to/remote.git branch` via FETCH_HEAD (excluding any self-repo path variant)
     gdir = _git_dir_path(repo_root)
+    cgdir = _git_common_dir_path(repo_root)
     rr_res = _safe_resolve(repo_root)
+    self_dirs = {p for p in (rr_res, _safe_resolve(gdir) if gdir else None, _safe_resolve(cgdir) if cgdir else None) if p is not None}
+    if rr_res is not None:
+        dot_git_res = _safe_resolve(rr_res / ".git")
+        if dot_git_res is not None:
+            self_dirs.add(dot_git_res)
     if gdir is not None and (gdir / "FETCH_HEAD").is_file():
         try:
             for ln in (gdir / "FETCH_HEAD").read_text(encoding="utf-8", errors="replace").splitlines():
@@ -390,15 +457,19 @@ def _git_fetched_remote_shas(repo_root: Path, baseline_refs: dict[str, str]) -> 
                 m_src = re.search(r"\bof\s+(.+)$", desc)
                 if m_src:
                     src_s = m_src.group(1).strip()
-                    if src_s in (".", "./"):
-                        continue
-                    if rr_res is not None:
-                        src_res = _safe_resolve(Path(src_s)) if os.path.isabs(src_s) else None
-                        if src_res is not None and src_res == rr_res:
+                    if src_s.startswith("file://"):
+                        src_s = src_s[7:]
+                    is_net = bool(re.match(r"^(?:https?|ssh|git)://|^[^/\s]+@[^:\s]+:", src_s))
+                    if not is_net:
+                        cand_p = Path(src_s) if os.path.isabs(src_s) else (repo_root / src_s)
+                        src_res = _safe_resolve(cand_p)
+                        if src_res is not None and src_res in self_dirs:
                             continue
                 fetched.add(sha)
         except OSError:
             pass
+    if local_session_shas:
+        fetched -= local_session_shas
     return fetched
 
 
@@ -464,7 +535,7 @@ def _filter_valid_commits(repo_root: Path, shas: set[str]) -> list[str]:
 
 
 def _git_patch_ids_for_commits(repo_root: Path, shas: list[str]) -> dict[str, str]:
-    """Return `{commit_sha: stable_patch_id}` for non-merge commits using a single `git show | git patch-id --stable` pass."""
+    """Return `{commit_sha: verbatim_patch_id}` for non-merge commits using a single `git show | git patch-id --verbatim` pass."""
     if not shas:
         return {}
     try:
@@ -475,7 +546,7 @@ def _git_patch_ids_for_commits(repo_root: Path, shas: list[str]) -> dict[str, st
         if r_show.returncode != 0 or not r_show.stdout:
             return {}
         r_pid = subprocess.run(
-            ["git", "patch-id", "--stable"],
+            ["git", "patch-id", "--verbatim"],
             input=r_show.stdout, cwd=repo_root, capture_output=True, check=False, timeout=2,
         )
         if r_pid.returncode != 0:
@@ -493,7 +564,7 @@ def _git_patch_ids_for_commits(repo_root: Path, shas: list[str]) -> dict[str, st
 def _git_patch_id_of_diff(
     repo_root: Path, rev_a: str, rev_b: str, *, path_filter: str | None = None
 ) -> str:
-    """Return canonical `git patch-id --stable` hash for `git diff rev_a rev_b [-- path]`."""
+    """Return canonical `git patch-id --verbatim` hash for `git diff rev_a rev_b [-- path]`."""
     cmd = ["git", "diff", "--no-color", "--no-ext-diff", rev_a, rev_b]
     if path_filter:
         cmd.extend(["--", path_filter])
@@ -502,7 +573,7 @@ def _git_patch_id_of_diff(
         if r_diff.returncode != 0 or not r_diff.stdout:
             return ""
         r_pid = subprocess.run(
-            ["git", "patch-id", "--stable"],
+            ["git", "patch-id", "--verbatim"],
             input=r_diff.stdout, cwd=repo_root, capture_output=True, check=False, timeout=2,
         )
         if r_pid.returncode != 0:
@@ -516,7 +587,7 @@ def _git_patch_id_of_diff(
 def _git_commit_touched_paths(repo_root: Path, sha: str, prefix_slash: str) -> set[str]:
     try:
         r = subprocess.run(
-            ["git", "-c", "core.quotepath=false", "diff-tree", "--no-commit-id", "--name-only", "-r", "-z", sha],
+            ["git", "-c", "core.quotepath=false", "diff-tree", "--no-commit-id", "--name-only", "-r", "-m", "--first-parent", "-z", sha],
             cwd=repo_root, capture_output=True, check=False, timeout=2,
         )
         return _parse_git_z_paths(r.stdout, prefix_slash) if r.returncode == 0 else set()
@@ -548,7 +619,7 @@ def _merge_and_revert_exempt_paths(
     exempt: set[str] = set()
     try:
         pr = subprocess.run(
-            ["git", "rev-list", "--parents", "--no-walk", *sorted(session_created_shas)[:30]],
+            ["git", "rev-list", "--parents", "--no-walk", *sorted(session_created_shas)[:500]],
             cwd=repo_root, capture_output=True, text=True, check=False, timeout=2,
         )
         merge_pairs: list[tuple[str, str, str]] = []
@@ -561,14 +632,14 @@ def _merge_and_revert_exempt_paths(
                 elif len(parts) == 2:
                     single_parents.append((parts[0], parts[1]))
 
-        # 1. Whole-commit `git patch-id --stable` equivalence against reachable pre-session commits
+        # 1. Whole-commit `git patch-id --verbatim` equivalence against reachable pre-session commits
         single_shas = [c for c, _ in single_parents]
         unmatched_singles: list[tuple[str, str]] = list(single_parents)
         session_pids = _git_patch_ids_for_commits(repo_root, single_shas) if single_shas else {}
-        pre_shas_list = sorted(pre_shas)[:30]
+        pre_shas_list = sorted(pre_shas)[:500]
         if session_pids and pre_shas_list:
             rl_pre = subprocess.run(
-                ["git", "rev-list", "--no-merges", "--max-count=80", *pre_shas_list],
+                ["git", "rev-list", "--no-merges", "--max-count=500", *pre_shas_list],
                 cwd=repo_root, capture_output=True, text=True, check=False, timeout=2,
             )
             pre_commit_shas = [ln.strip() for ln in rl_pre.stdout.splitlines() if ln.strip()] if rl_pre.returncode == 0 else []
@@ -590,7 +661,7 @@ def _merge_and_revert_exempt_paths(
                 pid = session_pids.get(c_sha, "")
                 matched_sq = False
                 if pid:
-                    for tip in pre_shas_list[:25]:
+                    for tip in pre_shas_list[:40]:
                         if tip == p_sha:
                             continue
                         mb_r = subprocess.run(["git", "merge-base", p_sha, tip], cwd=repo_root, capture_output=True, text=True, check=False, timeout=1)
@@ -607,7 +678,8 @@ def _merge_and_revert_exempt_paths(
                     still_unmatched.append((c_sha, p_sha))
             unmatched_singles = still_unmatched
 
-        # 3. Merge commits merging a pre-session branch (P2 in pre_shas): 2nd-parent branch diff
+        # 3. Merge commits merging a pre-session branch (P2 in pre_shas): ONLY genuine bilateral conflict intersection
+        #    (clean non-conflict P2 files already matched `matched_ext` by exact blob OID in `_git_committed_files_since`)
         for _m_sha, p1, p2 in merge_pairs:
             if p2 not in pre_shas:
                 continue
@@ -615,26 +687,31 @@ def _merge_and_revert_exempt_paths(
             if mb_r.returncode != 0 or not mb_r.stdout.strip():
                 continue
             mb = mb_r.stdout.strip()
+            p1_diff = subprocess.run(
+                ["git", "-c", "core.quotepath=false", "diff", "--name-only", "-z", mb, p1],
+                cwd=repo_root, capture_output=True, check=False, timeout=2,
+            )
             p2_diff = subprocess.run(
                 ["git", "-c", "core.quotepath=false", "diff", "--name-only", "-z", mb, p2],
                 cwd=repo_root, capture_output=True, check=False, timeout=2,
             )
-            if p2_diff.returncode == 0:
-                exempt.update(_parse_git_z_paths(p2_diff.stdout, prefix_slash) & candidate_paths)
+            if p1_diff.returncode == 0 and p2_diff.returncode == 0:
+                bilateral = _parse_git_z_paths(p1_diff.stdout, prefix_slash) & _parse_git_z_paths(p2_diff.stdout, prefix_slash)
+                exempt.update(bilateral & candidate_paths)
 
         # 4. Cryptographically verified `git revert <pre-session commit C>`:
-        #    HEAD blob OID == `C^` blob OID OR per-file reverse `patch-id` matches `git diff -R C^ C -- path`
+        #    file MUST be touched by `C`, AND (HEAD blob OID == `C^` blob OID OR per-file reverse `patch-id` matches `C -> C^`)
         rem_cands = candidate_paths - exempt
         if rem_cands and unmatched_singles:
             head_oids = _ls_blob_oids(repo_root, "HEAD", sorted(rem_cands), prefix)
             base_oids = _ls_blob_oids(repo_root, baseline_head, sorted(rem_cands), prefix)
-            for c_sha, p_sha in unmatched_singles[:15]:
+            for c_sha, p_sha in unmatched_singles[:60]:
                 if not rem_cands:
                     break
                 msg_r = subprocess.run(["git", "log", "-n", "1", "--format=%B", c_sha], cwd=repo_root, capture_output=True, text=True, check=False, timeout=1)
                 if msg_r.returncode != 0:
                     continue
-                for rev_target in re.findall(r"This reverts commit ([0-9a-f]{40})\.", msg_r.stdout):
+                for rev_target in re.findall(r"This reverts commit ([0-9a-f]{40})[.,]", msg_r.stdout):
                     anc = subprocess.run(["git", "merge-base", "--is-ancestor", rev_target, baseline_head], cwd=repo_root, capture_output=True, check=False, timeout=1)
                     if anc.returncode != 0:
                         continue
@@ -642,21 +719,24 @@ def _merge_and_revert_exempt_paths(
                     if par_r.returncode != 0 or not par_r.stdout.strip():
                         continue
                     par_sha = par_r.stdout.strip()
-                    par_oids = _ls_blob_oids(repo_root, par_sha, sorted(rem_cands), prefix)
                     rev_touched = _git_commit_touched_paths(repo_root, rev_target, prefix_slash)
+                    if not (rem_cands & rev_touched):
+                        continue
+                    par_oids = _ls_blob_oids(repo_root, par_sha, sorted(rem_cands & rev_touched), prefix)
                     for p in list(rem_cands):
+                        if p not in rev_touched:
+                            continue
                         h_oid, p_oid = head_oids.get(p), par_oids.get(p)
                         if (h_oid is not None and p_oid == h_oid) or (h_oid is None and base_oids.get(p) is not None and p_oid is None):
                             exempt.add(p)
                             rem_cands.discard(p)
                             continue
-                        if p in rev_touched:
-                            git_p = f"{prefix}/{p}" if prefix else p
-                            rev_pid = _git_patch_id_of_diff(repo_root, rev_target, par_sha, path_filter=git_p)
-                            cur_pid = _git_patch_id_of_diff(repo_root, p_sha, c_sha, path_filter=git_p)
-                            if rev_pid and cur_pid and rev_pid == cur_pid:
-                                exempt.add(p)
-                                rem_cands.discard(p)
+                        git_p = f"{prefix}/{p}" if prefix else p
+                        rev_pid = _git_patch_id_of_diff(repo_root, rev_target, par_sha, path_filter=git_p)
+                        cur_pid = _git_patch_id_of_diff(repo_root, p_sha, c_sha, path_filter=git_p)
+                        if rev_pid and cur_pid and rev_pid == cur_pid:
+                            exempt.add(p)
+                            rem_cands.discard(p)
 
         # 5. Conflict-resolved rebase commits: preserved author timestamp + subject matching an ancestor of `baseline_head`
         #    replayed onto a different pre-session tip `onto` -> exempt ONLY genuine 2-sided conflict files (`files(orig) & files(mb..onto)`)
@@ -718,6 +798,7 @@ def _git_committed_files_since(
     baseline_refs: dict[str, str] | None = None,
     external_commit_shas: list[str] | set[str] | None = None,
     exempt_sink: set[str] | None = None,
+    baseline_ts: int = 0,
 ) -> tuple[set[str], set[str]]:
     """Return `(workspace_paths_changed_by_session_commits, session_created_shas)` using Git commit-graph algebra."""
     if not baseline_head:
@@ -730,8 +811,11 @@ def _git_committed_files_since(
         prefix_slash = f"{prefix}/" if prefix else ""
 
         if isinstance(baseline_refs, dict):
-            fetched_shas = _git_fetched_remote_shas(repo_root, baseline_refs)
             ext_shas = {str(s) for s in (external_commit_shas or ()) if isinstance(s, str) and s}
+            local_created = _git_local_session_commit_shas(
+                repo_root, baseline_head, baseline_refs, ext_shas, baseline_ts=baseline_ts
+            )
+            fetched_shas = _git_fetched_remote_shas(repo_root, baseline_refs, local_session_shas=local_created)
             pre_shas_list = _filter_valid_commits(repo_root, {baseline_head} | set(baseline_refs.values()) | fetched_shas | ext_shas)
             if not pre_shas_list:
                 return set(), set()
@@ -767,7 +851,7 @@ def _git_committed_files_since(
                 base_oids = _ls_blob_oids(repo_root, baseline_head, sorted(out), prefix)
                 matched_ext: set[str] = set()
                 rem = set(out)
-                for tip in ext_tips[:30]:
+                for tip in ext_tips[:100]:
                     if not rem:
                         break
                     tip_oids = _ls_blob_oids(repo_root, tip, sorted(rem), prefix)
@@ -839,7 +923,7 @@ def _filter_external_working_tree_files(
                 ext_treeishes.append(st_oid)
     gdir = _git_dir_path(repo_root)
     if gdir is not None:
-        for ref_name in ("MERGE_HEAD", "CHERRY_PICK_HEAD", "REBASE_HEAD"):
+        for ref_name in ("MERGE_HEAD", "CHERRY_PICK_HEAD", "REBASE_HEAD", "REVERT_HEAD"):
             rp = gdir / ref_name
             if rp.is_file():
                 try:
@@ -869,7 +953,7 @@ def _filter_external_working_tree_files(
             if tip_oids.get(p) == wt_oids[p]:
                 matched.add(p)
                 rem.discard(p)
-    if _git_in_progress_op(repo_root) in ("merge", "rebase", "cherry-pick"):
+    if _git_in_progress_op(repo_root) in ("merge", "rebase", "cherry-pick", "revert", "squash"):
         matched.update(_git_unmerged_files(repo_root))
     return newly_dirty - matched
 
@@ -880,18 +964,29 @@ def _absorb_inter_turn_human_edits(
     *,
     cur_turn_fp: str = "",
     prev_turn_write_paths: set[str] | None = None,
+    prev_turn_had_exec: bool = False,
     prev_turn_had_write_or_commit: bool = False,
 ) -> bool:
-    """Absorb commits and working-tree edits made externally between turns (clean Stop OR user-interrupted turn)."""
+    """Absorb commits and working-tree edits made externally between turns without laundering agent writes.
+
+    Never absorbs:
+    - Any file hash or commit HEAD previously flagged by Stop (`stop_blocked_hashes` / `stop_blocked_head`);
+    - Any dirty file or commit following an interrupted turn that ran an allowed non-read-only shell command
+      (`prev_turn_had_exec=True`) — those unverified changes are instead pinned in `stop_blocked_*` so later
+      read-only turns cannot launder them either.
+    """
     changed = False
     stop_completed = bool(srec.get("stop_completed"))
     prev_fp = str(srec.get("last_turn_fp") or "")
     interrupted_new_turn = bool(not stop_completed and cur_turn_fp and prev_fp and cur_turn_fp != prev_fp)
+    blocked_hashes = dict(srec.get("stop_blocked_hashes") or {}) if isinstance(srec.get("stop_blocked_hashes"), dict) else {}
+    blocked_head = str(srec.get("stop_blocked_head") or "")
+    had_opaque_exec = bool(prev_turn_had_exec or prev_turn_had_write_or_commit)
 
     if stop_completed:
         last_head = str(srec.get("last_stop_head") or "")
         cur_head = read_git_head_fast(repo_root)
-        if cur_head and last_head and cur_head != last_head:
+        if cur_head and last_head and cur_head != last_head and cur_head != blocked_head:
             ext_commits = list(srec.get("external_commit_shas") or [])
             if cur_head not in ext_commits:
                 ext_commits.append(cur_head)
@@ -902,7 +997,7 @@ def _absorb_inter_turn_human_edits(
             cur_dirty = _git_dirty_hashes(repo_root)
             ext_hashes = dict(srec.get("external_human_hashes") or {})
             for rel, digest in cur_dirty.items():
-                if last_dirty.get(rel) != digest:
+                if last_dirty.get(rel) != digest and blocked_hashes.get(rel) != digest:
                     ext_hashes[rel] = digest
             if ext_hashes != (srec.get("external_human_hashes") or {}):
                 srec["external_human_hashes"] = ext_hashes
@@ -910,25 +1005,37 @@ def _absorb_inter_turn_human_edits(
         srec["stop_completed"] = False
         changed = True
     elif interrupted_new_turn:
-        # Prior turn was interrupted before Stop fired: absorb files/commits not attributable to prior-turn write tools
         cur_head = read_git_head_fast(repo_root)
         last_head = str(srec.get("last_turn_head") or srec.get("baseline_head") or "")
-        if not prev_turn_had_write_or_commit and cur_head and last_head and cur_head != last_head:
-            ext_commits = list(srec.get("external_commit_shas") or [])
-            if cur_head not in ext_commits:
-                ext_commits.append(cur_head)
-                srec["external_commit_shas"] = ext_commits
-                changed = True
         cur_dirty = _git_dirty_hashes(repo_root)
         last_dirty = srec.get("last_turn_dirty_hashes") if isinstance(srec.get("last_turn_dirty_hashes"), dict) else {}
         attributed = prev_turn_write_paths or set()
-        ext_hashes = dict(srec.get("external_human_hashes") or {})
-        for rel, digest in cur_dirty.items():
-            if not prev_turn_had_write_or_commit or (rel not in attributed and last_dirty.get(rel) != digest):
-                ext_hashes[rel] = digest
-        if ext_hashes != (srec.get("external_human_hashes") or {}):
-            srec["external_human_hashes"] = ext_hashes
-            changed = True
+        if had_opaque_exec:
+            # Pin unverified changes from the interrupted exec turn so later read-only turns cannot absorb them
+            new_blocked = dict(blocked_hashes)
+            for rel, digest in cur_dirty.items():
+                if last_dirty.get(rel) != digest:
+                    new_blocked[rel] = digest
+            if new_blocked != blocked_hashes:
+                srec["stop_blocked_hashes"] = new_blocked
+                changed = True
+            if cur_head and last_head and cur_head != last_head and cur_head != blocked_head:
+                srec["stop_blocked_head"] = cur_head
+                changed = True
+        else:
+            if cur_head and last_head and cur_head != last_head and cur_head != blocked_head:
+                ext_commits = list(srec.get("external_commit_shas") or [])
+                if cur_head not in ext_commits:
+                    ext_commits.append(cur_head)
+                    srec["external_commit_shas"] = ext_commits
+                    changed = True
+            ext_hashes = dict(srec.get("external_human_hashes") or {})
+            for rel, digest in cur_dirty.items():
+                if rel not in attributed and last_dirty.get(rel) != digest and blocked_hashes.get(rel) != digest:
+                    ext_hashes[rel] = digest
+            if ext_hashes != (srec.get("external_human_hashes") or {}):
+                srec["external_human_hashes"] = ext_hashes
+                changed = True
 
     if cur_turn_fp and cur_turn_fp != prev_fp:
         srec["last_turn_fp"] = cur_turn_fp

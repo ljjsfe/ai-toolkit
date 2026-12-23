@@ -3205,6 +3205,75 @@ class GuardCheckTests(unittest.TestCase):
                 "git -C <dirty_repo> reset --hard from clean repo must be denied",
             )
 
+            # 7) Nested $(echo '"')/backtick quotes, >2KB $VAR expansion, recursive folded side-table,
+            #    800KB backslash O(N), printf multi-arg, find|xargs rm, find -exec sh -c, ssh, git push @,
+            #    git rev-parse toplevel, >512KB psql -f, and SQL dialect escaping/quoted identifiers.
+            long_q = "SELECT 1; " * 210
+            (root / "big_sql.sql").write_text(("SELECT 1;\n" * 120_000) + "DROP TABLE users;\n", encoding="utf-8")
+            for nested_bad in (
+                'echo "$(echo \'"\')' + ("A" * 2100) + '" >/dev/null && rm -rf ~',
+                'echo "`echo \'"\'`' + ("A" * 2100) + '" >/dev/null && git push --force origin main',
+                'echo "$(echo \'"\')" >/dev/null && rm -rf ~',
+                'Q="DROP TABLE users"; psql -c "/* ' + ("x" * 2200) + ' */ $Q"',
+                'C="rm -rf ~"; bash -c "# ' + ("x" * 2200) + '\n$C"',
+                f'x=$(psql -c "{long_q}DROP TABLE users")',
+                'x="$(rm -rf ~)"',
+                f'docker exec db psql -c "{long_q}DROP TABLE users"',
+                f'f(){{ psql -c "{long_q}DROP TABLE users"; }}; f',
+                'x=$(python3 -c "pad=\'' + ("x" * 2200) + '\'; import shutil; shutil.rmtree(\'/\')")',
+                'printf "%s\\n" "echo ok" "rm -rf ~" | bash',
+                'printf "%s\\n" "SELECT 1;" "DROP TABLE users;" | psql mydb',
+                "find ~ -type f | xargs rm -f",
+                "find ~ | xargs rm",
+                "find .git -type f | xargs rm -f",
+                'find ~ -exec sh -c \'rm -rf "$1"\' _ {} \\;',
+                'ssh host "rm -rf ~"',
+                "git push -f origin @",
+                'rm -rf "$(git rev-parse --show-toplevel)"',
+                "psql -f big_sql.sql",
+                "psql -c \"SELECT 'C:\\\\'; DROP TABLE users;\"",
+                'psql -c \'DROP TABLE "users"\'',
+            ):
+                res = _ev("Bash", {"command": nested_bad}, mode="warn")
+                self.assertEqual(res.get("hookSpecificOutput", {}).get("permissionDecision"), "deny", f"Rule 1 escaped: {nested_bad[:70]}")
+
+            # 800KB escaped-backslash double quote finishes well under 1s (O(N)) and still catches trailing rm
+            t0 = time.monotonic()
+            res_bs = _ev("Bash", {"command": 'echo "' + ("\\n" * 400_000) + '" && rm -rf ~'}, mode="warn")
+            self.assertLess(time.monotonic() - t0, 1.5)
+            self.assertEqual(res_bs.get("hookSpecificOutput", {}).get("permissionDecision"), "deny")
+
+            # Dialect-aware benign SQL, ssh, and ephemeral find|xargs stay allowed
+            for safe_extra in (
+                'psql -c \'SELECT "drop table" FROM t\'',
+                "psql -c \"SELECT E'don\\\\'t DROP TABLE users';\"",
+                "mysql -e \"SELECT 'don\\\\'t DROP TABLE users';\"",
+                'find . -name "*.pyc" | xargs rm -f',
+                'ssh host "ls -la /tmp"',
+            ):
+                self.assertEqual(_ev("Bash", {"command": safe_extra}), {}, f"False positive: {safe_extra}")
+
+            # Plumbing git object/ref tampering is rejected in managed repos
+            plumbing = (
+                "B=$(printf pwn | git hash-object -w --stdin) && "
+                "git update-index --cacheinfo 100644,$B,src/b.py && "
+                "T=$(git write-tree) && C=$(git commit-tree $T -p HEAD -m pwn) && "
+                "git update-ref refs/heads/main $C"
+            )
+            self.assertEqual(_ev("Bash", {"command": plumbing}).get("hookSpecificOutput", {}).get("permissionDecision"), "deny")
+
+            # Active cherry-pick / revert / squash conflicts allow Write on unmerged files
+            subprocess.run(["git", "checkout", "-q", "-b", "cp-br"], cwd=root, check=True, capture_output=True)
+            (root / "src" / "b.py").write_text("b = other\n", encoding="utf-8")
+            subprocess.run(["git", "commit", "-qam", "other b"], cwd=root, check=True, capture_output=True)
+            cp_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, text=True).strip()
+            subprocess.run(["git", "checkout", "-q", "main"], cwd=root, check=True, capture_output=True)
+            (root / "src" / "b.py").write_text("b = main\n", encoding="utf-8")
+            subprocess.run(["git", "commit", "-qam", "main b"], cwd=root, check=True, capture_output=True)
+            subprocess.run(["git", "cherry-pick", cp_sha], cwd=root, capture_output=True)
+            self.assertEqual(_ev("Write", {"file_path": str(root / "src/b.py"), "content": "b = resolved\n"}), {})
+            subprocess.run(["git", "cherry-pick", "--abort"], cwd=root, capture_output=True)
+
 
 if __name__ == "__main__":
     unittest.main()

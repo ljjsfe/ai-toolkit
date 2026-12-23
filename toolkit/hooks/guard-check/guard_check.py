@@ -25,6 +25,7 @@ import os
 import posixpath
 import re
 import sys
+import time
 from pathlib import Path
 
 _HOOK_DIR = Path(__file__).resolve().parent
@@ -65,6 +66,7 @@ from _harness_common import (  # noqa: E402
     _is_structural_boundary,
     _is_truthy_flag,
     _is_user_prompt,
+    _latest_user_turn_fingerprint,
     _load_spec_check,
     _norm_repo_rel,
     _parse_args,
@@ -862,16 +864,24 @@ def _is_all_flag(tok: str) -> bool:
     return tok == "--all" or (tok.startswith("--al") and "--all".startswith(tok))
 
 
-def _read_local_text_file(raw_p: str, base_cwd: Path) -> str:
+def _read_local_text_file(raw_p: str, base_cwd: Path, *, max_bytes: int = 2_097_152) -> str:
     p = Path(_expand_tilde(raw_p))
     if not p.is_absolute():
         p = base_cwd / p
     try:
-        if _safe_is_file(p) and p.stat().st_size <= 512_000:
+        if not _safe_is_file(p):
+            return ""
+        sz = p.stat().st_size
+        if sz <= max_bytes:
             return p.read_text(encoding="utf-8", errors="replace")
+        half = max_bytes // 2
+        with p.open("rb") as fh:
+            head = fh.read(half)
+            fh.seek(max(half, sz - half))
+            tail = fh.read(half)
+        return head.decode("utf-8", errors="replace") + "\n" + tail.decode("utf-8", errors="replace")
     except OSError:
-        pass
-    return ""
+        return ""
 
 
 def _path_covers_repo_root(raw_p: str, base_cwd: Path, repo_root: Path) -> bool:
@@ -928,7 +938,7 @@ def _check_git_push_tokens(exp_tokens: list[str], cur_cwd: Path, repo_root: Path
             continue
         if (
             dest in PROTECTED_BRANCH_TARGETS
-            or (dest == "HEAD" and _git_current_branch(git_root) in ("main", "master"))
+            or (dest in ("HEAD", "@") and _git_current_branch(git_root) in ("main", "master"))
             or ("*" in dest and any(fnmatch.fnmatch(pb, dest) for pb in PROTECTED_BRANCH_TARGETS))
         ):
             return "Blocked: force-pushing, deleting, or mirroring main/master requires explicit human confirmation."
@@ -1037,14 +1047,21 @@ def _check_git_rule1(exp_tokens: list[str], cur_cwd: Path, repo_root: Path, has_
 
 
 def _check_global_cmd(
-    cmd: str, repo_root: Path, cwd: Path | None = None, *, _depth: int = 0, _inherited_stdin: str | None = None
+    cmd: str,
+    repo_root: Path,
+    cwd: Path | None = None,
+    *,
+    _depth: int = 0,
+    _inherited_stdin: str | None = None,
+    _folded_map: dict[str, str] | None = None,
 ) -> str | None:
     """Normalized Rule 1 checker over `(prog, args, stdin_texts, cwd)` execution model."""
     if _depth > 3 or not cmd or not cmd.strip():
         return None
 
     marked, heredocs = _parse_heredocs(cmd)
-    marked, folded_map = _fold_large_shell_literals_with_map(marked)
+    folded_map: dict[str, str] = dict(_folded_map) if _folded_map else {}
+    marked, folded_map = _fold_large_shell_literals_with_map(marked, _out_map=folded_map)
     hd_by_idx = {hd["idx"]: hd for hd in heredocs}
     cleaned_cmd, shell_funcs = _extract_shell_functions(marked)
     cur_cwd = cwd or repo_root
@@ -1053,6 +1070,8 @@ def _check_global_cmd(
     home_res = _safe_resolve(Path.home())
     repo_res = _safe_resolve(repo_root)
     global_vars: dict[str, str] = {"HOME": str(Path.home()), "PWD": str(cur_cwd)}
+    if _safe_exists(repo_root / ".git"):
+        global_vars["GIT_TOPLEVEL"] = str(repo_root)
     loop_vars: dict[str, list[str]] = {}
     array_vars: dict[str, list[str]] = {}
     scope_stack: list[tuple[Path, list[Path], dict[str, str], dict[str, list[str]], dict[str, list[str]]]] = []
@@ -1131,6 +1150,7 @@ def _check_global_cmd(
         return None
 
     prev_pipe_text: str | None = None
+    prev_pipe_from_find = False
     prev_sep = ""
     for raw_seg, enters, exits, sep_after in _split_segments_with_scopes(cleaned_cmd, folded=True):
         for _ in range(enters):
@@ -1139,6 +1159,7 @@ def _check_global_cmd(
             seg = _strip_subshell_parens(raw_seg)
             if not seg:
                 prev_pipe_text = None
+                prev_pipe_from_find = False
                 prev_sep = sep_after
                 continue
             seg_hd_ids = re.findall(r"<<HEREDOC_(\d+)", seg) if "<<HEREDOC_" in seg else []
@@ -1147,25 +1168,27 @@ def _check_global_cmd(
             if folded_map and hs_texts:
                 hs_texts = [_unfold_literals(h, folded_map) for h in hs_texts]
 
+            for sub_cmd in _extract_cmd_substitutions(seg_clean):
+                err = _check_global_cmd(sub_cmd, repo_root, cwd=cur_cwd, _depth=_depth + 1, _folded_map=folded_map)
+                if err:
+                    return err
+
             m_for = re.match(r"^\s*for\s+([A-Za-z_][A-Za-z0-9_]*)\s+in\s+(.+)$", seg_clean)
             if m_for:
                 loop_vars[m_for.group(1)] = [
                     _expand_tilde(ev) for it in _shlex_tokens(m_for.group(2)) for ev in _expand_shell_vars(it, global_vars, loop_vars)
                 ]
                 prev_pipe_text = None
+                prev_pipe_from_find = False
                 prev_sep = sep_after
                 continue
 
             raw_toks_g = _shlex_tokens(seg_clean)
             if _consume_var_assignments(raw_toks_g, global_vars, array_vars=array_vars, raw_seg=seg_clean):
                 prev_pipe_text = None
+                prev_pipe_from_find = False
                 prev_sep = sep_after
                 continue
-
-            for sub_cmd in _extract_cmd_substitutions(seg_clean):
-                err = _check_global_cmd(sub_cmd, repo_root, cwd=cur_cwd, _depth=_depth + 1)
-                if err:
-                    return err
 
             # Collect unquoted input redirections `< file` and strip them from command tokens
             in_file_texts: list[str] = []
@@ -1230,7 +1253,10 @@ def _check_global_cmd(
             # Shell function body check (instantiating `$1`..`$9` and `$@`)
             if prog in shell_funcs:
                 inst_body = _instantiate_shell_func(shell_funcs[prog], rest)
-                err = _check_global_cmd(inst_body, repo_root, cwd=cur_cwd, _depth=_depth + 1, _inherited_stdin=joined_stdin)
+                err = _check_global_cmd(
+                    inst_body, repo_root, cwd=cur_cwd, _depth=_depth + 1,
+                    _inherited_stdin=joined_stdin, _folded_map=folded_map,
+                )
                 if err:
                     return err
 
@@ -1313,18 +1339,28 @@ def _check_global_cmd(
                     if err:
                         return err
 
-            # Nested shell scripts (`bash -c`, `eval`, `docker [compose] exec|run`, `find -exec`), forwarding stdin!
-            for nested in _extract_nested_shell_scripts(exp_tokens):
-                err = _check_global_cmd(_unfold_literals(nested, folded_map), repo_root, cwd=cur_cwd, _depth=_depth + 1, _inherited_stdin=joined_stdin)
+            # Nested shell scripts (`bash -c`, `eval`, `docker [compose] exec|run`, `ssh`, `find -exec`), preserving folded side-table!
+            for nested in _extract_nested_shell_scripts(exp_tokens, folded_map=folded_map, include_ssh=True):
+                err = _check_global_cmd(
+                    nested, repo_root, cwd=cur_cwd, _depth=_depth + 1,
+                    _inherited_stdin=joined_stdin, _folded_map=folded_map,
+                )
                 if err:
                     return err
 
-            # Catastrophic deletes (`rm -rf`, `shred`, unconstrained `find -delete` / `-exec rm`)
-            if prog == "rm":
-                if any(t == "--recursive" or (t.startswith("-") and not t.startswith("--") and ("r" in t[1:] or "R" in t[1:])) for t in rest):
+            # Catastrophic deletes (`rm -rf`, `find ~ | xargs rm`, `shred`, unconstrained `find -delete` / `-exec rm`)
+            if prog in ("rm", "unlink"):
+                is_rec_rm = prog == "rm" and any(
+                    t == "--recursive" or (t.startswith("-") and not t.startswith("--") and ("r" in t[1:] or "R" in t[1:]))
+                    for t in rest
+                )
+                piped_from_find = prev_sep == "|" and prev_pipe_from_find
+                if is_rec_rm or piped_from_find:
                     for raw_t in _non_flag_args(rest):
                         if _is_catastrophic_dir_target(raw_t):
                             return f"Blocked: catastrophic recursive delete `{raw_t}` requires explicit human confirmation."
+                        if piped_from_find and _is_secret_path(raw_t):
+                            return f"Blocked: deleting secret/key target `{raw_t}` via `find | xargs {prog}` is forbidden."
             if prog == "shred":
                 for raw_t in _non_flag_args(rest):
                     if _is_secret_path(raw_t) or _is_catastrophic_dir_target(raw_t):
@@ -1369,7 +1405,8 @@ def _check_global_cmd(
                         for m_rd in re.finditer(r"(?m)(?:^|\s)\.read\s+(['\"]?)([^\s'\";]+)\1", raw_sql):
                             sql_parts.append(_read_local_text_file(m_rd.group(2), cur_cwd))
                         raw_sql = "\n".join(sql_parts)
-                    if SQL_DESTRUCTIVE_RE.search(_strip_sql_literals_and_comments(raw_sql)):
+                    is_bs_sql = prog in ("mysql", "mariadb", "clickhouse-client")
+                    if SQL_DESTRUCTIVE_RE.search(_strip_sql_literals_and_comments(raw_sql, backslash_escapes=is_bs_sql)):
                         return f"Blocked: destructive database statement in `{prog}` requires explicit human confirmation."
 
             if prog in ("docker", "docker-compose", "podman", "podman-compose"):
@@ -1383,6 +1420,7 @@ def _check_global_cmd(
 
             raw_pipe_out = _eval_pipe_producer(seg_clean, seg_vars, loop_vars, cur_cwd, stdin_texts=stdin_texts) if sep_after == "|" else None
             prev_pipe_text = _unfold_literals(raw_pipe_out, folded_map) if raw_pipe_out is not None else None
+            prev_pipe_from_find = bool(sep_after == "|" and prog == "find" and not _find_targets_only_ephemeral(rest))
             prev_sep = sep_after
         finally:
             for _ in range(exits):
@@ -1477,15 +1515,154 @@ def _resolve_change_dir_from_rel(repo_root: Path, rel: str, ci: bool = False) ->
     return None, ""
 
 
-def _latest_user_turn_fingerprint(entries: list[dict], fallback: str = "") -> str:
-    for idx in range(len(entries) - 1, -1, -1):
-        e = entries[idx]
-        if not _is_user_prompt(e):
+_STRICT_READONLY_PROGS = frozenset({
+    "ls", "pwd", "cat", "head", "tail", "wc", "grep", "egrep", "fgrep", "rg", "ag",
+    "stat", "file", "which", "type", "dirname", "basename", "realpath", "readlink",
+    "date", "uname", "whoami", "id", "echo", "printf", "true", "false", "test", "[",
+    "tree", "du", "df", "diff", "cmp", "comm", "sort", "uniq", "cut", "tr", "jq",
+    "cd", "pushd", "popd",
+})
+_STRICT_READONLY_GIT_SUBS = frozenset({
+    "status", "diff", "log", "show", "branch", "tag", "rev-parse", "rev-list",
+    "ls-files", "ls-tree", "merge-base", "check-ignore", "describe", "shortlog",
+    "blame", "reflog", "remote",
+})
+
+
+def _is_strictly_readonly_shell_cmd(cmd: str) -> bool:
+    """True only when every segment of `cmd` is guaranteed read-only (cannot mutate files or git refs)."""
+    if not cmd or not cmd.strip():
+        return True
+    if "<<" in cmd or "$(" in cmd or "`" in cmd:
+        return False
+    for raw_seg, _, _, _ in _split_segments_with_scopes(cmd):
+        seg = _strip_subshell_parens(raw_seg)
+        if not seg:
             continue
-        parts = [f"{k}={e[k]}" for k in ("uuid", "promptId", "id", "timestamp", "created_at", "step_index") if e.get(k) is not None and str(e.get(k))]
-        base = "|".join(parts) if parts else json.dumps(e, sort_keys=True)[:512]
-        return f"{idx}:{base}"
-    return fallback
+        if REDIRECT_RE.search(_strip_quoted_text(seg)):
+            return False
+        toks = _strip_env_and_sudo(_shlex_tokens(seg))
+        if not toks:
+            continue
+        prog = Path(toks[0]).name
+        rest = toks[1:]
+        if prog in _STRICT_READONLY_PROGS:
+            continue
+        if prog == "git":
+            sub = _git_subcommand(toks)
+            if not sub or sub[0] not in _STRICT_READONLY_GIT_SUBS:
+                return False
+            if sub[0] in ("branch", "tag") and any(
+                t in ("-d", "-D", "-m", "-M", "-c", "-C", "-f", "--delete", "--move", "--copy", "--force")
+                for t in sub[1]
+            ):
+                return False
+            if sub[0] == "remote" and any(not t.startswith("-") for t in sub[1]):
+                return False
+            continue
+        if prog == "find":
+            if any(t in ("-delete", "-exec", "-execdir", "-ok", "-okdir") or t.startswith(("-fprint", "-fls")) for t in rest):
+                return False
+            continue
+        return False
+    return True
+
+
+def _is_denied_result(res: dict, is_agy: bool) -> bool:
+    if is_agy:
+        return res.get("decision") == "deny"
+    hso = res.get("hookSpecificOutput")
+    return isinstance(hso, dict) and hso.get("permissionDecision") == "deny"
+
+
+def _sync_session_receipt(gdir: Path, repo_root: Path, session_id: str, cur_turn_fp: str) -> tuple[str, dict]:
+    """Initialize baseline snapshots once and absorb verified inter-turn human edits for `(repo_root, session_id)`."""
+    if not session_id:
+        return "", {}
+    sess_key = f"sess:{repo_root}:{session_id}"
+    srec = _read_receipt(gdir, sess_key)
+    s_changed = False
+    if "baseline_dirty" not in srec:
+        d0 = _git_dirty_files(repo_root)
+        if d0 is not None:
+            srec["baseline_dirty"] = sorted(d0)
+            s_changed = True
+    if "baseline_head" not in srec:
+        h0 = _git_head_sha(repo_root)
+        if h0:
+            srec["baseline_head"] = h0
+            s_changed = True
+    if "baseline_refs" not in srec:
+        r0 = _git_all_refs(repo_root)
+        if r0:
+            srec["baseline_refs"] = r0
+            s_changed = True
+    if "baseline_stash_oids" not in srec:
+        st_oids = _git_stash_oids(repo_root)
+        if st_oids:
+            srec["baseline_stash_oids"] = st_oids
+            s_changed = True
+    if "baseline_ts" not in srec:
+        srec["baseline_ts"] = int(time.time())
+        s_changed = True
+    prev_fp = str(srec.get("last_turn_fp") or "")
+    if _absorb_inter_turn_human_edits(
+        srec,
+        repo_root,
+        cur_turn_fp=cur_turn_fp,
+        prev_turn_write_paths=set(srec.get("cur_turn_write_paths") or []),
+        prev_turn_had_exec=bool(srec.get("cur_turn_had_exec") or srec.get("cur_turn_had_write_or_commit")),
+    ):
+        s_changed = True
+    if cur_turn_fp and cur_turn_fp != prev_fp:
+        srec["cur_turn_write_paths"] = []
+        srec["cur_turn_had_exec"] = False
+        srec["cur_turn_had_write_or_commit"] = False
+        s_changed = True
+    if s_changed:
+        _write_receipt(gdir, sess_key, srec)
+    return sess_key, srec
+
+
+def _record_allowed_turn_action(
+    gdir: Path,
+    repo_root: Path,
+    session_id: str,
+    tool_name: str,
+    tool_input: object,
+    targets: list[tuple[str, str]],
+    eff_cwd: Path,
+) -> None:
+    """Persist write paths, non-read-only exec flag, and capture outputs ONLY after tool execution is allowed."""
+    if not session_id:
+        return
+    sess_key = f"sess:{repo_root}:{session_id}"
+    srec = _read_receipt(gdir, sess_key)
+    s_changed = False
+    if targets:
+        ci_m = _is_case_insensitive_fs(repo_root)
+        turn_w = set(srec.get("cur_turn_write_paths") or [])
+        for _, raw_t in targets:
+            rel_t = _resolve_rel(raw_t, eff_cwd, repo_root, case_insensitive=ci_m)
+            if rel_t:
+                turn_w.add(rel_t)
+        if sorted(turn_w) != (srec.get("cur_turn_write_paths") or []):
+            srec["cur_turn_write_paths"] = sorted(turn_w)
+            s_changed = True
+    if tool_name in EXEC_TOOLS or _is_mcp_run_checks(tool_name):
+        cmds = _extract_shell_commands(tool_name, tool_input)
+        if any(not _is_strictly_readonly_shell_cmd(c) for c in cmds):
+            if not srec.get("cur_turn_had_exec"):
+                srec["cur_turn_had_exec"] = True
+                s_changed = True
+    cap_rels = _extract_capture_output_rels(tool_name, tool_input, eff_cwd, repo_root)
+    if cap_rels:
+        merged_cap = sorted(set(srec.get("captured_output_files", [])) | set(cap_rels))
+        if merged_cap != srec.get("captured_output_files"):
+            srec["captured_output_files"] = merged_cap
+            s_changed = True
+    if s_changed:
+        _write_receipt(gdir, sess_key, srec)
 
 
 def _collect_turn_change_state(
@@ -1842,36 +2019,16 @@ def _evaluate_for_root(
         return _allow(is_agy)
 
     entries = _load_transcript(transcript_path)
+    tp_path = Path(transcript_path) if isinstance(transcript_path, str) and transcript_path.strip() else None
     if session_id and not turn_id:
-        fp = _latest_user_turn_fingerprint(entries, fallback=str(payload.get("lastUserInput") or "") if is_agy else "")
+        fp = _latest_user_turn_fingerprint(
+            entries, fallback=str(payload.get("lastUserInput") or "") if is_agy else "", raw_path=tp_path
+        )
         if fp:
             turn_id = hashlib.sha256(fp.encode("utf-8")).hexdigest()[:12]
     turn_key = f"turn:{repo_root}:{session_id}:{turn_id}" if (session_id and turn_id) else ""
-    sess_key = f"sess:{repo_root}:{session_id}" if session_id else ""
-
-    if sess_key:
-        srec_init = _read_receipt(gdir, sess_key)
-        srec_changed = False
-        if "baseline_dirty" not in srec_init:
-            d0 = _git_dirty_files(repo_root)
-            if d0 is not None:
-                srec_init["baseline_dirty"] = sorted(d0)
-                srec_changed = True
-        if "baseline_head" not in srec_init:
-            h0 = _git_head_sha(repo_root)
-            if h0:
-                srec_init["baseline_head"] = h0
-                srec_changed = True
-        if "baseline_refs" not in srec_init:
-            r0 = _git_all_refs(repo_root)
-            if r0:
-                srec_init["baseline_refs"] = r0
-                srec_changed = True
-        if _absorb_inter_turn_human_edits(srec_init, repo_root):
-            srec_changed = True
-        if srec_changed:
-            _write_receipt(gdir, sess_key, srec_init)
-    sess_base_head = str(_read_receipt(gdir, sess_key).get("baseline_head") or "") or "HEAD" if sess_key else "HEAD"
+    sess_key, srec_init = _sync_session_receipt(gdir, repo_root, session_id, turn_id) if session_id else ("", {})
+    sess_base_head = str(srec_init.get("baseline_head") or "") or "HEAD" if sess_key else "HEAD"
 
     same_turn_created, same_turn_parked, same_turn_meta_written = _collect_turn_change_state(
         entries, cwd, repo_root, ci, gdir, turn_key, sess_key
@@ -1954,8 +2111,8 @@ def _evaluate_for_root(
     if not prod_targets_strict or not managed or _has_valid_emergency():
         return _allow(is_agy)
 
-    # Allow resolving conflicted (unmerged) files during active git merge/rebase/cherry-pick
-    if _git_in_progress_op(repo_root) in ("merge", "rebase", "cherry-pick"):
+    # Allow resolving conflicted (unmerged) files during active git merge/rebase/cherry-pick/revert/squash
+    if _git_in_progress_op(repo_root) in ("merge", "rebase", "cherry-pick", "revert", "squash"):
         unmerged = _git_unmerged_files(repo_root)
         if unmerged and prod_targets_tier0 and all(r in unmerged for r in prod_targets_tier0):
             return _allow(is_agy)
@@ -2228,75 +2385,30 @@ def evaluate(payload: dict) -> dict:
     cwd_managed = _find_managed_root_for_path(eff_cwd)
     early_base_head: str | None = None
     early_targets = _extract_edit_targets(tool_name, tool_input, cwd=cwd, repo_root=cwd_repo_root)
+    tp_path_ev = Path(transcript_path) if isinstance(transcript_path, str) and transcript_path.strip() else None
+    resolved_turn_fp = turn_id
     if cwd_managed is not None and session_id:
-        early_sess_key = f"sess:{cwd_managed}:{session_id}"
-        early_srec = _read_receipt(gdir, early_sess_key)
-        s_changed = False
-        if "baseline_dirty" not in early_srec:
-            d0 = _git_dirty_files(cwd_managed)
-            if d0 is not None:
-                early_srec["baseline_dirty"] = sorted(d0)
-                s_changed = True
-        if "baseline_head" not in early_srec:
-            h0 = _git_head_sha(cwd_managed)
-            if h0:
-                early_srec["baseline_head"] = h0
-                s_changed = True
-        if "baseline_refs" not in early_srec:
-            r0 = _git_all_refs(cwd_managed)
-            if r0:
-                early_srec["baseline_refs"] = r0
-                s_changed = True
-        if "baseline_stash_oids" not in early_srec:
-            st_oids = _git_stash_oids(cwd_managed)
-            if st_oids:
-                early_srec["baseline_stash_oids"] = st_oids
-                s_changed = True
-        cur_turn_fp = turn_id
-        if not cur_turn_fp:
+        if not resolved_turn_fp:
             raw_fp = _latest_user_turn_fingerprint(
                 _load_transcript(transcript_path),
                 fallback=str(payload.get("lastUserInput") or "") if is_agy else "",
+                raw_path=tp_path_ev,
             )
             if raw_fp:
-                cur_turn_fp = hashlib.sha256(raw_fp.encode("utf-8")).hexdigest()[:12]
-        prev_fp = str(early_srec.get("last_turn_fp") or "")
-        if _absorb_inter_turn_human_edits(
-            early_srec,
-            cwd_managed,
-            cur_turn_fp=cur_turn_fp,
-            prev_turn_write_paths=set(early_srec.get("cur_turn_write_paths") or []),
-            prev_turn_had_write_or_commit=bool(early_srec.get("cur_turn_had_write_or_commit")),
-        ):
-            s_changed = True
-        if cur_turn_fp and cur_turn_fp != prev_fp:
-            early_srec["cur_turn_write_paths"] = []
-            early_srec["cur_turn_had_write_or_commit"] = False
-            s_changed = True
-        if early_targets or _is_git_commit_call(tool_name, tool_input):
-            ci_m = _is_case_insensitive_fs(cwd_managed)
-            turn_w = set(early_srec.get("cur_turn_write_paths") or [])
-            for _, raw_t in early_targets:
-                rel_t = _resolve_rel(raw_t, eff_cwd, cwd_managed, case_insensitive=ci_m)
-                if rel_t:
-                    turn_w.add(rel_t)
-            if sorted(turn_w) != (early_srec.get("cur_turn_write_paths") or []):
-                early_srec["cur_turn_write_paths"] = sorted(turn_w)
-                s_changed = True
-            if not early_srec.get("cur_turn_had_write_or_commit"):
-                early_srec["cur_turn_had_write_or_commit"] = True
-                s_changed = True
+                resolved_turn_fp = hashlib.sha256(raw_fp.encode("utf-8")).hexdigest()[:12]
+        _, early_srec = _sync_session_receipt(gdir, cwd_managed, session_id, resolved_turn_fp)
         early_base_head = str(early_srec.get("baseline_head") or "") or None
-        cap_rels = _extract_capture_output_rels(tool_name, tool_input, eff_cwd, cwd_managed)
-        if cap_rels:
-            merged_cap = sorted(set(early_srec.get("captured_output_files", [])) | set(cap_rels))
-            if merged_cap != early_srec.get("captured_output_files"):
-                early_srec["captured_output_files"] = merged_cap
-                s_changed = True
-        if s_changed:
-            _write_receipt(gdir, early_sess_key, early_srec)
 
-    def _allow_with_notice() -> dict:
+    def _allow_with_notice(extra_roots: list[Path] | None = None) -> dict:
+        if session_id:
+            rec_roots: list[Path] = []
+            if cwd_managed is not None:
+                rec_roots.append(cwd_managed)
+            for rr in (extra_roots or []):
+                if rr not in rec_roots and _is_managed_repo_dir(rr):
+                    rec_roots.append(rr)
+            for rr in rec_roots:
+                _record_allowed_turn_action(gdir, rr, session_id, tool_name, tool_input, early_targets, eff_cwd)
         if not is_agy:
             lag_msg = _check_version_lag(gdir, session_id)
             if lag_msg:
@@ -2311,7 +2423,10 @@ def evaluate(payload: dict) -> dict:
     if cwd_managed is not None:
         commit_cap_err = _check_commit_capacity_guard(tool_name, tool_input, cwd_managed, early_base_head)
         if commit_cap_err:
-            return _deny(is_agy, commit_cap_err, is_claude=is_claude)
+            res_cap = _deny(is_agy, commit_cap_err, is_claude=is_claude)
+            if not _is_denied_result(res_cap, is_agy):
+                _record_allowed_turn_action(gdir, cwd_managed, session_id, tool_name, tool_input, early_targets, eff_cwd)
+            return res_cap
 
     targets = early_targets
     if not targets:
@@ -2331,12 +2446,14 @@ def evaluate(payload: dict) -> dict:
     for target_root, group_targets in root_groups.items():
         res = _evaluate_for_root(
             repo_root=target_root, targets=group_targets, payload=payload, tool_name=tool_name, tool_input=tool_input,
-            cwd=eff_cwd, transcript_path=transcript_path, session_id=session_id, turn_id=turn_id,
+            cwd=eff_cwd, transcript_path=transcript_path, session_id=session_id, turn_id=resolved_turn_fp or turn_id,
             is_agy=is_agy, is_claude=is_claude, gdir=gdir,
         )
         if res != _allow(is_agy):
+            if not _is_denied_result(res, is_agy) and session_id and _is_managed_repo_dir(target_root):
+                _record_allowed_turn_action(gdir, target_root, session_id, tool_name, tool_input, group_targets, eff_cwd)
             return res
-    return _allow_with_notice()
+    return _allow_with_notice(list(root_groups.keys()))
 
 
 def main() -> int:
