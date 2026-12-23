@@ -137,6 +137,7 @@ from _harness_shell import (  # noqa: E402
     _strip_sql_literals_and_comments,
     _strip_subshell_parens,
     _unfold_literals,
+    _unfold_small_literals,
     extract_node_script_info,
     extract_python_ast_info,
     extract_shell_write_targets as _extract_shell_write_targets,
@@ -166,7 +167,14 @@ _SYSTEM_CRITICAL_ROOTS = frozenset({
     "/private/etc", "/private/var",
 })
 _SQL_CLIENT_PROGS = frozenset({
-    "psql", "mysql", "mariadb", "sqlite3", "mongosh", "mongo", "clickhouse-client", "cockroach",
+    "psql", "mysql", "mariadb", "sqlite3", "mongosh", "mongo", "clickhouse-client", "clickhouse", "cockroach",
+})
+_SQL_QUERY_VALUE_FLAGS = frozenset({"-c", "--command", "-e", "--execute", "-q", "--query", "--eval"})
+_SQL_NON_QUERY_VALUE_FLAGS = frozenset({
+    "-h", "--host", "-U", "--username", "-u", "--user", "-p", "--port", "-d", "--dbname",
+    "-D", "--database", "-o", "--output", "-v", "--set", "--variable", "-P", "--pset",
+    "--defaults-file", "--defaults-extra-file", "--ssl-mode", "--socket", "-S", "--format",
+    "-t", "--table", "-L", "--log-file", "--url", "--certs-dir",
 })
 _CI_RE_CACHE: dict[re.Pattern[str], re.Pattern[str]] = {}
 
@@ -911,7 +919,10 @@ def _check_git_push_tokens(exp_tokens: list[str], cur_cwd: Path, repo_root: Path
     if any(t == "--mirror" for t in rest):
         return "Blocked: force-pushing, deleting, or mirroring main/master requires explicit human confirmation."
     is_force_flag = any(
-        t in ("--force", "--force-with-lease") or t.startswith("--force-with-lease=") or _short_opt_has_flag(t, "f")
+        t in ("--force", "--force-with-lease")
+        or t.startswith("--force-with-lease=")
+        or (t.startswith("--force-w") and "--force-with-lease".startswith(t.split("=", 1)[0]))
+        or _short_opt_has_flag(t, "f")
         for t in rest
     )
     is_delete_flag = any(t == "--delete" or _short_opt_has_flag(t, "d") for t in rest)
@@ -933,6 +944,8 @@ def _check_git_push_tokens(exp_tokens: list[str], cur_cwd: Path, repo_root: Path
             return "Blocked: force-pushing, deleting, or mirroring main/master requires explicit human confirmation."
         return None
     for spec in refspecs:
+        if spec == ":" and is_force_flag:
+            return "Blocked: force-pushing, deleting, or mirroring main/master requires explicit human confirmation."
         dest = spec.lstrip("+").split(":", 1)[-1]
         if not (is_force_flag or spec.startswith("+") or is_delete_flag or spec.startswith(":")):
             continue
@@ -1151,6 +1164,7 @@ def _check_global_cmd(
 
     prev_pipe_text: str | None = None
     prev_pipe_from_find = False
+    read_from_find_vars: set[str] = set()
     prev_sep = ""
     for raw_seg, enters, exits, sep_after in _split_segments_with_scopes(cleaned_cmd, folded=True):
         for _ in range(enters):
@@ -1183,7 +1197,7 @@ def _check_global_cmd(
                 prev_sep = sep_after
                 continue
 
-            raw_toks_g = _shlex_tokens(seg_clean)
+            raw_toks_g = [_unfold_small_literals(t, folded_map) for t in _shlex_tokens(seg_clean)] if folded_map else _shlex_tokens(seg_clean)
             if _consume_var_assignments(raw_toks_g, global_vars, array_vars=array_vars, raw_seg=seg_clean):
                 prev_pipe_text = None
                 prev_pipe_from_find = False
@@ -1198,12 +1212,13 @@ def _check_global_cmd(
             for m_i in reversed(in_matches):
                 in_raw = (m_i.group(1) or m_i.group(2) or m_i.group(3) or "").strip("'\"")
                 if in_raw:
+                    in_raw = _unfold_small_literals(in_raw, folded_map) if folded_map else in_raw
                     in_file_texts.append(_read_local_text_file(_expand_shell_vars(in_raw, global_vars, loop_vars)[0], cur_cwd))
                 seg_no_in = seg_no_in[: m_i.start()] + " " + seg_no_in[m_i.end() :]
 
             seg_vars = dict(global_vars)
             seg_vars["PWD"] = str(cur_cwd)
-            raw_toks_in = _shlex_tokens(seg_no_in)
+            raw_toks_in = [_unfold_small_literals(t, folded_map) for t in _shlex_tokens(seg_no_in)] if folded_map else _shlex_tokens(seg_no_in)
             if prev_sep == "|" and prev_pipe_text:
                 raw_toks_in = _apply_xargs_stdin(raw_toks_in, prev_pipe_text)
             for rt in raw_toks_in:
@@ -1217,6 +1232,20 @@ def _check_global_cmd(
             exp_tokens = _expand_tokens_with_wordsplit(seg_no_in, pre_toks, seg_vars, loop_vars, array_vars)
             prog = "." if (exp_tokens and exp_tokens[0] == ".") else (Path(exp_tokens[0]).name if exp_tokens else "")
             rest = exp_tokens[1:] if exp_tokens else []
+
+            # Bind `find ... | while read var; do ...` variables to upstream pipe targets
+            if prog == "read" and prev_sep == "|" and prev_pipe_text:
+                r_vars = [t for t in _non_flag_args(rest) if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", t)]
+                pipe_lines = [ln.strip() for ln in prev_pipe_text.splitlines() if ln.strip()]
+                for rv in r_vars:
+                    if pipe_lines:
+                        loop_vars[rv] = pipe_lines
+                    if prev_pipe_from_find:
+                        read_from_find_vars.add(rv)
+                prev_pipe_text = None
+                prev_pipe_from_find = False
+                prev_sep = sep_after
+                continue
 
             if prog in ("cd", "pushd"):
                 if prog == "pushd":
@@ -1348,19 +1377,22 @@ def _check_global_cmd(
                 if err:
                     return err
 
-            # Catastrophic deletes (`rm -rf`, `find ~ | xargs rm`, `shred`, unconstrained `find -delete` / `-exec rm`)
+            # Catastrophic deletes (`rm -rf`, `find ~ | xargs/while-read rm`, `shred`, unconstrained `find -delete` / `-exec rm`)
             if prog in ("rm", "unlink"):
                 is_rec_rm = prog == "rm" and any(
                     t == "--recursive" or (t.startswith("-") and not t.startswith("--") and ("r" in t[1:] or "R" in t[1:]))
                     for t in rest
                 )
-                piped_from_find = prev_sep == "|" and prev_pipe_from_find
+                uses_find_var = bool(read_from_find_vars) and any(
+                    any(f"${v}" in pt or f"${{{v}" in pt for v in read_from_find_vars) for pt in pre_toks[1:]
+                )
+                piped_from_find = (prev_sep == "|" and prev_pipe_from_find) or uses_find_var
                 if is_rec_rm or piped_from_find:
                     for raw_t in _non_flag_args(rest):
                         if _is_catastrophic_dir_target(raw_t):
                             return f"Blocked: catastrophic recursive delete `{raw_t}` requires explicit human confirmation."
                         if piped_from_find and _is_secret_path(raw_t):
-                            return f"Blocked: deleting secret/key target `{raw_t}` via `find | xargs {prog}` is forbidden."
+                            return f"Blocked: deleting secret/key target `{raw_t}` via `find | {prog}` is forbidden."
             if prog == "shred":
                 for raw_t in _non_flag_args(rest):
                     if _is_secret_path(raw_t) or _is_catastrophic_dir_target(raw_t):
@@ -1379,25 +1411,49 @@ def _check_global_cmd(
             # Destructive DB operations (allow `sqlite3 :memory:`)
             if prog == "dropdb" or (prog == "mysqladmin" and "drop" in _non_flag_args(rest)):
                 return f"Blocked: `{prog}` permanently destroys a database; ask the user for explicit confirmation first."
-            if prog in _SQL_CLIENT_PROGS:
-                is_mem_sqlite = prog == "sqlite3" and ":memory:" in _non_flag_args(rest)[:1]
+            if prog in _SQL_CLIENT_PROGS and (prog != "clickhouse" or (rest and rest[0] == "client")):
+                sql_rest = rest[1:] if prog == "clickhouse" else rest
+                is_mem_sqlite = prog == "sqlite3" and ":memory:" in _non_flag_args(sql_rest)[:1]
                 if not is_mem_sqlite:
-                    # Exclude CLI `--flag` switches and restore folded literals from the lossless side-table
-                    sql_parts: list[str] = [
-                        _unfold_literals(
-                            t.partition("=")[2] if t.startswith("--")
-                            else (t[2:] if (t.startswith(("-c", "-e")) and len(t) > 2) else ("" if t.startswith("-") else t)),
-                            folded_map,
-                        )
-                        for t in rest
-                    ]
-                    for idx_f, tok in enumerate(rest):
-                        if tok in ("-f", "--file") and idx_f + 1 < len(rest):
-                            sql_parts.append(_read_local_text_file(rest[idx_f + 1], cur_cwd))
-                        elif tok.startswith("-f") and len(tok) > 2 and not tok.startswith("--"):
-                            sql_parts.append(_read_local_text_file(tok[2:], cur_cwd))
-                        elif tok.startswith("--file=") and len(tok) > 7:
-                            sql_parts.append(_read_local_text_file(tok.split("=", 1)[1], cur_cwd))
+                    # Parse SQL CLI flags accurately so queries starting with `-- comment` are NEVER dropped as CLI flags
+                    sql_parts: list[str] = []
+                    i_sq = 0
+                    while i_sq < len(sql_rest):
+                        tok = sql_rest[i_sq]
+                        if tok in _SQL_QUERY_VALUE_FLAGS and i_sq + 1 < len(sql_rest):
+                            sql_parts.append(_unfold_literals(sql_rest[i_sq + 1], folded_map))
+                            i_sq += 2
+                            continue
+                        if tok in ("-f", "--file") and i_sq + 1 < len(sql_rest):
+                            sql_parts.append(_read_local_text_file(_unfold_small_literals(sql_rest[i_sq + 1], folded_map), cur_cwd))
+                            i_sq += 2
+                            continue
+                        if tok.startswith("-f") and len(tok) > 2 and not tok.startswith("--"):
+                            sql_parts.append(_read_local_text_file(_unfold_small_literals(tok[2:], folded_map), cur_cwd))
+                            i_sq += 1
+                            continue
+                        if tok.startswith("--file=") and len(tok) > 7:
+                            sql_parts.append(_read_local_text_file(_unfold_small_literals(tok.split("=", 1)[1], folded_map), cur_cwd))
+                            i_sq += 1
+                            continue
+                        if tok in _SQL_NON_QUERY_VALUE_FLAGS and i_sq + 1 < len(sql_rest):
+                            i_sq += 2
+                            continue
+                        if tok.startswith("--") and "=" in tok and not any(ch.isspace() for ch in tok.partition("=")[0]):
+                            opt_k, _, opt_v = tok.partition("=")
+                            if opt_k in _SQL_QUERY_VALUE_FLAGS:
+                                sql_parts.append(_unfold_literals(opt_v, folded_map))
+                            i_sq += 1
+                            continue
+                        if tok.startswith(("-c", "-e", "-q")) and len(tok) > 2 and not tok.startswith("--"):
+                            sql_parts.append(_unfold_literals(tok[2:], folded_map))
+                            i_sq += 1
+                            continue
+                        if tok.startswith("-") and not any(ch.isspace() for ch in tok):
+                            i_sq += 1
+                            continue
+                        sql_parts.append(_unfold_literals(tok, folded_map))
+                        i_sq += 1
                     if joined_stdin:
                         sql_parts.append(joined_stdin)
                     raw_sql = "\n".join(sql_parts)
@@ -1405,7 +1461,7 @@ def _check_global_cmd(
                         for m_rd in re.finditer(r"(?m)(?:^|\s)\.read\s+(['\"]?)([^\s'\";]+)\1", raw_sql):
                             sql_parts.append(_read_local_text_file(m_rd.group(2), cur_cwd))
                         raw_sql = "\n".join(sql_parts)
-                    is_bs_sql = prog in ("mysql", "mariadb", "clickhouse-client")
+                    is_bs_sql = prog in ("mysql", "mariadb", "clickhouse-client", "clickhouse")
                     if SQL_DESTRUCTIVE_RE.search(_strip_sql_literals_and_comments(raw_sql, backslash_escapes=is_bs_sql)):
                         return f"Blocked: destructive database statement in `{prog}` requires explicit human confirmation."
 
@@ -2026,6 +2082,9 @@ def _evaluate_for_root(
         )
         if fp:
             turn_id = hashlib.sha256(fp.encode("utf-8")).hexdigest()[:12]
+        elif entries:
+            # Single turn >4MB pushed its user prompt out of the tail window -> keep the active turn fingerprint
+            turn_id = str(_read_receipt(gdir, f"sess:{repo_root}:{session_id}").get("last_turn_fp") or "")
     turn_key = f"turn:{repo_root}:{session_id}:{turn_id}" if (session_id and turn_id) else ""
     sess_key, srec_init = _sync_session_receipt(gdir, repo_root, session_id, turn_id) if session_id else ("", {})
     sess_base_head = str(srec_init.get("baseline_head") or "") or "HEAD" if sess_key else "HEAD"
@@ -2389,13 +2448,16 @@ def evaluate(payload: dict) -> dict:
     resolved_turn_fp = turn_id
     if cwd_managed is not None and session_id:
         if not resolved_turn_fp:
+            ev_entries = _load_transcript(transcript_path)
             raw_fp = _latest_user_turn_fingerprint(
-                _load_transcript(transcript_path),
+                ev_entries,
                 fallback=str(payload.get("lastUserInput") or "") if is_agy else "",
                 raw_path=tp_path_ev,
             )
             if raw_fp:
                 resolved_turn_fp = hashlib.sha256(raw_fp.encode("utf-8")).hexdigest()[:12]
+            elif ev_entries:
+                resolved_turn_fp = str(_read_receipt(gdir, f"sess:{cwd_managed}:{session_id}").get("last_turn_fp") or "")
         _, early_srec = _sync_session_receipt(gdir, cwd_managed, session_id, resolved_turn_fp)
         early_base_head = str(early_srec.get("baseline_head") or "") or None
 

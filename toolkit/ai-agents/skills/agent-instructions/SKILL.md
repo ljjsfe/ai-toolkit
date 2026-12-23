@@ -5,7 +5,7 @@ description: >-
   rules) across Claude Code, Codex, and Antigravity, or harvest post-delivery lessons through a
   user gate. Keep only non-inferable verified rules; for security vetting of cloned repo configs
   use agent-security.
-version: 1.6.0
+version: 1.7.0
 sources:
   - upstream/villetakanen-asdlc-io/src/content/practices/agents-md-spec.md, src/content/recipes/write-agents-md.md (MIT) — enforcement ladder, corrective lines as friction, init output as candidates [port "walk down this ladder" "treat corrections as friction" "treat every line as a candidate"]
   - upstream/claude-plugins-official/plugins/claude-md-management (Apache-2.0) — command and path currency check; generic and one-off cut tests [port "every command in it runs" "advice any competent engineer"]
@@ -17,6 +17,7 @@ sources:
   - upstream/google-research-harness2 (Apache-2.0, https://github.com/google-research/harness2) — three-field cue + lesson + evidence admission gate for durable memory [port "cue + lesson + evidence"]
   - authored for this toolkit from a stated need (an internal spec-driven workflow reviewed 2026-10-30) — harvest after delivery, a human gate before any writeback, route each lesson to the place that owns it [port "harvest after delivery" "write nothing before that"]
   - 'Gloaguen et al., "Evaluating AGENTS.md: Are Repository-Level Context Files Helpful for Coding Agents?" (2026), https://arxiv.org/abs/2602.11988 — context files cost over 20% more without general gains; overviews unhelpful [port "gloaguen et al. 2026"]'
+  - 'authored for this toolkit (anti-poisoning lesson lifecycle) — optional code-anchored origin tag and retirement of stale or redesigned text lessons [port "origin: <path>::<stage>" "retire stale text lessons"]'
 ---
 
 # Agent Instructions
@@ -90,8 +91,10 @@ Not after every task.
    - **`lesson`:** the exact actionable rule, command, or check (one sentence);
    - **`evidence`:** verifiable commit, diff, failed/fixed test output, or user correction.
    Reject any candidate missing any of the three fields — never admit vague reminders into long-term
-   memory. State each surviving candidate's home on the section 1 ladder: a linter, CI check (a test
-   counts) or hook first, a line in the instruction file last.
+   memory. Optionally attach a code anchor (`origin: <path>::<stage>`) so recurring failures stay
+   countable and verifiable against the tree. State each surviving candidate's home on the section 1
+   ladder: a linter, table-driven test, CI check or hook first, a line in the instruction file last;
+   retire stale text lessons whenever their code anchor is deleted or marked `status: redesigned`.
 2. Drop candidates that are task-local, already written somewhere, or owned by a spec or a
    decision record.
 3. The user decides each one: apply now, reject or defer. Write nothing before that. "Nothing

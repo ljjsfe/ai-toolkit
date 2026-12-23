@@ -4,7 +4,7 @@ description: >-
   Back completion claims ("done", "fixed", "passing", "deployed") with fresh session evidence:
   exact command and environment, re-runs after edits, item-by-item spec/requirement coverage before
   archiving, and artifact-only challenge passes. Not for LLM/agent benchmarks (use agent-evals).
-version: 1.4.0
+version: 1.5.0
 sources:
   - upstream/superpowers/skills/verification-before-completion (MIT) — fresh evidence before claims, partial evidence, what each claim needs [port "no success claim without fresh evidence" "partial evidence proves only its part" "what each claim needs"]
   - authored for this toolkit from a stated need (results challenged as unverified) — state how and where; answer challenges with evidence [port "say how and where" "when challenged by the user"]
@@ -15,6 +15,7 @@ sources:
   - upstream/trailofbits-skills/plugins/post-patch-validation (CC BY-SA 4.0 — ideas only, no wording) — the repro must succeed on the unfixed base and fail on the fix; name how far the evidence goes (source, build, runtime) [port "red on the unfixed code" "how far the evidence reached"]
   - upstream/google-elephant-goldfish-model (Apache-2.0, https://github.com/google/elephant-goldfish-model) — four-category Drift Report semantic audit (Missing Features, Incomplete Models, Logic Shortcuts, Architectural Divergence) with Spec:path:line + Code:file:line citations and four-state finding disposition including ESCALATE [port "missing features" "incomplete models" "logic shortcuts" "architectural divergence" "contest | propose fix | decline | escalate"]
   - authored for this toolkit from a stated need (an internal spec-driven workflow reviewed 2026-10-30) — unrequested behaviour and contradictions as findings; three repair passes, then stop and report [port "look the other way too" "fix and recheck at most three times"]
+  - authored for this toolkit (anti-patch-loop triage) — group recurring or batch findings by earliest failure origin before fixing [port "group them by earliest failure"]
 ---
 
 # Verification
@@ -67,8 +68,10 @@ requirement is met:
    for, and anything that contradicts a requirement or the agreed design. Both are findings;
    resolve each by removing it or by getting it added to the requirements. Internal helpers,
    logging and error handling are not findings.
-3. Fix and recheck at most three times. If items are still open after the third pass, stop and
-   report them rather than keep patching.
+3. Fix and recheck at most three times. When a pass surfaces multiple findings, group them by
+   earliest failure (`origin: <path>::<stage>`) per `debugging` rather than stacking symptom
+   patches; if the same origin recurs or items remain open after the third pass, stop and report
+   or escalate to `design-discussion`.
 
 Say "ready" only when every item is covered or not applicable and no finding is open; otherwise
 name each open item. When verifying a `spec` change package (or auditing a living spec against

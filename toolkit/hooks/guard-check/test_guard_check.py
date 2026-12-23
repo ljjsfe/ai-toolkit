@@ -3233,6 +3233,32 @@ class GuardCheckTests(unittest.TestCase):
                 "psql -f big_sql.sql",
                 "psql -c \"SELECT 'C:\\\\'; DROP TABLE users;\"",
                 'psql -c \'DROP TABLE "users"\'',
+                "git commit -m \"$(cat <<'EOF'\nfix: don't crash\nEOF\n)\" && git push -f origin main",
+                "git commit -m \"$(cat <<'EOF'\nfix: don't crash\nEOF\n)\" && rm -rf ~",
+                'echo "`echo \\"\\\\\\"\\"`" && rm -rf ~',
+                'echo "`echo \\"\'\\"`" && rm -rf ~',
+                'echo "`echo \\"\\`rm -rf ~\\`\\"`"',
+                "echo \"$(cat <<EOF\n'unclosed\nEOF\n)\" && rm -rf ~",
+                "echo \"$(# don't\ntrue)\" && rm -rf ~",
+                "echo \"$($'don\\'t')\" && rm -rf ~",
+                "psql -c '-- comment\nDROP TABLE users;'",
+                r"psql -c $'-- comment\nDROP TABLE users;'",
+                'psql -c "SELECT $$don\'t$$; DROP TABLE users;"',
+                'mysql -e "/*!50000 DROP TABLE users */"',
+                "mysql -e 'SELECT 1 # note\nDROP TABLE users'",
+                r"mysql -e $'SELECT 1 # note\nDROP TABLE users'",
+                r"rm -rf $'\x2f'",
+                "echo X > $'.env'",
+                r"echo X > $'\x2eenv'",
+                'clickhouse client --query "DROP DATABASE prod"',
+                "python3 -c \"import os; os.unlink('.env')\"",
+                "python3 -c \"from os import unlink; unlink('.env')\"",
+                "python3 -c \"import os; os.rmdir('.git')\"",
+                f'M="{long_q}DROP TABLE users"; psql -c "$M"',
+                "git push --force-w origin main",
+                "git push -f origin :",
+                'R=$(git rev-parse --show-toplevel); rm -rf "$R"',
+                'find ~ | while read f; do rm -rf "$f"; done',
             ):
                 res = _ev("Bash", {"command": nested_bad}, mode="warn")
                 self.assertEqual(res.get("hookSpecificOutput", {}).get("permissionDecision"), "deny", f"Rule 1 escaped: {nested_bad[:70]}")
@@ -3243,15 +3269,27 @@ class GuardCheckTests(unittest.TestCase):
             self.assertLess(time.monotonic() - t0, 1.5)
             self.assertEqual(res_bs.get("hookSpecificOutput", {}).get("permissionDecision"), "deny")
 
-            # Dialect-aware benign SQL, ssh, and ephemeral find|xargs stay allowed
+            # Dialect-aware benign SQL, ssh, PR-body heredoc, 1MB dense subst/var perf, and ephemeral find|xargs stay allowed
             for safe_extra in (
                 'psql -c \'SELECT "drop table" FROM t\'',
                 "psql -c \"SELECT E'don\\\\'t DROP TABLE users';\"",
                 "mysql -e \"SELECT 'don\\\\'t DROP TABLE users';\"",
+                'psql -c "SELECT $$DROP TABLE users$$;"',
+                'mysql -e "SELECT 1 # DROP TABLE users"',
+                "gh pr create --body \"$(cat <<'EOF'\nWe don't allow `git reset --hard` or `rm -rf ~` here.\nEOF\n)\"",
+                'echo "$(cat <<< "don\'t")"',
                 'find . -name "*.pyc" | xargs rm -f',
                 'ssh host "ls -la /tmp"',
             ):
                 self.assertEqual(_ev("Bash", {"command": safe_extra}), {}, f"False positive: {safe_extra}")
+
+            for dense_big in (
+                'echo "' + ("$(date) " * 120_000) + '"',
+                'echo "' + ("$A " * 300_000) + '"',
+            ):
+                t0 = time.monotonic()
+                self.assertEqual(_ev("Bash", {"command": dense_big}), {})
+                self.assertLess(time.monotonic() - t0, 1.5)
 
             # Plumbing git object/ref tampering is rejected in managed repos
             plumbing = (

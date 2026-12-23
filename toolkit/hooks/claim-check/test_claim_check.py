@@ -3488,6 +3488,21 @@ class ClaimCheckTests(unittest.TestCase):
             ("pixi run test", "1 passed\n"),
             ("gradle clean test", "BUILD SUCCESSFUL\n"),
             ("mvn package", "BUILD SUCCESS\n"),
+            ("mvn clean install", "[INFO] BUILD SUCCESS\n"),
+            ("./gradlew testDebugUnitTest", "BUILD SUCCESSFUL\n"),
+            ("./gradlew integrationTest", "BUILD SUCCESSFUL\n"),
+            ("./gradlew assembleDebug", "BUILD SUCCESSFUL\n"),
+            ('sbt "testOnly *FooSpec"', "[success] Total time: 2 s\n"),
+            ("make all", "ok\n"),
+            ("make -j 8", "ok\n"),
+            ("npm run jest", "1 passed\n"),
+            ("npm run eslint", ""),
+            ("hatch run test", "3 passed\n"),
+            ("pdm run test", "3 passed\n"),
+            ("cargo +nightly test", "test result: ok.\n"),
+            ("go -C svc test ./...", "ok  \tsvc\t0.1s\n"),
+            ("pytest -v", "1 passed\n"),
+            ("pnpm dlx vitest run", "1 passed\n"),
             ("nx run-many -t test", "Successfully ran target test\n"),
         ):
             seq = [
@@ -3512,6 +3527,17 @@ class ClaimCheckTests(unittest.TestCase):
             ('python3 -c "exit(0)"', ""),
             ("cargo fmt", ""),
             ("yarn jest --clearCache", ""),
+            ("playwright test --list", "Total: 3 tests\n"),
+            ("tsc -v", "Version 5.6.0\n"),
+            ("eslint -v", "v9.0.0\n"),
+            ("./gradlew test -x test", "BUILD SUCCESSFUL\n"),
+            ("mvn test -DskipTests", "BUILD SUCCESS\n"),
+            ('python3 -c "assert True"', ""),
+            ('python3 -c "raise SystemExit(0)"', ""),
+            ("make -j 8 clean", "ok\n"),
+            ("hatch run clean", "ok\n"),
+            ("pdm run echo ok", "ok\n"),
+            ("nx serve app", "ok\n"),
         ):
             seq = [
                 user("verify"),
@@ -3534,7 +3560,7 @@ class ClaimCheckTests(unittest.TestCase):
                 (r / "src").mkdir(parents=True)
                 (r / "specs" / "changes" / "c1").mkdir(parents=True)
                 (r / "specs" / "changes" / "c1" / "proposal.md").write_text(
-                    "# C1\n\n## Why\n" + ("x" * 60) + "\n\n## Decisions needing sign-off\n- [x] [DEC-01] ok\n",
+                    "# C1\n\n## Why\n" + ("x" * 60) + "\n\n## What changes\n- edit a\n\n## Decisions needing sign-off\n- [x] [DEC-01] ok\n",
                     encoding="utf-8",
                 )
                 (r / "specs" / "changes" / "c1" / ".openspec.yaml").write_text("skip_specs: true\nphase: implementing\n", encoding="utf-8")
@@ -3635,6 +3661,64 @@ class ClaimCheckTests(unittest.TestCase):
             _g(r, tr, "s-rm1", "Read", {"file_path": str(r / "src/a.py")})
             subprocess.run(["git", "revert", "--no-edit", "-m", "1", m_sha], cwd=r, check=True, capture_output=True)
             self.assertEqual(_st(r, tr, "s-rm1", False), "", "Legitimate git revert -m 1 falsely blocked!")
+
+            # (f) Unapproved proposal ([ ] [DEC-01]) must NOT skip Tier 0 on opaque multi-file write
+            r, tr = _mk_repo("unapproved_t0")
+            (r / "specs" / "changes" / "c1" / "proposal.md").write_text(
+                "# C1\n\n## Why\n" + ("x" * 60) + "\n\n## Decisions needing sign-off\n- [ ] [DEC-01] pending\n",
+                encoding="utf-8",
+            )
+            (r / "src" / "c.py").write_text("c = 1\n", encoding="utf-8")
+            (r / "Makefile").write_text("gen:\n\techo 'b = 2' > src/b.py\n\techo 'c = 2' > src/c.py\n", encoding="utf-8")
+            subprocess.run(["git", "add", "."], cwd=r, check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-qm", "unapproved"], cwd=r, check=True, capture_output=True)
+            tr.write_text(json.dumps({"type": "user", "uuid": "u1", "message": {"content": "go"}}) + "\n", encoding="utf-8")
+            _g(r, tr, "s-u0", "Bash", {"command": "ls"})
+            subprocess.run(["make", "gen"], cwd=r, check=True, capture_output=True)
+            self.assertIn('"block"', _st(r, tr, "s-u0", False), "Unapproved change skipped Tier 0 on opaque write!")
+
+            # (g) Linked worktree `git pull ../wt wt` & `git am` + self-fetch into `refs/remotes/origin/*` MUST BLOCK
+            r, tr = _mk_repo("wt_self", with_remote=True)
+            tr.write_text(json.dumps({"type": "user", "uuid": "u1", "message": {"content": "wt"}}) + "\n", encoding="utf-8")
+            _g(r, tr, "s-wt", "Bash", {"command": "ls"})
+            wt_dir = td / "wt_linked"
+            subprocess.run(["git", "worktree", "add", "-q", "-b", "wt-br", str(wt_dir)], cwd=r, check=True)
+            (wt_dir / "src" / "b.py").write_text("b = 99\n", encoding="utf-8")
+            subprocess.run(["git", "commit", "-qam", "wt b"], cwd=wt_dir, check=True)
+            subprocess.run(["git", "pull", "-q", str(wt_dir), "wt-br"], cwd=r, check=True)
+            self.assertIn('"block"', _st(r, tr, "s-wt", False), "Linked worktree pull escaped Stop reconciliation!")
+
+            r, tr = _mk_repo("am_self", with_remote=True)
+            tr.write_text(json.dumps({"type": "user", "uuid": "u1", "message": {"content": "am"}}) + "\n", encoding="utf-8")
+            _g(r, tr, "s-am", "Bash", {"command": "ls"})
+            (r / "src" / "b.py").write_text("b = 55\n", encoding="utf-8")
+            subprocess.run(["git", "commit", "-qam", "tmp b"], cwd=r, check=True)
+            patch_f = td / "b.patch"
+            patch_f.write_text(subprocess.check_output(["git", "format-patch", "-1", "--stdout", "HEAD"], cwd=r, text=True), encoding="utf-8")
+            subprocess.run(["git", "reset", "--hard", "-q", "HEAD~1"], cwd=r, check=True)
+            subprocess.run(["git", "am", "-q", str(patch_f)], cwd=r, check=True)
+            subprocess.run(["git", "fetch", "-q", ".", "HEAD:refs/remotes/origin/main"], cwd=r, check=True)
+            self.assertIn('"block"', _st(r, tr, "s-am", False), "git am + self-fetch refs/remotes escaped!")
+
+            # (h) Single-turn >4MB transcript overflow after Edit(src/a.py) without tests MUST BLOCK completion claim
+            r, tr = _mk_repo("big_turn")
+            tr.write_text(
+                json.dumps({"type": "user", "message": {"content": "edit a"}}) + "\n"
+                + json.dumps({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "e1", "name": "Edit", "input": {"file_path": str(r / "src/a.py")}}]}}) + "\n"
+                + json.dumps({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "e1", "content": "ok"}]}}) + "\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(_g(r, tr, "s-4m", "Edit", {"file_path": str(r / "src/a.py"), "old_string": "1", "new_string": "2"}), {})
+            (r / "src" / "a.py").write_text("a = 2\n", encoding="utf-8")
+            with tr.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "r1", "content": "X" * 4_300_000}]}}) + "\n")
+                fh.write(json.dumps({"type": "assistant", "message": {"content": [{"type": "text", "text": "All tests pass."}]}}) + "\n")
+            p_4m = subprocess.run(
+                [sys.executable, str(HOOK)],
+                input=json.dumps({"session_id": "s-4m", "transcript_path": str(tr), "cwd": str(r), "hook_event_name": "Stop", "stop_hook_active": False, "last_assistant_message": "All tests pass."}),
+                text=True, capture_output=True, env=env, check=True,
+            )
+            self.assertIn('"block"', p_4m.stdout, ">4MB single-turn overflow bypassed Stop verification!")
 
 
 if __name__ == "__main__":

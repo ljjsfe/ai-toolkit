@@ -72,12 +72,14 @@ _WRAPPER_SPEC: dict[str, tuple[bool, frozenset[str], bool]] = {
     "xargs": (True, frozenset({"-n", "-I", "-L", "-P", "-d", "-s", "-E", "-a", "--max-args", "--replace", "--max-procs"}), False),
     "npx": (True, frozenset({"-p", "--package"}), False),
 }
-_FOLD_DELIM_RE = re.compile(r"""['"#\\]""")
+_FOLD_DELIM_RE = re.compile(r"""['"#\\]|\$'""")
 _FOLD_PLACEHOLDER_RE = re.compile(r"__FOLD_(\d+)__")
 _BARE_LONG_ALNUM_RE = re.compile(r"(?<![A-Za-z0-9_./-])[A-Za-z0-9_]{4096,}(?![A-Za-z0-9_./-])")
 _DQ_SPECIAL_RE = re.compile(r'(?:\\.)+|["`]|\$\(', re.DOTALL)
 _DQ_INNER_RE = re.compile(r'(?:\\.)+|\$\(|\$\{[^}]*\}|\$[A-Za-z_][A-Za-z0-9_]*|`', re.DOTALL)
 _DQ_UNESC_RE = re.compile(r'\\(["\\$`])')
+_SUB_HEREDOC_RE = re.compile(r"""<<(-?)\s*(?:(['"])([A-Za-z_][A-Za-z0-9_.-]*)\2|\\?([A-Za-z_][A-Za-z0-9_.-]*))""")
+_SQL_DOLLAR_TAG_RE = re.compile(r"\$(?:[A-Za-z_][A-Za-z0-9_]*)?\$")
 
 
 # ---- Single-pass O(N) lossless literal folder & SQL sanitizer ------------------------------
@@ -89,18 +91,60 @@ def _unfold_literals(text: str, folded_map: dict[str, str] | None) -> str:
     return _FOLD_PLACEHOLDER_RE.sub(lambda m: folded_map.get(m.group(0), m.group(0)), text)
 
 
-def _skip_backtick_subst(text: str, start: int, _depth: int = 0) -> int:
-    """Return index immediately after the closing backtick starting at `start` (or `len(text)` if unclosed)."""
+def _unfold_small_literals(text: str, folded_map: dict[str, str] | None, *, max_len: int = 65_536) -> str:
+    """Restore `__FOLD_N__` placeholders whose values fit within `max_len` (paths, vars, redirects)."""
+    if not text or not folded_map or "__FOLD_" not in text:
+        return text
+
+    def _rep(m: re.Match[str]) -> str:
+        val = folded_map.get(m.group(0))
+        return val if (val is not None and len(val) <= max_len) else m.group(0)
+
+    return _FOLD_PLACEHOLDER_RE.sub(_rep, text)
+
+
+def _skip_ansi_squote(text: str, start: int) -> int:
+    """Return index immediately after closing `'` for ANSI-C `$'...'` starting at `start` (or `len(text)`)."""
     n = len(text)
-    j = start + 1
+    j = start + 2
     while j < n:
         ch = text[j]
         if ch == "\\":
             j += 2
             continue
         if ch == "'":
-            end_sq = text.find("'", j + 1)
-            j = (end_sq + 1) if end_sq != -1 else n
+            return j + 1
+        j += 1
+    return n
+
+
+def _consume_heredoc_bodies(text: str, pos: int, pending: list[tuple[str, bool]]) -> int:
+    """Starting immediately after `\\n`, skip all pending heredoc bodies and return the next index."""
+    n = len(text)
+    j = pos
+    for delim, strip_tabs in pending:
+        while j < n:
+            nl = text.find("\n", j)
+            if nl == -1:
+                line = text[j:].rstrip("\r")
+                j = n
+            else:
+                line = text[j:nl].rstrip("\r")
+                j = nl + 1
+            chk = line.lstrip("\t") if strip_tabs else line
+            if chk == delim:
+                break
+    return j
+
+
+def _skip_backtick_subst(text: str, start: int, _depth: int = 0) -> int:
+    """Return index immediately after the closing backtick starting at `start` (POSIX §2.6.3: only `\\` escapes `` ` ``)."""
+    n = len(text)
+    j = start + 1
+    while j < n:
+        ch = text[j]
+        if ch == "\\":
+            j += 2
             continue
         if ch == "`":
             return j + 1
@@ -109,14 +153,36 @@ def _skip_backtick_subst(text: str, start: int, _depth: int = 0) -> int:
 
 
 def _skip_cmd_subst(text: str, start: int, _depth: int = 0) -> int:
-    """Return index immediately after balanced `$(...)` starting at `start` (or `len(text)` if unclosed)."""
+    """Return index immediately after balanced `$(...)` starting at `start` (handling heredocs, comments, ANSI-C & nested quotes)."""
     n = len(text)
     j = start + 2
     paren = 1
+    pending_heredocs: list[tuple[str, bool]] = []
     while j < n and paren > 0:
         ch = text[j]
         if ch == "\\":
             j += 2
+            continue
+        if ch == "\n":
+            j += 1
+            if pending_heredocs:
+                j = _consume_heredoc_bodies(text, j, pending_heredocs)
+                pending_heredocs.clear()
+            continue
+        if ch == "#" and (j == start + 2 or text[j - 1].isspace() or text[j - 1] in (";", "&", "|", "(")):
+            nl = text.find("\n", j)
+            j = nl if nl != -1 else n
+            continue
+        if ch == "<" and j + 1 < n and text[j + 1] == "<" and not (j + 2 < n and text[j + 2] == "<"):
+            m_hd = _SUB_HEREDOC_RE.match(text, j)
+            if m_hd:
+                delim = m_hd.group(3) or m_hd.group(4) or ""
+                if delim and not delim.startswith("HEREDOC_"):
+                    pending_heredocs.append((delim, m_hd.group(1) == "-"))
+                    j = m_hd.end()
+                    continue
+        if ch == "$" and j + 1 < n and text[j + 1] == "'":
+            j = _skip_ansi_squote(text, j)
             continue
         if ch == "'":
             end_sq = text.find("'", j + 1)
@@ -164,10 +230,15 @@ def _skip_dquote_end(text: str, start: int, _depth: int = 0) -> int:
 def _fold_dquote_preserving_substs(
     inner_s: str, max_lit: int = 2048, folded_map: dict[str, str] | None = None
 ) -> str:
-    """Fold plain-text spans >max_lit inside double quotes into `folded_map` while preserving `$(...)`, `` `...` ``, and `$VAR`."""
+    """Fold plain-text spans >max_lit inside double quotes into `folded_map` while preserving unique `$(...)`, `` `...` ``, and `$VAR`."""
     out: list[str] = []
     plain_start = 0
     pos, n = 0, len(inner_s)
+    dedup_large = n > 16_384
+    seen_substs: set[str] = set()
+    unique_vars: list[str] = []
+    seen_vars: set[str] = set()
+    unique_subst_chunks: list[str] = []
 
     def _store(span: str) -> str:
         if len(span) <= max_lit:
@@ -193,27 +264,48 @@ def _fold_dquote_preserving_substs(
         if ch == "$" and ms + 1 < n and inner_s[ms + 1] == "(":
             j = _skip_cmd_subst(inner_s, ms)
             sub_chunk = inner_s[ms:j]
-            if len(sub_chunk) > max_lit:
-                sub_f, _ = _fold_large_shell_literals_with_map(sub_chunk, max_lit=max_lit, _out_map=folded_map)
-                out.append(sub_f)
-            else:
-                out.append(sub_chunk)
+            if not dedup_large or sub_chunk not in seen_substs:
+                seen_substs.add(sub_chunk)
+                if len(sub_chunk) > max_lit:
+                    sub_f, _ = _fold_large_shell_literals_with_map(sub_chunk, max_lit=max_lit, _out_map=folded_map)
+                    out.append(sub_f)
+                    unique_subst_chunks.append(sub_f)
+                else:
+                    out.append(sub_chunk)
+                    unique_subst_chunks.append(sub_chunk)
             pos = plain_start = j
         elif ch == "`":
             j = _skip_backtick_subst(inner_s, ms)
             sub_chunk = inner_s[ms:j]
-            if len(sub_chunk) > max_lit:
-                sub_f, _ = _fold_large_shell_literals_with_map(sub_chunk, max_lit=max_lit, _out_map=folded_map)
-                out.append(sub_f)
-            else:
-                out.append(sub_chunk)
+            if not dedup_large or sub_chunk not in seen_substs:
+                seen_substs.add(sub_chunk)
+                if len(sub_chunk) > max_lit:
+                    sub_f, _ = _fold_large_shell_literals_with_map(sub_chunk, max_lit=max_lit, _out_map=folded_map)
+                    out.append(sub_f)
+                    unique_subst_chunks.append(sub_f)
+                else:
+                    out.append(sub_chunk)
+                    unique_subst_chunks.append(sub_chunk)
             pos = plain_start = j
         else:
-            out.append(m.group(0))
+            vtok = m.group(0)
+            if vtok not in seen_vars:
+                seen_vars.add(vtok)
+                unique_vars.append(vtok)
+            out.append(vtok)
             pos = plain_start = m.end()
     if plain_start < n:
         out.append(_store(inner_s[plain_start:]))
-    return "".join(out)
+    joined = "".join(out)
+    if dedup_large and len(joined) > 32_768:
+        # High-density `$VAR`/`$(...)` repetition (e.g. 1MB of `"$A "`): fold text losslessly while preserving unique active refs
+        parts: list[str] = list(unique_subst_chunks[:64]) + list(unique_vars[:64])
+        if folded_map is not None:
+            key = f"__FOLD_{len(folded_map)}__"
+            folded_map[key] = _DQ_UNESC_RE.sub(r"\1", inner_s[:2_097_152])
+            parts.append(key)
+        return " ".join(parts) if parts else "__LONG_LITERAL__"
+    return joined
 
 
 def _fold_large_shell_literals_with_map(
@@ -233,7 +325,7 @@ def _fold_large_shell_literals_with_map(
     while i < n:
         ch = cmd[i]
         # True O(N) C-speed jump to the next quote/comment/escape delimiter
-        if ch not in ("'", '"', "#", "\\"):
+        if ch not in ("'", '"', "#", "\\") and not (ch == "$" and i + 1 < n and cmd[i + 1] == "'"):
             m_d = _FOLD_DELIM_RE.search(cmd, i)
             next_i = m_d.start() if m_d is not None else n
             seg_raw = cmd[i:next_i]
@@ -241,6 +333,16 @@ def _fold_large_shell_literals_with_map(
                 seg_raw = _BARE_LONG_ALNUM_RE.sub("__LONG_TOKEN__", seg_raw)
             out.append(seg_raw)
             i = next_i
+            continue
+        if ch == "$" and i + 1 < n and cmd[i + 1] == "'":
+            end_a = _skip_ansi_squote(cmd, i)
+            if end_a - i - 3 > max_lit:
+                key = f"__FOLD_{len(folded_map)}__"
+                folded_map[key] = cmd[i + 2 : min(end_a - 1, i + 2 + 2_097_152)]
+                out.append(f"$'{key}'")
+            else:
+                out.append(cmd[i:end_a])
+            i = end_a
             continue
         if ch == "\\":
             out.append(cmd[i : min(i + 2, n)])
@@ -313,10 +415,12 @@ def _fold_large_shell_literals(cmd: str, max_lit: int = 2048) -> str:
 
 
 def _strip_sql_literals_and_comments(sql: str, *, backslash_escapes: bool = False) -> str:
-    """Replace SQL string literals (`'...'`), quoted identifiers (`"..."`), and comments (`--`, `/*...*/`) before DDL checks.
+    """Replace SQL string literals (`'...'`, `$tag$...$tag$`), quoted identifiers (`"..."`), and comments before DDL checks.
 
-    Respects dialect escaping: `\\'` escapes quotes only when `backslash_escapes=True` (MySQL/MariaDB/ClickHouse)
-    or inside PostgreSQL `E'...'` escape strings, never in standard-conforming single-quoted SQL strings.
+    Respects dialect semantics:
+    - `\\'` escapes quotes only when `backslash_escapes=True` (MySQL/MariaDB/ClickHouse) or inside PostgreSQL `E'...'`.
+    - PostgreSQL dollar-quoted strings (`$$...$$`, `$tag$...$tag$`) are stripped when `not backslash_escapes`.
+    - MySQL/MariaDB `#` line comments are stripped, while executable conditional comments `/*!50000 ... */` keep inner SQL.
     """
     out: list[str] = []
     i, n = 0, len(sql)
@@ -344,6 +448,14 @@ def _strip_sql_literals_and_comments(sql: str, *, backslash_escapes: bool = Fals
                     continue
                 i += 1
             continue
+        if ch == "$" and not backslash_escapes:
+            m_dq = _SQL_DOLLAR_TAG_RE.match(sql, i)
+            if m_dq:
+                tag = m_dq.group(0)
+                end_dq = sql.find(tag, m_dq.end())
+                out.append(" ")
+                i = (end_dq + len(tag)) if end_dq != -1 else n
+                continue
         if ch == '"':
             out.append(" __IDENT__ ")
             i += 1
@@ -371,6 +483,11 @@ def _strip_sql_literals_and_comments(sql: str, *, backslash_escapes: bool = Fals
                     break
                 i += 1
             continue
+        if ch == "#" and backslash_escapes:
+            nl = sql.find("\n", i + 1)
+            out.append("\n" if nl != -1 else " ")
+            i = (nl + 1) if nl != -1 else n
+            continue
         if ch == "-" and i + 1 < n and sql[i + 1] == "-":
             nl = sql.find("\n", i + 2)
             out.append("\n" if nl != -1 else " ")
@@ -378,7 +495,15 @@ def _strip_sql_literals_and_comments(sql: str, *, backslash_escapes: bool = Fals
             continue
         if ch == "/" and i + 1 < n and sql[i + 1] == "*":
             end = sql.find("*/", i + 2)
-            out.append(" ")
+            if backslash_escapes and i + 2 < n and sql[i + 2] == "!":
+                # MySQL executable conditional comment (`/*!50000 DROP TABLE users */`): preserve inner SQL
+                j_in = i + 3
+                while j_in < n and sql[j_in].isdigit():
+                    j_in += 1
+                inner_end = end if end != -1 else n
+                out.append(" " + _strip_sql_literals_and_comments(sql[j_in:inner_end], backslash_escapes=True) + " ")
+            else:
+                out.append(" ")
             i = (end + 2) if end != -1 else n
             continue
         out.append(ch)
@@ -922,6 +1047,11 @@ def _strip_quoted_text(seg: str) -> str:
                 i += 1
             else:
                 out.append(" ")
+        elif ch == "$" and i + 1 < n and seg[i + 1] == "'":
+            j = _skip_ansi_squote(seg, i)
+            out.append(" " * (j - i))
+            i = j
+            continue
         elif ch in ("'", '"'):
             quote = ch
             out.append(" ")
@@ -940,12 +1070,102 @@ def _strip_quotes(tok: str) -> str:
     return tok
 
 
+_ANSI_C_ESCAPES = {
+    "a": "\a", "b": "\b", "e": "\x1b", "E": "\x1b", "f": "\f",
+    "n": "\n", "r": "\r", "t": "\t", "v": "\v", "\\": "\\", "'": "'", '"': '"', "?": "?",
+}
+
+
+def _decode_ansi_c_quotes(seg: str) -> str:
+    """Convert unquoted bash/zsh ANSI-C `$'...'` literals into POSIX single-quoted strings for `shlex.split`."""
+    if "$'" not in seg:
+        return seg
+    out: list[str] = []
+    i, n = 0, len(seg)
+    in_sq = False
+    in_dq = False
+    while i < n:
+        ch = seg[i]
+        if in_sq:
+            out.append(ch)
+            if ch == "'":
+                in_sq = False
+            i += 1
+            continue
+        if in_dq:
+            if ch == "\\" and i + 1 < n:
+                out.append(seg[i : i + 2])
+                i += 2
+                continue
+            out.append(ch)
+            if ch == '"':
+                in_dq = False
+            i += 1
+            continue
+        if ch == "\\" and i + 1 < n:
+            out.append(seg[i : i + 2])
+            i += 2
+            continue
+        if ch == "'":
+            in_sq = True
+            out.append(ch)
+            i += 1
+            continue
+        if ch == '"':
+            in_dq = True
+            out.append(ch)
+            i += 1
+            continue
+        if ch == "$" and i + 1 < n and seg[i + 1] == "'":
+            j = i + 2
+            chars: list[str] = []
+            closed = False
+            while j < n:
+                c = seg[j]
+                if c == "'":
+                    closed = True
+                    j += 1
+                    break
+                if c == "\\" and j + 1 < n:
+                    nxt = seg[j + 1]
+                    if nxt in _ANSI_C_ESCAPES:
+                        chars.append(_ANSI_C_ESCAPES[nxt])
+                        j += 2
+                        continue
+                    if nxt == "x":
+                        m_hx = re.match(r"[0-9A-Fa-f]{1,2}", seg[j + 2 :])
+                        if m_hx:
+                            chars.append(chr(int(m_hx.group(0), 16)))
+                            j += 2 + len(m_hx.group(0))
+                            continue
+                    if nxt in "01234567":
+                        m_oct = re.match(r"[0-7]{1,3}", seg[j + 1 :])
+                        if m_oct:
+                            chars.append(chr(int(m_oct.group(0), 8) & 0xFF))
+                            j += 1 + len(m_oct.group(0))
+                            continue
+                    chars.append("\\")
+                    chars.append(nxt)
+                    j += 2
+                    continue
+                chars.append(c)
+                j += 1
+            if closed:
+                out.append(shlex.quote("".join(chars)))
+                i = j
+                continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
 @lru_cache(maxsize=4096)
 def _shlex_tokens_cached(seg: str) -> tuple[str, ...]:
+    norm_seg = _decode_ansi_c_quotes(seg) if "$'" in seg else seg
     try:
-        return tuple(shlex.split(seg))
+        return tuple(shlex.split(norm_seg))
     except ValueError:
-        return tuple(_strip_quotes(t) for t in seg.split())
+        return tuple(_strip_quotes(t) for t in norm_seg.split())
 
 
 def _shlex_tokens(seg: str) -> list[str]:
@@ -1049,6 +1269,11 @@ def _split_segments_with_scopes(cmd: str, *, folded: bool = False) -> list[tuple
             elif ch == "\\" and quote == '"' and i + 1 < n:
                 cur.append(cmd[i + 1])
                 i += 1
+        elif ch == "$" and i + 1 < n and cmd[i + 1] == "'":
+            j = _skip_ansi_squote(cmd, i)
+            cur.append(cmd[i:j])
+            i = j
+            continue
         elif ch == "#" and (not cur or cur[-1].isspace()):
             nl = cmd.find("\n", i)
             i = nl if nl != -1 else n
@@ -1277,13 +1502,27 @@ def _consume_var_assignments(
                 items.extend(_expand_shell_vars_rich(tok, shell_vars, array_vars=array_vars))
             array_vars[m_arr.group(1)] = items
             return True
-    if not raw_toks:
-        return False
-    check_toks = list(raw_toks)
-    if check_toks[0] in ("export", "local", "declare", "typeset", "readonly"):
-        check_toks = [t for t in check_toks[1:] if not t.startswith("-")]
-    if not check_toks or not all(re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", t) for t in check_toks):
-        return False
+    check_toks: list[str] | None = None
+    if raw_seg:
+        m_pre = re.match(r"\s*(?:(?:export|local|declare(?:\s+-[A-Za-z]+)*|typeset|readonly)\s+)?([A-Za-z_][A-Za-z0-9_]*)=", raw_seg)
+        if m_pre:
+            val_pos = m_pre.end()
+            if raw_seg.startswith("$(", val_pos):
+                end_j = _skip_cmd_subst(raw_seg, val_pos)
+                if raw_seg[end_j:].strip() == "":
+                    check_toks = [f"{m_pre.group(1)}={raw_seg[val_pos:end_j]}"]
+            elif val_pos < len(raw_seg) and raw_seg[val_pos] == "`":
+                end_j = _skip_backtick_subst(raw_seg, val_pos)
+                if raw_seg[end_j:].strip() == "":
+                    check_toks = [f"{m_pre.group(1)}={raw_seg[val_pos:end_j]}"]
+    if check_toks is None:
+        if not raw_toks:
+            return False
+        check_toks = list(raw_toks)
+        if check_toks[0] in ("export", "local", "declare", "typeset", "readonly"):
+            check_toks = [t for t in check_toks[1:] if not t.startswith("-")]
+        if not check_toks or not all(re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", t) for t in check_toks):
+            return False
     for t in check_toks:
         k, _, v = t.partition("=")
         if "$(" not in v and "`" not in v:
@@ -1292,6 +1531,12 @@ def _consume_var_assignments(
             continue
         vs = v.strip()
         inner = vs[2:-1].strip() if (vs.startswith("$(") and vs.endswith(")")) else (vs[1:-1].strip() if (vs.startswith("`") and vs.endswith("`")) else "")
+        if inner == "pwd" and "PWD" in shell_vars:
+            shell_vars[k] = shell_vars["PWD"]
+            continue
+        if inner and re.fullmatch(r"git\s+rev-parse\s+--show-toplevel", inner) and "GIT_TOPLEVEL" in shell_vars:
+            shell_vars[k] = shell_vars["GIT_TOPLEVEL"]
+            continue
         mk_toks = _shlex_tokens(inner) if inner else []
         if mk_toks and Path(mk_toks[0]).name == "mktemp":
             mk_safe = True
@@ -1944,6 +2189,9 @@ def _extract_cmd_substitutions(seg: str) -> list[str]:
         if ch == "\\" and i + 1 < n:
             i += 2
             continue
+        if not in_dq and ch == "$" and i + 1 < n and seg[i + 1] == "'":
+            i = _skip_ansi_squote(seg, i)
+            continue
         if ch == "'" and not in_dq:
             in_sq = True
             i += 1
@@ -1953,28 +2201,9 @@ def _extract_cmd_substitutions(seg: str) -> list[str]:
             i += 1
             continue
         if ch == "$" and i + 1 < n and seg[i + 1] == "(" and not (i + 2 < n and seg[i + 2] == "("):
-            start, depth, j = i + 2, 1, i + 2
-            sub_sq, sub_dq = False, False
-            while j < n and depth > 0:
-                c = seg[j]
-                if sub_sq:
-                    if c == "'":
-                        sub_sq = False
-                elif c == "\\" and j + 1 < n:
-                    j += 2
-                    continue
-                elif c == "'" and not sub_dq:
-                    sub_sq = True
-                elif c == '"':
-                    sub_dq = not sub_dq
-                elif not sub_dq:
-                    if c == "(":
-                        depth += 1
-                    elif c == ")":
-                        depth -= 1
-                j += 1
-            if depth == 0:
-                inner = seg[start : j - 1].strip()
+            j = _skip_cmd_subst(seg, i)
+            if j <= n and j > i + 2 and seg[j - 1] == ")":
+                inner = seg[i + 2 : j - 1].strip()
                 if inner and not inner.startswith("mktemp"):
                     out.append(inner)
                 i = j
@@ -1982,13 +2211,14 @@ def _extract_cmd_substitutions(seg: str) -> list[str]:
         if ch == "`":
             j = _skip_backtick_subst(seg, i)
             if j <= n and j > i + 1 and seg[j - 1] == "`":
-                inner = seg[i + 1 : j - 1].strip()
+                raw_inner = seg[i + 1 : j - 1]
+                inner = re.sub(r'\\([$`\\"])' if in_dq else r'\\([$`\\])', r"\1", raw_inner).strip()
                 if inner and not inner.startswith("mktemp"):
                     out.append(inner)
                 i = j
                 continue
         i += 1
-    return out
+    return list(dict.fromkeys(out))
 
 
 # ---- Unified Python AST extractor (file writes + subprocess cmds + deletes) ----------------
@@ -2192,7 +2422,7 @@ def extract_python_ast_info(
                 _emit_py("update", None)
             return
 
-        if attr in ("write_text", "write_bytes", "unlink", "touch", "rmdir") and isinstance(fn, ast.Attribute):
+        if attr in ("write_text", "write_bytes", "unlink", "touch", "rmdir") and isinstance(fn, ast.Attribute) and mod_name not in ("os", "shutil"):
             mode_op = "delete" if attr in ("unlink", "rmdir") else "update"
             vals = _eval_py_path_exprs(fn.value, env, loop_lists)
             for lv in (vals or [None]):
@@ -2201,7 +2431,7 @@ def extract_python_ast_info(
                     del_targets.append(lv)
             return
 
-        if attr in ("remove", "unlink", "rmtree") and mod_name in ("os", "shutil", ""):
+        if attr in ("remove", "unlink", "rmdir", "rmtree") and mod_name in ("os", "shutil", ""):
             vals = _eval_py_path_exprs(call.args[0], env, loop_lists) if call.args else None
             for lv in (vals or [None]):
                 _emit_py("delete", lv)
@@ -3143,7 +3373,7 @@ def extract_shell_write_targets(
                 )
 
             if not REDIRECT_RE.search(_strip_quoted_text(seg)):
-                assign_toks = _shlex_tokens(seg_clean_hd)
+                assign_toks = [_unfold_small_literals(t, folded_map) for t in _shlex_tokens(seg_clean_hd)] if folded_map else _shlex_tokens(seg_clean_hd)
                 if _consume_var_assignments(assign_toks, shell_vars, array_vars=array_vars, raw_seg=seg):
                     if segment_sink is not None and _depth == 0:
                         sink_a_toks = [_unfold_literals(t, folded_map) for t in assign_toks] if folded_map else assign_toks
@@ -3152,6 +3382,8 @@ def extract_shell_write_targets(
                     continue
 
             seg_clean_hd, hs_texts = _extract_herestring_texts(seg_clean_hd, shell_vars, loop_vars)
+            if "$'" in seg_clean_hd:
+                seg_clean_hd = _decode_ansi_c_quotes(seg_clean_hd)
             if folded_map and hs_texts:
                 hs_texts = [_unfold_literals(h, folded_map) for h in hs_texts]
 
@@ -3161,7 +3393,8 @@ def extract_shell_write_targets(
             for m in REDIRECT_RE.finditer(seg_clean_hd):
                 if m.start() < len(unquoted) and unquoted[m.start()] == " ":
                     continue
-                redir_matches.append((m, m.group(1) or m.group(2) or m.group(3) or ""))
+                rt_r = m.group(1) or m.group(2) or m.group(3) or ""
+                redir_matches.append((m, _unfold_small_literals(rt_r, folded_map) if folded_map else rt_r))
             for m, _ in reversed(redir_matches):
                 seg_no_redir = seg_no_redir[: m.start()] + " " + seg_no_redir[m.end() :]
 
@@ -3214,6 +3447,8 @@ def extract_shell_write_targets(
                     seg_env_vars[m_kv.group(1)] = _expand_tilde(_expand_shell_vars_rich(m_kv.group(2), seg_env_vars, loop_vars, array_vars)[0])
 
             pre_tokens = _strip_shell_wrappers(raw_seg_toks)
+            if folded_map:
+                pre_tokens = [_unfold_small_literals(t, folded_map) for t in pre_tokens]
             tokens = _expand_tokens_with_wordsplit(seg_no_redir, pre_tokens, seg_env_vars, loop_vars, array_vars)
             prog = "." if (tokens and tokens[0] == ".") else (Path(tokens[0]).name if tokens else "")
             rest = tokens[1:] if tokens else []

@@ -403,11 +403,54 @@ def _git_local_session_commit_shas(
             if sha in pre_known:
                 continue
             action = gs.split(":", 1)[0].strip().lower()
-            if action.startswith("commit") or action == "":
+            if action.startswith(("commit", "am")) or action == "":
                 local_created.add(sha)
     except (OSError, subprocess.SubprocessError):
         pass
     return local_created
+
+
+def _git_self_repo_dirs(repo_root: Path) -> set[Path]:
+    """Return resolved paths for this repo, its `.git`/common git-dir, and all linked worktrees."""
+    gdir = _git_dir_path(repo_root)
+    cgdir = _git_common_dir_path(repo_root)
+    rr_res = _safe_resolve(repo_root)
+    self_dirs = {p for p in (rr_res, _safe_resolve(gdir) if gdir else None, _safe_resolve(cgdir) if cgdir else None) if p is not None}
+    if rr_res is not None:
+        dg = _safe_resolve(rr_res / ".git")
+        if dg is not None:
+            self_dirs.add(dg)
+    try:
+        wt_r = subprocess.run(
+            ["git", "worktree", "list", "--porcelain"],
+            cwd=repo_root, capture_output=True, text=True, check=False, timeout=2,
+        )
+        if wt_r.returncode == 0:
+            for ln in wt_r.stdout.splitlines():
+                if ln.startswith("worktree "):
+                    wp = Path(ln[9:].strip())
+                    wres = _safe_resolve(wp)
+                    if wres is not None:
+                        self_dirs.add(wres)
+                        wdg = _safe_resolve(wres / ".git")
+                        if wdg is not None:
+                            self_dirs.add(wdg)
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return self_dirs
+
+
+def _is_self_fetch_source(src_s: str, repo_root: Path, self_dirs: set[Path]) -> bool:
+    s = src_s.strip()
+    if not s:
+        return False
+    if s.startswith("file://"):
+        s = s[7:]
+    if re.match(r"^(?:https?|ssh|git)://|^[^/\s]+@[^:\s]+:", s):
+        return False
+    cand_p = Path(s) if os.path.isabs(s) else (repo_root / s)
+    src_res = _safe_resolve(cand_p)
+    return src_res is not None and src_res in self_dirs
 
 
 def _git_fetched_remote_shas(
@@ -416,8 +459,9 @@ def _git_fetched_remote_shas(
     *,
     local_session_shas: set[str] | None = None,
 ) -> set[str]:
-    """Return remote-tracking & FETCH_HEAD commit SHAs genuinely fetched from external remotes (never self-fetches or local session commits)."""
+    """Return remote-tracking & FETCH_HEAD commit SHAs genuinely fetched from external remotes (never self-fetches, linked worktrees, or local session commits)."""
     cur_refs = _git_all_refs(repo_root)
+    self_dirs = _git_self_repo_dirs(repo_root)
     fetched: set[str] = set()
     for refname, sha in cur_refs.items():
         if not refname.startswith("refs/remotes/"):
@@ -430,20 +474,18 @@ def _git_fetched_remote_shas(
                 ["git", "log", "-g", "-n", "1", "--format=%gs", refname],
                 cwd=repo_root, capture_output=True, text=True, check=False, timeout=1,
             )
-            gs = rf.stdout.strip().lower() if rf.returncode == 0 else ""
-            if gs and not gs.startswith("update by push") and "push" not in gs.split(":", 1)[0]:
-                fetched.add(sha)
+            gs_raw = rf.stdout.strip() if rf.returncode == 0 else ""
+            gs = gs_raw.lower()
+            if not gs or gs.startswith("update by push") or "push" in gs.split(":", 1)[0]:
+                continue
+            m_f = re.match(r"^fetch\s+(\S+)", gs_raw)
+            if m_f and _is_self_fetch_source(m_f.group(1), repo_root, self_dirs):
+                continue
+            fetched.add(sha)
         except (OSError, subprocess.SubprocessError):
             pass
-    # Capture direct-URL `git pull /path/to/remote.git branch` via FETCH_HEAD (excluding any self-repo path variant)
+    # Capture direct-URL `git pull /path/to/remote.git branch` via FETCH_HEAD (excluding self-repo & linked worktrees)
     gdir = _git_dir_path(repo_root)
-    cgdir = _git_common_dir_path(repo_root)
-    rr_res = _safe_resolve(repo_root)
-    self_dirs = {p for p in (rr_res, _safe_resolve(gdir) if gdir else None, _safe_resolve(cgdir) if cgdir else None) if p is not None}
-    if rr_res is not None:
-        dot_git_res = _safe_resolve(rr_res / ".git")
-        if dot_git_res is not None:
-            self_dirs.add(dot_git_res)
     if gdir is not None and (gdir / "FETCH_HEAD").is_file():
         try:
             for ln in (gdir / "FETCH_HEAD").read_text(encoding="utf-8", errors="replace").splitlines():
@@ -455,16 +497,8 @@ def _git_fetched_remote_shas(
                 if not re.fullmatch(r"[0-9a-f]{40}", sha):
                     continue
                 m_src = re.search(r"\bof\s+(.+)$", desc)
-                if m_src:
-                    src_s = m_src.group(1).strip()
-                    if src_s.startswith("file://"):
-                        src_s = src_s[7:]
-                    is_net = bool(re.match(r"^(?:https?|ssh|git)://|^[^/\s]+@[^:\s]+:", src_s))
-                    if not is_net:
-                        cand_p = Path(src_s) if os.path.isabs(src_s) else (repo_root / src_s)
-                        src_res = _safe_resolve(cand_p)
-                        if src_res is not None and src_res in self_dirs:
-                            continue
+                if m_src and _is_self_fetch_source(m_src.group(1), repo_root, self_dirs):
+                    continue
                 fetched.add(sha)
         except OSError:
             pass
@@ -534,6 +568,20 @@ def _filter_valid_commits(repo_root: Path, shas: set[str]) -> list[str]:
         return []
 
 
+def _run_git_patch_id(repo_root: Path, patch_bytes: bytes) -> bytes:
+    """Run `git patch-id --verbatim` with graceful fallback to `--stable` on older git builds."""
+    r_pid = subprocess.run(
+        ["git", "patch-id", "--verbatim"],
+        input=patch_bytes, cwd=repo_root, capture_output=True, check=False, timeout=2,
+    )
+    if r_pid.returncode != 0:
+        r_pid = subprocess.run(
+            ["git", "patch-id", "--stable"],
+            input=patch_bytes, cwd=repo_root, capture_output=True, check=False, timeout=2,
+        )
+    return r_pid.stdout if r_pid.returncode == 0 else b""
+
+
 def _git_patch_ids_for_commits(repo_root: Path, shas: list[str]) -> dict[str, str]:
     """Return `{commit_sha: verbatim_patch_id}` for non-merge commits using a single `git show | git patch-id --verbatim` pass."""
     if not shas:
@@ -545,14 +593,11 @@ def _git_patch_ids_for_commits(repo_root: Path, shas: list[str]) -> dict[str, st
         )
         if r_show.returncode != 0 or not r_show.stdout:
             return {}
-        r_pid = subprocess.run(
-            ["git", "patch-id", "--verbatim"],
-            input=r_show.stdout, cwd=repo_root, capture_output=True, check=False, timeout=2,
-        )
-        if r_pid.returncode != 0:
+        pid_out = _run_git_patch_id(repo_root, r_show.stdout)
+        if not pid_out:
             return {}
         out: dict[str, str] = {}
-        for ln in r_pid.stdout.decode("utf-8", errors="replace").splitlines():
+        for ln in pid_out.decode("utf-8", errors="replace").splitlines():
             parts = ln.strip().split()
             if len(parts) >= 2 and len(parts[0]) == 40 and len(parts[1]) == 40:
                 out[parts[1]] = parts[0]
@@ -572,13 +617,10 @@ def _git_patch_id_of_diff(
         r_diff = subprocess.run(cmd, cwd=repo_root, capture_output=True, check=False, timeout=2)
         if r_diff.returncode != 0 or not r_diff.stdout:
             return ""
-        r_pid = subprocess.run(
-            ["git", "patch-id", "--verbatim"],
-            input=r_diff.stdout, cwd=repo_root, capture_output=True, check=False, timeout=2,
-        )
-        if r_pid.returncode != 0:
+        pid_out = _run_git_patch_id(repo_root, r_diff.stdout)
+        if not pid_out:
             return ""
-        parts = r_pid.stdout.decode("utf-8", errors="replace").strip().split()
+        parts = pid_out.decode("utf-8", errors="replace").strip().split()
         return parts[0] if parts and len(parts[0]) == 40 else ""
     except (OSError, subprocess.SubprocessError):
         return ""
@@ -604,7 +646,7 @@ def _merge_and_revert_exempt_paths(
     prefix: str,
     prefix_slash: str,
 ) -> set[str]:
-    """Exempt files from pre-session history operations using `git patch-id --stable` algebra and conflict intersections.
+    """Exempt files from pre-session history operations using `git patch-id --verbatim` algebra and conflict intersections.
 
     Covers:
     1. Whole-commit patch-equivalent history rewrites (`git rebase`, `git cherry-pick`, `git pull --rebase`, `git commit --amend`)
@@ -661,7 +703,7 @@ def _merge_and_revert_exempt_paths(
                 pid = session_pids.get(c_sha, "")
                 matched_sq = False
                 if pid:
-                    for tip in pre_shas_list[:40]:
+                    for tip in pre_shas_list[:200]:
                         if tip == p_sha:
                             continue
                         mb_r = subprocess.run(["git", "merge-base", p_sha, tip], cwd=repo_root, capture_output=True, text=True, check=False, timeout=1)
@@ -760,14 +802,14 @@ def _merge_and_revert_exempt_paths(
                             base_by_sig[(pts[1], pts[2])] = pts[0]
                 # Find the pre-session `onto` tip that IS an ancestor of HEAD (and != baseline_head)
                 onto_tips: list[str] = []
-                for tip in pre_shas_list[:25]:
+                for tip in pre_shas_list[:200]:
                     if tip == baseline_head:
                         continue
                     r_oa = subprocess.run(["git", "merge-base", "--is-ancestor", tip, "HEAD"], cwd=repo_root, capture_output=True, check=False, timeout=1)
                     if r_oa.returncode == 0:
                         onto_tips.append(tip)
                 onto_changed: set[str] = set()
-                for ot in onto_tips[:5]:
+                for ot in onto_tips[:20]:
                     mb_r = subprocess.run(["git", "merge-base", baseline_head, ot], cwd=repo_root, capture_output=True, text=True, check=False, timeout=1)
                     if mb_r.returncode == 0 and mb_r.stdout.strip():
                         d_o = subprocess.run(
@@ -777,7 +819,7 @@ def _merge_and_revert_exempt_paths(
                         if d_o.returncode == 0:
                             onto_changed.update(_parse_git_z_paths(d_o.stdout, prefix_slash))
                 if base_by_sig and onto_changed:
-                    for c_sha, _p_sha in unmatched_singles[:15]:
+                    for c_sha, _p_sha in unmatched_singles[:60]:
                         cm_r = subprocess.run(["git", "log", "-n", "1", "--format=%at\t%s", c_sha], cwd=repo_root, capture_output=True, text=True, check=False, timeout=1)
                         if cm_r.returncode != 0:
                             continue

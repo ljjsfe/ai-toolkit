@@ -1154,7 +1154,7 @@ def _latest_user_turn_fingerprint(
     *,
     raw_path: Path | None = None,
 ) -> str:
-    """Return a stable fingerprint for the latest user turn, invariant under >4MB tail-window truncation."""
+    """Return a stable fingerprint for the latest user turn, invariant across all file sizes and >4MB tail-window truncation."""
     for idx in range(len(entries) - 1, -1, -1):
         e = entries[idx]
         if not _is_user_prompt(e):
@@ -1170,29 +1170,29 @@ def _latest_user_turn_fingerprint(
         if raw_path is not None:
             try:
                 size = raw_path.stat().st_size
-                if size > TRANSCRIPT_TAIL_BYTES:
-                    with raw_path.open("rb") as fh:
+                with raw_path.open("rb") as fh:
+                    if size > TRANSCRIPT_TAIL_BYTES:
                         fh.seek(size - TRANSCRIPT_TAIL_BYTES)
                         fh.readline()
+                    pos = fh.tell()
+                    last_off = -1
+                    while True:
+                        line_off = pos
+                        raw_ln = fh.readline()
+                        if not raw_ln:
+                            break
                         pos = fh.tell()
-                        last_off = -1
-                        while True:
-                            line_off = pos
-                            raw_ln = fh.readline()
-                            if not raw_ln:
-                                break
-                            pos = fh.tell()
-                            s_ln = raw_ln.strip()
-                            if not s_ln:
-                                continue
-                            try:
-                                obj = json.loads(s_ln.decode("utf-8", errors="replace"))
-                            except json.JSONDecodeError:
-                                continue
-                            if isinstance(obj, dict) and _is_user_prompt(obj):
-                                last_off = line_off
-                        if last_off >= 0:
-                            return f"off={last_off}:{base}"
+                        s_ln = raw_ln.strip()
+                        if not s_ln:
+                            continue
+                        try:
+                            obj = json.loads(s_ln.decode("utf-8", errors="replace"))
+                        except json.JSONDecodeError:
+                            continue
+                        if isinstance(obj, dict) and _is_user_prompt(obj):
+                            last_off = line_off
+                    if last_off >= 0:
+                        return f"off={last_off}:{base}"
             except OSError:
                 pass
         return f"{idx}:{base}"
