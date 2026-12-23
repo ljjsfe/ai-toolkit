@@ -1387,7 +1387,8 @@ def _delete_merge_receipt(change: Path, living_path: Path) -> None:
 def _receipt_matches_known_base(
     cur_text: str, receipt: dict[str, object], living_path: Path | None = None
 ) -> bool:
-    """True when `cur_text` equals any pre-merge baseline recorded in `receipt` or clean pre-merge git `HEAD`."""
+    """True when `cur_text` equals any pre-merge baseline SHA recorded in `receipt`."""
+    _ = living_path
     cur_sha = _sha256_text(cur_text)
     known = receipt.get("known_base_shas")
     if isinstance(known, list) and cur_sha in known:
@@ -1396,14 +1397,10 @@ def _receipt_matches_known_base(
     r_orig_text = receipt.get("base_text") if isinstance(receipt.get("base_text"), str) else None
     if r_orig_exists and r_orig_text is not None and cur_sha == _sha256_text(r_orig_text):
         return True
-    if living_path is not None:
-        head_txt = _git_show_head_file(living_path)
-        if head_txt is not None and _sha256_text(head_txt) == cur_sha:
-            merged_sha = str(receipt.get("merged_sha256") or "")
-            known_m = receipt.get("known_merged_shas")
-            is_merged_head = (bool(merged_sha) and cur_sha == merged_sha) or (isinstance(known_m, list) and cur_sha in known_m)
-            if not is_merged_head:
-                return True
+    r_first_exists = bool(receipt.get("orig_base_exists"))
+    r_first_text = receipt.get("orig_base_text") if isinstance(receipt.get("orig_base_text"), str) else None
+    if r_first_exists and r_first_text is not None and cur_sha == _sha256_text(r_first_text):
+        return True
     return False
 
 
@@ -2246,6 +2243,10 @@ def merge_change(change: Path, specs_root: Path, write: bool, retire: set[str], 
                         else:
                             orig_base_exists = bool(prev_rec.get("base_exists"))
                             orig_base_text = prev_rec.get("base_text") if isinstance(prev_rec.get("base_text"), str) else None
+                    else:
+                        head_at_first_merge = _git_show_head_file(living)
+                        if head_at_first_merge is not None:
+                            known_base_shas.add(_sha256_text(head_at_first_merge))
                     if base_ex and base_txt is not None:
                         known_base_shas.add(_sha256_text(base_txt))
                     new_merged_sha = _sha256_text(text)

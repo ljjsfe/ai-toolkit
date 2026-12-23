@@ -3397,6 +3397,89 @@ class GuardCheckTests(unittest.TestCase):
             self.assertEqual(_ev("Write", {"file_path": str(root / "src/b.py"), "content": "b = resolved\n"}), {})
             subprocess.run(["git", "cherry-pick", "--abort"], cwd=root, capture_output=True)
 
+    def test_quoted_new_dynamic_bracket_routes_and_dynamic_fd_redirect_defense(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "repo"
+            root.mkdir()
+            changes = make_managed_repo(root)
+            (root / "src").mkdir(exist_ok=True)
+            (root / "src" / "a.py").write_text("a = 1\n", encoding="utf-8")
+            (root / "src" / "b.py").write_text("b = 1\n", encoding="utf-8")
+            (root / ".env").write_text("SECRET=1\n", encoding="utf-8")
+            (root / "specs" / "auth").mkdir(parents=True, exist_ok=True)
+            (root / "specs" / "auth" / "spec.md").write_text(
+                "# Auth\n\n## Purpose\nAuth.\n\n## Requirements\n\n"
+                "### Requirement: [REQ-AUTH-001] Login\nThe system SHALL log in.\n\n"
+                "#### Scenario: ok\n- **WHEN** ok\n- **THEN** ok\n",
+                encoding="utf-8",
+            )
+            ch = add_change(changes, "feat-dyn-route", decisions="- [x] [DEC-01] ok")
+            (ch / "tasks.md").write_text(
+                "## File Plan\n"
+                "- [Create] `app/[new]/page.tsx`\n"
+                "- [Modify] `src/a.py`\n\n"
+                "- [ ] 1.1 create route [REQ-BILL-001]\n",
+                encoding="utf-8",
+            )
+            subprocess.run(["git", "add", "src", "specs"], cwd=root, check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-qm", "init"], cwd=root, check=True, capture_output=True)
+            gdir = Path(tmp) / "gdir"
+
+            def _ev(tool_name: str, tool_input: dict, *, mode: str = "enforce") -> dict:
+                return self._run_hook(
+                    dict(REAL_CLAUDE_SAMPLE, cwd=str(root), session_id="s-dyn-route", tool_name=tool_name, tool_input=tool_input),
+                    gdir, mode=mode,
+                )
+
+            # Quoted/escaped creation of a brand-new dynamic route folder (`app/[new]` does not exist yet) -> ALLOWED
+            for ok_cmd in (
+                "cat > 'app/[new]/page.tsx' <<'EOF'\nexport default function Page() { return null; }\nEOF",
+                'cat > "app/[new]/page.tsx" <<\'EOF\'\nexport default function Page() { return null; }\nEOF',
+                "touch 'app/[new]/page.tsx'",
+                r"touch app/\[new\]/page.tsx",
+                "cp src/a.py 'app/[new]/page.tsx'",
+                "mkdir -p 'app/[new]' && cat > 'app/[new]/page.tsx' <<'EOF'\nexport default function Page() { return null; }\nEOF",
+                "git checkout -- 'app/[new]/page.tsx'",
+                "F='app/[new]/page.tsx'; touch \"$F\"",
+            ):
+                self.assertEqual(_ev("Bash", {"command": ok_cmd}), {}, f"False deny on quoted route: {ok_cmd}")
+
+            # Undeclared quoted dynamic route MUST still be denied by File Plan
+            for undecl_cmd in (
+                "cat > 'app/[other]/page.tsx' <<'EOF'\nexport default function Page() { return null; }\nEOF",
+                "touch 'app/[other]/page.tsx'",
+                "cp src/a.py 'app/[other]/page.tsx'",
+            ):
+                self.assertEqual(
+                    _ev("Bash", {"command": undecl_cmd}).get("hookSpecificOutput", {}).get("permissionDecision"),
+                    "deny",
+                    f"Undeclared route escaped: {undecl_cmd}",
+                )
+
+            # Unquoted bracket globs, mixed-quote globs, and command-subst `>&$F` redirects MUST be denied
+            for bad_cmd in (
+                "rm .en[v]",
+                "echo X > .en[v]",
+                'echo X > "$PWD"/.en[v]',
+                "sed -i '' s/1/2/ src/[ab].py",
+                "F='.en[v]'; rm $F",
+                'F=$(printf "specs/auth/spec.md"); echo pwn >&$F',
+                'F=$(printf ".env"); echo pwn >&$F',
+                'F=$(python3 -c "print(\'specs/auth/spec.md\')"); echo pwn >&$F',
+            ):
+                self.assertEqual(
+                    _ev("Bash", {"command": bad_cmd}).get("hookSpecificOutput", {}).get("permissionDecision"),
+                    "deny",
+                    f"Adversarial bracket/fd redirect escaped: {bad_cmd}",
+                )
+            # Rule 1 secret target resolved from literal `printf` stays denied even in warn mode
+            self.assertEqual(
+                _ev("Bash", {"command": 'F=$(printf ".en%s" "v"); echo pwn >&$F'}, mode="warn")
+                .get("hookSpecificOutput", {})
+                .get("permissionDecision"),
+                "deny",
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

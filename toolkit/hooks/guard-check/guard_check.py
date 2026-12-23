@@ -129,6 +129,7 @@ from _harness_shell import (  # noqa: E402
     _git_subcommand_with_cwd,
     _has_glob_meta,
     _instantiate_shell_func,
+    _extract_quoted_bracket_vals,
     _is_literal_bracket_route,
     _is_output_capture_redirect,
     _non_flag_args,
@@ -1571,8 +1572,9 @@ def _extract_git_head_revert_paths(
                 continue
             rev_paths, g_cwd = _extract_git_head_revert_paths_from_tokens(tokens, cur_cwd)
             if rev_paths:
+                seg_qv = _extract_quoted_bracket_vals(seg)
                 for raw_p in rev_paths:
-                    if raw_p and "$" not in raw_p and (not _has_glob_meta(raw_p) or _is_literal_bracket_route(raw_p, g_cwd or cur_cwd)):
+                    if raw_p and "$" not in raw_p and (not _has_glob_meta(raw_p) or _is_literal_bracket_route(raw_p, g_cwd or cur_cwd, quoted=(raw_p in seg_qv))):
                         r = _resolve_rel(raw_p, g_cwd or cur_cwd or Path.cwd(), repo_root, case_insensitive=ci) if repo_root else _norm_repo_rel(raw_p)
                         if r and r != "<inline-script-write>":
                             reverted.add(r)

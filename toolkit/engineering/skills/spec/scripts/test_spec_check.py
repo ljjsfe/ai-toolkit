@@ -2453,6 +2453,95 @@ class ActiveHarnessKernelTests(unittest.TestCase):
             self.assertTrue(any("UNASKED: src/undeclared.py" in x for x in findings_d), rep_d)
             self.assertIn("UNASKED: src/undeclared.py", rep_d)
 
+    def test_remerge_protects_committed_human_spec_edits_and_allows_premerge_head_checkout(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            subprocess.run(["git", "init", "-b", "main"], cwd=repo, check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=repo, check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.name", "T"], cwd=repo, check=True, capture_output=True)
+            living = repo / "specs" / "auth" / "spec.md"
+            living.parent.mkdir(parents=True)
+            living.write_text(
+                "# Auth\n\n## Purpose\nAuth.\n\n## Requirements\n\n"
+                "### Requirement: [REQ-AUTH-001] Login\nThe system SHALL log in.\n\n"
+                "#### Scenario: ok\n- **WHEN** valid\n- **THEN** ok\n\n"
+                "### Requirement: [REQ-AUTH-099] Audit\nThe system SHALL log audit events.\n\n"
+                "#### Scenario: audit\n- **WHEN** event\n- **THEN** logged\n",
+                encoding="utf-8",
+            )
+            ch = repo / "specs" / "changes" / "c1"
+            (ch / "specs" / "auth").mkdir(parents=True)
+            (ch / "proposal.md").write_text(
+                "# C1\n\n## Why\n" + "W" * 60 + "\n\n## What changes\n- Auth\n\n## Non-goals\n- None\n\n## Decisions needing sign-off\n- [x] [DEC-01] Ok\n",
+                encoding="utf-8",
+            )
+            delta = ch / "specs" / "auth" / "spec.md"
+            delta.write_text(
+                "# Auth (Delta)\n\n## MODIFIED Requirements\n\n"
+                "### Requirement: [REQ-AUTH-001] Login\nThe system SHALL log in with MFA.\n\n"
+                "#### Scenario: ok\n- **WHEN** valid\n- **THEN** ok\n",
+                encoding="utf-8",
+            )
+            (ch / "tasks.md").write_text("## File Plan\n- [Modify] `src/a.py`\n\n- [x] 1.1 mfa [REQ-AUTH-001]\n", encoding="utf-8")
+            subprocess.run(["git", "add", "."], cwd=repo, check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-qm", "init"], cwd=repo, check=True, capture_output=True)
+
+            # 1) First merge succeeds and records pre-merge HEAD in known_base_shas
+            spec_check.merge_change(ch, repo / "specs", write=True, retire=set())
+            self.assertIn("log in with MFA", living.read_text(encoding="utf-8"))
+
+            # 2) Reverting living spec back to pre-merge HEAD (`git checkout --`) still allows clean re-merge
+            subprocess.run(["git", "checkout", "--", "specs/auth/spec.md"], cwd=repo, check=True, capture_output=True)
+            spec_check.merge_change(ch, repo / "specs", write=True, retire=set())
+            self.assertIn("log in with MFA", living.read_text(encoding="utf-8"))
+
+            # 3) Human edits the previously merged requirement in living spec AND commits it -> re-merge MUST abort!
+            living.write_text(
+                living.read_text(encoding="utf-8").replace(
+                    "The system SHALL log in with MFA.",
+                    "The system SHALL log in with MFA and hardware key.",
+                ),
+                encoding="utf-8",
+            )
+            subprocess.run(["git", "add", "specs/auth/spec.md"], cwd=repo, check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-qm", "human spec refinement"], cwd=repo, check=True, capture_output=True)
+
+            with self.assertRaises(spec_check.MergeError) as ctx1:
+                spec_check.merge_change(ch, repo / "specs", write=True, retire=set())
+            self.assertIn("human edits to requirements previously merged", str(ctx1.exception))
+            self.assertIn("hardware key", living.read_text(encoding="utf-8"))
+
+            # Refining the delta after a committed human living-spec edit STILL aborts instead of overwriting
+            delta.write_text(
+                delta.read_text(encoding="utf-8").replace("log in with MFA.", "log in with MFA v2."),
+                encoding="utf-8",
+            )
+            with self.assertRaises(spec_check.MergeError) as ctx2:
+                spec_check.merge_change(ch, repo / "specs", write=True, retire=set())
+            self.assertIn("human edits to requirements previously merged", str(ctx2.exception))
+            self.assertIn("hardware key", living.read_text(encoding="utf-8"))
+            errs, _ = spec_check.validate_change(ch, require_signoff=True, allow_resync=True)
+            self.assertTrue(any("human edits to requirements previously merged" in e for e in errs), errs)
+
+            # 4) Committing an UNRELATED human edit to Purpose/REQ-AUTH-099 preserves human text on resync
+            subprocess.run(["git", "reset", "--hard", "HEAD~1"], cwd=repo, check=True, capture_output=True)
+            spec_check.merge_change(ch, repo / "specs", write=True, retire=set())
+            living.write_text(
+                living.read_text(encoding="utf-8").replace("Auth.", "Auth service v2.").replace("log audit events.", "log structured audit events."),
+                encoding="utf-8",
+            )
+            subprocess.run(["git", "add", "specs/auth/spec.md"], cwd=repo, check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-qm", "unrelated human edit"], cwd=repo, check=True, capture_output=True)
+            delta.write_text(
+                delta.read_text(encoding="utf-8").replace("log in with MFA.", "log in with MFA v3."),
+                encoding="utf-8",
+            )
+            spec_check.merge_change(ch, repo / "specs", write=True, retire=set())
+            final_liv = living.read_text(encoding="utf-8")
+            self.assertIn("log in with MFA v3.", final_liv)
+            self.assertIn("Auth service v2.", final_liv)
+            self.assertIn("log structured audit events.", final_liv)
+
 
 if __name__ == "__main__":
     unittest.main()
