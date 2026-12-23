@@ -4347,13 +4347,20 @@ class ClaimCheckTests(unittest.TestCase):
                 asst(text(msg)),
             ]
 
-        # 1) Nested compound guards & `if ! OUT=$(...)` allowed; subshell-internal exit, leaked `fi)`/`done)`, and always-run `exit` blocked
+        # 1) Nested compound guards, subshell guards, `|| exit 1`, exit-status before tail, & `if ! OUT=$(...)` allowed; dead subshell/top-level exits blocked
         for ok_cmd, ok_out in (
             ('if [ -z "$VIRTUAL_ENV" ]; then if [ -f .venv/bin/activate ]; then . .venv/bin/activate; fi; elif [ ! -f app.py ]; then exit 1; fi; pytest -q', "3 passed in 0.02s"),
             ("{ if [ ! -f app.py ]; then exit 1; fi; }; pytest -q", "3 passed in 0.02s"),
             ('if ! OUT=$(pytest -q 2>&1); then echo "$OUT"; exit 1; fi; echo "$OUT"', "3 passed in 0.02s"),
+            ("( if (cd src && test -f lock); then exit 1; fi; pytest -q )", "1 passed in 0.01s"),
+            ("( if ! (cd src && test -f ok); then exit 1; fi; pytest -q )", "1 passed in 0.01s"),
+            ("( if (echo a; true); then :; fi; exit 0 ); pytest -q", "1 passed in 0.01s"),
+            ("npx tsc --noEmit || exit 1", ""),
+            ('LOG="/tmp/t-$(date +%s).log"; python3 -m unittest discover -s tests > "$LOG" 2>&1; echo "exit=$?"; tail -5 "$LOG"', "exit=0\n.\nRan 1 test in 0.001s\nOK"),
+            ('pytest -q > /tmp/t.log 2>&1; rc=$?; echo "rc=$rc"; tail -5 /tmp/t.log', "rc=0\n1 passed"),
+            ('npx tsc --noEmit; echo "exit=$?"; git status --short', "exit=0\n M src/a.py"),
         ):
-            self.assertFalse(should_block(_turn(ok_cmd, ok_out)), f"Compound guard falsely blocked: {ok_cmd}")
+            self.assertFalse(should_block(_turn(ok_cmd, ok_out)), f"Valid verification falsely blocked: {ok_cmd}")
         for bad_cmd, bad_out in (
             ("(exit 0; pytest -q)", ""),
             ("(echo prep; if true; then :; fi); exit 0; pytest -q", "prep"),
@@ -4362,8 +4369,12 @@ class ClaimCheckTests(unittest.TestCase):
             (": && exit 0; pytest -q", ""),
             ("echo skip && exit 0; npx tsc --noEmit", "skip"),
             ("false || exit 0; pytest -q", ""),
+            ("if true; then if true; then ( if (echo a; true); then :; fi; exit 0; pytest -q ); fi; fi", "1 passed"),
+            ("npx tsc --noEmit || exit 0", ""),
+            ('pytest -q > /tmp/t.log 2>&1; echo "exit=$?"; tail -5 /tmp/t.log', "exit=1\nFAILED"),
+            ('pytest -q > /tmp/t.log 2>&1; echo "exit=$?"; echo "exit=0"', "exit=1\nexit=0"),
         ):
-            self.assertTrue(should_block(_turn(bad_cmd, bad_out)), f"Unreachable verifier escaped: {bad_cmd}")
+            self.assertTrue(should_block(_turn(bad_cmd, bad_out)), f"Unreachable/masked verifier escaped: {bad_cmd}")
 
         # 2) O(N) Stop analysis on 2,000 segments (< 1.5s, never quadratic)
         long_cmd = "echo a; " * 2000 + "pytest -q"
@@ -4377,6 +4388,12 @@ class ClaimCheckTests(unittest.TestCase):
             "pytest: 12 passed.",
             "I ran the tests and they pass.",
             "所有测试均已通过。",
+            "All checks passed.",
+            "The build succeeded.",
+            "CI is green.",
+            "The full test suite passes.",
+            "测试全部通过",
+            "构建通过。",
         ):
             t_st = [
                 user("fix"),
@@ -4418,6 +4435,9 @@ class ClaimCheckTests(unittest.TestCase):
                 "The docs mention `All tests pass` as the expected banner.",
                 'The checklist says "ready to ship" once CI finishes.',
                 "请确保所有测试通过再合并。",
+                "The auth check passes the token to the next middleware.",
+                "Acceptance criteria: all tests pass before release.",
+                "测试通过后可以合并。",
             ):
                 with tr_u.open("a", encoding="utf-8") as fh:
                     fh.write(json.dumps({"type": "user", "uuid": "u-b", "message": {"content": "q"}}) + "\n")
@@ -4431,6 +4451,36 @@ class ClaimCheckTests(unittest.TestCase):
             self.assertIn('"block"', pc.stdout)
             self.assertIn("earlier turn", pc.stdout)
             self.assertNotIn("edited files this turn", pc.stdout)
+
+            # (a2) Same-turn Edit + `git checkout -- src/a.py` reverts cleanly so next turn isn't falsely pending
+            subprocess.run(["git", "checkout", "--", "src/a.py"], cwd=r_unm, check=True, capture_output=True)
+            tr_rev = td / "unm_rev.jsonl"
+            tr_rev.write_text(
+                json.dumps({"type": "user", "uuid": "u1", "message": {"content": "try and revert"}}) + "\n"
+                + json.dumps({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "e1", "name": "Edit", "input": {"file_path": str(r_unm / "src/a.py")}}]}}) + "\n"
+                + json.dumps({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "e1", "content": "ok"}]}}) + "\n"
+                + json.dumps({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "c1", "name": "Bash", "input": {"command": "git checkout -- src/a.py"}}]}}) + "\n"
+                + json.dumps({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "c1", "content": ""}]}}) + "\n"
+                + json.dumps({"type": "assistant", "message": {"content": [{"type": "text", "text": "Reverted src/a.py."}]}}) + "\n",
+                encoding="utf-8",
+            )
+            subprocess.run([sys.executable, str(HOOK)], input=json.dumps({"session_id": "s-rev", "transcript_path": str(tr_rev), "cwd": str(r_unm), "hook_event_name": "Stop"}), text=True, capture_output=True, env=env, check=True)
+            with tr_rev.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps({"type": "user", "uuid": "u2", "message": {"content": "ok?"}}) + "\n")
+                fh.write(json.dumps({"type": "assistant", "message": {"content": [{"type": "text", "text": "All tests pass."}]}}) + "\n")
+            pr2 = subprocess.run([sys.executable, str(HOOK)], input=json.dumps({"session_id": "s-rev", "transcript_path": str(tr_rev), "cwd": str(r_unm), "hook_event_name": "Stop", "last_assistant_message": "All tests pass."}), text=True, capture_output=True, env=env, check=True)
+            self.assertEqual(pr2.stdout.strip(), "", f"Reverted same-turn edit stayed falsely pending: {pr2.stdout}")
+
+            # (a3) Unmanaged 5MB single-line transcript overflow still catches unverified Edit via guard_check receipt
+            guard_hook_unm = Path(__file__).resolve().parents[1] / "guard-check" / "guard_check.py"
+            tr_ov = td / "unm_ov.jsonl"
+            tr_ov.write_text(json.dumps({"type": "user", "uuid": "u1", "message": {"content": "edit"}}) + "\n", encoding="utf-8")
+            subprocess.run([sys.executable, str(guard_hook_unm)], input=json.dumps({"session_id": "s-ov-unm", "transcript_path": str(tr_ov), "cwd": str(r_unm), "hook_event_name": "PreToolUse", "tool_name": "Edit", "tool_input": {"file_path": str(r_unm / "src/a.py")}}), text=True, capture_output=True, env=env, check=True)
+            with tr_ov.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps({"type": "user", "message": {"content": [{"type": "tool_result", "content": "X" * (5 * 1024 * 1024)}]}}) + "\n")
+                fh.write(json.dumps({"type": "assistant", "message": {"content": [{"type": "text", "text": "All tests pass."}]}}) + "\n")
+            pov = subprocess.run([sys.executable, str(HOOK)], input=json.dumps({"session_id": "s-ov-unm", "transcript_path": str(tr_ov), "cwd": str(r_unm), "hook_event_name": "Stop", "last_assistant_message": "All tests pass."}), text=True, capture_output=True, env=env, check=True)
+            self.assertIn('"block"', pov.stdout, "Unmanaged 5MB overflow edit escaped!")
 
             # (b) Split-turn merge (Turn 1) -> audit + index sync (Turn 2) -> archive + commit (Turn 3) -> Done (Turn 4)
             guard_hook = Path(__file__).resolve().parents[1] / "guard-check" / "guard_check.py"
@@ -4490,6 +4540,26 @@ class ClaimCheckTests(unittest.TestCase):
                 if idx_s == 3:
                     self.assertIn('"block"', pd_s.stdout, "3rd neutral unsynced code turn escaped drift gate!")
                     self.assertIn("spec_check.py drift", pd_s.stdout)
+
+            # Neutral turn stating `(no spec delta)` resets the drift watermark so Turn 4 does NOT block
+            with tr_sp.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps({"type": "user", "uuid": "ud3b", "message": {"content": "exempt"}}) + "\n")
+                fh.write(json.dumps({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "ed3b", "name": "Edit", "input": {"file_path": str(r_sp / "src/c.py")}}]}}) + "\n")
+                fh.write(json.dumps({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "ed3b", "content": "ok"}]}}) + "\n")
+                fh.write(json.dumps({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "rt3b", "name": "Bash", "input": {"command": "pytest -q"}}]}}) + "\n")
+                fh.write(json.dumps({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "rt3b", "content": "1 passed"}]}}) + "\n")
+                fh.write(json.dumps({"type": "assistant", "message": {"content": [{"type": "text", "text": "Refactor step 3 finished (no spec delta)."}]}}) + "\n")
+            pe3 = subprocess.run([sys.executable, str(HOOK)], input=json.dumps({"session_id": "s-sp", "transcript_path": str(tr_sp), "cwd": str(r_sp), "hook_event_name": "Stop", "last_assistant_message": "Refactor step 3 finished (no spec delta)."}), text=True, capture_output=True, env=env, check=True)
+            self.assertEqual(pe3.stdout.strip(), "", pe3.stdout)
+            with tr_sp.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps({"type": "user", "uuid": "ud4", "message": {"content": "next"}}) + "\n")
+                fh.write(json.dumps({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "ed4", "name": "Edit", "input": {"file_path": str(r_sp / "src/a.py")}}]}}) + "\n")
+                fh.write(json.dumps({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "ed4", "content": "ok"}]}}) + "\n")
+                fh.write(json.dumps({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "rt4", "name": "Bash", "input": {"command": "pytest -q"}}]}}) + "\n")
+                fh.write(json.dumps({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "rt4", "content": "1 passed"}]}}) + "\n")
+                fh.write(json.dumps({"type": "assistant", "message": {"content": [{"type": "text", "text": "Refactor step 4 finished."}]}}) + "\n")
+            pe4 = subprocess.run([sys.executable, str(HOOK)], input=json.dumps({"session_id": "s-sp", "transcript_path": str(tr_sp), "cwd": str(r_sp), "hook_event_name": "Stop", "last_assistant_message": "Refactor step 4 finished."}), text=True, capture_output=True, env=env, check=True)
+            self.assertEqual(pe4.stdout.strip(), "", f"Drift exemption failed to reset counter: {pe4.stdout}")
 
             # Turn 1: merge --write, ask human whether to audit (no audit yet)
             subprocess.run([sys.executable, str(spec_script), "merge", str(ch_sp), "--specs", str(r_sp / "specs"), "--write"], check=True, capture_output=True)

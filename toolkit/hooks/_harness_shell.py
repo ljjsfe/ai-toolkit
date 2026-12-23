@@ -1338,9 +1338,34 @@ def _decode_ansi_c_quotes(seg: str) -> str:
     return "".join(out)
 
 
+_FAST_SHLEX_WORD_RE = re.compile(r"""(?:[^\s'"\\]|\\.|'[^']*'|"[^"\\]*(?:\\.[^"\\]*)*")+""")
+_FAST_SHLEX_ATOM_RE = re.compile(r"""'([^']*)'|"([^"\\]*(?:\\.[^"\\]*)*)"|\\(.)|([^\s'"\\]+)""")
+
+
+def _fast_large_shlex_split(norm_seg: str) -> tuple[str, ...]:
+    """O(N) C-regex POSIX tokenizer for >32KB segments (avoids slow char-by-char stdlib `shlex.split`)."""
+    out: list[str] = []
+    for m in _FAST_SHLEX_WORD_RE.finditer(norm_seg):
+        word = m.group(0)
+        parts: list[str] = []
+        for am in _FAST_SHLEX_ATOM_RE.finditer(word):
+            if am.group(1) is not None:
+                parts.append(am.group(1))
+            elif am.group(2) is not None:
+                parts.append(re.sub(r'\\(["\\$`\n])', r"\1", am.group(2)))
+            elif am.group(3) is not None:
+                parts.append(am.group(3))
+            elif am.group(4) is not None:
+                parts.append(am.group(4))
+        out.append("".join(parts))
+    return tuple(out)
+
+
 @lru_cache(maxsize=4096)
 def _shlex_tokens_cached(seg: str) -> tuple[str, ...]:
     norm_seg = _decode_ansi_c_quotes(seg) if "$'" in seg else seg
+    if len(norm_seg) > 32_768:
+        return _fast_large_shlex_split(norm_seg)
     try:
         return tuple(shlex.split(norm_seg))
     except ValueError:
@@ -1594,6 +1619,14 @@ def _iter_shell_segments_with_scopes(cmd: str, *, folded: bool = False) -> list[
         if body:
             uq = _strip_quoted_text(body)
             open_c, close_c = uq.count("("), uq.count(")")
+            if open_c > close_c:
+                for _ in range(open_c - close_c):
+                    enters += 1
+                    scope_frame_stack.append((cur_scope_id, if_depth, case_depth, loop_depth, brace_stack, cond_brace_count))
+                    scope_id_seq += 1
+                    cur_scope_id = scope_id_seq
+                    if_depth = case_depth = loop_depth = cond_brace_count = 0
+                    brace_stack = []
             hi_b = len(body)
             while hi_b > 0:
                 while hi_b > 0 and body[hi_b - 1].isspace():
@@ -1804,10 +1837,16 @@ def _expand_shell_vars_rich(
     return [expanded]
 
 
+_SAFE_METADATA_ARG_RE = re.compile(r"^(?:-[A-Za-z0-9-]+|\+[A-Za-z0-9_%:T-]+)$")
+
+
 def _eval_cmdsubst_for_var(inner: str, shell_vars: dict[str, str]) -> str:
     """Resolve safe/literal command substitutions inside variable RHS while preserving opaque `__DYNAMIC__` for arbitrary commands."""
     s = inner.strip()
     if not s:
+        return "__DYNAMIC__"
+    uq_s = _strip_quoted_text(s)
+    if any(ch in uq_s for ch in (";", "|", "&", "\n", ">", "<")):
         return "__DYNAMIC__"
     if s == "pwd" and "PWD" in shell_vars:
         return shell_vars["PWD"]
@@ -1840,13 +1879,21 @@ def _eval_cmdsubst_for_var(inner: str, shell_vars: dict[str, str]) -> str:
                 mk_safe = False
             idx_m += 1
         return "/tmp/__mktemp__" if mk_safe else "__DYNAMIC__"
+    if p0 == "basename" and len(mk_toks) == 2 and not mk_toks[1].startswith("-"):
+        exp_b = _expand_shell_vars_rich(mk_toks[1], shell_vars)
+        if exp_b and exp_b[0] and "$" not in exp_b[0] and "`" not in exp_b[0] and "__DYNAMIC__" not in exp_b[0]:
+            bname = Path(_expand_tilde(exp_b[0])).name
+            if bname and bname not in (".", ".."):
+                return bname
+        return "__DYNAMIC__"
     if p0 in ("echo", "printf") and "$" not in s and "`" not in s and len(s) <= 4096:
         lit_out = _eval_pipe_producer(s, shell_vars)
         if isinstance(lit_out, str) and lit_out.strip() and "\n" not in lit_out.strip():
             return lit_out.strip()
         return "__DYNAMIC__"
-    if p0 in ("date", "uuidgen", "whoami", "hostname", "uname", "id") and ".." not in s and "$" not in s and "`" not in s:
-        return "__SAFE_TOKEN__"
+    if p0 in ("date", "uuidgen", "whoami", "hostname", "uname", "id") and "$" not in s and "`" not in s:
+        if all(_SAFE_METADATA_ARG_RE.fullmatch(arg) for arg in mk_toks[1:]):
+            return "__SAFE_TOKEN__"
     return "__DYNAMIC__"
 
 
@@ -1897,7 +1944,7 @@ def _consume_var_assignments(
     array_vars: dict[str, list[str]] | None = None,
     raw_seg: str = "",
 ) -> bool:
-    """Record pure `VAR=val`, `export VAR=val`, `VAR=$(mktemp ...)`, and bash array `A=(x y)` assignments."""
+    """Record pure `VAR=val`, `export VAR=val`, `VAR=$(mktemp ...)`, multi-var, and bash array `A=(x y)` assignments."""
     if raw_seg and array_vars is not None:
         m_arr = re.fullmatch(r"\s*(?:(?:export|local|declare(?:\s+-[A-Za-z]+)*)\s+)?([A-Za-z_][A-Za-z0-9_]*)=\(([^)]*)\)\s*", raw_seg)
         if m_arr:
@@ -1906,40 +1953,42 @@ def _consume_var_assignments(
                 items.extend(_expand_shell_vars_rich(tok, shell_vars, array_vars=array_vars))
             array_vars[m_arr.group(1)] = items
             return True
-    check_toks: list[str] | None = None
     if raw_seg:
-        m_pre = re.match(r"\s*(?:(?:export|local|declare(?:\s+-[A-Za-z]+)*|typeset|readonly)\s+)?([A-Za-z_][A-Za-z0-9_]*)=", raw_seg)
-        if m_pre:
-            val_pos = m_pre.end()
-            if raw_seg.startswith("$(", val_pos):
-                end_j = _skip_cmd_subst(raw_seg, val_pos)
-                if raw_seg[end_j:].strip() == "":
-                    check_toks = [f"{m_pre.group(1)}={raw_seg[val_pos:end_j]}"]
-            elif val_pos < len(raw_seg) and raw_seg[val_pos] == "`":
-                end_j = _skip_backtick_subst(raw_seg, val_pos)
-                if raw_seg[end_j:].strip() == "":
-                    check_toks = [f"{m_pre.group(1)}={raw_seg[val_pos:end_j]}"]
-            elif val_pos < len(raw_seg) and raw_seg[val_pos] == '"':
-                end_dq = _skip_dquote_end(raw_seg, val_pos)
-                if end_dq != -1 and raw_seg[end_dq + 1 :].strip() == "":
-                    inner_q = raw_seg[val_pos + 1 : end_dq]
-                    if "$(" in inner_q or "`" in inner_q:
-                        check_toks = [f"{m_pre.group(1)}={inner_q}"]
-    if check_toks is None:
-        if not raw_toks:
+        raw_words = _split_raw_shell_words(raw_seg)
+        if not raw_words:
             return False
-        check_toks = list(raw_toks)
-        if check_toks[0] in ("export", "local", "declare", "typeset", "readonly"):
-            check_toks = [t for t in check_toks[1:] if not t.startswith("-")]
-        if not check_toks or not all(re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", t) for t in check_toks):
+        if raw_words[0] in ("export", "local", "declare", "typeset", "readonly"):
+            raw_words = [w for w in raw_words[1:] if not w.startswith("-")]
+        if not raw_words or not all(re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", w) for w in raw_words):
             return False
+        for rw in raw_words:
+            k, _, raw_v = rw.partition("=")
+            if len(raw_v) >= 2 and raw_v[0] == "'" and raw_v[-1] == "'" and "'" not in raw_v[1:-1]:
+                shell_vars[k] = raw_v[1:-1]
+                continue
+            unq_v = raw_v[1:-1] if (len(raw_v) >= 2 and raw_v[0] == '"' and raw_v[-1] == '"' and _skip_dquote_end(raw_v, 0) == len(raw_v) - 1) else raw_v
+            if "$(" not in unq_v and "`" not in unq_v:
+                toks_v = _shlex_tokens(raw_v) if ("'" in raw_v or '"' in raw_v or "\\" in raw_v) else [raw_v]
+                val_s = toks_v[0] if toks_v else ""
+                exp_vals = _expand_shell_vars_rich(val_s, shell_vars, array_vars=array_vars)
+                shell_vars[k] = _expand_tilde(exp_vals[0]) if exp_vals else val_s
+            else:
+                shell_vars[k] = _expand_var_rhs_with_subst(unq_v, shell_vars, array_vars=array_vars)
+        return True
+    if not raw_toks:
+        return False
+    check_toks = list(raw_toks)
+    if check_toks[0] in ("export", "local", "declare", "typeset", "readonly"):
+        check_toks = [t for t in check_toks[1:] if not t.startswith("-")]
+    if not check_toks or not all(re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", t) for t in check_toks):
+        return False
     for t in check_toks:
         k, _, v = t.partition("=")
         if "$(" not in v and "`" not in v:
             exp_vals = _expand_shell_vars_rich(v, shell_vars, array_vars=array_vars)
             shell_vars[k] = _expand_tilde(exp_vals[0]) if exp_vals else v
-            continue
-        shell_vars[k] = _expand_var_rhs_with_subst(v, shell_vars, array_vars=array_vars)
+        else:
+            shell_vars[k] = _expand_var_rhs_with_subst(v, shell_vars, array_vars=array_vars)
     return True
 
 
@@ -2018,6 +2067,10 @@ def _expand_tokens_with_wordsplit(
     expandable_vars = set(re.findall(r"\$\{?([A-Za-z_][A-Za-z0-9_]*)", expandable_text))
     unquoted_vars = set(re.findall(r"\$\{?([A-Za-z_][A-Za-z0-9_]*)", unq))
     eff_vars = {k: v for k, v in shell_vars.items() if k in expandable_vars}
+    if "PWD" in shell_vars and ("$(pwd" in expandable_text or "`pwd`" in expandable_text or "$( pwd" in expandable_text):
+        eff_vars["PWD"] = shell_vars["PWD"]
+    if "GIT_TOPLEVEL" in shell_vars and "git rev-parse" in expandable_text and "--show-toplevel" in expandable_text:
+        eff_vars["GIT_TOPLEVEL"] = shell_vars["GIT_TOPLEVEL"]
     eff_loops = {k: v for k, v in (loop_vars or {}).items() if k in expandable_vars}
     eff_arrs = {k: v for k, v in arrs.items() if k in expandable_vars}
     out: list[str] = []
@@ -3166,21 +3219,10 @@ def _extract_quoted_bracket_vals(
 
 
 def _is_literal_bracket_route(raw_token: str, base_cwd: Path | None, quoted: bool = False) -> bool:
+    _ = base_cwd
     if not raw_token or "*" in raw_token or "?" in raw_token or "[" not in raw_token:
         return False
-    if quoted:
-        return True
-    p = _resolve_with_cwd(raw_token, base_cwd)
-    if _safe_exists(p):
-        return True
-    cur = p.parent
-    for _ in range(8):
-        if "[" in cur.name and _safe_is_dir(cur):
-            return True
-        if cur == cur.parent:
-            break
-        cur = cur.parent
-    return False
+    return bool(quoted)
 
 
 def _is_standard_archive_mv(

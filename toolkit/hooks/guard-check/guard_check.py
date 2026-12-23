@@ -1743,6 +1743,9 @@ def _record_allowed_turn_action(
         if sorted(turn_w) != (srec.get("cur_turn_write_paths") or []):
             srec["cur_turn_write_paths"] = sorted(turn_w)
             s_changed = True
+        if srec.get("stop_completed") is True:
+            srec["stop_completed"] = False
+            s_changed = True
     if tool_name in EXEC_TOOLS or _is_mcp_run_checks(tool_name):
         cmds = _extract_shell_commands(tool_name, tool_input)
         if any(not _is_strictly_readonly_shell_cmd(c) for c in cmds):
@@ -2510,6 +2513,8 @@ def evaluate(payload: dict) -> dict:
             for rr in (extra_roots or []):
                 if rr not in rec_roots and _is_managed_repo_dir(rr):
                     rec_roots.append(rr)
+            if not rec_roots and early_targets and cwd_repo_root is not None:
+                rec_roots.append(cwd_repo_root)
             for rr in rec_roots:
                 _record_allowed_turn_action(gdir, rr, session_id, tool_name, tool_input, early_targets, eff_cwd)
         if not is_agy:

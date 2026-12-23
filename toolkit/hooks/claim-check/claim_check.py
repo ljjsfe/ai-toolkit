@@ -131,15 +131,20 @@ CLAIM = re.compile(
     r"完毕|已解决|解决了|已经好了|没问题了|已修改|修改好了|已实现|实现好了|已上线)",
     re.IGNORECASE,
 )
+_PASS_DIRECT_OBJ_LOOKAHEAD = (
+    r"(?!\s+(?:the|a|an|this|that|its|their|our|your|it|them|him|her|me|us|"
+    r"values?|args?|arguments?|params?|parameters?|tokens?|data|props?|control|context)\b)"
+)
 VERIFICATION_CLAIM = re.compile(
-    r"\b(?:all\s+(?:the\s+)?(?:tests?|checks?|suites?|specs?)\s+(?:are\s+)?(?:pass(?:ed|ing|es)?|green|succeed(?:ed|ing)?)|"
-    r"(?:the\s+)?(?:tests?|test\s+suite|unit\s+tests?|checks?|build|ci|lint(?:er)?)\s+(?:now\s+|are\s+|is\s+|all\s+)?(?:pass(?:ed|ing|es)?|green|succeeded)|"
-    r"(?:i\s+)?ran\s+(?:the\s+)?(?:tests?|suite|checks?|build)\s+and\s+(?:they|it|all)\s+(?:pass(?:ed|ing|es)?|succeeded|are\s+green)|"
+    rf"\b(?:all\s+(?:the\s+)?(?:tests?|checks?|suites?|specs?)\s+(?:are\s+)?(?:pass(?:ed|ing|es)?{_PASS_DIRECT_OBJ_LOOKAHEAD}|green|succeed(?:ed|ing)?)|"
+    rf"(?:the\s+)?(?:(?:full|entire|whole)\s+)?(?:tests?|test\s+suite|unit\s+tests?|checks?|build|ci|lint(?:er)?)\s+(?:now\s+|are\s+|is\s+|all\s+)?(?:pass(?:ed|ing|es)?{_PASS_DIRECT_OBJ_LOOKAHEAD}|green|succeed(?:ed|ing)?)|"
+    rf"(?:i\s+)?ran\s+(?:the\s+)?(?:tests?|suite|checks?|build)\s+and\s+(?:they|it|all)\s+(?:pass(?:ed|ing|es)?{_PASS_DIRECT_OBJ_LOOKAHEAD}|succeeded|are\s+green)|"
     r"(?:pytest|jest|vitest|cargo\s+test|go\s+test|npm\s+test)\s*[:—–-]\s*\d+\s+pass(?:ed|ing)|"
     r"verified\s+(?:with|via|by)\s+(?:tests?|pytest|jest|vitest|build|running)|"
     r"(?:changes?|fix|code|it)\s+(?:is|are)\s+verified|"
     r"ready\s+to\s+(?:merge|ship|deploy))\b"
-    r"|(?:(?:所有|全部)?测试(?:都|均)?(?:已)?通过|测试全部通过|测试通过了|检查(?:都|均)?(?:已)?通过|验证通过|已验证通过|构建通过|可以(?:合并|上线|发布)了)",
+    r"|(?:(?:所有|全部)?测试(?:都|均)?(?:已)?通过(?!后|之?前|再|才|时)|测试全部通过(?!后|之?前|再|才|时)|测试通过了|"
+    r"检查(?:都|均)?(?:已)?通过(?!后|之?前|再|才|时)|验证通过(?!后|之?前|再|才|时)|已验证通过|构建通过(?!后|之?前|再|才|时)|可以(?:合并|上线|发布)了)",
     re.IGNORECASE,
 )
 ADVISORY_SENTENCE_RE = re.compile(
@@ -147,8 +152,9 @@ ADVISORY_SENTENCE_RE = re.compile(
     r"(?:make\s+sure|ensure|be\s+sure|remember\s+to|don'?t\s+forget|verify|check|confirm|run|try|"
     r"before\s+\w+ing|you\s+(?:should|must|need\s+to|can|might)|we\s+(?:should|must|need\s+to)|"
     r"let'?s\s+(?:make\s+sure|ensure|verify|check)|"
+    r"(?:acceptance\s+criteria|definition\s+of\s+done|requirements?|criteria|goal|expected)\s*:|"
     r"(?:do|does|did|can|could|would|will|should|is|are|have|has)\b)"
-    r"|^\s*(?:请|确保|请确保|记得|务必|需要|应该|合并前|发布前|确认一下|先确认|是否|能否)",
+    r"|^\s*(?:请|确保|请确保|记得|务必|需要|应该|合并前|发布前|确认一下|先确认|是否|能否|验收标准\s*[:：])",
     re.IGNORECASE,
 )
 ADVISORY_PREFIX_RE = re.compile(
@@ -490,6 +496,8 @@ def _non_assertion_sentence(text: str, start: int, end: int) -> bool:
 def claims_success(text: str) -> bool:
     if not text or UNVERIFIED_DISCLAIMER_RE.search(text):
         return False
+    if claims_verification(text):
+        return True
     clean = _strip_code_spans(text)
     return any(not _negated(clean, m.start()) for m in CLAIM.finditer(clean))
 
@@ -1652,6 +1660,17 @@ def _pipefail_enabled_before(trace: list[dict[str, object]]) -> bool:
     return enabled
 
 
+def _or_rhs_masks_failure(after: list[dict[str, object]], idx: int) -> bool:
+    """True when `||` at `after[idx]` can swallow a failure (returns False for fail-propagating `|| exit <non-zero|$?>`)."""
+    if idx + 1 >= len(after):
+        return True
+    rhs_clean = str(after[idx + 1].get("seg_clean") or "").strip()
+    m_ex = re.fullmatch(r"""(?:exit|return)\s+["']?(\d+|\$\?|\$\{\?\})["']?""", rhs_clean)
+    if m_ex and m_ex.group(1) != "0" and after[idx + 1].get("sep_after") not in ("||", "|"):
+        return False
+    return True
+
+
 def _verification_run_accepted(
     cmd: str, out_s: str, has_out: bool, _depth: int = 0, cwd_s: str = "", repo_s: str = ""
 ) -> bool:
@@ -1716,9 +1735,13 @@ def _verification_run_accepted(
             if not all(_verification_run_accepted(ns, out_s, has_out, _depth=_depth + 1, cwd_s=cwd_s, repo_s=repo_s) for ns in nested_scripts):
                 return False
 
-    has_or_mask = any(after[j]["sep_after"] == "||" for j in range(verif_indices[0], len(after)))
+    has_or_mask = any(
+        after[j]["sep_after"] == "||" and _or_rhs_masks_failure(after, j)
+        for j in range(verif_indices[0], len(after))
+    )
     any_masked = inline_masked or has_trap_mask or has_or_mask or any(
-        after[i]["sep_after"] == "|" or (after[i]["sep_after"] in (";", "\n") and i + 1 < len(after))
+        after[i]["sep_after"] == "|"
+        or (after[i]["sep_after"] in (";", "\n") and i + 1 < len(after))
         for i in verif_indices
     )
     if not any_masked:
@@ -1817,12 +1840,19 @@ def _verification_run_accepted(
                 for rv in rc_vars
             )
             if uses_direct_rc or uses_saved_rc:
-                non_empty = [ln.strip() for ln in norm_out.splitlines() if ln.strip()]
+                other_trailing = [e_o for idx_o, e_o in enumerate(trailing) if idx_o != t_idx]
+                eff_rc_out = _strip_echoed_literals(norm_out, other_trailing) if other_trailing else norm_out
+                non_empty = [ln.strip() for ln in eff_rc_out.splitlines() if ln.strip()]
                 if not non_empty:
                     printed_rc_ok = False
-                else:
+                elif t_idx == len(trailing) - 1:
                     m_rc = re.match(r"^(?:[A-Za-z_][A-Za-z0-9 _-]*\s*[=:]?\s*)?(\d+)$", non_empty[-1])
                     printed_rc_ok = bool(m_rc and int(m_rc.group(1)) == 0)
+                else:
+                    has_label = bool(re.search(r"[A-Za-z_][A-Za-z0-9 _-]*\s*[=:]", t_clean))
+                    rc_pat = re.compile(r"^[A-Za-z_][A-Za-z0-9 _-]*\s*[=:]\s*(\d+)$") if has_label else re.compile(r"^(\d+)$")
+                    rc_vals = [int(m_ln.group(1)) for ln in non_empty for m_ln in [rc_pat.match(ln)] if m_ln]
+                    printed_rc_ok = bool(rc_vals) and all(v == 0 for v in rc_vals)
 
     if rc_vars and trailing and not inline_masked and not has_trap_mask and not has_or_mask:
         last_t = str(trailing[-1]["seg_clean"]).strip()
@@ -3207,7 +3237,9 @@ def _has_overflowed_turn_unverified_edit(repo_root: Path | None, session_id: str
     return False
 
 
-def _collect_turn_edited_files(entries: list[dict], cwd: str | Path | None = None) -> set[str]:
+def _collect_turn_edited_files(
+    entries: list[dict], cwd: str | Path | None = None, *, commit_flag: list[bool] | None = None
+) -> set[str]:
     """Collect non-doc file paths edited in the current turn (works uniformly in both managed and unmanaged repos)."""
     start = max((i for i, e in enumerate(entries) if _is_user_prompt(e)), default=-1)
     turn = entries[start + 1 :]
@@ -3216,6 +3248,7 @@ def _collect_turn_edited_files(entries: list[dict], cwd: str | Path | None = Non
     base_cwd = (_safe_resolve(Path(str(cwd))) or Path(str(cwd))) if cwd else None
     base_repo = _find_repo_root(base_cwd) if base_cwd is not None else None
     out: set[str] = set()
+    ran_commit = False
 
     def _add_path(raw: str, cur_cwd: Path | None) -> None:
         ps = raw.strip()
@@ -3253,6 +3286,9 @@ def _collect_turn_edited_files(entries: list[dict], cwd: str | Path | None = Non
         if _is_run_tool(name):
             cmd = _command_of(parsed) if name in RUN_TOOLS else None
             if cmd:
+                nonlocal ran_commit
+                if re.search(r"\bgit\b(?:\s+-[A-Za-z]+(?:\s+\S+)?)*\s+(?:commit|merge|rebase|cherry-pick|revert|am)\b", cmd):
+                    ran_commit = True
                 for m_op, tgt in extract_shell_write_targets(cmd, cwd=t_cwd, repo_root=base_repo):
                     if m_op != "archive":
                         _add_path(tgt, t_cwd)
@@ -3260,6 +3296,8 @@ def _collect_turn_edited_files(entries: list[dict], cwd: str | Path | None = Non
     for kind, a, b, cid in _iter_turn_events(turn):
         if kind == "tool":
             _rec(str(a), b, cid)
+    if commit_flag is not None:
+        commit_flag.append(ran_commit)
     return out
 
 
@@ -3269,6 +3307,7 @@ def _sync_unverified_edit_receipt(
     *,
     unverified_files: set[str] | None = None,
     clear: bool = False,
+    turn_committed: bool = False,
 ) -> None:
     """Persist or clear `unverified_prod_hashes` without requiring a spec-managed baseline (works in unmanaged & warn-mode repos)."""
     if verif_root is None or not session_id:
@@ -3281,6 +3320,10 @@ def _sync_unverified_edit_receipt(
         if unver:
             unver = {}
             changed = True
+        if srec.get("cur_turn_write_paths") or srec.get("stop_completed") is not True:
+            srec["cur_turn_write_paths"] = []
+            srec["stop_completed"] = True
+            changed = True
     elif unverified_files:
         resolved_files: set[str] = set()
         opaque_pending = False
@@ -3289,8 +3332,8 @@ def _sync_unverified_edit_receipt(
                 opaque_pending = True
             else:
                 resolved_files.add(rel)
+        cur_dirty = _git_dirty_files(verif_root)
         if opaque_pending:
-            cur_dirty = _git_dirty_files(verif_root)
             if isinstance(cur_dirty, set):
                 base_dirty = {str(x) for x in (srec.get("baseline_dirty") or []) if isinstance(x, str)}
                 unchanged = _unchanged_baseline_dirty(verif_root, srec, base_dirty, cur_dirty) if base_dirty else set()
@@ -3300,7 +3343,7 @@ def _sync_unverified_edit_receipt(
                 }
                 if dirty_non_doc:
                     resolved_files.update(dirty_non_doc)
-                elif not resolved_files:
+                elif not resolved_files and turn_committed:
                     cur_head = read_git_head_fast(verif_root)
                     sentinel = f"head:{cur_head}" if cur_head else "1"
                     if unver.get("__TURN_EDITED__") != sentinel:
@@ -3310,12 +3353,29 @@ def _sync_unverified_edit_receipt(
                 if unver.get("__TURN_EDITED__") != "1":
                     unver["__TURN_EDITED__"] = "1"
                     changed = True
+        rr_ver = _safe_resolve(verif_root) or verif_root
         for rel in sorted(resolved_files):
+            if isinstance(cur_dirty, set) and not turn_committed:
+                p_chk = Path(rel) if Path(rel).is_absolute() else (verif_root / rel)
+                rp_chk = _safe_resolve(p_chk) or p_chk
+                try:
+                    rel_chk = rp_chk.relative_to(rr_ver).as_posix()
+                except ValueError:
+                    rel_chk = rel
+                if rel_chk not in cur_dirty:
+                    if rel in unver:
+                        del unver[rel]
+                        changed = True
+                    continue
             p = Path(rel) if Path(rel).is_absolute() else (verif_root / rel)
             h = _file_sha256(p) or "__DELETED__"
             if unver.get(rel) != h:
                 unver[rel] = h
                 changed = True
+        if srec.get("cur_turn_write_paths") or srec.get("stop_completed") is not True:
+            srec["cur_turn_write_paths"] = []
+            srec["stop_completed"] = True
+            changed = True
     if changed:
         srec["unverified_prod_hashes"] = unver
         _write_guard_session_receipt(verif_root, session_id, srec)
@@ -3771,13 +3831,13 @@ def active_harness_block_reason(
     is_pure_merge_or_archive = (last_merge_write >= 0 or last_archive_mv >= 0) and not turn_had_sync_edits
     synced_this_turn = edited_delta_spec or is_pure_merge_or_archive or (last_spec_drift >= last_sync_edit and last_spec_drift >= 0)
 
-    def _update_unsynced_watermark() -> None:
+    def _update_unsynced_watermark(*, exempt_reset: bool = False) -> None:
         if not (persist_on_allow and repo_root is not None and session_id):
             return
         srec_u = _read_guard_session_receipt(repo_root, session_id)
         if not isinstance(srec_u, dict):
             return
-        if synced_this_turn:
+        if synced_this_turn or exempt_reset:
             if srec_u.get("unsynced_prod_files") or srec_u.get("unsynced_code_turns"):
                 srec_u["unsynced_prod_files"] = []
                 srec_u["unsynced_code_turns"] = 0
@@ -3804,6 +3864,7 @@ def active_harness_block_reason(
     if not claiming:
         if git_block is not None:
             return git_block
+        exempt_nc_reset = False
         # Trigger cumulative drift gate on state (hard high-signal edit or >=3 consecutive unsynced code turns) regardless of prose wording
         if repo_root is not None and not synced_this_turn and (edited_prod_files or edited_signal_files):
             srec_nc = _read_guard_session_receipt(repo_root, session_id) if session_id else None
@@ -3816,6 +3877,8 @@ def active_harness_block_reason(
             if _has_active_spec_bearing_change(repo_root, agent_emergencies):
                 if hard_nc or (cum_t_nc >= 3 and bool(cum_p_nc) and not exempt_nc):
                     return SPEC_SYNC_REASON
+            if exempt_nc and not hard_nc:
+                exempt_nc_reset = True
         if persist_on_allow and repo_root is not None and session_id:
             _persist_reconciled_git_state(
                 repo_root, session_id, audited_living=audited_living, merged_living=merged_living,
@@ -3824,7 +3887,7 @@ def active_harness_block_reason(
                 clear_unverified_prod=ran_verify and not unverified_edit,
                 reconciled_state=recon_state,
             )
-            _update_unsynced_watermark()
+            _update_unsynced_watermark(exempt_reset=exempt_nc_reset)
         return None
 
     if git_block is not None:
@@ -3945,7 +4008,7 @@ def main() -> int:
         unverified, sb, ran_verify = _eval_verification_state(entries, final, cwd=cwd)
         tp_has_bytes = bool(entries) or (path.is_file() and path.stat().st_size > 0)
         if not unverified and not ran_verify and tp_has_bytes and not any(_is_user_prompt(e) for e in entries):
-            if _has_overflowed_turn_unverified_edit(cwd_root, sid):
+            if _has_overflowed_turn_unverified_edit(verif_root, sid):
                 unverified = True
                 if claims_success(_last_turn_text(entries, final)):
                     sb = True
@@ -3963,7 +4026,9 @@ def main() -> int:
             if ran_verify and not unverified:
                 _sync_unverified_edit_receipt(verif_root, sid, clear=True)
             elif unverified:
-                _sync_unverified_edit_receipt(verif_root, sid, unverified_files=_collect_turn_edited_files(entries, cwd) or {"__TURN_EDITED__"})
+                c_flag: list[bool] = []
+                ed_f = _collect_turn_edited_files(entries, cwd, commit_flag=c_flag)
+                _sync_unverified_edit_receipt(verif_root, sid, unverified_files=ed_f or {"__TURN_EDITED__"}, turn_committed=bool(c_flag and c_flag[0]))
             if is_agy:
                 print(json.dumps({"decision": "allow"}))
             return 0
@@ -3982,7 +4047,9 @@ def main() -> int:
                 )
 
         if unverified:
-            _sync_unverified_edit_receipt(verif_root, sid, unverified_files=_collect_turn_edited_files(entries, cwd) or {"__TURN_EDITED__"})
+            c_flag2: list[bool] = []
+            ed_f2 = _collect_turn_edited_files(entries, cwd, commit_flag=c_flag2)
+            _sync_unverified_edit_receipt(verif_root, sid, unverified_files=ed_f2 or {"__TURN_EDITED__"}, turn_committed=bool(c_flag2 and c_flag2[0]))
         elif ran_verify and not sb and not ah_reason and not review_block:
             _sync_unverified_edit_receipt(verif_root, sid, clear=True)
 
