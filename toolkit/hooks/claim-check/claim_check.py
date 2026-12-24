@@ -17,6 +17,7 @@ import hashlib
 import json
 import posixpath
 import re
+import subprocess
 import sys
 import tempfile
 import unicodedata
@@ -77,7 +78,7 @@ from _harness_common import (  # noqa: E402
     _strip_dot_slash,
     _strip_markdown_fences,
     _tool_cwd,
-    _write_receipt,
+    _update_receipt,
     log_guard_warning,
     read_guard_mode,
 )
@@ -259,9 +260,12 @@ CHANGE_ARCHIVE_PATH_RE = re.compile(r"(?:^|/)(?:openspec/|specs/)?changes/")
 LIVING_SPEC_REL_FALLBACK_RE = re.compile(r"(?:^|/)(?:openspec/)?specs/(?!changes(?:/|$))(?:[^/\s'\"]+/)*spec\.md$")
 ALL_REDIR_STRIP_RE = re.compile(rf"""(?:\d+)?(?:&>>?|>>?|>\|\s*|<>|<&|>&|<)\s*{_SHELL_WORD_ATOM_PAT}""")
 
+_AGENT_CFG_DIR_RE = re.compile(r"^(?:\.claude|\.codex|\.agent|\.agents|\.gemini|\.cursor)/", re.I)
 HIGH_SIGNAL_SYNC_RE = re.compile(
-    r"(?:^|/)(?:config|rules|rules-source)/|golden|(?:^|/)openapi[^/]*$|\.(?:proto|graphql)$|"
-    r"(?:^|/)[^/]*register[^/]*\.md$|(?:^|/)issue-tracker\.md$",
+    r"(?:^|/)(?:config|rules|rules-source|golden|golden[-_]?cases?)/|"
+    r"(?:^|/)(?:tests?|__tests__|fixtures|testdata)/[^/]*golden|"
+    r"(?:^|/)openapi[^/]*\.(?:ya?ml|json)$|\.(?:proto|graphql)$|"
+    r"(?:^|/)(?:rule|decision|risk|schema|api|contract|change|issue)[-_]register\.md$|(?:^|/)issue-tracker\.md$",
     re.I,
 )
 SPEC_SYNC_EXEMPT_RE = re.compile(
@@ -1925,17 +1929,33 @@ _INV_B_NON_CODE_BINARY_SUFFIXES = (
     ".png", ".jpg", ".jpeg", ".gif", ".webp", ".ico", ".pdf",
     ".zip", ".tar", ".gz", ".tgz", ".whl", ".egg",
 )
+_INV_B_LOCKFILE_BASENAMES = frozenset({
+    "cargo.lock", "package-lock.json", "pnpm-lock.yaml", "yarn.lock",
+    "bun.lock", "bun.lockb", "uv.lock", "poetry.lock", "pipfile.lock",
+    "gemfile.lock", "go.sum", "composer.lock", "flake.lock", "mix.lock",
+    "pubspec.lock", "podfile.lock", "package.resolved",
+})
+_INV_B_SNAPSHOT_SUFFIXES = (".snap", ".snapshot")
 
 
-def _is_inv_b_candidate(rel: str, verif_root: Path, captured_outs: set[str]) -> bool:
+def _is_inv_b_candidate(
+    rel: str, verif_root: Path, captured_outs: set[str], *, for_passing_verif: bool = False
+) -> bool:
     if rel in captured_outs or _is_reconcile_noise(rel, repo_root=verif_root):
         return False
     rl = rel.strip().lower()
+    base = Path(rl).name
+    if for_passing_verif and (
+        base in _INV_B_LOCKFILE_BASENAMES
+        or rl.endswith(_INV_B_SNAPSHOT_SUFFIXES)
+        or "/__snapshots__/" in f"/{rl}"
+    ):
+        return False
     return not (
         rl.endswith(DOC_SUFFIXES)
         or rl.endswith(BACKUP_SUFFIXES)
         or rl.endswith(_INV_B_NON_CODE_BINARY_SUFFIXES)
-        or Path(rl).name == ".openspec.yaml"
+        or base == ".openspec.yaml"
     )
 
 
@@ -1959,6 +1979,8 @@ def _tip_diff_vs_ref_snap(
     cur_oids: dict[str, str],
     captured_outs: set[str],
     prefix: str,
+    *,
+    for_passing_verif: bool = False,
 ) -> set[str]:
     """Return unverified code paths where `tip_sha` differs from `(ref_head, ref_wt_oids)`."""
     diff_ps = (_git_paths_changed_between(verif_root, ref_head, tip_sha) or set()) if (ref_head and tip_sha != ref_head) else set()
@@ -1966,7 +1988,7 @@ def _tip_diff_vs_ref_snap(
     if not raw_tip:
         return set()
     _prime_git_ignored_cache(verif_root, raw_tip)
-    tip_cands = [r for r in sorted(raw_tip) if _is_inv_b_candidate(r, verif_root, captured_outs)]
+    tip_cands = [r for r in sorted(raw_tip) if _is_inv_b_candidate(r, verif_root, captured_outs, for_passing_verif=for_passing_verif)]
     if not tip_cands:
         return set()
     tip_oids = _ls_blob_oids(verif_root, tip_sha, tip_cands, prefix)
@@ -1984,6 +2006,21 @@ def _tip_diff_vs_ref_snap(
     return unver
 
 
+def _is_git_ancestor(verif_root: Path, maybe_anc: str, desc: str) -> bool:
+    if not maybe_anc or not desc:
+        return False
+    if maybe_anc == desc:
+        return True
+    try:
+        r = subprocess.run(
+            ["git", "merge-base", "--is-ancestor", maybe_anc, desc],
+            cwd=verif_root, capture_output=True, check=False, timeout=2,
+        )
+        return r.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
 def _inspect_new_branch_tips_vs_ref(
     verif_root: Path,
     srec: dict,
@@ -1996,8 +2033,9 @@ def _inspect_new_branch_tips_vs_ref(
     prefix: str,
     *,
     passing_verif_snaps: list[tuple[str, dict[str, str]]] | None = None,
-) -> tuple[bool, set[str]]:
-    """Return `(has_new_tips, unverified_paths)` for local branch tips created in THIS worktree's own `HEAD` reflog this turn."""
+    for_passing_verif: bool = False,
+) -> tuple[bool, set[str], bool]:
+    """Return `(has_new_tips, unverified_paths, last_ref_on_new_tip)` for non-ancestor local branch tips created in THIS worktree's `HEAD` reflog."""
     base_refs = srec.get("baseline_refs") if isinstance(srec.get("baseline_refs"), dict) else {}
     old_shas = {
         h for h in (
@@ -2011,17 +2049,31 @@ def _inspect_new_branch_tips_vs_ref(
     start_len = srec.get("turn_start_reflog_len")
     wt_created = _git_worktree_turn_commit_shas(verif_root, int(start_len) if isinstance(start_len, int) else 0)
     if not wt_created:
-        return False, set()
+        return False, set(), False
     live_tips = _git_local_branch_tips(verif_root)
-    new_tips = sorted(sha for sha in (wt_created & live_tips) if sha not in old_shas)
+    new_tips = [
+        sha for sha in sorted(wt_created & live_tips)
+        if sha not in old_shas and not _is_git_ancestor(verif_root, sha, cur_head)
+    ]
     if not new_tips:
-        return False, set()
+        return False, set(), False
     ref_pool: list[tuple[str, dict[str, str]]] = list(passing_verif_snaps) if passing_verif_snaps else [(ref_head, ref_wt_oids)]
     unverified_across_tips: set[str] = set()
+    last_ref_on_new_tip = False
     for tip_sha in new_tips:
+        if for_passing_verif and not last_ref_on_new_tip:
+            d_last = _tip_diff_vs_ref_snap(
+                verif_root, tip_sha, ref_head, ref_wt_oids, cur_dirty, cur_oids, captured_outs, prefix,
+                for_passing_verif=for_passing_verif,
+            )
+            if not d_last:
+                last_ref_on_new_tip = True
         best_diff: set[str] | None = None
         for r_h, r_w in ref_pool:
-            d_tip = _tip_diff_vs_ref_snap(verif_root, tip_sha, r_h, r_w, cur_dirty, cur_oids, captured_outs, prefix)
+            d_tip = _tip_diff_vs_ref_snap(
+                verif_root, tip_sha, r_h, r_w, cur_dirty, cur_oids, captured_outs, prefix,
+                for_passing_verif=for_passing_verif,
+            )
             if not d_tip:
                 best_diff = set()
                 break
@@ -2029,7 +2081,7 @@ def _inspect_new_branch_tips_vs_ref(
                 best_diff = d_tip
         if best_diff:
             unverified_across_tips.update(best_diff)
-    return True, unverified_across_tips
+    return True, unverified_across_tips, last_ref_on_new_tip
 
 
 def _git_code_changed_since(
@@ -2039,6 +2091,7 @@ def _git_code_changed_since(
     ref_wt_oids: dict[str, str],
     *,
     passing_verif_snaps: list[tuple[str, dict[str, str]]] | None = None,
+    for_passing_verif: bool = False,
 ) -> set[str]:
     """Invariant B: exact set of code/tracked files whose Git blob OID changed between `(ref_head, ref_wt_oids)` and Stop."""
     cur_dirty = _git_dirty_files(verif_root)
@@ -2061,7 +2114,7 @@ def _git_code_changed_since(
     changed: set[str] = set()
     if raw_cands:
         _prime_git_ignored_cache(verif_root, raw_cands)
-        cands = [rel for rel in sorted(raw_cands) if _is_inv_b_candidate(rel, verif_root, captured_outs)]
+        cands = [rel for rel in sorted(raw_cands) if _is_inv_b_candidate(rel, verif_root, captured_outs, for_passing_verif=for_passing_verif)]
         if cands:
             dirty_cands = [r for r in cands if r in cur_dirty]
             cur_oids = _git_working_tree_oids(verif_root, dirty_cands, expected_oids=ref_wt_oids) if dirty_cands else {}
@@ -2078,21 +2131,29 @@ def _git_code_changed_since(
                 oid_stop = cur_oids.get(rel, "__DELETED__") if rel in cur_dirty else stop_head_oids.get(rel, "__ABSENT__")
                 if oid_stop != oid_ref:
                     changed.add(rel)
-    # When on a pre-existing HEAD (`git switch main`), inspect ONLY branch tips created in THIS worktree's own HEAD reflog
-    if cur_head and _is_preexisting_commit(verif_root, cur_head, srec):
-        has_new_tips, tip_unver = _inspect_new_branch_tips_vs_ref(
+    # Inspect non-ancestor local branch tips created in THIS worktree's own HEAD reflog regardless of current HEAD
+    if cur_head:
+        has_new_tips, tip_unver, last_ref_on_new_tip = _inspect_new_branch_tips_vs_ref(
             verif_root, srec, cur_head, ref_head, ref_wt_oids, cur_dirty, cur_oids, captured_outs, prefix,
             passing_verif_snaps=passing_verif_snaps,
+            for_passing_verif=for_passing_verif,
         )
         if tip_unver:
             changed.update(tip_unver)
-        elif has_new_tips and changed and all(rel not in cur_dirty for rel in changed):
+        elif (
+            _is_preexisting_commit(verif_root, cur_head, srec)
+            and has_new_tips
+            and last_ref_on_new_tip
+            and changed
+            and all(rel not in cur_dirty for rel in changed)
+            and not (cur_head != ref_head and _srec_has_pending_unverified_on_disk(verif_root, srec))
+        ):
             return set()
     return changed
 
 
 def _align_exec_snapshots(exec_events: list[dict[str, object]], exec_snaps: list[dict]) -> list[int | None]:
-    """Two-pass alignment: exact `tid` first, then backward suffix `sig` alignment (handles subagents & >4MB tails)."""
+    """Two-pass alignment: exact `tid` first, then bounded backward suffix `sig` alignment (never stealing claimed or mismatched `tid`s)."""
     ev_to_snap: list[int | None] = [None] * len(exec_events)
     tid_to_snap: dict[str, int] = {}
     for idx_s, sn in enumerate(exec_snaps):
@@ -2103,16 +2164,25 @@ def _align_exec_snapshots(exec_events: list[dict[str, object]], exec_snaps: list
         et_id = str(ev.get("tid") or "")
         if et_id and et_id in tid_to_snap:
             ev_to_snap[idx_e] = tid_to_snap[et_id]
+    claimed_snaps = {s for s in ev_to_snap if s is not None}
     hi = len(exec_snaps) - 1
     for idx_e in range(len(exec_events) - 1, -1, -1):
         matched = ev_to_snap[idx_e]
         if matched is not None:
             hi = min(hi, matched - 1)
             continue
+        lo = max((m for m in ev_to_snap[:idx_e] if m is not None), default=-1)
         sig_e = str(exec_events[idx_e].get("sig") or "")
-        for idx_s in range(hi, -1, -1):
+        et_id = str(exec_events[idx_e].get("tid") or "")
+        for idx_s in range(hi, lo, -1):
+            if idx_s in claimed_snaps:
+                continue
+            st_id = str(exec_snaps[idx_s].get("tid") or "")
+            if et_id and st_id and et_id != st_id:
+                continue
             if exec_snaps[idx_s].get("sig") == sig_e:
                 ev_to_snap[idx_e] = idx_s
+                claimed_snaps.add(idx_s)
                 hi = idx_s - 1
                 break
     return ev_to_snap
@@ -2126,6 +2196,7 @@ def _eval_verification_state(
     *,
     verif_root: Path | None = None,
     git_changed_sink: set[str] | None = None,
+    post_verif_changed_sink: set[str] | None = None,
     transcript_path: Path | None = None,
 ) -> tuple[bool, bool, bool]:
     """Return `(has_unverified_edit, blocks_completion_claim, ran_verified_check)` for the current turn."""
@@ -2219,7 +2290,7 @@ def _eval_verification_state(
                 if sub_g and sub_g[0] in ("commit", "merge", "rebase", "cherry-pick", "am"):
                     has_commit = True
                     continue
-            if _entry_writes(ent):
+            if _entry_writes(ent) or _is_verification_segment(str(ent.get("seg") or ""), ent.get("writes"), tokens=toks_r):
                 return None
         return (reverted, has_commit) if reverted else None
 
@@ -2484,7 +2555,7 @@ def _eval_verification_state(
                 ref_head = str(ref_snap.get("head") or "")
                 ref_wt = ref_snap.get("wt_oids") if isinstance(ref_snap.get("wt_oids"), dict) else {}
                 changed_after = _git_code_changed_since(
-                    eff_root, srec_v, ref_head, ref_wt, passing_verif_snaps=passing_snaps
+                    eff_root, srec_v, ref_head, ref_wt, passing_verif_snaps=passing_snaps, for_passing_verif=True
                 )
             else:
                 changed_after = set()
@@ -2492,6 +2563,8 @@ def _eval_verification_state(
             unverified = True
             if git_changed_sink is not None:
                 git_changed_sink.update(changed_after)
+            if last_run >= 0 and post_verif_changed_sink is not None:
+                post_verif_changed_sink.update(changed_after)
     return unverified, unverified and claims_success(text), (False if unverified else last_run >= 0)
 
 
@@ -2535,7 +2608,11 @@ def _clear_turn_receipt_fields(srec: dict) -> None:
 def _write_guard_session_receipt(repo_root: Path, session_id: str, data: dict) -> None:
     if not session_id:
         return
-    _write_receipt(_receipt_dir(), _session_receipt_key(repo_root, session_id), data)
+    def _replace(rec: dict) -> bool:
+        rec.clear()
+        rec.update(data)
+        return True
+    _update_receipt(_receipt_dir(), _session_receipt_key(repo_root, session_id), _replace)
 
 
 def _norm_rel_path(
@@ -2582,7 +2659,7 @@ def _is_living_spec_path(raw: str, repo_root: Path | None, cwd_path: Path | None
 
 
 def _is_high_signal_sync_path(rel: str) -> bool:
-    if not rel or rel.startswith(("specs/", "openspec/", "changes/", ".harness/")):
+    if not rel or rel.startswith(("specs/", "openspec/", "changes/", ".harness/")) or _AGENT_CFG_DIR_RE.match(rel):
         return False
     return bool(HIGH_SIGNAL_SYNC_RE.search(rel))
 
@@ -3238,9 +3315,16 @@ def _git_reconcile_block_reason(
     )
     checked_wt_oids: dict[str, str] = {}
     unchanged_base = _unchanged_baseline_dirty(repo_root, srec, baseline, cur_dirty, wt_oids_sink=checked_wt_oids)
+    cur_turn_writes = {str(x) for x in (srec.get("cur_turn_write_paths") or []) if isinstance(x, str)}
     raw_newly_dirty = {
         r for r in ((cur_dirty - unchanged_base) | committed_since)
-        if r not in captured_outs and not _is_reconcile_noise(r, repo_root=repo_root)
+        if r not in captured_outs
+        and not _is_reconcile_noise(r, repo_root=repo_root)
+        and not (
+            r.lower().endswith((".sqlite", ".sqlite3", ".db", ".db-wal", ".db-shm"))
+            and r not in cur_turn_writes
+            and r not in committed_since
+        )
     }
     newly_dirty = _filter_external_working_tree_files(
         repo_root, raw_newly_dirty, srec, session_created_shas, committed_since=committed_since, cur_dirty=cur_dirty
@@ -3740,13 +3824,7 @@ def _sync_unverified_edit_receipt(
         _write_guard_session_receipt(verif_root, session_id, srec)
 
 
-def _has_pending_unverified_edit(repo_root: Path | None, session_id: str) -> bool:
-    """True when a prior neutral or Stop-retried turn left an unverified code edit still present on disk."""
-    if repo_root is None or not session_id:
-        return False
-    srec = _read_guard_session_receipt(repo_root, session_id)
-    if not isinstance(srec, dict):
-        return False
+def _srec_has_pending_unverified_on_disk(repo_root: Path, srec: dict) -> bool:
     unver = srec.get("unverified_prod_hashes")
     if not isinstance(unver, dict) or not unver:
         return False
@@ -3763,6 +3841,14 @@ def _has_pending_unverified_edit(repo_root: Path | None, session_id: str) -> boo
         if (_file_sha256(p) or "__DELETED__") == saved_h:
             return True
     return False
+
+
+def _has_pending_unverified_edit(repo_root: Path | None, session_id: str) -> bool:
+    """True when a prior neutral or Stop-retried turn left an unverified code edit still present on disk."""
+    if repo_root is None or not session_id:
+        return False
+    srec = _read_guard_session_receipt(repo_root, session_id)
+    return isinstance(srec, dict) and _srec_has_pending_unverified_on_disk(repo_root, srec)
 
 
 def _extract_archive_mv_dest(seg: str, cur_cwd: Path | None) -> Path | None:
@@ -3867,6 +3953,21 @@ def _scan_turn_harness_events(entries: list[dict], cwd: str | None) -> dict[str,
     }
     pty_session_cwds: dict[str, Path] = {}
     persistent_cwd: list[Path | None] = [cwd_path]
+    session_repo_root = _safe_resolve(_find_repo_root(cwd_path)) if cwd_path is not None else None
+
+    def _is_in_session_workspace(target_p: Path | None) -> bool:
+        if session_repo_root is None or target_p is None:
+            return True
+        tr = _safe_resolve(target_p) or target_p
+        if tr == session_repo_root:
+            return True
+        for base, child in ((session_repo_root, tr), (tr, session_repo_root)):
+            try:
+                child.relative_to(base)
+                return True
+            except ValueError:
+                pass
+        return False
 
     def _ensure_root(raw_p: str, active_cwd: Path | None) -> Path | None:
         nonlocal repo_root, repo_root_res
@@ -3876,7 +3977,7 @@ def _scan_turn_harness_events(entries: list[dict], cwd: str | None) -> dict[str,
         if not p.is_absolute() and active_cwd is not None:
             p = active_cwd / p
         found = _find_managed_root(p)
-        if found is not None:
+        if found is not None and _is_in_session_workspace(found):
             repo_root = found
             repo_root_res = _safe_resolve(found)
             norm_cache.clear()
@@ -3992,7 +4093,6 @@ def _scan_turn_harness_events(entries: list[dict], cwd: str | None) -> dict[str,
 
             arch_kind = _archive_segment_kind(seg_clean)
             if arch_kind == "mv":
-                st["last_archive_mv"] = max(st["last_archive_mv"], seg_step)
                 dest_p: Path | None = None
                 for cand_cwd in (cur_cwd, cwd_path, repo_root):
                     if cand_cwd is None:
@@ -4000,29 +4100,47 @@ def _scan_turn_harness_events(entries: list[dict], cwd: str | None) -> dict[str,
                     dest_p = _extract_archive_mv_dest(seg_clean, cand_cwd)
                     if dest_p is not None:
                         break
-                if dest_p is not None:
-                    if repo_root is None:
-                        _ensure_root(str(dest_p), None)
-                    if dest_p not in st["archive_mv_dests"]:
-                        st["archive_mv_dests"].append(dest_p)
+                arch_target_p = dest_p if dest_p is not None else cur_cwd
+                if _is_in_session_workspace(arch_target_p):
+                    st["last_archive_mv"] = max(st["last_archive_mv"], seg_step)
+                    if dest_p is not None:
+                        if repo_root is None:
+                            _ensure_root(str(dest_p), None)
+                        if dest_p not in st["archive_mv_dests"]:
+                            st["archive_mv_dests"].append(dest_p)
                 prev_sep, prev_was_false = sep_after, False
                 continue
             if arch_kind == "mkdir":
                 prev_sep, prev_was_false = sep_after, False
                 continue
             if spec_kind is not None:
+                spec_toks = _shlex_tokens(seg_clean)
+                spec_target_args: list[str] = []
+                for idx_st, st_tok in enumerate(spec_toks):
+                    if st_tok in ("--specs", "--root") and idx_st + 1 < len(spec_toks):
+                        spec_target_args.append(spec_toks[idx_st + 1])
+                    elif st_tok.startswith(("--specs=", "--root=")):
+                        spec_target_args.append(st_tok.split("=", 1)[1])
+                    elif idx_st >= 2 and not st_tok.startswith("-") and Path(st_tok).name not in ("spec_check.py", "check_indexes.py"):
+                        spec_target_args.append(st_tok)
+                spec_in_ws = True
+                if spec_target_args:
+                    resolved_spec_ps = []
+                    for raw_sa in spec_target_args:
+                        sp_a = Path(_expand_tilde(raw_sa.strip("<>'\"")))
+                        if not sp_a.is_absolute() and cur_cwd is not None:
+                            sp_a = cur_cwd / sp_a
+                        resolved_spec_ps.append(sp_a)
+                    spec_in_ws = any(_is_in_session_workspace(sp_a) for sp_a in resolved_spec_ps)
+                else:
+                    spec_in_ws = _is_in_session_workspace(cur_cwd)
+                if not spec_in_ws:
+                    prev_sep, prev_was_false = sep_after, False
+                    continue
                 if repo_root is None and _ensure_root(".", cur_cwd) is None:
-                    spec_toks = _shlex_tokens(seg_clean)
-                    for idx_st, st_tok in enumerate(spec_toks):
-                        if st_tok in ("--specs", "--root") and idx_st + 1 < len(spec_toks):
-                            if _ensure_root(spec_toks[idx_st + 1], cur_cwd) is not None:
-                                break
-                        elif st_tok.startswith(("--specs=", "--root=")):
-                            if _ensure_root(st_tok.split("=", 1)[1], cur_cwd) is not None:
-                                break
-                        elif idx_st >= 2 and not st_tok.startswith("-") and Path(st_tok).name not in ("spec_check.py", "check_indexes.py"):
-                            if _ensure_root(st_tok, cur_cwd) is not None:
-                                break
+                    for raw_sa in spec_target_args:
+                        if _ensure_root(raw_sa, cur_cwd) is not None:
+                            break
                 if spec_kind == "init":
                     m_init = re.search(r"\binit\s+([^\s'\";&|]+)", seg_clean)
                     if m_init and not m_init.group(1).startswith("-"):
@@ -4287,9 +4405,9 @@ def active_harness_block_reason(
             hard_nc = bool(edited_signal_files and other_prod_nc)
             exempt_nc = bool(SPEC_SYNC_EXEMPT_RE.search(text))
             if _has_active_spec_bearing_change(repo_root, agent_emergencies):
-                if hard_nc or (cum_t_nc >= 3 and bool(cum_p_nc) and not exempt_nc):
+                if (hard_nc or (cum_t_nc >= 3 and bool(cum_p_nc))) and not exempt_nc:
                     return SPEC_SYNC_REASON
-            if exempt_nc and not hard_nc:
+            if exempt_nc:
                 exempt_nc_reset = True
         if persist_on_allow and repo_root is not None and session_id:
             _persist_reconciled_git_state(
@@ -4344,10 +4462,10 @@ def active_harness_block_reason(
         multi_file_sync = len(cum_prod) >= 2 or (cum_turns >= 3 and bool(cum_prod))
         exempt_stated = bool(SPEC_SYNC_EXEMPT_RE.search(text))
         if _has_active_spec_bearing_change(repo_root, agent_emergencies):
-            if hard_sync or (multi_file_sync and not exempt_stated):
+            if (hard_sync or multi_file_sync) and not exempt_stated:
                 return SPEC_SYNC_REASON
         if persist_on_allow and isinstance(srec_sync, dict) and session_id:
-            if exempt_stated and not hard_sync:
+            if exempt_stated:
                 srec_sync["unsynced_prod_files"] = []
                 srec_sync["unsynced_code_turns"] = 0
             else:
@@ -4419,8 +4537,10 @@ def main() -> int:
 
         entries = _entries(path)
         git_unver_files: set[str] = set()
+        post_verif_changed: set[str] = set()
         unverified, sb, ran_verify = _eval_verification_state(
-            entries, final, cwd=cwd, session_id=sid, verif_root=verif_root, git_changed_sink=git_unver_files, transcript_path=path
+            entries, final, cwd=cwd, session_id=sid, verif_root=verif_root,
+            git_changed_sink=git_unver_files, post_verif_changed_sink=post_verif_changed, transcript_path=path,
         )
         tp_has_bytes = bool(entries) or (path.is_file() and path.stat().st_size > 0)
         if not unverified and not ran_verify and tp_has_bytes and not any(_is_user_prompt(e) for e in entries):
@@ -4489,7 +4609,19 @@ def main() -> int:
                 _clear_turn_receipt_fields(srec_done)
                 _write_guard_session_receipt(verif_root, sid, srec_done)
 
-        sb_reason = PENDING_UNVERIFIED_REASON if sb_from_pending else REASON
+        if sb_from_pending:
+            sb_reason = PENDING_UNVERIFIED_REASON
+        elif post_verif_changed:
+            changed_s = ", ".join(sorted(post_verif_changed)[:5])
+            if len(post_verif_changed) > 5:
+                changed_s += f" (+{len(post_verif_changed) - 5} more)"
+            sb_reason = (
+                f"Files changed during or after verification ({changed_s}), so your message's success "
+                "claim is stale. Re-run the verification command on the current state and report what "
+                "ran, where, and the result, or state explicitly that it is unverified."
+            )
+        else:
+            sb_reason = REASON
         if sb and ah_reason:
             print(json.dumps({"decision": block_decision, "reason": f"{sb_reason}\n\nAlso required: {ah_reason}"}))
         elif sb:

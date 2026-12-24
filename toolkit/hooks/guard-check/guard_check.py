@@ -2763,6 +2763,7 @@ def evaluate(payload: dict) -> dict:
     cwd = Path(str(cwd_raw)) if cwd_raw else Path.cwd()
     eff_cwd = _tool_cwd(_parse_args(tool_input), cwd) or cwd
     cwd_repo_root = _find_repo_root(eff_cwd)
+    payload_repo_root = _find_repo_root(cwd)
     early_segs: dict[tuple[str, str, str], list[dict[str, object]]] = {}
     early_targets = _extract_edit_targets(
         tool_name, tool_input, cwd=cwd, repo_root=cwd_repo_root, parsed_segments_out=early_segs
@@ -2789,6 +2790,18 @@ def evaluate(payload: dict) -> dict:
             raw_path=tp_path_ev,
         )
         return hashlib.sha256(raw_fp.encode("utf-8")).hexdigest()[:12] if raw_fp else ""
+
+    is_exec_ev = tool_name in EXEC_TOOLS or _is_mcp_run_checks(tool_name) or tool_name == "exec"
+    tn_low_ev = tool_name.lower()
+    parsed_ev = _parse_args(tool_input)
+    is_non_exec_verif_ev = bool(
+        tn_low_ev.startswith(RUN_TOOL_PREFIXES)
+        or "claude_browser__" in tn_low_ev
+        or (_is_mcp_apply_edits(tool_name) and isinstance(parsed_ev, dict) and isinstance(parsed_ev.get("verify"), str) and parsed_ev.get("verify").strip())
+    )
+    is_mutating_or_exec_ev = bool(early_targets) or is_non_exec_verif_ev or (
+        is_exec_ev and any(not _is_strictly_readonly_shell_cmd(c) for c in _extract_shell_commands(tool_name, tool_input))
+    )
 
     if cwd_managed is not None and session_id:
         if tp_path_ev is not None or is_agy:
@@ -2818,24 +2831,34 @@ def evaluate(payload: dict) -> dict:
             if not is_readonly_tool and not only_prop_restore:
                 return _deny(is_agy, prop_inv_err_early, is_claude=is_claude)
     elif cwd_managed is None and session_id and cwd_repo_root is not None:
-        is_exec_u = tool_name in EXEC_TOOLS or _is_mcp_run_checks(tool_name) or tool_name == "exec"
-        tn_low_u = tool_name.lower()
-        parsed_u = _parse_args(tool_input)
-        is_non_exec_verif_u = bool(
-            tn_low_u.startswith(RUN_TOOL_PREFIXES)
-            or "claude_browser__" in tn_low_u
-            or (_is_mcp_apply_edits(tool_name) and isinstance(parsed_u, dict) and isinstance(parsed_u.get("verify"), str) and parsed_u.get("verify").strip())
-        )
-        is_mutating_or_exec = bool(early_targets) or is_non_exec_verif_u or (
-            is_exec_u and any(not _is_strictly_readonly_shell_cmd(c) for c in _extract_shell_commands(tool_name, tool_input))
-        )
-        if is_mutating_or_exec:
+        if is_mutating_or_exec_ev:
             if tp_path_ev is not None or is_agy:
                 turn_transcript_fp = _compute_transcript_fp()
             if not resolved_turn_fp:
                 resolved_turn_fp = turn_transcript_fp
             _sync_unmanaged_turn_git_snapshot(
                 gdir, cwd_repo_root, session_id, resolved_turn_fp, turn_transcript_fp=turn_transcript_fp
+            )
+
+    # Monorepo root parity: when tool explicitly passes `cwd`/`workdir` into a sub-package, also sync `payload["cwd"]`'s root
+    if (
+        session_id
+        and payload_repo_root is not None
+        and payload_repo_root != cwd_managed
+        and payload_repo_root != cwd_repo_root
+        and is_mutating_or_exec_ev
+    ):
+        if not turn_transcript_fp and (tp_path_ev is not None or is_agy):
+            turn_transcript_fp = _compute_transcript_fp()
+        if not resolved_turn_fp:
+            resolved_turn_fp = turn_transcript_fp
+        if _is_managed_repo_dir(payload_repo_root):
+            _sync_session_receipt(
+                gdir, payload_repo_root, session_id, resolved_turn_fp, turn_transcript_fp=turn_transcript_fp
+            )
+        elif _find_git_worktree_root(payload_repo_root) is not None:
+            _sync_unmanaged_turn_git_snapshot(
+                gdir, payload_repo_root, session_id, resolved_turn_fp, turn_transcript_fp=turn_transcript_fp
             )
 
     def _allow_with_notice(extra_roots: list[Path] | None = None) -> dict:
@@ -2856,8 +2879,10 @@ def evaluate(payload: dict) -> dict:
                 or tn_low_a.startswith(RUN_TOOL_PREFIXES)
                 or "claude_browser__" in tn_low_a
             )
-            if cwd_repo_root is not None and cwd_repo_root not in rec_roots and is_trackable_call:
-                rec_roots.append(cwd_repo_root)
+            if is_trackable_call:
+                for cand_rr in (cwd_repo_root, payload_repo_root):
+                    if cand_rr is not None and cand_rr not in rec_roots:
+                        rec_roots.append(cand_rr)
             for rr in rec_roots:
                 _record_allowed_turn_action(
                     gdir, rr, session_id, tool_name, tool_input, early_targets, eff_cwd,

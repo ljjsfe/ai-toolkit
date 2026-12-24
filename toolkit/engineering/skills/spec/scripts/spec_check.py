@@ -79,7 +79,7 @@ NON_PROD_PREFIXES = (
     "build/", "dist/", "out/", "target/", ".cache/", "coverage/",
 )
 TEST_DIR_SEG_RE = re.compile(
-    r"(?:^|/)(?:tests?|__tests__|androidTest|unitTests?|integrationTests?|e2e)/",
+    r"(?:^|/)(?:tests?|__tests__|testdata|fixtures|__snapshots__|androidTest|unitTests?|integrationTests?|e2e)/",
     re.I,
 )
 COMPANION_CONFIG_BASENAMES = frozenset({
@@ -111,13 +111,15 @@ UNTRACKED_ARTIFACT_SUFFIXES = (
     ".tsbuildinfo",
 )
 UNTRACKED_REPORT_BASENAME_RE = re.compile(
-    r"^(?:build[-_]?info|build[-_]?manifest|test[-_]?results|coverage[-_]?summary|"
+    r"^(?:build[-_]?info|build[-_]?manifest|test[-_]?results|coverage|coverage[-_]?summary|"
     r"coverage[-_]?final|playwright[-_]?report|vitest[-_]?results|jest[-_]?results)\.json$",
     re.I,
 )
 _SOURCE_TREE_DIRS = frozenset({
     "src", "lib", "app", "pkg", "internal", "cmd", "components", "locales", "i18n", "schemas", "config",
 })
+_UNTRACKED_MEDIA_TEST_SUFFIXES = (".png", ".jpg", ".jpeg", ".gif", ".webp", ".pdf")
+_NON_TEST_ASSET_DIRS = _SOURCE_TREE_DIRS | frozenset({"public", "static", "assets"})
 CAPTURE_TXT_BASENAME_RE = re.compile(
     r"^(?:results|test[-_]?results|pytest[-_]?out|test[-_]?out|out|output|stdout|stderr|benchmark|profile)[^/]*\.txt$",
     re.I,
@@ -569,7 +571,8 @@ def is_ephemeral_artifact(rel_path: str, repo_root: Path | None = None) -> bool:
         return True
     is_bin_art = low.endswith(UNTRACKED_ARTIFACT_SUFFIXES)
     is_rep_art = bool(UNTRACKED_REPORT_BASENAME_RE.match(base)) and not any(p.lower() in _SOURCE_TREE_DIRS for p in parts[:-1])
-    if (is_bin_art or is_rep_art) and not _is_git_tracked_rel(repo_root, norm_p):
+    is_media_art = low.endswith(_UNTRACKED_MEDIA_TEST_SUFFIXES) and not any(p.lower() in _NON_TEST_ASSET_DIRS for p in parts[:-1])
+    if (is_bin_art or is_rep_art or is_media_art) and not _is_git_tracked_rel(repo_root, norm_p):
         return True
     return False
 

@@ -88,7 +88,7 @@ NON_PROD_PREFIXES = (
     "build/", "dist/", "out/", "target/", ".cache/", "coverage/",
 )
 TEST_DIR_SEG_RE = re.compile(
-    r"(?:^|/)(?:tests?|__tests__|androidTest|unitTests?|integrationTests?|e2e)/",
+    r"(?:^|/)(?:tests?|__tests__|testdata|fixtures|__snapshots__|androidTest|unitTests?|integrationTests?|e2e)/",
     re.I,
 )
 COMPANION_CONFIG_BASENAMES = frozenset({
@@ -129,13 +129,15 @@ UNTRACKED_ARTIFACT_SUFFIXES = (
     ".tsbuildinfo",
 )
 UNTRACKED_REPORT_BASENAME_RE = re.compile(
-    r"^(?:build[-_]?info|build[-_]?manifest|test[-_]?results|coverage[-_]?summary|"
+    r"^(?:build[-_]?info|build[-_]?manifest|test[-_]?results|coverage|coverage[-_]?summary|"
     r"coverage[-_]?final|playwright[-_]?report|vitest[-_]?results|jest[-_]?results)\.json$",
     re.I,
 )
 _SOURCE_TREE_DIRS = frozenset({
     "src", "lib", "app", "pkg", "internal", "cmd", "components", "locales", "i18n", "schemas", "config",
 })
+_UNTRACKED_MEDIA_TEST_SUFFIXES = (".png", ".jpg", ".jpeg", ".gif", ".webp", ".pdf")
+_NON_TEST_ASSET_DIRS = _SOURCE_TREE_DIRS | frozenset({"public", "static", "assets"})
 CAPTURE_TXT_BASENAME_RE = re.compile(
     r"^(?:log|results|test[-_]?results|pytest[-_]?out|test[-_]?out|out|output|stdout|stderr|benchmark|profile)[^/]*\.txt$",
     re.I,
@@ -670,7 +672,8 @@ def _is_untracked_runtime_artifact(rel_path: str, repo_root: Path | None = None)
     base = parts[-1] if parts else ""
     is_bin_art = low.endswith(UNTRACKED_ARTIFACT_SUFFIXES)
     is_rep_art = bool(UNTRACKED_REPORT_BASENAME_RE.match(base)) and not any(p in _SOURCE_TREE_DIRS for p in parts[:-1])
-    if not (is_bin_art or is_rep_art):
+    is_media_art = low.endswith(_UNTRACKED_MEDIA_TEST_SUFFIXES) and not any(p in _NON_TEST_ASSET_DIRS for p in parts[:-1])
+    if not (is_bin_art or is_rep_art or is_media_art):
         return False
     if repo_root is not None:
         rr = _safe_resolve(repo_root)
@@ -699,13 +702,18 @@ def _is_ephemeral_or_ignored_path(
             return False
         low_base = parts[-1].lower()
         in_src_tree = any(pt.lower() in _SOURCE_TREE_DIRS for pt in parts[:-1])
+        in_asset_dir = any(pt.lower() in _NON_TEST_ASSET_DIRS for pt in parts[:-1])
         if (
             low_base.endswith(CAPTURE_SUFFIXES)
             or low_base.endswith(EPHEMERAL_GLOB_SUFFIXES)
             or CAPTURE_TXT_BASENAME_RE.match(low_base)
             or (
                 allow_untracked_runtime_artifacts
-                and (low_base.endswith(UNTRACKED_ARTIFACT_SUFFIXES) or (UNTRACKED_REPORT_BASENAME_RE.match(low_base) and not in_src_tree))
+                and (
+                    low_base.endswith(UNTRACKED_ARTIFACT_SUFFIXES)
+                    or (UNTRACKED_REPORT_BASENAME_RE.match(low_base) and not in_src_tree)
+                    or (low_base.endswith(_UNTRACKED_MEDIA_TEST_SUFFIXES) and not in_asset_dir)
+                )
             )
         ):
             return True
