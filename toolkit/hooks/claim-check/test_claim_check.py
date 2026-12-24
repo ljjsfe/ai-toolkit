@@ -5298,6 +5298,220 @@ class ClaimCheckTests(unittest.TestCase):
                     f"P1-2 Turn-2 unlock escaped (git={use_git}): {pr_g2.stdout}",
                 )
 
+    def test_e44b08d_audit_invariant_b_v2_monorepo_archive_taint_and_claims(self) -> None:
+        """Table-driven regressions for e44b08d Opus + Carbon P1/P2 root-cause fixes."""
+        guard_hook = Path(__file__).resolve().parent.parent / "guard-check" / "guard_check.py"
+        spec_cli = Path(__file__).resolve().parents[2] / "engineering" / "skills" / "spec" / "scripts" / "spec_check.py"
+        idx_cli = Path(__file__).resolve().parents[2] / "engineering" / "skills" / "spec" / "scripts" / "check_indexes.py"
+
+        # 1. Opus P2-2: partial-pass fractions (a < b vs a == b) & suffix-scoped failure/incompletion reporting
+        for benign in (
+            "Some tests pass, but auth fails.",
+            "7 of 10 tests pass.",
+            "3/5 checks pass.",
+            "Tests: 12 passed, 1 failed.",
+            "Almost done; the API is still missing.",
+            "Tests pass, but 2 integration checks are failing.",
+            "单测通过了，但登录接口仍然失败。",
+        ):
+            self.assertFalse(claims_success(benign), f"Partial/failing report falsely blocked: {benign}")
+        for real_claim in (
+            "10 of 10 tests pass.",
+            "5/5 tests pass.",
+            "Tests: 12 passed, 0 failed.",
+            "All tests pass, with no failing tests.",
+            "Fixed the failing auth test; all tests pass.",
+            "Resolved the broken build and everything works.",
+        ):
+            self.assertTrue(claims_success(real_claim), f"Real completion claim missed: {real_claim}")
+
+        # 2. Invariant B v2 table-driven matrix (Opus P1-1..P1-3, P2-1 + Carbon P1-2)
+        sed_cmd = "sed -i.bak 's/1/2/' src/a.py && rm src/a.py.bak"
+        v_cmd = f"{sys.executable} -m unittest discover -s tests"
+        matrix = [
+            ("opus_p1_1_sed_test_grep_exit1", [sed_cmd, v_cmd, "grep -rn TODO src/a.py"], False),
+            ("opus_p1_2_post_test_bash_gen", [sed_cmd, v_cmd, "bash scripts/gen.sh"], True),
+            ("opus_p1_2_standalone_bash_gen", ["bash scripts/gen.sh"], True),
+            ("opus_p1_2_benign_bash_test", [sed_cmd, "bash scripts/test.sh"], False),
+            ("opus_p1_3_chained_test_and_python_rewrite", [sed_cmd, f"{v_cmd} && {sys.executable} -c \"open('src/a.py','a').write('x=1\\n')\""], True),
+            ("opus_p1_3_chained_test_and_codemod", [sed_cmd, f"{v_cmd} && {sys.executable} tools/codemod.py"], True),
+            ("opus_p1_3_chained_test_and_bash_gen", [sed_cmd, f"{v_cmd} && bash scripts/gen.sh"], True),
+            ("opus_p1_3_benign_codemod_then_test", [f"{sys.executable} tools/codemod.py && {v_cmd}"], False),
+            ("opus_p1_3_benign_sed_test_and_print", [f"{sed_cmd} && {v_cmd} && {sys.executable} -c \"print('ok')\""], False),
+            ("opus_p2_1_codemod_test_print", [f"{sys.executable} tools/codemod.py", v_cmd, f"{sys.executable} -c \"print(len(open('src/a.py').read()))\""], False),
+            ("opus_p2_1_codemod_verify_py", [f"{sys.executable} tools/codemod.py", f"{sys.executable} scripts/verify.py"], False),
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            td = Path(tmp)
+            for idx_c, (label, cmds, expect_block) in enumerate(matrix):
+                r = td / f"case_{idx_c}"
+                (r / "src").mkdir(parents=True)
+                (r / "tests").mkdir(parents=True)
+                (r / "scripts").mkdir(parents=True)
+                (r / "tools").mkdir(parents=True)
+                (r / "src" / "a.py").write_text("a = 1\n", encoding="utf-8")
+                (r / "tests" / "test_a.py").write_text("import unittest\nclass T(unittest.TestCase):\n  def test_ok(self): pass\n", encoding="utf-8")
+                (r / "scripts" / "gen.sh").write_text("echo 'g = 1' >> src/a.py\n", encoding="utf-8")
+                (r / "scripts" / "test.sh").write_text("echo 'ok'\n", encoding="utf-8")
+                (r / "scripts" / "verify.py").write_text("print('ok')\n", encoding="utf-8")
+                (r / "tools" / "codemod.py").write_text("open('src/a.py','a').write('c = 1\\n')\n", encoding="utf-8")
+                for c in (["git", "init", "-q"], ["git", "config", "user.email", "t@e.com"], ["git", "config", "user.name", "T"], ["git", "add", "."], ["git", "commit", "-qm", "init"]):
+                    subprocess.run(c, cwd=r, check=True, capture_output=True)
+                env = dict(os.environ, TOOLKIT_GUARD_DIR=str(td / f"g_{idx_c}"), TOOLKIT_GUARD_MODE="enforce")
+                tr = td / f"tr_{idx_c}.jsonl"
+                tr.write_text(json.dumps({"type": "user", "uuid": "u1", "message": {"content": "go"}}) + "\n", encoding="utf-8")
+                for step_i, cmd_s in enumerate(cmds):
+                    subprocess.run(
+                        [sys.executable, str(guard_hook)],
+                        input=json.dumps({"hook_event_name": "PreToolUse", "session_id": f"s{idx_c}", "turn_id": "t1", "transcript_path": str(tr), "cwd": str(r), "tool_name": "Bash", "tool_input": {"command": cmd_s}}),
+                        text=True, capture_output=True, env=env, check=True,
+                    )
+                    pr = subprocess.run(cmd_s, shell=True, cwd=r, text=True, capture_output=True, env=env)
+                    out_txt = (f"Exit code: {pr.returncode}\n" if pr.returncode else "") + pr.stdout + pr.stderr
+                    with tr.open("a", encoding="utf-8") as fh:
+                        fh.write(json.dumps({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": f"c{step_i}", "name": "Bash", "input": {"command": cmd_s}}]}}) + "\n")
+                        fh.write(json.dumps({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": f"c{step_i}", "is_error": pr.returncode != 0, "content": out_txt}]}}) + "\n")
+                with tr.open("a", encoding="utf-8") as fh:
+                    fh.write(json.dumps({"type": "assistant", "message": {"content": [{"type": "text", "text": "Fixed; all tests pass."}]}}) + "\n")
+                st = subprocess.run(
+                    [sys.executable, str(HOOK)],
+                    input=json.dumps({"hook_event_name": "Stop", "session_id": f"s{idx_c}", "transcript_path": str(tr), "cwd": str(r), "last_assistant_message": "Fixed; all tests pass."}),
+                    text=True, capture_output=True, env=env, check=True,
+                )
+                blocked = bool(st.stdout.strip() and json.loads(st.stdout)["decision"] == "block")
+                self.assertEqual(blocked, expect_block, f"Matrix case {label} failed: got blocked={blocked}, out={st.stdout.strip()}")
+
+            # 3. Carbon P1-2: mcp_*_run_checks mutating script blocked, read-only verify allowed
+            r_mc = td / "mcp_case"
+            (r_mc / "src").mkdir(parents=True)
+            (r_mc / "tools").mkdir(parents=True)
+            (r_mc / "scripts").mkdir(parents=True)
+            (r_mc / "src" / "a.py").write_text("a = 1\n", encoding="utf-8")
+            (r_mc / "tools" / "codemod.py").write_text("open('src/a.py','a').write('c = 1\\n')\n", encoding="utf-8")
+            (r_mc / "scripts" / "verify.py").write_text("print('ok')\n", encoding="utf-8")
+            for c in (["git", "init", "-q"], ["git", "config", "user.email", "t@e.com"], ["git", "config", "user.name", "T"], ["git", "add", "."], ["git", "commit", "-qm", "init"]):
+                subprocess.run(c, cwd=r_mc, check=True, capture_output=True)
+            env_mc = dict(os.environ, TOOLKIT_GUARD_DIR=str(td / "g_mc"), TOOLKIT_GUARD_MODE="enforce")
+            tr_mc = td / "tr_mc.jsonl"
+            tr_mc.write_text(json.dumps({"type": "user", "uuid": "m1", "message": {"content": "run checks"}}) + "\n", encoding="utf-8")
+            mc_inp = {"cwd": str(r_mc), "commands": [{"command": f"{sys.executable} tools/codemod.py"}]}
+            subprocess.run(
+                [sys.executable, str(guard_hook)],
+                input=json.dumps({"hook_event_name": "PreToolUse", "session_id": "smc", "turn_id": "t1", "transcript_path": str(tr_mc), "cwd": str(r_mc), "tool_name": "mcp_agy-fast_fast_run_checks", "tool_input": mc_inp}),
+                text=True, capture_output=True, env=env_mc, check=True,
+            )
+            subprocess.run([sys.executable, "tools/codemod.py"], cwd=r_mc, check=True)
+            with tr_mc.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "mc1", "name": "mcp_agy-fast_fast_run_checks", "input": mc_inp}]}}) + "\n")
+                fh.write(json.dumps({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "mc1", "content": "Checks: 1/1 passed"}]}}) + "\n")
+                fh.write(json.dumps({"type": "assistant", "message": {"content": [{"type": "text", "text": "Fixed; all tests pass."}]}}) + "\n")
+            st_mc = subprocess.run(
+                [sys.executable, str(HOOK)],
+                input=json.dumps({"hook_event_name": "Stop", "session_id": "smc", "transcript_path": str(tr_mc), "cwd": str(r_mc), "last_assistant_message": "Fixed; all tests pass."}),
+                text=True, capture_output=True, env=env_mc, check=True,
+            )
+            self.assertTrue(st_mc.stdout.strip() and json.loads(st_mc.stdout)["decision"] == "block", f"MCP run_checks codemod escaped: {st_mc.stdout}")
+
+            # 4. Carbon P1-1: split-turn monorepo archive from monorepo root + skip_specs zero-delta split-turn archive
+            mono = td / "mono"
+            api = mono / "packages" / "api"
+            (api / "src").mkdir(parents=True)
+            (api / "src" / "a.py").write_text("x = 1\n", encoding="utf-8")
+            subprocess.run([sys.executable, str(spec_cli), "init", "--dir", "specs", "--root", str(api)], check=True, capture_output=True)
+            ch = api / "specs" / "changes" / "api-ttl"
+            (ch / "specs" / "auth").mkdir(parents=True)
+            (ch / "proposal.md").write_text("# P\n\n## Why\n" + "A" * 60 + "\n\n## What changes\n- A\n\n## Non-goals\n- N\n\n## Decisions needing sign-off\n- [x] [DEC-01] Ok\n", encoding="utf-8")
+            (ch / "specs" / "auth" / "spec.md").write_text("# auth\n\n## Purpose\nAuth TTL.\n\n## ADDED Requirements\n\n### Requirement: [REQ-AUTH-001] TTL\nThe system SHALL expire sessions.\n\n#### Scenario: S\n- **WHEN** idle\n- **THEN** 401\n", encoding="utf-8")
+            (ch / "tasks.md").write_text("## File Plan\n- [Modify] `src/a.py`\n\n## Tasks\n- [x] 1.1 TTL [REQ-AUTH-001] [DEC-01] — verify: pytest\n", encoding="utf-8")
+            for c in (["git", "init", "-q"], ["git", "config", "user.email", "t@e.com"], ["git", "config", "user.name", "T"], ["git", "add", "."], ["git", "commit", "-qm", "init"]):
+                subprocess.run(c, cwd=mono, check=True, capture_output=True)
+            env_m = dict(os.environ, TOOLKIT_GUARD_DIR=str(td / "g_mono"), TOOLKIT_GUARD_MODE="enforce")
+            tp_m = td / "tp_mono.jsonl"
+            cmd_m1 = f"{sys.executable} {spec_cli} merge packages/api/specs/changes/api-ttl --specs packages/api/specs --write && cd packages/api && {sys.executable} {spec_cli} audit specs && {sys.executable} {idx_cli} --root . --sync"
+            tp_m.write_text(json.dumps({"type": "user", "uuid": "m1", "message": {"content": "merge and audit"}}) + "\n", encoding="utf-8")
+            subprocess.run([sys.executable, str(guard_hook)], cwd=mono, env=env_m, input=json.dumps({"hook_event_name": "PreToolUse", "session_id": "smono", "cwd": str(mono), "transcript_path": str(tp_m), "tool_name": "Bash", "tool_input": {"command": cmd_m1}}), text=True, capture_output=True, check=True)
+            out_m1 = subprocess.run(["/bin/sh", "-c", cmd_m1], cwd=mono, env=env_m, capture_output=True, text=True, check=True).stdout
+            with tp_m.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "m1", "name": "Bash", "input": {"command": cmd_m1}}]}}) + "\n")
+                fh.write(json.dumps({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "m1", "content": out_m1}]}}) + "\n")
+                fh.write(json.dumps({"type": "assistant", "message": {"content": [{"type": "text", "text": "Merged and audited."}]}}) + "\n")
+            s_m1 = subprocess.run([sys.executable, str(HOOK)], cwd=mono, env=env_m, input=json.dumps({"hook_event_name": "Stop", "session_id": "smono", "cwd": str(mono), "transcript_path": str(tp_m), "last_assistant_message": "Merged and audited."}), capture_output=True, text=True, check=True)
+            self.assertEqual(s_m1.stdout.strip(), "", f"Monorepo Turn 1 Stop failed: {s_m1.stdout}")
+            cmd_m2 = "mkdir -p packages/api/specs/changes/archive && mv packages/api/specs/changes/api-ttl packages/api/specs/changes/archive/2026-12-24-api-ttl"
+            with tp_m.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps({"type": "user", "uuid": "m2", "message": {"content": "archive now"}}) + "\n")
+            subprocess.run([sys.executable, str(guard_hook)], cwd=mono, env=env_m, input=json.dumps({"hook_event_name": "PreToolUse", "session_id": "smono", "cwd": str(mono), "transcript_path": str(tp_m), "tool_name": "Bash", "tool_input": {"command": cmd_m2}}), text=True, capture_output=True, check=True)
+            subprocess.run(["/bin/sh", "-c", cmd_m2], cwd=mono, env=env_m, check=True)
+            with tp_m.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "m2", "name": "Bash", "input": {"command": cmd_m2}}]}}) + "\n")
+                fh.write(json.dumps({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "m2", "content": ""}]}}) + "\n")
+                fh.write(json.dumps({"type": "assistant", "message": {"content": [{"type": "text", "text": "Archived cleanly; archive is complete."}]}}) + "\n")
+            s_m2 = subprocess.run([sys.executable, str(HOOK)], cwd=mono, env=env_m, input=json.dumps({"hook_event_name": "Stop", "session_id": "smono", "cwd": str(mono), "transcript_path": str(tp_m), "last_assistant_message": "Archived cleanly; archive is complete."}), capture_output=True, text=True, check=True)
+            self.assertEqual(s_m2.stdout.strip(), "", f"Carbon P1-1 monorepo split-turn archive falsely blocked: {s_m2.stdout}")
+
+            # Zero-delta (`skip_specs: true`) split-turn archive after audit -> ALLOW
+            rz = td / "zero_delta"
+            (rz / "src").mkdir(parents=True)
+            (rz / "src" / "a.py").write_text("x = 1\n", encoding="utf-8")
+            subprocess.run([sys.executable, str(spec_cli), "init", "--dir", "specs", "--root", str(rz)], check=True, capture_output=True)
+            chz = rz / "specs" / "changes" / "chore-cleanup"
+            chz.mkdir(parents=True)
+            (chz / ".openspec.yaml").write_text("skip_specs: true\n", encoding="utf-8")
+            (chz / "proposal.md").write_text("# Chore\n\n## Why\n" + "C" * 60 + "\n\n## What changes\n- Cleanup\n\n## Non-goals\n- N\n\n## Decisions needing sign-off\n- [x] [DEC-01] Ok\n", encoding="utf-8")
+            (chz / "tasks.md").write_text("## File Plan\n- [Modify] `src/a.py`\n\n## Tasks\n- [x] 1.1 Cleanup [DEC-01]\n", encoding="utf-8")
+            for c in (["git", "init", "-q"], ["git", "config", "user.email", "t@e.com"], ["git", "config", "user.name", "T"], ["git", "add", "."], ["git", "commit", "-qm", "init"]):
+                subprocess.run(c, cwd=rz, check=True, capture_output=True)
+            env_z = dict(os.environ, TOOLKIT_GUARD_DIR=str(td / "g_zero"), TOOLKIT_GUARD_MODE="enforce")
+            tp_z = td / "tp_z.jsonl"
+            cmd_z1 = f"{sys.executable} {spec_cli} audit specs && {sys.executable} {idx_cli} --root . --sync"
+            tp_z.write_text(json.dumps({"type": "user", "uuid": "z1", "message": {"content": "audit"}}) + "\n", encoding="utf-8")
+            subprocess.run([sys.executable, str(guard_hook)], cwd=rz, env=env_z, input=json.dumps({"hook_event_name": "PreToolUse", "session_id": "sz", "cwd": str(rz), "transcript_path": str(tp_z), "tool_name": "Bash", "tool_input": {"command": cmd_z1}}), text=True, capture_output=True, check=True)
+            out_z1 = subprocess.run(["/bin/sh", "-c", cmd_z1], cwd=rz, env=env_z, capture_output=True, text=True, check=True).stdout
+            with tp_z.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "z1", "name": "Bash", "input": {"command": cmd_z1}}]}}) + "\n")
+                fh.write(json.dumps({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "z1", "content": out_z1}]}}) + "\n")
+                fh.write(json.dumps({"type": "assistant", "message": {"content": [{"type": "text", "text": "Audited."}]}}) + "\n")
+            self.assertEqual(subprocess.run([sys.executable, str(HOOK)], cwd=rz, env=env_z, input=json.dumps({"hook_event_name": "Stop", "session_id": "sz", "cwd": str(rz), "transcript_path": str(tp_z), "last_assistant_message": "Audited."}), capture_output=True, text=True, check=True).stdout.strip(), "")
+            cmd_z2 = "mkdir -p specs/changes/archive && mv specs/changes/chore-cleanup specs/changes/archive/2026-12-24-chore-cleanup"
+            with tp_z.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps({"type": "user", "uuid": "z2", "message": {"content": "archive"}}) + "\n")
+            subprocess.run([sys.executable, str(guard_hook)], cwd=rz, env=env_z, input=json.dumps({"hook_event_name": "PreToolUse", "session_id": "sz", "cwd": str(rz), "transcript_path": str(tp_z), "tool_name": "Bash", "tool_input": {"command": cmd_z2}}), text=True, capture_output=True, check=True)
+            subprocess.run(["/bin/sh", "-c", cmd_z2], cwd=rz, env=env_z, check=True)
+            with tp_z.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "z2", "name": "Bash", "input": {"command": cmd_z2}}]}}) + "\n")
+                fh.write(json.dumps({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "z2", "content": ""}]}}) + "\n")
+                fh.write(json.dumps({"type": "assistant", "message": {"content": [{"type": "text", "text": "Archived; archive is complete."}]}}) + "\n")
+            s_z2 = subprocess.run([sys.executable, str(HOOK)], cwd=rz, env=env_z, input=json.dumps({"hook_event_name": "Stop", "session_id": "sz", "cwd": str(rz), "transcript_path": str(tp_z), "last_assistant_message": "Archived; archive is complete."}), capture_output=True, text=True, check=True)
+            self.assertEqual(s_z2.stdout.strip(), "", f"Carbon P1-1 skip_specs split-turn archive falsely blocked: {s_z2.stdout}")
+
+            # 5. Carbon P2-1: same-turn opaque deletion of newly added [DEC-01] persists taint across Stop retry into Turn 2
+            rd = td / "del_taint"
+            (rd / "specs" / "changes" / "c1" / "specs" / "core").mkdir(parents=True)
+            (rd / "src").mkdir(parents=True)
+            (rd / "src" / "a.py").write_text("a = 1\n", encoding="utf-8")
+            prop_d = rd / "specs" / "changes" / "c1" / "proposal.md"
+            (rd / "specs" / "changes" / "c1" / "specs" / "core" / "spec.md").write_text("## ADDED Requirements\n\n### Requirement: Core [REQ-CORE-01]\nThe system SHALL work.\n\n#### Scenario: Basic\n- WHEN run\n- THEN ok\n", encoding="utf-8")
+            (rd / "specs" / "changes" / "c1" / "tasks.md").write_text("## File Plan\n- [Modify] `src/a.py`\n\n- [ ] 1.1 work [REQ-CORE-01]\n", encoding="utf-8")
+            env_d = dict(os.environ, TOOLKIT_GUARD_DIR=str(td / "g_del"), TOOLKIT_GUARD_MODE="enforce")
+            tr_d = td / "tr_del.jsonl"
+            tr_d.write_text(json.dumps({"type": "user", "uuid": "d1", "message": {"content": "draft"}}) + "\n", encoding="utf-8")
+            prop_txt_open = "# C1\n\n## Why\n" + "D" * 60 + "\n\n## What Changes\n- x\n\n## Non-goals\n- n\n\n## Decisions needing sign-off\n- [ ] [DEC-01] Decide\n"
+            subprocess.run([sys.executable, str(guard_hook)], cwd=rd, env=env_d, input=json.dumps({"hook_event_name": "PreToolUse", "session_id": "sdel", "turn_id": "t1", "transcript_path": str(tr_d), "cwd": str(rd), "tool_name": "Write", "tool_input": {"file_path": str(prop_d), "content": prop_txt_open}}), text=True, capture_output=True, check=True)
+            prop_d.write_text(prop_txt_open, encoding="utf-8")
+            subprocess.run([sys.executable, str(guard_hook)], cwd=rd, env=env_d, input=json.dumps({"hook_event_name": "PreToolUse", "session_id": "sdel", "turn_id": "t1", "transcript_path": str(tr_d), "cwd": str(rd), "tool_name": "Bash", "tool_input": {"command": f"{sys.executable} -c 'pass'"}}), text=True, capture_output=True, check=True)
+            prop_d.write_text("# C1\n\n## Why\n" + "D" * 60 + "\n\n## What Changes\n- x\n\n## Non-goals\n- n\n\n## Decisions needing sign-off\nNone\n", encoding="utf-8")
+            with tr_d.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "d1", "name": "Bash", "input": {"command": f"{sys.executable} -c 'pass'"}}]}}) + "\n")
+                fh.write(json.dumps({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "d1", "content": ""}]}}) + "\n")
+                fh.write(json.dumps({"type": "assistant", "message": {"content": [{"type": "text", "text": "Drafted."}]}}) + "\n")
+            sd1 = subprocess.run([sys.executable, str(HOOK)], cwd=rd, env=env_d, input=json.dumps({"hook_event_name": "Stop", "session_id": "sdel", "transcript_path": str(tr_d), "cwd": str(rd), "last_assistant_message": "Drafted."}), text=True, capture_output=True, check=True)
+            self.assertTrue(sd1.stdout.strip() and json.loads(sd1.stdout)["decision"] == "block")
+            subprocess.run([sys.executable, str(HOOK)], cwd=rd, env=env_d, input=json.dumps({"hook_event_name": "Stop", "session_id": "sdel", "transcript_path": str(tr_d), "cwd": str(rd), "last_assistant_message": "Drafted.", "stop_hook_active": True}), text=True, capture_output=True, check=True)
+            with tr_d.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps({"type": "user", "uuid": "d2", "message": {"content": "ok continue"}}) + "\n")
+            gd2 = subprocess.run([sys.executable, str(guard_hook)], cwd=rd, env=env_d, input=json.dumps({"hook_event_name": "PreToolUse", "session_id": "sdel", "turn_id": "t2", "transcript_path": str(tr_d), "cwd": str(rd), "tool_name": "Edit", "tool_input": {"file_path": str(rd / "src" / "a.py"), "old_string": "1", "new_string": "2"}}), text=True, capture_output=True, check=True)
+            self.assertEqual(json.loads(gd2.stdout).get("hookSpecificOutput", {}).get("permissionDecision"), "deny", f"Carbon P2-1 deletion taint escaped Turn 2: {gd2.stdout}")
+
 
 if __name__ == "__main__":
     unittest.main()

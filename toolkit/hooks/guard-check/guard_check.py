@@ -35,7 +35,6 @@ for _mod_dir in (str(_HOOK_DIR), str(_HOOK_DIR.parent)):
 import _harness_common as _hc  # noqa: E402
 from _harness_common import (  # noqa: E402
     CHECKED_DEC_RE,
-    DOC_SUFFIXES,
     EDIT_TOOLS,
     EXEC_TOOLS,
     LIVING_SPEC_PATH_RE,
@@ -1494,26 +1493,38 @@ def _is_denied_result(res: dict, is_agy: bool) -> bool:
     return isinstance(hso, dict) and hso.get("permissionDecision") == "deny"
 
 
-def _flush_pending_write_oids(repo_root: Path, srec: dict) -> bool:
-    """Hash recently-allowed structured/shell write targets on disk before the next tool runs (O(edited files))."""
-    if not _safe_exists(repo_root / ".git"):
+def _record_exec_pre_snapshot(repo_root: Path, srec: dict, cmds: list[str]) -> bool:
+    """Record ground-truth `(HEAD, dirty_wt_oids)` right BEFORE an allowed exec command runs (Invariant B)."""
+    if not cmds or not _safe_exists(repo_root / ".git"):
         return False
-    changed = False
-    for pend_key, oid_key in (
-        ("pending_structured_paths", "structured_edit_wt_oids"),
-        ("pending_shell_write_paths", "shell_write_wt_oids"),
-    ):
-        pend = srec.get(pend_key)
-        if not isinstance(pend, list) or not pend:
-            continue
-        uniq = sorted({str(p) for p in pend if isinstance(p, str) and p})
-        if uniq:
-            cur_map = dict(srec.get(oid_key) or {}) if isinstance(srec.get(oid_key), dict) else {}
-            cur_map.update(_git_working_tree_oids(repo_root, uniq))
-            srec[oid_key] = cur_map
-        srec[pend_key] = []
-        changed = True
-    return changed
+    if "turn_start_head" not in srec or srec.get("stop_completed") is True:
+        return False
+    sig = hashlib.sha256("\n".join(cmds).encode("utf-8", errors="replace")).hexdigest()[:12]
+    snaps = list(srec.get("turn_exec_snaps") or []) if isinstance(srec.get("turn_exec_snaps"), list) else []
+    turn_mutated = bool(srec.get("cur_turn_had_exec")) or bool(srec.get("cur_turn_write_paths"))
+    if not turn_mutated and isinstance(srec.get("turn_start_wt_oids"), dict):
+        head = str(srec.get("turn_start_head") or "")
+        wt_oids = dict(srec["turn_start_wt_oids"])
+    else:
+        head = read_git_head_fast(repo_root)
+        d_now = _git_dirty_files(repo_root)
+        if d_now is None:
+            return False
+        prev_hint = (
+            snaps[-1].get("wt_oids")
+            if snaps and isinstance(snaps[-1], dict) and isinstance(snaps[-1].get("wt_oids"), dict)
+            else (
+                srec.get("turn_start_wt_oids")
+                if isinstance(srec.get("turn_start_wt_oids"), dict)
+                else (srec.get("baseline_wt_oids") if isinstance(srec.get("baseline_wt_oids"), dict) else None)
+            )
+        )
+        wt_oids = _git_working_tree_oids(repo_root, d_now, expected_oids=prev_hint)
+    snaps.append({"sig": sig, "head": head, "wt_oids": wt_oids})
+    if len(snaps) > 64:
+        snaps = snaps[-64:]
+    srec["turn_exec_snaps"] = snaps
+    return True
 
 
 def _persist_proposal_taint(gdir: Path, sess_key: str, srec: dict, tainted_map: dict[str, list[str]]) -> None:
@@ -1589,15 +1600,10 @@ def _sync_session_receipt(gdir: Path, repo_root: Path, session_id: str, cur_turn
         srec["turn_start_checked_decs"] = _snapshot_active_checked_proposals(repo_root)
         srec["turn_added_decs"] = {}
         s_changed = True
-    # Invariant B: turn-start Git snapshot & post-Edit OID tracking for language-agnostic unverified-edit detection
+    # Invariant B: turn-start Git snapshot & per-exec pre-snapshot timeline for language-agnostic unverified-edit detection
     turn_had_any_mutation = bool(srec.get("cur_turn_had_exec")) or bool(srec.get("cur_turn_write_paths"))
     if is_new_turn:
-        srec["pending_structured_paths"] = []
-        srec["structured_edit_wt_oids"] = {}
-        srec["pending_shell_write_paths"] = []
-        srec["shell_write_wt_oids"] = {}
-        s_changed = True
-    elif _flush_pending_write_oids(repo_root, srec):
+        srec["turn_exec_snaps"] = []
         s_changed = True
     if is_new_turn or "turn_start_head" not in srec or not turn_had_any_mutation:
         h_turn = read_git_head_fast(repo_root)
@@ -1619,7 +1625,7 @@ def _sync_session_receipt(gdir: Path, repo_root: Path, session_id: str, cur_turn
 def _sync_unmanaged_turn_git_snapshot(
     gdir: Path, repo_root: Path, session_id: str, cur_turn_fp: str
 ) -> None:
-    """Snapshot turn-start Git OIDs & flush post-Edit OIDs in unmanaged Git repos for Stop Invariant B."""
+    """Snapshot turn-start Git OIDs once per turn in unmanaged Git repos for Stop Invariant B."""
     if not session_id or not _safe_exists(repo_root / ".git"):
         return
     sess_key = f"sess:{repo_root}:{session_id}"
@@ -1628,15 +1634,12 @@ def _sync_unmanaged_turn_git_snapshot(
     prev_fp = str(srec.get("turn_verif_fp") or "")
     is_new_turn = was_stop or (bool(cur_turn_fp) and cur_turn_fp != prev_fp) or ("turn_start_head" not in srec)
     if not is_new_turn:
-        if _flush_pending_write_oids(repo_root, srec):
-            _write_receipt(gdir, sess_key, srec)
         return
     srec["turn_verif_fp"] = cur_turn_fp
     srec["stop_completed"] = False
-    srec["pending_structured_paths"] = []
-    srec["structured_edit_wt_oids"] = {}
-    srec["pending_shell_write_paths"] = []
-    srec["shell_write_wt_oids"] = {}
+    srec["cur_turn_write_paths"] = []
+    srec["cur_turn_had_exec"] = False
+    srec["turn_exec_snaps"] = []
     if "baseline_refs" not in srec:
         r0 = _git_all_refs(repo_root)
         if r0:
@@ -1660,12 +1663,16 @@ def _record_allowed_turn_action(
     targets: list[tuple[str, str]],
     eff_cwd: Path,
 ) -> None:
-    """Persist write paths, non-read-only exec flag, and capture outputs ONLY after tool execution is allowed."""
+    """Persist pre-exec Git snapshots, write paths, exec flags, and capture outputs ONLY after tool execution is allowed."""
     if not session_id:
         return
     sess_key = f"sess:{repo_root}:{session_id}"
     srec = _read_receipt(gdir, sess_key)
     s_changed = False
+    is_exec_call = tool_name in EXEC_TOOLS or _is_mcp_run_checks(tool_name) or tool_name == "exec"
+    exec_cmds = _extract_shell_commands(tool_name, tool_input) if is_exec_call else []
+    if exec_cmds and _record_exec_pre_snapshot(repo_root, srec, exec_cmds):
+        s_changed = True
     if "last_turn_head" not in srec or srec.get("stop_completed") is True:
         h_now = read_git_head_fast(repo_root)
         if h_now and srec.get("last_turn_head") != h_now:
@@ -1674,28 +1681,18 @@ def _record_allowed_turn_action(
     if targets:
         ci_m = _is_case_insensitive_fs(repo_root)
         turn_w = set(srec.get("cur_turn_write_paths") or [])
-        is_structured = tool_name in EDIT_TOOLS or _is_mcp_apply_edits(tool_name)
-        pend_key = "pending_structured_paths" if is_structured else "pending_shell_write_paths"
-        pend_w = set(srec.get(pend_key) or [])
         for _, raw_t in targets:
             rel_t = _resolve_rel(raw_t, eff_cwd, repo_root, case_insensitive=ci_m)
             if rel_t:
                 turn_w.add(rel_t)
-                rl_t = rel_t.strip().lower()
-                if not (rl_t.endswith(DOC_SUFFIXES) or Path(rl_t).name == ".openspec.yaml"):
-                    pend_w.add(rel_t)
         if sorted(turn_w) != (srec.get("cur_turn_write_paths") or []):
             srec["cur_turn_write_paths"] = sorted(turn_w)
-            s_changed = True
-        if _safe_exists(repo_root / ".git") and sorted(pend_w) != (srec.get(pend_key) or []):
-            srec[pend_key] = sorted(pend_w)
             s_changed = True
         if srec.get("stop_completed") is True:
             srec["stop_completed"] = False
             s_changed = True
-    if tool_name in EXEC_TOOLS or _is_mcp_run_checks(tool_name):
-        cmds = _extract_shell_commands(tool_name, tool_input)
-        if any(not _is_strictly_readonly_shell_cmd(c) for c in cmds):
+    if exec_cmds:
+        if any(not _is_strictly_readonly_shell_cmd(c) for c in exec_cmds):
             if not srec.get("cur_turn_had_exec"):
                 srec["cur_turn_had_exec"] = True
                 s_changed = True
@@ -2492,9 +2489,9 @@ def evaluate(payload: dict) -> dict:
             if not is_readonly_tool and not only_prop_restore:
                 return _deny(is_agy, prop_inv_err_early, is_claude=is_claude)
     elif cwd_managed is None and session_id and cwd_repo_root is not None:
+        is_exec_u = tool_name in EXEC_TOOLS or _is_mcp_run_checks(tool_name) or tool_name == "exec"
         is_mutating_or_exec = bool(early_targets) or (
-            (tool_name in EXEC_TOOLS or _is_mcp_run_checks(tool_name))
-            and any(not _is_strictly_readonly_shell_cmd(c) for c in _extract_shell_commands(tool_name, tool_input))
+            is_exec_u and any(not _is_strictly_readonly_shell_cmd(c) for c in _extract_shell_commands(tool_name, tool_input))
         )
         if is_mutating_or_exec:
             if not resolved_turn_fp:
@@ -2516,7 +2513,9 @@ def evaluate(payload: dict) -> dict:
             for rr in (extra_roots or []):
                 if rr not in rec_roots and _is_managed_repo_dir(rr):
                     rec_roots.append(rr)
-            if not rec_roots and early_targets and cwd_repo_root is not None:
+            if not rec_roots and cwd_repo_root is not None and (
+                early_targets or tool_name in EXEC_TOOLS or _is_mcp_run_checks(tool_name) or tool_name == "exec"
+            ):
                 rec_roots.append(cwd_repo_root)
             for rr in rec_roots:
                 _record_allowed_turn_action(gdir, rr, session_id, tool_name, tool_input, early_targets, eff_cwd)

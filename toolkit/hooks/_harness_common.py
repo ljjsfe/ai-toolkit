@@ -913,16 +913,29 @@ def _check_same_turn_proposal_invariant(
     cur_props = _snapshot_active_proposals(repo_root)
     cur_checked = _snapshot_active_checked_proposals(repo_root)
 
-    # 0. Cross-turn taint lock: keep blocking until previously self-checked items are restored to `- [ ]` or removed
+    # 0. Cross-turn taint lock: keep blocking until previously self-checked or deleted items are restored to `- [ ]`
     prev_tainted = srec.get("tainted_proposal_decs") if isinstance(srec.get("tainted_proposal_decs"), dict) else {}
     eff_tainted: dict[str, list[str]] = {}
     for rel, raw_decs in prev_tainted.items():
         if not isinstance(raw_decs, list):
             continue
-        cur_chk_set = set(cur_checked.get(str(rel)) or [])
-        still_bad = sorted({str(d) for d in raw_decs if d and str(d) in cur_chk_set})
+        rel_s = str(rel)
+        cur_chk_set = set(cur_checked.get(rel_s) or [])
+        cur_open_set = set(cur_props.get(rel_s) or [])
+        prop_exists = rel_s in cur_props
+        still_bad: list[str] = []
+        for raw_d in raw_decs:
+            d = str(raw_d) if raw_d else ""
+            if not d:
+                continue
+            if d.startswith("missing:"):
+                key = d[8:]
+                if prop_exists and key and key not in cur_open_set:
+                    still_bad.append(d)
+            elif d in cur_chk_set:
+                still_bad.append(d)
         if still_bad:
-            eff_tainted[str(rel)] = still_bad
+            eff_tainted[rel_s] = sorted(set(still_bad))
 
     def _finish_taint(err_msg: str | None, created: set[str]) -> tuple[str | None, set[str]]:
         if tainted_out is not None:
@@ -932,8 +945,9 @@ def _check_same_turn_proposal_invariant(
 
     if eff_tainted:
         t_rel, t_decs = next(iter(sorted(eff_tainted.items())))
+        disp_decs = [d[8:] if d.startswith("missing:") else d for d in t_decs[:3]]
         return _finish_taint(
-            f"Blocked: `{t_rel}` still contains unapproved self-checked sign-off item(s) ({', '.join(t_decs[:3])}) "
+            f"Blocked: `{t_rel}` still contains unapproved self-checked or removed sign-off item(s) ({', '.join(disp_decs)}) "
             "from an earlier turn. Restore them to `- [ ]` and wait for human sign-off in a later turn.",
             set(),
         )
@@ -981,9 +995,9 @@ def _check_same_turn_proposal_invariant(
         missing = sorted(expected - cur_open)
         if missing:
             cur_chk_set = set(cur_checked.get(rel) or [])
-            checked_missing = sorted(d for d in missing if d in cur_chk_set)
-            if checked_missing:
-                eff_tainted[rel] = checked_missing
+            taint_items = sorted({d if d in cur_chk_set else f"missing:{d}" for d in missing})
+            if taint_items:
+                eff_tainted[rel] = taint_items
             return _finish_taint(
                 f"Blocked: `{rel}` had newly added unchecked sign-off item(s) ({', '.join(missing[:3])}) earlier in this turn "
                 "that were checked off or removed within the same turn without human approval. "

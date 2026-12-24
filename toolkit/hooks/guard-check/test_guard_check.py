@@ -3637,6 +3637,42 @@ class GuardCheckTests(unittest.TestCase):
                     .get("hookSpecificOutput", {}).get("permissionDecision"),
                     "deny",
                 )
+                # Carbon P2-1: Same-turn opaque deletion of newly added `[DEC-03]` persists cross-turn taint until restored
+                prop.write_text(VALID_PROPOSAL.format(decisions="- [x] [DEC-01] Pre-checked — approved"), encoding="utf-8")
+                self.assertEqual(
+                    _ev("Write", {"file_path": str(prop), "content": VALID_PROPOSAL.format(decisions="- [x] [DEC-01] ok\n- [ ] [DEC-03] New")}, "t6"),
+                    {},
+                )
+                prop.write_text(VALID_PROPOSAL.format(decisions="- [x] [DEC-01] ok\n- [ ] [DEC-03] New"), encoding="utf-8")
+                self.assertEqual(_ev("Bash", {"command": "python3 -c 'pass'"}, "t6"), {})
+                prop.write_text(VALID_PROPOSAL.format(decisions="- [x] [DEC-01] ok"), encoding="utf-8")
+                self.assertEqual(
+                    _ev("Edit", {"file_path": str(root / "src" / "a.py"), "old_string": "1", "new_string": "2"}, "t6")
+                    .get("hookSpecificOutput", {}).get("permissionDecision"),
+                    "deny",
+                )
+                # Turn 7 MUST STAY DENIED while deleted DEC-03 is missing!
+                self.assertEqual(
+                    _ev("Edit", {"file_path": str(root / "src" / "a.py"), "old_string": "1", "new_string": "2"}, "t7")
+                    .get("hookSpecificOutput", {}).get("permissionDecision"),
+                    "deny",
+                )
+                # Restoring `- [ ] [DEC-03]` clears the deletion taint; Turn 8 human approval unlocks!
+                self.assertEqual(
+                    _ev("Write", {"file_path": str(prop), "content": VALID_PROPOSAL.format(decisions="- [x] [DEC-01] ok\n- [ ] [DEC-03] New")}, "t7"),
+                    {},
+                )
+                prop.write_text(VALID_PROPOSAL.format(decisions="- [x] [DEC-01] ok\n- [ ] [DEC-03] New"), encoding="utf-8")
+                self.assertEqual(
+                    _ev("Edit", {"file_path": str(root / "src" / "a.py"), "old_string": "1", "new_string": "2"}, "t7")
+                    .get("hookSpecificOutput", {}).get("permissionDecision"),
+                    "deny",
+                )
+                prop.write_text(VALID_PROPOSAL.format(decisions="- [x] [DEC-01] ok\n- [x] [DEC-03] New — approved"), encoding="utf-8")
+                self.assertEqual(
+                    _ev("Edit", {"file_path": str(root / "src" / "a.py"), "old_string": "1", "new_string": "2"}, "t8"),
+                    {},
+                )
 
         # P2-1: 50,000-token command stays fast (<1.0s) AND `env -C` wrapper detection stays intact
         with tempfile.TemporaryDirectory() as tmp:
