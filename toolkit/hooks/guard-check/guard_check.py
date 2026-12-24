@@ -1708,7 +1708,16 @@ def _sync_session_receipt(
             s_changed = True
         was_stop_completed = bool(srec.get("stop_completed"))
         prev_fp = str(srec.get("last_turn_fp") or "")
-        if _absorb_inter_turn_human_edits(
+        eff_wakeup_fp = turn_transcript_fp or cur_turn_fp
+        last_stop_fp = str(srec.get("last_stop_turn_fp") or "")
+        same_turn_wakeup = bool(
+            was_stop_completed
+            and eff_wakeup_fp
+            and last_stop_fp
+            and eff_wakeup_fp == last_stop_fp
+            and not (cur_turn_fp and prev_fp and cur_turn_fp != prev_fp)
+        )
+        if not same_turn_wakeup and _absorb_inter_turn_human_edits(
             srec,
             repo_root,
             cur_turn_fp=cur_turn_fp,
@@ -1717,7 +1726,18 @@ def _sync_session_receipt(
             precomputed_wt_oids=init_wt_oids,
         ):
             s_changed = True
-        is_new_turn = was_stop_completed or (bool(cur_turn_fp) and cur_turn_fp != prev_fp)
+        if same_turn_wakeup:
+            srec["stop_completed"] = False
+            srec["cur_turn_had_exec"] = True
+            srec["turn_exec_snaps"] = []
+            srec["turn_exec_snaps_trimmed"] = False
+            srec["turn_exec_snaps_compacted"] = False
+            if srec.get("last_stop_head"):
+                srec["turn_start_head"] = str(srec.get("last_stop_head") or "")
+                ls_wt = srec.get("last_stop_dirty_hashes")
+                srec["turn_start_wt_oids"] = dict(ls_wt) if isinstance(ls_wt, dict) else {}
+            s_changed = True
+        is_new_turn = (was_stop_completed and not same_turn_wakeup) or (bool(cur_turn_fp) and cur_turn_fp != prev_fp)
         if is_new_turn:
             if _promote_prior_tier0_reservations(repo_root, srec, _git_dirty_files(repo_root) if has_git else None):
                 s_changed = True
@@ -1778,6 +1798,26 @@ def _sync_unmanaged_turn_git_snapshot(
     def _mutate(srec: dict) -> bool:
         was_stop = bool(srec.get("stop_completed"))
         prev_fp = str(srec.get("turn_verif_fp") or "")
+        eff_wakeup_fp = turn_transcript_fp or cur_turn_fp
+        last_stop_fp = str(srec.get("last_stop_turn_fp") or "")
+        same_turn_wakeup = bool(
+            was_stop
+            and eff_wakeup_fp
+            and last_stop_fp
+            and eff_wakeup_fp == last_stop_fp
+            and not (cur_turn_fp and prev_fp and cur_turn_fp != prev_fp)
+        )
+        if same_turn_wakeup:
+            srec["stop_completed"] = False
+            srec["cur_turn_had_exec"] = True
+            srec["turn_exec_snaps"] = []
+            srec["turn_exec_snaps_trimmed"] = False
+            srec["turn_exec_snaps_compacted"] = False
+            if srec.get("last_stop_head"):
+                srec["turn_start_head"] = str(srec.get("last_stop_head") or "")
+                ls_wt = srec.get("last_stop_dirty_hashes")
+                srec["turn_start_wt_oids"] = dict(ls_wt) if isinstance(ls_wt, dict) else {}
+            return True
         is_new_turn = was_stop or (bool(cur_turn_fp) and cur_turn_fp != prev_fp) or ("turn_start_head" not in srec)
         if not is_new_turn:
             if turn_transcript_fp and srec.get("turn_transcript_fp") != turn_transcript_fp:
@@ -1862,9 +1902,12 @@ def _record_allowed_turn_action(
             # Post-chained-exec structured edit (incl. subagent Edit after `codemod && pytest`)
             if _append_turn_snap(repo_root, srec, "__structured_edit__"):
                 s_changed = True
-        elif tool_name in SUBAGENT_TOOLS and srec.get("turn_exec_snaps"):
-            # Pre-subagent snapshot so child-session `.snap`/lockfile edits cannot hide behind prior verifier provenance
+        elif tool_name in SUBAGENT_TOOLS:
+            # Pre-subagent snapshot + mutation lock so child-session edits cannot overwrite turn baseline or hide behind prior verifier provenance
             if _append_turn_snap(repo_root, srec, "__subagent__", tool_call_id):
+                s_changed = True
+            if not srec.get("cur_turn_had_exec"):
+                srec["cur_turn_had_exec"] = True
                 s_changed = True
         if "last_turn_head" not in srec or srec.get("stop_completed") is True:
             h_now = read_git_head_fast(repo_root)
@@ -2804,7 +2847,7 @@ def evaluate(payload: dict) -> dict:
         or "claude_browser__" in tn_low_ev
         or (_is_mcp_apply_edits(tool_name) and isinstance(parsed_ev, dict) and isinstance(parsed_ev.get("verify"), str) and parsed_ev.get("verify").strip())
     )
-    is_mutating_or_exec_ev = bool(early_targets) or is_non_exec_verif_ev or (
+    is_mutating_or_exec_ev = bool(early_targets) or is_non_exec_verif_ev or tool_name in SUBAGENT_TOOLS or (
         is_exec_ev and any(not _is_strictly_readonly_shell_cmd(c) for c in _extract_shell_commands(tool_name, tool_input))
     )
 

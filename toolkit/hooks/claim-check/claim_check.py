@@ -530,21 +530,14 @@ def _clause_negated(raw_clause: str, matched: str) -> bool:
     m_part = _PARTIAL_PREFIX_RE.search(raw_clause)
     if (
         (m_part is not None and (m_part.group(1) is None or int(m_part.group(1)) < int(m_part.group(2))))
-        or re.search(
-            r"\b(?:until|unless|whether)\b|^\s*before\b|"
-            r"\b(?:explains?|explained|explaining|describ(?:e|es|ed|ing)|document(?:s|ed|ing)?|show(?:s|ed|ing)?|"
-            r"reason|understand(?:ing)?|investigat(?:e|es|ed|ing)|check(?:s|ed|ing)?|note(?:s|d)?|comment(?:s|ed|ing)?|about)\s+why\b|"
-            r"(?:\b(?:not|never|no|cannot)\b|n't\b)\s+(?:\w+\s+){0,3}that\b",
-            raw_clause,
-            re.I,
-        )
+        or re.search(r"\b(?:until|unless)\b|(?:\b(?:not|never|no|cannot)\b|n't\b)\s+(?:\w+\s+){0,3}that\b", raw_clause, re.I)
     ):
         return True
     has_subj = bool(_EXPLICIT_CLAIM_SUBJ_RE.match(matched))
     if (
         has_subj
-        and not re.search(r"\b(?:until|unless|before|if|whether|when|while)\b", raw_clause, re.I)
-        and re.search(r"\b(?:and|but)\s*$", raw_clause, re.I)
+        and not re.search(r"\b(?:until|unless|if|when|while)\b", raw_clause, re.I)
+        and re.search(r"\b(?:and|but)\s+(?:now\s+)?$|\b(?:and|but)\s*$", raw_clause, re.I)
         and not re.search(r"\bno\s+(?!longer\b)(?:\w+\s+){1,2}and\s*$", raw_clause, re.I)
     ):
         clause = re.split(r"\b(?:and|but)\b", raw_clause, flags=re.I)[-1]
@@ -552,6 +545,14 @@ def _clause_negated(raw_clause: str, matched: str) -> bool:
         clause = raw_clause
         if not has_subj and re.search(r"(?:\b(?:not|never|no|cannot|without)\b|n't\b)\s+(?:\w+\s+){0,4}\b(?:and|or)\b", raw_clause, re.I):
             return True
+    if re.search(
+        r"(?<!regardless of )\bwhether\b|^\s*before\b|"
+        r"\b(?:explains?|explained|explaining|describ(?:e|es|ed|ing)|document(?:s|ed|ing)?|show(?:s|ed|ing)?|"
+        r"reason|understand(?:ing)?|investigat(?:e|es|ed|ing)|check(?:s|ed|ing)?|note(?:s|d)?|comment(?:s|ed|ing)?|about)\s+why\b",
+        clause,
+        re.I,
+    ):
+        return True
     return bool(NEGATION_EN.search(" ".join(clause.split()[-3:])) or NEGATION_ZH.search(clause[-3:]))
 
 
@@ -2239,7 +2240,7 @@ def _git_code_changed_since(
             external_commit_shas=srec.get("external_commit_shas") if isinstance(srec.get("external_commit_shas"), list) else None,
             baseline_ts=int(srec.get("baseline_ts") or 0),
         )
-        if not _is_git_ancestor(verif_root, ref_head, cur_head):
+        if _is_git_ancestor(verif_root, cur_head, ref_head):
             committed_since |= _git_paths_changed_between(verif_root, ref_head, cur_head) or set()
     captured_outs = {str(x) for x in (srec.get("captured_output_files") or []) if isinstance(x, str)}
     prefix = _git_toplevel_prefix(verif_root)
@@ -2719,35 +2720,43 @@ def _eval_verification_state(
                     asn = exec_snaps[sw_idx + 1]
                     a_head = str(asn.get("head") or "")
                     a_wt = asn.get("wt_oids") if isinstance(asn.get("wt_oids"), dict) else {}
-                    if a_head != b_head:
-                        mutated = True
-                    else:
-                        diff_keys = [k for k in (set(b_wt) | set(a_wt)) if b_wt.get(k) != a_wt.get(k)]
-                        if diff_keys:
-                            _prime_git_ignored_cache(eff_root, diff_keys)
-                            if is_strict_inline:
+                    if is_strict_inline:
+                        if a_head != b_head:
+                            mutated = True
+                        else:
+                            diff_keys = [k for k in (set(b_wt) | set(a_wt)) if b_wt.get(k) != a_wt.get(k)]
+                            if diff_keys:
+                                _prime_git_ignored_cache(eff_root, diff_keys)
                                 if any(k not in captured_outs_v and not _is_reconcile_noise(k, repo_root=eff_root) for k in diff_keys):
                                     mutated = True
-                            else:
-                                cand_sd = [
-                                    k for k in diff_keys
-                                    if _is_inv_b_candidate(k, eff_root, captured_outs_v)
-                                    and not _is_lockfile_or_snapshot_path(k)
-                                ]
-                                if cand_sd:
-                                    nc_sd = [k for k in cand_sd if _is_inv_b_non_code_path(k)]
-                                    if len(nc_sd) < len(cand_sd):
+                    else:
+                        head_diff = (_git_paths_changed_between(eff_root, b_head, a_head) or set()) if (b_head and a_head and a_head != b_head) else set()
+                        diff_keys = sorted(set(b_wt) | set(a_wt) | head_diff)
+                        if diff_keys:
+                            _prime_git_ignored_cache(eff_root, diff_keys)
+                            cand_sd = [
+                                k for k in diff_keys
+                                if _is_inv_b_candidate(k, eff_root, captured_outs_v)
+                                and not _is_lockfile_or_snapshot_path(k)
+                            ]
+                            if cand_sd:
+                                pfx_sd = _git_toplevel_prefix(eff_root)
+                                b_need = [k for k in cand_sd if k not in b_wt or _is_inv_b_non_code_path(k)]
+                                a_need = [k for k in cand_sd if k not in a_wt or _is_inv_b_non_code_path(k)]
+                                b_h_oids = _ls_blob_oids(eff_root, b_head, b_need, pfx_sd) if (b_need and b_head) else {}
+                                a_h_oids = _ls_blob_oids(eff_root, a_head, a_need, pfx_sd) if (a_need and a_head) else {}
+                                for k in cand_sd:
+                                    if _is_inv_b_non_code_path(k) and k not in b_h_oids and k not in a_h_oids:
+                                        continue
+                                    oid_b = b_wt[k] if k in b_wt else b_h_oids.get(k, "__ABSENT__")
+                                    oid_a = a_wt[k] if k in a_wt else a_h_oids.get(k, "__ABSENT__")
+                                    if oid_a != oid_b:
                                         mutated = True
-                                    elif nc_sd and b_head:
-                                        tracked_nc = _ls_blob_oids(eff_root, b_head, nc_sd, _git_toplevel_prefix(eff_root))
-                                        if any(k in tracked_nc for k in nc_sd):
-                                            mutated = True
+                                        break
                 else:
-                    cur_h_w = read_git_head_fast(eff_root)
-                    if cur_h_w and b_head and cur_h_w != b_head:
-                        mutated = True
-                    elif is_strict_inline:
-                        if _git_code_changed_since(eff_root, srec_v, b_head, b_wt, include_all_non_noise=True):
+                    if is_strict_inline:
+                        cur_h_w = read_git_head_fast(eff_root)
+                        if (cur_h_w and b_head and cur_h_w != b_head) or _git_code_changed_since(eff_root, srec_v, b_head, b_wt, include_all_non_noise=True):
                             mutated = True
                     else:
                         if _git_code_changed_since(eff_root, srec_v, b_head, b_wt, allow_unbounded_lock_exempt=True):
@@ -5065,15 +5074,25 @@ def main() -> int:
             done_h = read_git_head_fast(verif_root) if _find_git_worktree_root(verif_root) is not None else ""
             done_d = _git_dirty_files(verif_root) if done_h else None
             done_wt = _git_dirty_hashes(verif_root, done_d) if isinstance(done_d, set) else {}
+            raw_done_fp = _latest_user_turn_fingerprint(entries, raw_path=path)
+            done_tfp = hashlib.sha256(raw_done_fp.encode("utf-8")).hexdigest()[:12] if raw_done_fp else ""
             def _mut_done(rec: dict) -> bool:
-                if not rec or rec.get("stop_completed") is True:
+                if not rec:
+                    return False
+                eff_tfp = str(rec.get("turn_transcript_fp") or done_tfp or "")
+                already_same = (
+                    rec.get("stop_completed") is True
+                    and (not done_h or (rec.get("last_stop_head") == done_h and rec.get("last_stop_dirty_hashes") == done_wt))
+                    and (not eff_tfp or rec.get("last_stop_turn_fp") == eff_tfp)
+                )
+                if already_same:
                     return False
                 rec["stop_completed"] = True
                 if done_h:
                     rec["last_stop_head"] = done_h
                     rec["last_stop_dirty_hashes"] = done_wt
-                    if rec.get("turn_transcript_fp"):
-                        rec["last_stop_turn_fp"] = str(rec.get("turn_transcript_fp") or "")
+                    if eff_tfp:
+                        rec["last_stop_turn_fp"] = eff_tfp
                 _clear_turn_receipt_fields(rec)
                 return True
             _update_guard_session_receipt(verif_root, sid, _mut_done)

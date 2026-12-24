@@ -1358,6 +1358,9 @@ def _absorb_inter_turn_human_edits(
     changed = False
     stop_completed = bool(srec.get("stop_completed"))
     prev_fp = str(srec.get("last_turn_fp") or "")
+    last_stop_fp = str(srec.get("last_stop_turn_fp") or "")
+    if stop_completed and cur_turn_fp and last_stop_fp and cur_turn_fp == last_stop_fp:
+        return False
     interrupted_new_turn = bool(not stop_completed and cur_turn_fp and prev_fp and cur_turn_fp != prev_fp)
     blocked_hashes = dict(srec.get("stop_blocked_hashes") or {}) if isinstance(srec.get("stop_blocked_hashes"), dict) else {}
     blocked_head = str(srec.get("stop_blocked_head") or "")
