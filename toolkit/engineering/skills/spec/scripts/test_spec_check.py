@@ -2045,9 +2045,11 @@ class ActiveHarnessKernelTests(unittest.TestCase):
             self.assertNotIn("src/sneak.py", spec_check._approved_sibling_declared_files(ch, repo))
 
     def test_round7_carbon_p0_modified_resync_preserves_human_edits_and_env_example(self) -> None:
-        # Carbon P2-2: .env.example/.env.sample/.env.template treated as companion configs
-        for fn in (".env.example", ".env.sample", ".env.template"):
+        # Carbon P2-2 & 83675be P1-2/P2-2: .env.example, lockfiles, snapshots, and non-source fixtures are non-prod; src/fixtures/*.py IS prod
+        for fn in (".env.example", ".env.sample", ".env.template", "composer.lock", "flake.lock", "Package.resolved", "src/snapshots/app__a.snap", "fixtures/seed.py", "tests/fixtures/seed.py"):
             self.assertFalse(spec_check.is_production_source(fn, allow_companion_configs=True), fn)
+        self.assertTrue(spec_check.is_production_source("src/fixtures/helper.py"))
+        self.assertTrue(spec_check.is_production_source("packages/api/src/fixtures/helper.py"))
 
         # Carbon P0-1: MODIFIED delta merged once (receipt exists), then human edits living spec -> 2nd merge MUST abort & preserve!
         with tempfile.TemporaryDirectory() as tmp:

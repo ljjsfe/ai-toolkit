@@ -88,13 +88,19 @@ NON_PROD_PREFIXES = (
     "build/", "dist/", "out/", "target/", ".cache/", "coverage/",
 )
 TEST_DIR_SEG_RE = re.compile(
-    r"(?:^|/)(?:tests?|__tests__|testdata|fixtures|__snapshots__|androidTest|unitTests?|integrationTests?|e2e)/",
+    r"(?:^|/)(?:tests?|__tests__|testdata|__snapshots__|androidTest|unitTests?|integrationTests?|e2e)/",
     re.I,
 )
-COMPANION_CONFIG_BASENAMES = frozenset({
-    "pyproject.toml", "package.json", "package-lock.json", "pnpm-lock.yaml", "yarn.lock",
-    "bun.lock", "bun.lockb", "poetry.lock", "uv.lock", "cargo.toml", "cargo.lock",
-    "go.mod", "go.sum", "gemfile", "gemfile.lock", "requirements.txt", "requirements-dev.txt",
+LOCKFILE_BASENAMES = frozenset({
+    "cargo.lock", "package-lock.json", "pnpm-lock.yaml", "yarn.lock",
+    "bun.lock", "bun.lockb", "uv.lock", "poetry.lock", "pipfile.lock",
+    "gemfile.lock", "go.sum", "composer.lock", "flake.lock", "mix.lock",
+    "pubspec.lock", "podfile.lock", "package.resolved",
+})
+SNAPSHOT_SUFFIXES = (".snap", ".snapshot")
+COMPANION_CONFIG_BASENAMES = LOCKFILE_BASENAMES | frozenset({
+    "pyproject.toml", "package.json", "cargo.toml", "go.mod", "gemfile",
+    "requirements.txt", "requirements-dev.txt",
     "setup.cfg", "setup.py", "tsconfig.json", "makefile", ".gitignore", ".editorconfig",
     ".prettierrc", ".eslintrc", "ruff.toml", "pytest.ini", "tox.ini", "license", "changelog",
     "credits.md", "readme", "conftest.py",
@@ -544,6 +550,16 @@ def _find_repo_root(start: Path) -> Path:
     return p if _safe_is_dir(p) else p.parent
 
 
+def _is_test_dir_path(low: str) -> bool:
+    if TEST_DIR_SEG_RE.search(low):
+        return True
+    parts = [p for p in low.split("/")[:-1] if p]
+    if "fixtures" in parts:
+        idx = parts.index("fixtures")
+        return not any(p in _SOURCE_TREE_DIRS for p in parts[:idx])
+    return False
+
+
 def _is_production_source(
     rel_path: str,
     allow_companion_configs: bool = True,
@@ -557,14 +573,14 @@ def _is_production_source(
     low = norm.lower()
     if low.startswith(NON_PROD_PREFIXES) or low.endswith(DOC_SUFFIXES) or low.endswith(BACKUP_SUFFIXES):
         return False
-    if TEST_DIR_SEG_RE.search(low) or TEST_FILE_RE.search(norm):
+    if _is_test_dir_path(low) or low.endswith(SNAPSHOT_SUFFIXES) or TEST_FILE_RE.search(norm):
         return False
     base = posixpath.basename(low)
     if base.startswith(".env") or base == ".openspec.yaml":
         return False
     if EPHEMERAL_ARTIFACT_BASENAME_RE.match(base) or CAPTURE_TXT_BASENAME_RE.match(base):
         return False
-    if allow_companion_configs and base in COMPANION_CONFIG_BASENAMES:
+    if allow_companion_configs and (low.endswith(".lock") or base in COMPANION_CONFIG_BASENAMES):
         return False
     if repo_root is not None and _is_ephemeral_or_ignored_path(
         repo_root / norm, repo_root, allow_untracked_runtime_artifacts=allow_untracked_runtime_artifacts

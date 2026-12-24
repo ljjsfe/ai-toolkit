@@ -679,8 +679,12 @@ class GuardCheckTests(unittest.TestCase):
                             tool_name="Edit", tool_input={"file_path": str(root / "src/billing/parser.py")})
             self.assertEqual(self._run_hook(p_parser, gdir), {})
 
-            # Opus (E) & Carbon P1-2: pyproject.toml, Java/Swift/monorepo tests, and /tmp inline scripts are NOT prod source!
+            # Opus (E) & Carbon P1-2: pyproject.toml, lockfiles, snapshots, Java/Swift/monorepo tests, and /tmp inline scripts are NOT prod source; src/fixtures/*.py IS prod source!
             self.assertFalse(guard_check._is_production_source("pyproject.toml"))
+            for lf in ("composer.lock", "flake.lock", "Package.resolved", "src/snapshots/app__a.snap", "fixtures/seed.py", "tests/fixtures/seed.py"):
+                self.assertFalse(guard_check._is_production_source(lf), lf)
+            self.assertTrue(guard_check._is_production_source("src/fixtures/helper.py"))
+            self.assertTrue(guard_check._is_production_source("packages/api/src/fixtures/helper.py"))
             self.assertFalse(guard_check._is_production_source("src/test/java/com/acme/FooTest.java"))
             self.assertFalse(guard_check._is_production_source("packages/api/tests/conftest.py"))
             self.assertFalse(guard_check._is_production_source(".harness/state.json"))

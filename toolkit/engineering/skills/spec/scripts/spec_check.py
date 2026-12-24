@@ -79,13 +79,19 @@ NON_PROD_PREFIXES = (
     "build/", "dist/", "out/", "target/", ".cache/", "coverage/",
 )
 TEST_DIR_SEG_RE = re.compile(
-    r"(?:^|/)(?:tests?|__tests__|testdata|fixtures|__snapshots__|androidTest|unitTests?|integrationTests?|e2e)/",
+    r"(?:^|/)(?:tests?|__tests__|testdata|__snapshots__|androidTest|unitTests?|integrationTests?|e2e)/",
     re.I,
 )
-COMPANION_CONFIG_BASENAMES = frozenset({
-    "pyproject.toml", "package.json", "package-lock.json", "pnpm-lock.yaml", "yarn.lock",
-    "bun.lock", "bun.lockb", "poetry.lock", "uv.lock", "cargo.toml", "cargo.lock",
-    "go.mod", "go.sum", "gemfile", "gemfile.lock", "requirements.txt", "requirements-dev.txt",
+LOCKFILE_BASENAMES = frozenset({
+    "cargo.lock", "package-lock.json", "pnpm-lock.yaml", "yarn.lock",
+    "bun.lock", "bun.lockb", "uv.lock", "poetry.lock", "pipfile.lock",
+    "gemfile.lock", "go.sum", "composer.lock", "flake.lock", "mix.lock",
+    "pubspec.lock", "podfile.lock", "package.resolved",
+})
+SNAPSHOT_SUFFIXES = (".snap", ".snapshot")
+COMPANION_CONFIG_BASENAMES = LOCKFILE_BASENAMES | frozenset({
+    "pyproject.toml", "package.json", "cargo.toml", "go.mod", "gemfile",
+    "requirements.txt", "requirements-dev.txt",
     "setup.cfg", "setup.py", "tsconfig.json", "makefile", ".gitignore", ".editorconfig",
     ".prettierrc", ".eslintrc", "ruff.toml", "pytest.ini", "tox.ini", "license", "changelog",
     "credits.md", "readme", "conftest.py",
@@ -577,6 +583,16 @@ def is_ephemeral_artifact(rel_path: str, repo_root: Path | None = None) -> bool:
     return False
 
 
+def _is_test_dir_path(low: str) -> bool:
+    if TEST_DIR_SEG_RE.search(low):
+        return True
+    parts = [p for p in low.split("/")[:-1] if p]
+    if "fixtures" in parts:
+        idx = parts.index("fixtures")
+        return not any(p in _SOURCE_TREE_DIRS for p in parts[:idx])
+    return False
+
+
 def is_production_source(rel_path: str, allow_companion_configs: bool = True, repo_root: Path | None = None) -> bool:
     norm_p = _norm_repo_rel(rel_path)
     if norm_p.startswith(("/tmp/", "/private/tmp/")):
@@ -587,9 +603,9 @@ def is_production_source(rel_path: str, allow_companion_configs: bool = True, re
             return False
     if is_ephemeral_artifact(norm_p, repo_root=repo_root):
         return False
-    if TEST_DIR_SEG_RE.search(norm_p):
-        return False
     low = norm_p.lower()
+    if _is_test_dir_path(low) or low.endswith(SNAPSHOT_SUFFIXES):
+        return False
     if low.endswith(DOC_SUFFIXES) or low.endswith(BACKUP_SUFFIXES):
         return False
     base = posixpath.basename(norm_p)
