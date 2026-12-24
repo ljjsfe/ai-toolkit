@@ -3748,6 +3748,34 @@ class GuardCheckTests(unittest.TestCase):
                     res_pair = list(ex.map(_fire_t0, ["a.py", "b.py"]))
                 self.assertEqual(sorted(res_pair), [False, True], f"Parallel Tier-0 race bypassed PreToolUse on trial {trial}: {res_pair}")
 
+            # Opus P1-1 & P2-4: failed, user-rejected, committed, and stashed Tier-0 edits release their reservation
+            for rel_mode in ("failed", "rejected", "committed", "stashed"):
+                root = td / f"t0_rel_{rel_mode}"
+                (root / "src").mkdir(parents=True)
+                (root / "src" / "a.py").write_text("a = 1\n", encoding="utf-8")
+                (root / "src" / "b.py").write_text("b = 1\n", encoding="utf-8")
+                subprocess.run([sys.executable, str(spec_cli), "init", "--dir", "specs", "--root", str(root)], cwd=root, check=True, capture_output=True)
+                for c in (["git", "init", "-qb", "main"], ["git", "config", "user.email", "t@e.com"], ["git", "config", "user.name", "T"], ["git", "add", "."], ["git", "commit", "-qm", "init"]):
+                    subprocess.run(c, cwd=root, check=True, capture_output=True)
+                gdir = td / f"g_rel_{rel_mode}"
+                tp = td / f"tp_rel_{rel_mode}.jsonl"
+                tp.write_text(json.dumps({"type": "user", "uuid": "u1", "message": {"content": "go"}}) + "\n", encoding="utf-8")
+                o1 = self._run_hook({"hook_event_name": "PreToolUse", "session_id": f"rel_{rel_mode}", "tool_use_id": "e1", "transcript_path": str(tp), "cwd": str(root), "tool_name": "Edit", "tool_input": {"file_path": str(root / "src" / "a.py"), "old_string": "a = 1", "new_string": "a = 2"}}, gdir)
+                self.assertEqual(o1, {})
+                with tp.open("a", encoding="utf-8") as fh:
+                    fh.write(json.dumps({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "e1", "name": "Edit", "input": {"file_path": str(root / "src" / "a.py")}}]}}) + "\n")
+                    if rel_mode in ("failed", "rejected"):
+                        fh.write(json.dumps({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "e1", "is_error": True, "content": "String to replace not found" if rel_mode == "failed" else "User rejected tool use"}]}}) + "\n")
+                    else:
+                        (root / "src" / "a.py").write_text("a = 2\n", encoding="utf-8")
+                        cmd_c = "git add src/a.py && git commit -qm ok" if rel_mode == "committed" else "git stash push src/a.py"
+                        subprocess.run(cmd_c, shell=True, cwd=root, check=True, capture_output=True)
+                        fh.write(json.dumps({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "e1", "content": "ok"}]}}) + "\n")
+                        fh.write(json.dumps({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "c1", "name": "Bash", "input": {"command": cmd_c}}]}}) + "\n")
+                        fh.write(json.dumps({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "c1", "content": "ok"}]}}) + "\n")
+                o2 = self._run_hook({"hook_event_name": "PreToolUse", "session_id": f"rel_{rel_mode}", "tool_use_id": "e2", "transcript_path": str(tp), "cwd": str(root), "tool_name": "Edit", "tool_input": {"file_path": str(root / "src" / "b.py"), "old_string": "b = 1", "new_string": "b = 2"}}, gdir)
+                self.assertEqual(o2, {}, f"Opus P1-1 {rel_mode} edit stayed locked in Tier 0: {o2}")
+
 
 if __name__ == "__main__":
     unittest.main()

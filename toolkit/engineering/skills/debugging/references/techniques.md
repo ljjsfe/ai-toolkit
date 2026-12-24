@@ -151,7 +151,7 @@ every 10 ms — tighter wastes CPU. A fixed delay is right only when the behavio
 itself timed (debounce, throttle, a tick interval): first wait for the triggering condition,
 then sleep a duration derived from the known interval, with a comment saying why.
 
-Raising the timeout of a sleep that flakes is not a fix (law 5).
+Raising the timeout of a sleep that flakes is not a fix (law 6).
 
 ## Finding a polluter
 

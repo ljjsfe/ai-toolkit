@@ -23,6 +23,7 @@ sources:
   - Hamel Husain & Shreya Shankar, Error Analysis for AI Systems (2025–2026) — classify batch failures by earliest point of divergence before fixing [port "earliest point of divergence"]
   - 'Ram Chillarege et al., "Orthogonal Defect Classification — A Concept for In-Process Measurements", IEEE TSE 1992 (public literature) — objective observable fault boundary over subjective phase guesses [port "origin: <path>::<stage>"]'
   - authored for this toolkit (anti-patch-loop & anti-poisoning debugging lifecycle) — adjacent-variant invariant gate before patching, dual strike-3 recurrence circuit breaker, code-anchored learnings expiry, and table-driven regression tests with superseded-test pruning [port "adjacent-variant check" "third recurrence" "retire stale entries" "table-driven"]
+  - authored for this toolkit (bulk-data and rule-engine verification) — check bulk-data or rule fixes against the full real dataset with an independent oracle [port "full real dataset" "independent oracle"]
 ---
 
 # Debugging
@@ -104,7 +105,8 @@ unique prefix such as `[DBG-7f3a]`.
 - When a fix rests on multiple guards, prove each guard is load-bearing by temporarily removing
   it alone, watching the reproduction fail, and restoring it.
 - The reproduction goes green; the related suite passes; the original, unminimised scenario
-  passes.
+  passes. For bulk-data, rule-engine or transform fixes, diff old vs new outputs across the full
+  real dataset using an independent oracle (never assertions mirroring the patched logic).
 - `grep` for the debug tag returns nothing; throwaway harnesses are deleted.
 - Keep the reproduction as a regression test only if existing tests would not catch this and it
   tests a real boundary, not a seam added for the test. Prefer compact table-driven invariant

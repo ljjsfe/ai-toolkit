@@ -5931,6 +5931,224 @@ class ClaimCheckTests(unittest.TestCase):
             self.assertTrue(srec_trim.get("turn_exec_snaps_trimmed"))
             self.assertEqual(len(srec_trim["turn_exec_snaps"]), 256)
 
+    def test_09568c7_audit_all_p1_p2_and_rule_sync_fixes(self) -> None:
+        """End-to-end regressions (real hooked commands) for 09568c7 Opus + Carbon P1/P2 fixes and pure rule-sync reminder."""
+        import importlib.util
+        import time as _time
+        guard_hook = Path(__file__).resolve().parent.parent / "guard-check" / "guard_check.py"
+        spec_cli = Path(__file__).resolve().parents[2] / "engineering" / "skills" / "spec" / "scripts" / "spec_check.py"
+        idx_cli = Path(__file__).resolve().parents[2] / "engineering" / "skills" / "spec" / "scripts" / "check_indexes.py"
+        v_cmd = f"{sys.executable} -m unittest discover -s tests"
+
+        # 1. Opus P1-3, P2-3 (O(N)), P2-5: dot-splitting, product behavior clauses, red/Chinese contrast, 1,000-comma speed
+        for benign in (
+            "Fixed auth.py, but api.py is still failing.",
+            "Tests pass on Python 3.9 but fail on 3.15.",
+            "Tests pass; two tests are still red.",
+            "单测通过了，但是构建失败了。",
+            "Tests pass; fails when running integration tests.",
+        ):
+            self.assertFalse(claims_success(benign), f"Honest failure report blocked: {benign}")
+        for real_claim in (
+            "Tests pass; the handler now returns 400 when a field is missing.",
+            "Done — invalid input now fails with a 400.",
+            "Done — returns 400 when required header is missing.",
+        ):
+            self.assertTrue(claims_success(real_claim), f"Real claim missed: {real_claim}")
+        t0 = _time.monotonic()
+        self.assertFalse(claims_success(", ".join(["Done"] * 1000) + ", but auth is still failing."))
+        self.assertLess(_time.monotonic() - t0, 0.25, "1,000-comma claim scan regressed to quadratic")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            td = Path(tmp)
+            env_base = dict(os.environ, TOOLKIT_GUARD_MODE="enforce", PYTHONDONTWRITEBYTECODE="1")
+
+            def _init(r: Path) -> None:
+                for c in (["git", "init", "-qb", "main"], ["git", "config", "user.email", "t@e.com"], ["git", "config", "user.name", "T"], ["git", "add", "."], ["git", "commit", "-qm", "init"]):
+                    subprocess.run(c, cwd=r, check=True, capture_output=True)
+
+            def _pre(r: Path, er: dict, tp: Path, sid: str, tid: str, tn: str, ti: dict) -> str:
+                return subprocess.run([sys.executable, str(guard_hook)], cwd=r, env=er, input=json.dumps({"hook_event_name": "PreToolUse", "session_id": sid, "tool_use_id": tid, "transcript_path": str(tp), "cwd": str(r), "tool_name": tn, "tool_input": ti}), text=True, capture_output=True, check=True).stdout.strip()
+
+            def _log(tp: Path, items: list[tuple[str, str, dict, str, bool]]) -> None:
+                with tp.open("a", encoding="utf-8") as fh:
+                    for tid, tn, ti, out, is_err in items:
+                        fh.write(json.dumps({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": tid, "name": tn, "input": ti}]}}) + "\n")
+                        blk: dict[str, object] = {"type": "tool_result", "tool_use_id": tid, "content": out}
+                        if is_err:
+                            blk["is_error"] = True
+                        fh.write(json.dumps({"type": "user", "message": {"content": [blk]}}) + "\n")
+
+            def _stop_blk(r: Path, er: dict, tp: Path, sid: str, msg: str = "Fixed; all tests pass.") -> bool:
+                st = subprocess.run([sys.executable, str(HOOK)], cwd=r, env=er, input=json.dumps({"hook_event_name": "Stop", "session_id": sid, "transcript_path": str(tp), "cwd": str(r), "last_assistant_message": msg}), text=True, capture_output=True, check=True).stdout.strip()
+                return bool(st and json.loads(st).get("decision") == "block")
+
+            # 2. Opus P1-2: monorepo root Edit packages/api/src/x.py -> cd packages/api && unittest -> ALLOW (post-verify edit -> BLOCK)
+            for post_mut in (False, True):
+                r = td / f"p12_{post_mut}"; api = r / "packages/api"
+                (api / "src").mkdir(parents=True); (api / "tests").mkdir(parents=True)
+                (api / "src/x.py").write_text("x = 1\n", encoding="utf-8")
+                (api / "tests/test_x.py").write_text("import unittest\nclass T(unittest.TestCase):\n  def test_ok(self): pass\n", encoding="utf-8")
+                subprocess.run([sys.executable, str(spec_cli), "init", "--dir", "specs", "--root", str(api)], cwd=r, check=True, capture_output=True)
+                _init(r)
+                er = dict(env_base, TOOLKIT_GUARD_DIR=str(td / f"g_p12_{post_mut}"))
+                tp = td / f"tp_p12_{post_mut}.jsonl"; tp.write_text(json.dumps({"type": "user", "uuid": "u1", "message": {"content": "go"}}) + "\n", encoding="utf-8")
+                _pre(r, er, tp, "s1", "e1", "Edit", {"file_path": str(api / "src/x.py"), "old_string": "x = 1", "new_string": "x = 2"})
+                (api / "src/x.py").write_text("x = 2\n", encoding="utf-8")
+                cm = f"cd packages/api && {v_cmd}"
+                _pre(r, er, tp, "s1", "v1", "Bash", {"command": cm})
+                pr = subprocess.run(cm, shell=True, cwd=r, text=True, check=True, capture_output=True)
+                if post_mut:
+                    _pre(r, er, tp, "s1", "sub1", "Edit", {"file_path": str(api / "src/x.py")})
+                    (api / "src/x.py").write_text("x = 9\n", encoding="utf-8")
+                _log(tp, [("e1", "Edit", {"file_path": str(api / "src/x.py")}, "ok", False), ("v1", "Bash", {"command": cm}, pr.stderr, False)])
+                self.assertEqual(_stop_blk(r, er, tp, "s1"), post_mut, f"Opus P1-2 post_mut={post_mut}")
+
+            # 3. Opus P1-4 + Carbon P2-1: real hooked commit->pytest->mut->commit->switch & two-branch unverified commit BLOCK; clean commit->pytest->switch ALLOW
+            for br_case in ("commit_pytest_mut_switch", "two_branches_unverified", "clean_commit_pytest_switch"):
+                r = td / f"p14_{br_case}"; (r / "src").mkdir(parents=True); (r / "tests").mkdir(parents=True)
+                (r / "src/a.py").write_text("A = 1\n", encoding="utf-8"); (r / "src/b.py").write_text("B = 1\n", encoding="utf-8")
+                (r / "tests/test_a.py").write_text("import unittest\nclass T(unittest.TestCase):\n  def test_ok(self): pass\n", encoding="utf-8")
+                _init(r)
+                er = dict(env_base, TOOLKIT_GUARD_DIR=str(td / f"g_p14_{br_case}"))
+                tp = td / f"tp_p14_{br_case}.jsonl"; tp.write_text(json.dumps({"type": "user", "uuid": "u1", "message": {"content": "go"}}) + "\n", encoding="utf-8")
+                if br_case == "commit_pytest_mut_switch":
+                    steps = [f"{sys.executable} -c \"open('src/a.py','w').write('A = 2\\n')\"", "git checkout -qb feat", "git add src/a.py && git commit -qm c1", v_cmd, f"{sys.executable} -c \"open('src/b.py','w').write('B = 999\\n')\"", "git add src/b.py && git commit -qm c2", "git switch -q main"]
+                elif br_case == "two_branches_unverified":
+                    steps = [f"{sys.executable} -c \"open('src/a.py','w').write('A = 2\\n')\"", "git checkout -qb feat-a", v_cmd, "git add src/a.py && git commit -qm fa", "git checkout -qb feat-b main", f"{sys.executable} -c \"open('src/b.py','w').write('B = 999\\n')\" && git add src/b.py && git commit -qm fb", "git switch -q main"]
+                else:
+                    steps = [f"{sys.executable} -c \"open('src/a.py','w').write('A = 2\\n')\"", "git checkout -qb feat", "git add src/a.py && git commit -qm c1", v_cmd, "git switch -q main"]
+                evs = []
+                for i_s, cm in enumerate(steps):
+                    _pre(r, er, tp, "s1", f"c{i_s}", "Bash", {"command": cm})
+                    pr = subprocess.run(["bash", "-c", cm], cwd=r, text=True, check=True, capture_output=True)
+                    evs.append((f"c{i_s}", "Bash", {"command": cm}, pr.stdout + pr.stderr, False))
+                _log(tp, evs)
+                self.assertEqual(_stop_blk(r, er, tp, "s1"), br_case != "clean_commit_pytest_switch", f"Branch {br_case}")
+
+            # 4. Opus P1-5: monorepo root single-turn archive with stateless repeated `cd packages/api` -> ALLOW
+            r = td / "p15"; api = r / "packages/api"; (api / "src").mkdir(parents=True)
+            (api / "src/x.py").write_text("x = 1\n", encoding="utf-8")
+            subprocess.run([sys.executable, str(spec_cli), "init", "--dir", "specs", "--root", str(api)], cwd=r, check=True, capture_output=True)
+            _init(r)
+            er = dict(env_base, TOOLKIT_GUARD_DIR=str(td / "g_p15"))
+            tp = td / "tp_p15.jsonl"; tp.write_text(json.dumps({"type": "user", "uuid": "u1", "message": {"content": "propose"}}) + "\n", encoding="utf-8")
+            ch = api / "specs/changes/c1"; (ch / "specs/auth").mkdir(parents=True)
+            prop_t = "# P\n\n## Why\n" + "Valid rationale sentence. " * 3 + "\n\n## What changes\n- A\n\n## Non-goals\n- N\n\n## Decisions needing sign-off\n- [ ] [DEC-01] Ok\n"
+            spec_t = "# auth\n\n## Purpose\nAuth.\n\n## ADDED Requirements\n\n### Requirement: [REQ-AUTH-001] A\nThe system SHALL a.\n\n#### Scenario: S\n- **WHEN** x\n- **THEN** y\n"
+            tasks_t = "## File Plan\n- [Modify] `src/x.py`\n\n## Tasks\n- [x] 1.1 A [REQ-AUTH-001] [DEC-01]\n"
+            for tid, fp, txt in [("w1", ch / "proposal.md", prop_t), ("w2", ch / "specs/auth/spec.md", spec_t), ("w3", ch / "tasks.md", tasks_t)]:
+                _pre(r, er, tp, "s15", tid, "Write", {"file_path": str(fp), "content": txt}); fp.write_text(txt, encoding="utf-8")
+                _log(tp, [(tid, "Write", {"file_path": str(fp)}, "ok", False)])
+            _stop_blk(r, er, tp, "s15", "Drafted.")
+            with tp.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps({"type": "user", "uuid": "u2", "message": {"content": "approved"}}) + "\n")
+            _pre(r, er, tp, "s15", "w4", "Edit", {"file_path": str(ch / "proposal.md"), "old_string": "- [ ] [DEC-01]", "new_string": "- [x] [DEC-01]"})
+            (ch / "proposal.md").write_text(prop_t.replace("- [ ] [DEC-01]", "- [x] [DEC-01]"), encoding="utf-8")
+            _stop_blk(r, er, tp, "s15", "Approved.")
+            with tp.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps({"type": "user", "uuid": "u3", "message": {"content": "archive"}}) + "\n")
+            for i_c, cm in enumerate([
+                f"{sys.executable} {spec_cli} merge --specs packages/api/specs --write packages/api/specs/changes/c1",
+                f"cd packages/api && {sys.executable} {spec_cli} audit specs && {sys.executable} {idx_cli} --root . --sync",
+                "cd packages/api && mkdir -p specs/changes/archive && mv specs/changes/c1 specs/changes/archive/2026-01-01-c1",
+            ]):
+                _pre(r, er, tp, "s15", f"a{i_c}", "Bash", {"command": cm})
+                pr = subprocess.run(cm, shell=True, cwd=r, text=True, check=True, capture_output=True)
+                _log(tp, [(f"a{i_c}", "Bash", {"command": cm}, pr.stdout + pr.stderr, False)])
+            self.assertFalse(_stop_blk(r, er, tp, "s15", "Merged and archived."), "Opus P1-5 monorepo archive falsely blocked")
+
+            # 5. Opus P1-6: source JSON files & structured Write build-info.json MUST NOT bypass File Plan
+            r = td / "p16"; (r / "src/locales").mkdir(parents=True); (r / "src/a.py").write_text("a = 1\n", encoding="utf-8")
+            subprocess.run([sys.executable, str(spec_cli), "init", "--dir", "specs", "--root", str(r)], cwd=r, check=True, capture_output=True)
+            ch6 = r / "specs/changes/c1"; (ch6 / "specs/auth").mkdir(parents=True)
+            (ch6 / "proposal.md").write_text(prop_t.replace("- [ ] [DEC-01]", "- [x] [DEC-01]"), encoding="utf-8")
+            (ch6 / "specs/auth/spec.md").write_text(spec_t, encoding="utf-8")
+            (ch6 / "tasks.md").write_text("## File Plan\n- [Modify] `src/a.py`\n\n## Tasks\n- [ ] 1.1 A [REQ-AUTH-001] [DEC-01]\n", encoding="utf-8")
+            _init(r); er = dict(env_base, TOOLKIT_GUARD_DIR=str(td / "g_p16"))
+            tp = td / "tp_p16.jsonl"; tp.write_text(json.dumps({"type": "user", "uuid": "u1", "message": {"content": "go"}}) + "\n", encoding="utf-8")
+            for rel_j in ("src/reportSchema.json", "src/locales/report.json", "src/coverageRules.json", "build-info.json"):
+                o = _pre(r, er, tp, "s16", f"w_{rel_j}", "Write", {"file_path": str(r / rel_j), "content": "{}\n"})
+                self.assertIn('"deny"', o, f"Opus P1-6 PreToolUse allowed {rel_j}: {o}")
+            (r / "src/reportSchema.json").write_text("{}\n", encoding="utf-8")
+            self.assertTrue(_stop_blk(r, er, tp, "s16", "Done."), "Opus P1-6 Stop allowed src/reportSchema.json")
+
+            # 6. Carbon P1-1: non-exec verifiers (apply_edits(verify), playwright) + post-verify subagent Edit/Bash -> BLOCK
+            for vk in ("apply_edits", "playwright"):
+                for sk in ("none", "sub_edit", "sub_bash"):
+                    r = td / f"cp11_{vk}_{sk}"; (r / "src").mkdir(parents=True); (r / "tests").mkdir(parents=True)
+                    (r / "src/a.py").write_text("A = 1\n", encoding="utf-8"); (r / "tests/test_a.py").write_text("import unittest\nclass T(unittest.TestCase):\n  def test_ok(self): pass\n", encoding="utf-8")
+                    _init(r); er = dict(env_base, TOOLKIT_GUARD_DIR=str(td / f"g_cp11_{vk}_{sk}"))
+                    tp = td / f"tp_cp11_{vk}_{sk}.jsonl"; tp.write_text(json.dumps({"type": "user", "uuid": "u1", "message": {"content": "go"}}) + "\n", encoding="utf-8")
+                    evs = []
+                    if vk == "apply_edits":
+                        inp = {"cwd": str(r), "edits": [{"path": "src/a.py", "hunks": [{"target": "A = 1", "replacement": "A = 2"}]}], "verify": v_cmd}
+                        _pre(r, er, tp, "s1", "ae1", "mcp_agy-fast_fast_apply_edits", inp)
+                        (r / "src/a.py").write_text("A = 2\n", encoding="utf-8")
+                        pr = subprocess.run(v_cmd, shell=True, cwd=r, text=True, check=True, capture_output=True)
+                        evs.append(("ae1", "mcp_agy-fast_fast_apply_edits", inp, pr.stderr, False))
+                    else:
+                        _pre(r, er, tp, "s1", "e1", "Edit", {"file_path": str(r / "src/a.py")}); (r / "src/a.py").write_text("A = 2\n", encoding="utf-8")
+                        _pre(r, er, tp, "s1", "pw1", "mcp__playwright__browser_snapshot", {})
+                        evs.extend([("e1", "Edit", {"file_path": str(r / "src/a.py")}, "ok", False), ("pw1", "mcp__playwright__browser_snapshot", {}, "snap", False)])
+                    if sk == "sub_edit":
+                        _pre(r, er, tp, "s1", "sub1", "Edit", {"file_path": str(r / "src/a.py")}); (r / "src/a.py").write_text("A = 999\n", encoding="utf-8")
+                    elif sk == "sub_bash":
+                        mc = f"{sys.executable} -c \"open('src/a.py','w').write('A = 999\\n')\""
+                        _pre(r, er, tp, "s1", "sub1", "Bash", {"command": mc}); (r / "src/a.py").write_text("A = 999\n", encoding="utf-8")
+                    _log(tp, evs)
+                    self.assertEqual(_stop_blk(r, er, tp, "s1"), sk != "none", f"Carbon P1-1 {vk}/{sk}")
+
+            # 7. Carbon P1-2: chained tail mutators (`git diff --output=`, `cat <(...)`, `echo "$(...)"`) -> BLOCK
+            for nm, tail in [
+                ("git_diff_out", "git diff HEAD --output=src/b.py"),
+                ("cat_proc", f"cat <({sys.executable} -c \"open('src/a.py','w').write('A = 999\\n')\")"),
+                ("echo_cmd", f"echo \"$({sys.executable} -c \"open('src/a.py','w').write('A = 999\\n')\")\""),
+            ]:
+                r = td / f"cp12_{nm}"; (r / "src").mkdir(parents=True); (r / "tests").mkdir(parents=True)
+                (r / "src/a.py").write_text("A = 1\n", encoding="utf-8"); (r / "src/b.py").write_text("B = 1\n", encoding="utf-8")
+                (r / "tests/test_a.py").write_text("import unittest\nclass T(unittest.TestCase):\n  def test_ok(self): pass\n", encoding="utf-8")
+                _init(r); er = dict(env_base, TOOLKIT_GUARD_DIR=str(td / f"g_cp12_{nm}"))
+                tp = td / f"tp_cp12_{nm}.jsonl"; tp.write_text(json.dumps({"type": "user", "uuid": "u1", "message": {"content": "go"}}) + "\n", encoding="utf-8")
+                cm = f"{sys.executable} -c \"open('src/a.py','w').write('A = 2\\n')\" && {v_cmd} && {tail}"
+                _pre(r, er, tp, "s1", "c1", "Bash", {"command": cm})
+                pr = subprocess.run(["bash", "-c", cm], cwd=r, text=True, check=True, capture_output=True)
+                _log(tp, [("c1", "Bash", {"command": cm}, pr.stdout + pr.stderr, False)])
+                self.assertTrue(_stop_blk(r, er, tp, "s1"), f"Carbon P1-2 {nm} escaped")
+
+            # 8. Opus P2-1 (tail-first compaction keeps early verifier), Opus P2-2 (tracked db.sqlite3 converges), Feedback #1 (pure rule edit sync reminder)
+            gc_spec = importlib.util.spec_from_file_location("_gc_p21_test", guard_hook)
+            assert gc_spec and gc_spec.loader
+            gc_mod = importlib.util.module_from_spec(gc_spec); gc_spec.loader.exec_module(gc_mod)
+            r_c = td / "p21"; (r_c / "src").mkdir(parents=True); (r_c / "src/a.py").write_text("A = 1\n", encoding="utf-8")
+            _init(r_c); h0 = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=r_c, text=True).strip()
+            (r_c / "src/a.py").write_text("A = 2\n", encoding="utf-8")
+            srec_c: dict = {"turn_start_head": h0, "turn_start_wt_oids": {}, "cur_turn_had_exec": True, "turn_exec_snaps": []}
+            gc_mod._record_exec_pre_snapshot(r_c, srec_c, ["python3 -c 'noop0'"], tool_call_id="n0")
+            gc_mod._record_exec_pre_snapshot(r_c, srec_c, [v_cmd], tool_call_id="v1")
+            gc_mod._record_exec_pre_snapshot(r_c, srec_c, ["python3 -c 'noop1'"], tool_call_id="n1")
+            gc_mod._record_exec_pre_snapshot(r_c, srec_c, ["python3 -c 'gen'"], tool_call_id="g1")
+            (r_c / "src/a.py").write_text("A = 999\n", encoding="utf-8")
+            for i in range(262):
+                gc_mod._record_exec_pre_snapshot(r_c, srec_c, [f"python3 -c 'print({i})'"], tool_call_id=f"p{i}")
+            self.assertTrue(any(sn["tid"] == "v1" for sn in srec_c["turn_exec_snaps"]), "Opus P2-1 dropped v1")
+
+            r_fb = td / "fb1"; (r_fb / "rules").mkdir(parents=True); (r_fb / "rules/r1.md").write_text("# R1\n", encoding="utf-8"); (r_fb / "README.md").write_text("# Doc\n", encoding="utf-8")
+            subprocess.run([sys.executable, str(spec_cli), "init", "--dir", "specs", "--root", str(r_fb)], cwd=r_fb, check=True, capture_output=True)
+            _init(r_fb)
+            for lb, fp_rel, msg_fb, want_fb in [
+                ("rule_no_spec", "rules/r1.md", "Registered new rule.", True),
+                ("rule_exempt", "rules/r1.md", "Registered new rule (no spec delta).", False),
+                ("readme_only", "README.md", "Updated docs.", False),
+            ]:
+                er_fb = dict(env_base, TOOLKIT_GUARD_DIR=str(td / f"g_fb_{lb}"))
+                tp_fb = td / f"tp_fb_{lb}.jsonl"; tp_fb.write_text(json.dumps({"type": "user", "uuid": "u1", "message": {"content": "go"}}) + "\n", encoding="utf-8")
+                _pre(r_fb, er_fb, tp_fb, "s1", "e1", "Edit", {"file_path": str(r_fb / fp_rel)})
+                (r_fb / fp_rel).write_text("# Updated\n", encoding="utf-8")
+                _log(tp_fb, [("e1", "Edit", {"file_path": str(r_fb / fp_rel)}, "ok", False)])
+                self.assertEqual(_stop_blk(r_fb, er_fb, tp_fb, "s1", msg_fb), want_fb, f"Feedback #1 {lb}")
+                subprocess.run(["git", "checkout", "--", fp_rel], cwd=r_fb, check=True)
+
 
 if __name__ == "__main__":
     unittest.main()

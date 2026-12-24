@@ -129,10 +129,13 @@ UNTRACKED_ARTIFACT_SUFFIXES = (
     ".tsbuildinfo",
 )
 UNTRACKED_REPORT_BASENAME_RE = re.compile(
-    r"^(?:build[-_]?info|build[-_]?manifest|test[-_]?results[^/]*|coverage[^/]*|"
-    r"report[^/]*|playwright[-_]?report[^/]*|vitest[-_]?results[^/]*|jest[-_]?results[^/]*)\.json$",
+    r"^(?:build[-_]?info|build[-_]?manifest|test[-_]?results|coverage[-_]?summary|"
+    r"coverage[-_]?final|playwright[-_]?report|vitest[-_]?results|jest[-_]?results)\.json$",
     re.I,
 )
+_SOURCE_TREE_DIRS = frozenset({
+    "src", "lib", "app", "pkg", "internal", "cmd", "components", "locales", "i18n", "schemas", "config",
+})
 CAPTURE_TXT_BASENAME_RE = re.compile(
     r"^(?:log|results|test[-_]?results|pytest[-_]?out|test[-_]?out|out|output|stdout|stderr|benchmark|profile)[^/]*\.txt$",
     re.I,
@@ -540,7 +543,13 @@ def _find_repo_root(start: Path) -> Path:
     return p if _safe_is_dir(p) else p.parent
 
 
-def _is_production_source(rel_path: str, allow_companion_configs: bool = True, repo_root: Path | None = None) -> bool:
+def _is_production_source(
+    rel_path: str,
+    allow_companion_configs: bool = True,
+    repo_root: Path | None = None,
+    *,
+    allow_untracked_runtime_artifacts: bool = True,
+) -> bool:
     norm = _norm_repo_rel(rel_path)
     if not norm or norm == "." or norm.startswith(".."):
         return False
@@ -556,7 +565,9 @@ def _is_production_source(rel_path: str, allow_companion_configs: bool = True, r
         return False
     if allow_companion_configs and base in COMPANION_CONFIG_BASENAMES:
         return False
-    if repo_root is not None and _is_ephemeral_or_ignored_path(repo_root / norm, repo_root):
+    if repo_root is not None and _is_ephemeral_or_ignored_path(
+        repo_root / norm, repo_root, allow_untracked_runtime_artifacts=allow_untracked_runtime_artifacts
+    ):
         return False
     return True
 
@@ -651,13 +662,16 @@ def _git_index_mtime_ns(rr_str: str) -> int:
 
 
 def _is_untracked_runtime_artifact(rel_path: str, repo_root: Path | None = None) -> bool:
-    """True for untracked runtime DB/binary/CI-report artifacts (never structural or git-tracked files)."""
+    """True for untracked runtime DB/binary/root CI-report artifacts (never structural, source-tree JSON, or git-tracked files)."""
     norm = _norm_repo_rel(rel_path)
     if not norm or norm == "." or norm.startswith("..") or _is_structural_boundary(norm):
         return False
     low = norm.lower()
-    base = posixpath.basename(low)
-    if not (low.endswith(UNTRACKED_ARTIFACT_SUFFIXES) or UNTRACKED_REPORT_BASENAME_RE.match(base)):
+    parts = [p for p in low.split("/") if p]
+    base = parts[-1] if parts else ""
+    is_bin_art = low.endswith(UNTRACKED_ARTIFACT_SUFFIXES)
+    is_rep_art = bool(UNTRACKED_REPORT_BASENAME_RE.match(base)) and not any(p in _SOURCE_TREE_DIRS for p in parts[:-1])
+    if not (is_bin_art or is_rep_art):
         return False
     if repo_root is not None:
         rr = _safe_resolve(repo_root)
@@ -668,7 +682,9 @@ def _is_untracked_runtime_artifact(rel_path: str, repo_root: Path | None = None)
     return True
 
 
-def _is_ephemeral_or_ignored_path(abs_p: Path, repo_root: Path | None, *, is_delete: bool = False) -> bool:
+def _is_ephemeral_or_ignored_path(
+    abs_p: Path, repo_root: Path | None, *, is_delete: bool = False, allow_untracked_runtime_artifacts: bool = True
+) -> bool:
     """True for cache/root-build/artifact or gitignored paths (NEVER secret, structural, or git-tracked source)."""
     if _is_secret_path(str(abs_p)):
         return False
@@ -683,12 +699,15 @@ def _is_ephemeral_or_ignored_path(abs_p: Path, repo_root: Path | None, *, is_del
         if not parts:
             return False
         low_base = parts[-1].lower()
+        in_src_tree = any(pt.lower() in _SOURCE_TREE_DIRS for pt in parts[:-1])
         if (
             low_base.endswith(CAPTURE_SUFFIXES)
             or low_base.endswith(EPHEMERAL_GLOB_SUFFIXES)
-            or low_base.endswith(UNTRACKED_ARTIFACT_SUFFIXES)
             or CAPTURE_TXT_BASENAME_RE.match(low_base)
-            or UNTRACKED_REPORT_BASENAME_RE.match(low_base)
+            or (
+                allow_untracked_runtime_artifacts
+                and (low_base.endswith(UNTRACKED_ARTIFACT_SUFFIXES) or (UNTRACKED_REPORT_BASENAME_RE.match(low_base) and not in_src_tree))
+            )
         ):
             return True
         if any(pt.lower() in EPHEMERAL_CLEANUP_DIRS or pt.endswith(".egg-info") for pt in parts):
@@ -718,14 +737,15 @@ def _is_ephemeral_or_ignored_path(abs_p: Path, repo_root: Path | None, *, is_del
         return False
     if _is_structural_boundary(rel):
         return False
-    mod = _load_spec_check()
-    if mod is not None and hasattr(mod, "is_ephemeral_artifact"):
-        try:
-            if mod.is_ephemeral_artifact(rel, repo_root=rr):
-                return True
-        except TypeError:
-            if mod.is_ephemeral_artifact(rel):
-                return True
+    if allow_untracked_runtime_artifacts:
+        mod = _load_spec_check()
+        if mod is not None and hasattr(mod, "is_ephemeral_artifact"):
+            try:
+                if mod.is_ephemeral_artifact(rel, repo_root=rr):
+                    return True
+            except TypeError:
+                if mod.is_ephemeral_artifact(rel):
+                    return True
     low_base = parts[-1].lower()
     if any(pt.lower() in EPHEMERAL_CLEANUP_DIRS or pt.endswith(".egg-info") for pt in parts):
         return True
@@ -733,7 +753,7 @@ def _is_ephemeral_or_ignored_path(abs_p: Path, repo_root: Path | None, *, is_del
         return True
     if low_base.endswith(EPHEMERAL_GLOB_SUFFIXES) or CAPTURE_TXT_BASENAME_RE.match(low_base):
         return True
-    if _is_untracked_runtime_artifact(rel, rr):
+    if allow_untracked_runtime_artifacts and _is_untracked_runtime_artifact(rel, rr):
         return True
     rr_str = str(rr)
     idx_m = _git_index_mtime_ns(rr_str)

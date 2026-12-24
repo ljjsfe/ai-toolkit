@@ -40,6 +40,7 @@ from _harness_common import (  # noqa: E402
     LIVING_SPEC_PATH_RE,
     PATCH_FILE_RE,
     REDIRECT_RE,
+    RUN_TOOL_PREFIXES,
     SHELL_PROGS,
     TRANSCRIPT_TAIL_BYTES,
     UNCHECKED_BOX_RE,
@@ -102,6 +103,7 @@ from _harness_git import (  # noqa: E402
     _git_head_sha,
     _git_in_progress_op,
     _git_index_oids,
+    _git_local_branch_tips,
     _git_stash_oids,
     _git_unmerged_files,
     _git_working_tree_oids,
@@ -1444,36 +1446,31 @@ def _is_denied_result(res: dict, is_agy: bool) -> bool:
 
 
 def _append_turn_snap(repo_root: Path, srec: dict, sig: str, tool_call_id: str = "") -> bool:
-    """Append a ground-truth `(HEAD, dirty_wt_oids)` snapshot, compacting redundant interior frames past 256."""
+    """Append a real ground-truth `(HEAD, dirty_wt_oids)` snapshot, compacting tail-first duplicate frames past 256."""
     if _find_git_worktree_root(repo_root) is None:
         return False
     if "turn_start_head" not in srec or srec.get("stop_completed") is True:
         return False
     snaps = list(srec.get("turn_exec_snaps") or []) if isinstance(srec.get("turn_exec_snaps"), list) else []
-    turn_mutated = bool(srec.get("cur_turn_had_exec")) or bool(srec.get("cur_turn_write_paths"))
-    if not turn_mutated and isinstance(srec.get("turn_start_wt_oids"), dict):
-        head = str(srec.get("turn_start_head") or "")
-        wt_oids = dict(srec["turn_start_wt_oids"])
-    else:
-        head = read_git_head_fast(repo_root)
-        d_now = _git_dirty_files(repo_root)
-        if d_now is None:
-            return False
-        prev_hint = (
-            snaps[-1].get("wt_oids")
-            if snaps and isinstance(snaps[-1], dict) and isinstance(snaps[-1].get("wt_oids"), dict)
-            else (
-                srec.get("turn_start_wt_oids")
-                if isinstance(srec.get("turn_start_wt_oids"), dict)
-                else (srec.get("baseline_wt_oids") if isinstance(srec.get("baseline_wt_oids"), dict) else None)
-            )
+    head = read_git_head_fast(repo_root)
+    d_now = _git_dirty_files(repo_root)
+    if d_now is None:
+        return False
+    prev_hint = (
+        snaps[-1].get("wt_oids")
+        if snaps and isinstance(snaps[-1], dict) and isinstance(snaps[-1].get("wt_oids"), dict)
+        else (
+            srec.get("turn_start_wt_oids")
+            if isinstance(srec.get("turn_start_wt_oids"), dict)
+            else (srec.get("baseline_wt_oids") if isinstance(srec.get("baseline_wt_oids"), dict) else None)
         )
-        wt_oids = _git_working_tree_oids(repo_root, d_now, expected_oids=prev_hint)
+    )
+    wt_oids = _git_working_tree_oids(repo_root, d_now, expected_oids=prev_hint)
     snaps.append({"sig": sig, "tid": tool_call_id, "head": head, "wt_oids": wt_oids})
     while len(snaps) > 256:
         drop_idx = next(
             (
-                k for k in range(1, len(snaps) - 1)
+                k for k in range(len(snaps) - 2, 0, -1)
                 if snaps[k].get("head") == snaps[k - 1].get("head") == snaps[k + 1].get("head")
                 and snaps[k].get("wt_oids") == snaps[k - 1].get("wt_oids") == snaps[k + 1].get("wt_oids")
             ),
@@ -1481,6 +1478,7 @@ def _append_turn_snap(repo_root: Path, srec: dict, sig: str, tool_call_id: str =
         )
         if drop_idx is not None:
             snaps.pop(drop_idx)
+            srec["turn_exec_snaps_compacted"] = True
         else:
             snaps.pop(0)
             srec["turn_exec_snaps_trimmed"] = True
@@ -1590,13 +1588,16 @@ def _sync_session_receipt(
         is_new_turn = was_stop_completed or (bool(cur_turn_fp) and cur_turn_fp != prev_fp)
         if cur_turn_fp and cur_turn_fp != prev_fp:
             srec["cur_turn_write_paths"] = []
-            srec["cur_turn_tier0_files"] = []
+            srec["cur_turn_tier0_reservations"] = []
             srec["cur_turn_had_exec"] = False
+            srec["cur_turn_had_non_exec_verif"] = False
             srec["cur_turn_had_write_or_commit"] = False
             s_changed = True
-        elif was_stop_completed and srec.get("cur_turn_tier0_files"):
-            srec["cur_turn_tier0_files"] = []
-            s_changed = True
+        elif was_stop_completed:
+            if srec.get("cur_turn_tier0_reservations") or srec.get("cur_turn_had_non_exec_verif"):
+                srec["cur_turn_tier0_reservations"] = []
+                srec["cur_turn_had_non_exec_verif"] = False
+                s_changed = True
         if turn_transcript_fp and (is_new_turn or srec.get("turn_transcript_fp") != turn_transcript_fp):
             srec["turn_transcript_fp"] = turn_transcript_fp
             s_changed = True
@@ -1615,10 +1616,16 @@ def _sync_session_receipt(
         if is_new_turn:
             srec["turn_exec_snaps"] = []
             srec["turn_exec_snaps_trimmed"] = False
+            srec["turn_exec_snaps_compacted"] = False
+            srec["cur_turn_had_non_exec_verif"] = False
+            if has_git:
+                srec["turn_start_branch_tips"] = sorted(_git_local_branch_tips(repo_root))
             s_changed = True
         if is_new_turn or "turn_start_head" not in srec or not turn_had_any_mutation:
             h_turn = read_git_head_fast(repo_root)
             srec["turn_start_head"] = h_turn
+            if has_git and "turn_start_branch_tips" not in srec:
+                srec["turn_start_branch_tips"] = sorted(_git_local_branch_tips(repo_root))
             if init_wt_oids is not None:
                 srec["turn_start_wt_oids"] = init_wt_oids
             elif has_git:
@@ -1656,8 +1663,10 @@ def _sync_unmanaged_turn_git_snapshot(
         srec["stop_completed"] = False
         srec["cur_turn_write_paths"] = []
         srec["cur_turn_had_exec"] = False
+        srec["cur_turn_had_non_exec_verif"] = False
         srec["turn_exec_snaps"] = []
         srec["turn_exec_snaps_trimmed"] = False
+        srec["turn_exec_snaps_compacted"] = False
         if "baseline_refs" not in srec:
             r0 = _git_all_refs(repo_root)
             if r0:
@@ -1666,6 +1675,7 @@ def _sync_unmanaged_turn_git_snapshot(
             srec["baseline_ts"] = int(time.time())
         h_turn = read_git_head_fast(repo_root)
         srec["turn_start_head"] = h_turn
+        srec["turn_start_branch_tips"] = sorted(_git_local_branch_tips(repo_root))
         d_turn = _git_dirty_files(repo_root)
         if d_turn is not None:
             srec["turn_start_wt_oids"] = _git_working_tree_oids(repo_root, d_turn)
@@ -1692,6 +1702,13 @@ def _record_allowed_turn_action(
     is_exec_call = tool_name in EXEC_TOOLS or _is_mcp_run_checks(tool_name) or tool_name == "exec"
     exec_cmds = _extract_shell_commands(tool_name, tool_input) if is_exec_call else []
     is_structured_edit = tool_name in EDIT_TOOLS or _is_mcp_apply_edits(tool_name)
+    parsed_ti = _parse_args(tool_input)
+    tn_low = tool_name.lower()
+    is_non_exec_verif = bool(
+        (_is_mcp_apply_edits(tool_name) and isinstance(parsed_ti, dict) and isinstance(parsed_ti.get("verify"), str) and parsed_ti.get("verify").strip())
+        or tn_low.startswith(RUN_TOOL_PREFIXES)
+        or "claude_browser__" in tn_low
+    )
     ci_m = _is_case_insensitive_fs(repo_root)
     cap_rels = _extract_capture_output_rels(tool_name, tool_input, eff_cwd, repo_root)
 
@@ -1700,10 +1717,13 @@ def _record_allowed_turn_action(
         if exec_cmds:
             if _record_exec_pre_snapshot(repo_root, srec, exec_cmds, tool_call_id=tool_call_id):
                 s_changed = True
-        elif is_structured_edit and srec.get("turn_exec_snaps"):
-            # Post-exec structured edit (incl. subagent Edit after chained verifier): capture exact post-verifier state
+        elif is_structured_edit and (srec.get("turn_exec_snaps") or srec.get("cur_turn_had_non_exec_verif")):
+            # Post-verifier structured edit (incl. subagent Edit after Bash or non-exec MCP verifier)
             if _append_turn_snap(repo_root, srec, "__structured_edit__"):
                 s_changed = True
+        if is_non_exec_verif and not srec.get("cur_turn_had_non_exec_verif"):
+            srec["cur_turn_had_non_exec_verif"] = True
+            s_changed = True
         if "last_turn_head" not in srec or srec.get("stop_completed") is True:
             h_now = read_git_head_fast(repo_root)
             if h_now and srec.get("last_turn_head") != h_now:
@@ -1963,6 +1983,37 @@ def _check_change_metadata_and_ratchet(
     return None
 
 
+def _collect_turn_completed_call_ids(entries: list[dict]) -> tuple[set[str], set[str]]:
+    """Return `(completed_call_ids, failed_call_ids)` for the current turn in `entries`."""
+    if not entries:
+        return set(), set()
+    start = max((i for i, e in enumerate(entries) if _is_user_prompt(e)), default=-1)
+    turn = entries[start + 1 :]
+    failed = _collect_failed_call_ids(turn)
+    completed: set[str] = set(failed)
+    for e in turn:
+        if not isinstance(e, dict):
+            continue
+        etype = e.get("type")
+        if etype == "user":
+            content = (e.get("message") or {}).get("content") if isinstance(e.get("message"), dict) else None
+            if isinstance(content, list):
+                for blk in content:
+                    if isinstance(blk, dict) and blk.get("type") == "tool_result" and blk.get("tool_use_id"):
+                        completed.add(str(blk["tool_use_id"]))
+        elif etype == "response_item":
+            pl = e.get("payload") if isinstance(e.get("payload"), dict) else {}
+            if pl.get("type") in ("function_call_output", "custom_tool_call_output") and pl.get("call_id"):
+                completed.add(str(pl["call_id"]))
+        elif e.get("toolResult") or e.get("tool_result"):
+            tr = e.get("toolResult") or e.get("tool_result")
+            if isinstance(tr, dict):
+                cid = tr.get("toolCallId") or tr.get("tool_use_id") or tr.get("id")
+                if cid:
+                    completed.add(str(cid))
+    return completed, failed
+
+
 def _run_tier0_gate(
     *,
     repo_root: Path,
@@ -1977,6 +2028,7 @@ def _run_tier0_gate(
     sess_key: str,
     is_agy: bool,
     is_claude: bool,
+    tool_call_id: str = "",
     approved_fileplan_slugs: list[str] | None = None,
     approved_declared_union: set[str] | None = None,
     undeclared_slugs: list[str] | None = None,
@@ -2009,10 +2061,14 @@ def _run_tier0_gate(
             )
 
     dirty = _git_dirty_files(repo_root)
+    completed_tids, failed_tids = _collect_turn_completed_call_ids(entries)
     turn_edits: set[str] = set()
     if entries:
         for t_name, t_args in _iter_transcript_tool_calls(entries, only_current_turn=True, skip_failed=True):
-            if _is_git_commit_call(t_name, t_args):
+            if _is_git_commit_call(t_name, t_args) or (
+                t_name in EXEC_TOOLS
+                and re.search(r"\bgit\b(?:\s+-\S+(?:\s+\S+)?)*\s+stash\b", str(_command_of(_parse_args(t_args)) or ""))
+            ):
                 turn_edits = {f for f in turn_edits if dirty is not None and f in dirty}
                 continue
             is_rev, rev_paths = _extract_git_head_revert_paths(t_name, t_args, cwd=cwd, repo_root=repo_root)
@@ -2020,9 +2076,14 @@ def _run_tier0_gate(
                 turn_edits -= rev_paths
             if is_rev:
                 continue
+            is_ed_tr = t_name in EDIT_TOOLS or _is_mcp_apply_edits(t_name)
             for _, raw_p in _extract_edit_targets(t_name, t_args, cwd=cwd, repo_root=repo_root):
                 r = _resolve_rel(raw_p, cwd, repo_root, case_insensitive=ci)
-                if r and r not in captured_outs and _is_production_source(r, allow_companion_configs=True, repo_root=repo_root):
+                if (
+                    r
+                    and r not in captured_outs
+                    and _is_production_source(r, allow_companion_configs=True, repo_root=repo_root, allow_untracked_runtime_artifacts=not is_ed_tr)
+                ):
                     turn_edits.add(r)
 
     t0_state: dict[str, object] = {"projected": set(turn_edits) | set(prod_targets_tier0), "allow_cap_del": False, "is_single_mv": False}
@@ -2040,9 +2101,27 @@ def _run_tier0_gate(
         for r in srec_t0.get("touched_source_files", []):
             if r not in t0_captured and (dirty is None or r in dirty) and _is_production_source(r, allow_companion_configs=True, repo_root=repo_root):
                 touched_now.add(r)
-        for r in srec_t0.get("cur_turn_tier0_files", []):
-            if r not in t0_captured and _is_production_source(r, allow_companion_configs=True, repo_root=repo_root):
-                touched_now.add(r)
+        raw_resv = srec_t0.get("cur_turn_tier0_reservations")
+        active_resv: list[dict[str, str]] = []
+        if isinstance(raw_resv, list):
+            for item in raw_resv:
+                if not isinstance(item, dict):
+                    continue
+                r_tid = str(item.get("tid") or "")
+                r_path = str(item.get("path") or "")
+                if not r_path or r_path in t0_captured:
+                    continue
+                # Release any reservation whose call failed, was user-rejected, reverted, stashed, or committed (clean on disk)
+                if r_tid and r_tid in failed_tids:
+                    continue
+                if dirty is not None and r_path not in dirty:
+                    if (r_tid and r_tid in completed_tids) or (not r_tid and bool(failed_tids)):
+                        continue
+                active_resv.append({"tid": r_tid, "path": r_path})
+                touched_now.add(r_path)
+            if active_resv != raw_resv:
+                srec_t0["cur_turn_tier0_reservations"] = active_resv
+                changed = True
         if turn_key:
             for r in _read_receipt(gdir, turn_key).get("touched_source_files", []):
                 if r not in t0_captured and (dirty is None or r in dirty) and _is_production_source(r, allow_companion_configs=True, repo_root=repo_root):
@@ -2059,9 +2138,13 @@ def _run_tier0_gate(
             if srec_t0.get("touched_source_files") != new_list:
                 srec_t0["touched_source_files"] = new_list
                 changed = True
-            cur_t0 = sorted(set(srec_t0.get("cur_turn_tier0_files", [])) | set(prod_targets_tier0))
-            if srec_t0.get("cur_turn_tier0_files") != cur_t0:
-                srec_t0["cur_turn_tier0_files"] = cur_t0
+            seen_r = {(it["tid"], it["path"]) for it in active_resv}
+            for p_t in prod_targets_tier0:
+                if (tool_call_id, p_t) not in seen_r:
+                    active_resv.append({"tid": tool_call_id, "path": p_t})
+                    seen_r.add((tool_call_id, p_t))
+            if srec_t0.get("cur_turn_tier0_reservations") != active_resv:
+                srec_t0["cur_turn_tier0_reservations"] = active_resv
                 changed = True
         return changed
 
@@ -2123,6 +2206,7 @@ def _evaluate_for_root(
     is_agy: bool,
     is_claude: bool,
     gdir: Path,
+    tool_call_id: str = "",
 ) -> dict:
     ci = _is_case_insensitive_fs(repo_root)
     managed, _ = _active_changes(repo_root)
@@ -2232,15 +2316,16 @@ def _evaluate_for_root(
                 )
 
     captured_outs = set((_read_receipt(gdir, sess_key) if sess_key else {}).get("captured_output_files", []))
+    is_structured_edit_ev = tool_name in EDIT_TOOLS or _is_mcp_apply_edits(tool_name)
     prod_targets_tier0: list[str] = []
     prod_targets_strict: list[str] = []
     for t_mode, raw_target in targets:
         rel = _resolve_rel(raw_target, cwd, repo_root, case_insensitive=ci)
         if not rel or (t_mode == "delete" and rel in captured_outs):
             continue
-        if _is_production_source(rel, allow_companion_configs=True, repo_root=repo_root):
+        if _is_production_source(rel, allow_companion_configs=True, repo_root=repo_root, allow_untracked_runtime_artifacts=not is_structured_edit_ev):
             prod_targets_tier0.append(rel)
-        if _is_production_source(rel, allow_companion_configs=False, repo_root=repo_root):
+        if _is_production_source(rel, allow_companion_configs=False, repo_root=repo_root, allow_untracked_runtime_artifacts=not is_structured_edit_ev):
             prod_targets_strict.append(rel)
     if not prod_targets_strict or not managed or _has_valid_emergency():
         return _allow(is_agy)
@@ -2258,12 +2343,16 @@ def _evaluate_for_root(
             for rk in (k for k in (turn_key, sess_key) if k):
                 def _drop_reverted(rec: dict) -> bool:
                     ch_r = False
-                    for fld in ("touched_source_files", "cur_turn_tier0_files"):
-                        if fld in rec:
-                            updated = sorted(set(rec[fld]) - cur_reverted)
-                            if updated != rec[fld]:
-                                rec[fld] = updated
-                                ch_r = True
+                    if "touched_source_files" in rec:
+                        updated = sorted(set(rec["touched_source_files"]) - cur_reverted)
+                        if updated != rec["touched_source_files"]:
+                            rec["touched_source_files"] = updated
+                            ch_r = True
+                    if isinstance(rec.get("cur_turn_tier0_reservations"), list):
+                        kept = [it for it in rec["cur_turn_tier0_reservations"] if not (isinstance(it, dict) and it.get("path") in cur_reverted)]
+                        if kept != rec["cur_turn_tier0_reservations"]:
+                            rec["cur_turn_tier0_reservations"] = kept
+                            ch_r = True
                     return ch_r
                 _update_receipt(gdir, rk, _drop_reverted)
             return _allow(is_agy)
@@ -2271,6 +2360,7 @@ def _evaluate_for_root(
     tier0_kwargs = dict(
         repo_root=repo_root, cwd=cwd, ci=ci, entries=entries, targets=targets, prod_targets_tier0=prod_targets_tier0,
         captured_outs=captured_outs, gdir=gdir, turn_key=turn_key, sess_key=sess_key, is_agy=is_agy, is_claude=is_claude,
+        tool_call_id=tool_call_id,
     )
     if not active:
         return _run_tier0_gate(**tier0_kwargs)
@@ -2580,7 +2670,9 @@ def evaluate(payload: dict) -> dict:
                 return _deny(is_agy, prop_inv_err_early, is_claude=is_claude)
     elif cwd_managed is None and session_id and cwd_repo_root is not None:
         is_exec_u = tool_name in EXEC_TOOLS or _is_mcp_run_checks(tool_name) or tool_name == "exec"
-        is_mutating_or_exec = bool(early_targets) or (
+        tn_low_u = tool_name.lower()
+        is_non_exec_verif_u = tn_low_u.startswith(RUN_TOOL_PREFIXES) or "claude_browser__" in tn_low_u
+        is_mutating_or_exec = bool(early_targets) or is_non_exec_verif_u or (
             is_exec_u and any(not _is_strictly_readonly_shell_cmd(c) for c in _extract_shell_commands(tool_name, tool_input))
         )
         if is_mutating_or_exec:
@@ -2600,9 +2692,16 @@ def evaluate(payload: dict) -> dict:
             for rr in (extra_roots or []):
                 if rr not in rec_roots and _is_managed_repo_dir(rr):
                     rec_roots.append(rr)
-            if not rec_roots and cwd_repo_root is not None and (
-                early_targets or tool_name in EXEC_TOOLS or _is_mcp_run_checks(tool_name) or tool_name == "exec"
-            ):
+            tn_low_a = tool_name.lower()
+            is_trackable_call = bool(
+                early_targets
+                or tool_name in EXEC_TOOLS
+                or _is_mcp_run_checks(tool_name)
+                or tool_name == "exec"
+                or tn_low_a.startswith(RUN_TOOL_PREFIXES)
+                or "claude_browser__" in tn_low_a
+            )
+            if cwd_repo_root is not None and cwd_repo_root not in rec_roots and is_trackable_call:
                 rec_roots.append(cwd_repo_root)
             for rr in rec_roots:
                 _record_allowed_turn_action(
@@ -2643,7 +2742,7 @@ def evaluate(payload: dict) -> dict:
         res = _evaluate_for_root(
             repo_root=target_root, targets=group_targets, payload=payload, tool_name=tool_name, tool_input=tool_input,
             cwd=eff_cwd, transcript_path=transcript_path, session_id=session_id, turn_id=resolved_turn_fp or turn_id,
-            is_agy=is_agy, is_claude=is_claude, gdir=gdir,
+            is_agy=is_agy, is_claude=is_claude, gdir=gdir, tool_call_id=tool_call_id,
         )
         if res != _allow(is_agy):
             if not _is_denied_result(res, is_agy) and session_id and _is_managed_repo_dir(target_root):

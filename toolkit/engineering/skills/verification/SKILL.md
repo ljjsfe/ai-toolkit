@@ -16,6 +16,7 @@ sources:
   - upstream/google-elephant-goldfish-model (Apache-2.0, https://github.com/google/elephant-goldfish-model) — four-category Drift Report semantic audit (Missing Features, Incomplete Models, Logic Shortcuts, Architectural Divergence) with Spec:path:line + Code:file:line citations and four-state finding disposition including ESCALATE [port "missing features" "incomplete models" "logic shortcuts" "architectural divergence" "contest | propose fix | decline | escalate"]
   - authored for this toolkit from a stated need (an internal spec-driven workflow reviewed 2026-10-30) — unrequested behaviour and contradictions as findings; three repair passes, then stop and report [port "look the other way too" "fix and recheck at most three times"]
   - authored for this toolkit (anti-patch-loop triage) — group recurring or batch findings by earliest failure origin before fixing [port "group them by earliest failure"]
+  - authored for this toolkit (bulk-data and rule-engine verification) — full real-dataset old-vs-new diff checked by an implementation-independent oracle [port "full real-dataset old-vs-new output diff" "independent of the implementation under test"]
 ---
 
 # Verification
@@ -44,6 +45,7 @@ produced earlier.
 | tests pass | test output, 0 failures, exit 0 | an earlier run, a subset |
 | builds | build command exit 0 | lint or type-check alone |
 | bug fixed | the original reproduction was red on the unfixed code and is green on the fix | "code changed"; a repro only ever run on the fix |
+| bulk-data, rule-engine or transform change | full real-dataset old-vs-new output diff (counts, distributions and changed records) checked by an oracle independent of the implementation under test | a few hand-picked examples, or assertions that reuse or mirror the production code's own logic |
 | prompt, skill or instruction text fixed | a model run on the old text and on the new one, showing the behaviour changed (`agent-evals` for more than one case) | a check that the new text is present — that proves the edit, not the behaviour |
 | deployed | the running version or commit hash read from the target, plus a live check | "the pipeline finished" |
 | UI works | for L2a display-only edits or prototypes/static sites without an E2E runner: drive the page in a real browser (`webapp-testing`, `herdr-web-browser`, or `agent-browser`) with before/after visual screenshots/snapshots, zero console/pageerror/5xx, and zero horizontal overflow; for L2b/L3 stateful or high-risk flows (or repos with an E2E runner): runtime QA via `product-qa` (`qa_audit.py` exit 0) adding `page.reload()` persistence, `break-ui` worst-case data, fault-injected form retention, and (L3) two-tenant isolation + `@axe-core` + `mobile-native` viewport/real-hardware handoff | the component compiling, a passing unit test, or a single happy-path screenshot |
