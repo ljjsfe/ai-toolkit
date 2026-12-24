@@ -405,6 +405,51 @@ def _git_all_refs(repo_root: Path) -> dict[str, str]:
         return {}
 
 
+def _git_head_reflog_count(repo_root: Path) -> int:
+    """Return line count of THIS worktree's own `HEAD` reflog (0-subprocess, isolated from other worktrees)."""
+    gdir = _git_dir_path(repo_root)
+    if gdir is None:
+        return 0
+    rf = gdir / "logs" / "HEAD"
+    if not rf.is_file():
+        return 0
+    try:
+        with rf.open("rb") as fh:
+            return sum(1 for _ in fh)
+    except OSError:
+        return 0
+
+
+def _git_worktree_turn_commit_shas(repo_root: Path, start_len: int) -> set[str]:
+    """Return commit SHAs newly created in THIS worktree's own `HEAD` reflog since `start_len` (0-subprocess)."""
+    gdir = _git_dir_path(repo_root)
+    if gdir is None:
+        return set()
+    rf = gdir / "logs" / "HEAD"
+    if not rf.is_file():
+        return set()
+    try:
+        lines = rf.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return set()
+    base = max(0, int(start_len)) if isinstance(start_len, int) else 0
+    out: set[str] = set()
+    for ln in lines[base:]:
+        head_part, sep, msg = ln.partition("\t")
+        if not sep:
+            continue
+        toks = head_part.split()
+        if len(toks) < 2:
+            continue
+        new_sha = toks[1].strip()
+        if not re.fullmatch(r"[0-9a-f]{40}", new_sha) or new_sha == "0" * 40:
+            continue
+        action = msg.split(":", 1)[0].strip().lower()
+        if action.startswith(("commit", "merge", "cherry-pick", "rebase", "revert", "am")) or action == "":
+            out.add(new_sha)
+    return out
+
+
 def _git_local_branch_tips(repo_root: Path) -> set[str]:
     """Return commit SHAs at the tips of all local branches (`refs/heads/*`)."""
     try:

@@ -3776,6 +3776,115 @@ class GuardCheckTests(unittest.TestCase):
                 o2 = self._run_hook({"hook_event_name": "PreToolUse", "session_id": f"rel_{rel_mode}", "tool_use_id": "e2", "transcript_path": str(tp), "cwd": str(root), "tool_name": "Edit", "tool_input": {"file_path": str(root / "src" / "b.py"), "old_string": "b = 1", "new_string": "b = 2"}}, gdir)
                 self.assertEqual(o2, {}, f"Opus P1-1 {rel_mode} edit stayed locked in Tier 0: {o2}")
 
+            # 7e8b57e Opus P1-2 (failed edit on pre-existing dirty file & non-Git), Carbon P1-2 (AGY TOOL_RESULT commit/stash),
+            # Carbon P2-1 (Codex exec stash & ID-less commit), Opus P2-2 (no-transcript commit), Opus P2-3 (Edit undo), Opus P2-4 (non-Git Turn-2 Write)
+            for p12_mode in ("dirty_git", "non_git"):
+                r12 = td / f"t0_p12_{p12_mode}"; (r12 / "src").mkdir(parents=True)
+                (r12 / "src/a.py").write_text("a = 1\n", encoding="utf-8"); (r12 / "src/b.py").write_text("b = 1\n", encoding="utf-8")
+                subprocess.run([sys.executable, str(spec_cli), "init", "--dir", "specs", "--root", str(r12)], cwd=r12, check=True, capture_output=True)
+                if p12_mode == "dirty_git":
+                    for c in (["git", "init", "-qb", "main"], ["git", "config", "user.email", "t@e.com"], ["git", "config", "user.name", "T"], ["git", "add", "."], ["git", "commit", "-qm", "init"]):
+                        subprocess.run(c, cwd=r12, check=True, capture_output=True)
+                    (r12 / "src/a.py").write_text("a = 1 # user dirty\n", encoding="utf-8")
+                g12 = td / f"g_p12_{p12_mode}"; tp12 = td / f"tp_p12_{p12_mode}.jsonl"
+                tp12.write_text(json.dumps({"type": "user", "uuid": "u1", "message": {"content": "go"}}) + "\n", encoding="utf-8")
+                self.assertEqual(self._run_hook({"hook_event_name": "PreToolUse", "session_id": f"p12_{p12_mode}", "tool_use_id": "e1", "transcript_path": str(tp12), "cwd": str(r12), "tool_name": "Edit", "tool_input": {"file_path": str(r12 / "src/a.py"), "old_string": "NOPE", "new_string": "X"}}, g12), {})
+                with tp12.open("a", encoding="utf-8") as fh:
+                    fh.write(json.dumps({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "e1", "name": "Edit", "input": {"file_path": str(r12 / "src/a.py")}}]}}) + "\n")
+                    fh.write(json.dumps({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "e1", "is_error": True, "content": "String to replace not found"}]}}) + "\n")
+                o_same = self._run_hook({"hook_event_name": "PreToolUse", "session_id": f"p12_{p12_mode}", "tool_use_id": "e2", "transcript_path": str(tp12), "cwd": str(r12), "tool_name": "Edit", "tool_input": {"file_path": str(r12 / "src/b.py"), "old_string": "b = 1", "new_string": "b = 2"}}, g12)
+                self.assertEqual(o_same, {}, f"Opus P1-2 {p12_mode} failed edit still locked Tier 0: {o_same}")
+                # Next turn after failed edit also stays unlocked (even without editing b.py in turn 1)
+                g12_t2 = td / f"g_p12_t2_{p12_mode}"; tp12_t2 = td / f"tp_p12_t2_{p12_mode}.jsonl"
+                tp12_t2.write_text(json.dumps({"type": "user", "uuid": "u1", "message": {"content": "t1"}}) + "\n", encoding="utf-8")
+                self.assertEqual(self._run_hook({"hook_event_name": "PreToolUse", "session_id": f"p12t2_{p12_mode}", "tool_use_id": "e1", "transcript_path": str(tp12_t2), "cwd": str(r12), "tool_name": "Edit", "tool_input": {"file_path": str(r12 / "src/a.py"), "old_string": "NOPE", "new_string": "X"}}, g12_t2), {})
+                with tp12_t2.open("a", encoding="utf-8") as fh:
+                    fh.write(json.dumps({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "e1", "name": "Edit", "input": {"file_path": str(r12 / "src/a.py")}}]}}) + "\n")
+                    fh.write(json.dumps({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "e1", "is_error": True, "content": "String to replace not found"}]}}) + "\n")
+                    fh.write(json.dumps({"type": "user", "uuid": "u2", "message": {"content": "t2"}}) + "\n")
+                o_next = self._run_hook({"hook_event_name": "PreToolUse", "session_id": f"p12t2_{p12_mode}", "tool_use_id": "e2", "transcript_path": str(tp12_t2), "cwd": str(r12), "tool_name": "Edit", "tool_input": {"file_path": str(r12 / "src/b.py"), "old_string": "b = 1", "new_string": "b = 2"}}, g12_t2)
+                self.assertEqual(o_next, {}, f"Opus P1-2 {p12_mode} failed edit persisted into Turn 2: {o_next}")
+
+            # Carbon P1-2: Antigravity TOOL_RESULT commit & stash release
+            r_agy = td / "t0_agy_rel"; (r_agy / "src").mkdir(parents=True)
+            (r_agy / "src/a.py").write_text("a = 1\n", encoding="utf-8"); (r_agy / "src/b.py").write_text("b = 1\n", encoding="utf-8")
+            subprocess.run([sys.executable, str(spec_cli), "init", "--dir", "specs", "--root", str(r_agy)], cwd=r_agy, check=True, capture_output=True)
+            for c in (["git", "init", "-qb", "main"], ["git", "config", "user.email", "t@e.com"], ["git", "config", "user.name", "T"], ["git", "add", "."], ["git", "commit", "-qm", "init"]):
+                subprocess.run(c, cwd=r_agy, check=True, capture_output=True)
+            g_agy = td / "g_agy_rel"; tp_agy = td / "transcript_full.jsonl"
+            tp_agy.write_text(json.dumps({"type": "USER_INPUT", "source": "USER_EXPLICIT", "promptId": "p1", "content": "go"}) + "\n", encoding="utf-8")
+            self.assertEqual(self._run_hook({"hookEventName": "PreToolUse", "conversationId": "c1", "transcriptPath": str(tp_agy), "cwd": str(r_agy), "toolCall": {"id": "tc1", "name": "edit_file", "args": {"Path": str(r_agy / "src/a.py"), "Target": "a = 1", "Replacement": "a = 2"}}}, g_agy), {"decision": "allow"})
+            (r_agy / "src/a.py").write_text("a = 2\n", encoding="utf-8")
+            subprocess.run("git add src/a.py && git commit -qm ok", shell=True, cwd=r_agy, check=True, capture_output=True)
+            with tp_agy.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps({"type": "PLANNER_RESPONSE", "tool_calls": [{"id": "tc1", "name": "edit_file", "args": {"Path": str(r_agy / "src/a.py")}}]}) + "\n")
+                fh.write(json.dumps({"type": "TOOL_RESULT", "tool_call_id": "tc1", "content": "ok"}) + "\n")
+                fh.write(json.dumps({"type": "PLANNER_RESPONSE", "tool_calls": [{"id": "tc2", "name": "run_command", "args": {"CommandLine": "git add src/a.py && git commit -qm ok"}}]}) + "\n")
+                fh.write(json.dumps({"type": "TOOL_RESULT", "tool_call_id": "tc2", "content": "ok"}) + "\n")
+            self.assertEqual(self._run_hook({"hookEventName": "PreToolUse", "conversationId": "c1", "transcriptPath": str(tp_agy), "cwd": str(r_agy), "toolCall": {"id": "tc3", "name": "edit_file", "args": {"Path": str(r_agy / "src/b.py"), "Target": "b = 1", "Replacement": "b = 2"}}}, g_agy), {"decision": "allow"}, "Carbon P1-2 AGY commit stayed locked")
+
+            # Carbon P2-1 (Codex exec git stash) & Opus P2-3 (Edit undo back to original content)
+            r_cx = td / "t0_cx_stash"; (r_cx / "src").mkdir(parents=True)
+            (r_cx / "src/a.py").write_text("a = 1\n", encoding="utf-8"); (r_cx / "src/b.py").write_text("b = 1\n", encoding="utf-8")
+            subprocess.run([sys.executable, str(spec_cli), "init", "--dir", "specs", "--root", str(r_cx)], cwd=r_cx, check=True, capture_output=True)
+            for c in (["git", "init", "-qb", "main"], ["git", "config", "user.email", "t@e.com"], ["git", "config", "user.name", "T"], ["git", "add", "."], ["git", "commit", "-qm", "init"]):
+                subprocess.run(c, cwd=r_cx, check=True, capture_output=True)
+            g_cx = td / "g_cx_stash"; tp_cx = td / "tp_cx_stash.jsonl"
+            tp_cx.write_text(json.dumps({"type": "user", "uuid": "u1", "message": {"content": "go"}}) + "\n", encoding="utf-8")
+            self.assertEqual(self._run_hook({"hook_event_name": "PreToolUse", "session_id": "scx", "tool_use_id": "e1", "transcript_path": str(tp_cx), "cwd": str(r_cx), "tool_name": "Edit", "tool_input": {"file_path": str(r_cx / "src/a.py")}}, g_cx), {})
+            (r_cx / "src/a.py").write_text("a = 2\n", encoding="utf-8")
+            subprocess.run("git stash push src/a.py", shell=True, cwd=r_cx, check=True, capture_output=True)
+            with tp_cx.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "e1", "name": "Edit", "input": {"file_path": str(r_cx / "src/a.py")}}, {"type": "tool_use", "id": "s1", "name": "exec", "input": 'tools.exec_command({cmd: "git stash push src/a.py"})'}]}}) + "\n")
+                fh.write(json.dumps({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "e1", "content": "ok"}, {"type": "tool_result", "tool_use_id": "s1", "content": "ok"}]}}) + "\n")
+            self.assertEqual(self._run_hook({"hook_event_name": "PreToolUse", "session_id": "scx", "tool_use_id": "e2", "transcript_path": str(tp_cx), "cwd": str(r_cx), "tool_name": "Edit", "tool_input": {"file_path": str(r_cx / "src/b.py")}}, g_cx), {}, "Carbon P2-1 Codex exec stash stayed locked")
+
+            # Opus P2-3: Edit a.py 1->2 then Edit a.py 2->1 releases Tier 0 for b.py
+            r_un = td / "t0_undo"; (r_un / "src").mkdir(parents=True)
+            (r_un / "src/a.py").write_text("a = 1\n", encoding="utf-8"); (r_un / "src/b.py").write_text("b = 1\n", encoding="utf-8")
+            subprocess.run([sys.executable, str(spec_cli), "init", "--dir", "specs", "--root", str(r_un)], cwd=r_un, check=True, capture_output=True)
+            for c in (["git", "init", "-qb", "main"], ["git", "config", "user.email", "t@e.com"], ["git", "config", "user.name", "T"], ["git", "add", "."], ["git", "commit", "-qm", "init"]):
+                subprocess.run(c, cwd=r_un, check=True, capture_output=True)
+            g_un = td / "g_undo"; tp_un = td / "tp_undo.jsonl"
+            tp_un.write_text(json.dumps({"type": "user", "uuid": "u1", "message": {"content": "go"}}) + "\n", encoding="utf-8")
+            self.assertEqual(self._run_hook({"hook_event_name": "PreToolUse", "session_id": "sun", "tool_use_id": "e1", "transcript_path": str(tp_un), "cwd": str(r_un), "tool_name": "Edit", "tool_input": {"file_path": str(r_un / "src/a.py")}}, g_un), {})
+            (r_un / "src/a.py").write_text("a = 2\n", encoding="utf-8")
+            with tp_un.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "e1", "name": "Edit", "input": {"file_path": str(r_un / "src/a.py")}}]}}) + "\n")
+                fh.write(json.dumps({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "e1", "content": "ok"}]}}) + "\n")
+            self.assertEqual(self._run_hook({"hook_event_name": "PreToolUse", "session_id": "sun", "tool_use_id": "e2", "transcript_path": str(tp_un), "cwd": str(r_un), "tool_name": "Edit", "tool_input": {"file_path": str(r_un / "src/a.py")}}, g_un), {})
+            (r_un / "src/a.py").write_text("a = 1\n", encoding="utf-8")
+            with tp_un.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "e2", "name": "Edit", "input": {"file_path": str(r_un / "src/a.py")}}]}}) + "\n")
+                fh.write(json.dumps({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "e2", "content": "ok"}]}}) + "\n")
+            self.assertEqual(self._run_hook({"hook_event_name": "PreToolUse", "session_id": "sun", "tool_use_id": "e3", "transcript_path": str(tp_un), "cwd": str(r_un), "tool_name": "Edit", "tool_input": {"file_path": str(r_un / "src/b.py")}}, g_un), {}, "Opus P2-3 Edit undo stayed locked")
+
+            # Opus P2-2 (no-transcript commit) & Opus P2-4 (non-Git Turn-2 Write approval when host logs tool_use before PreToolUse)
+            r_nt = td / "t0_notranscript"; (r_nt / "src").mkdir(parents=True)
+            (r_nt / "src/a.py").write_text("a = 1\n", encoding="utf-8"); (r_nt / "src/b.py").write_text("b = 1\n", encoding="utf-8")
+            subprocess.run([sys.executable, str(spec_cli), "init", "--dir", "specs", "--root", str(r_nt)], cwd=r_nt, check=True, capture_output=True)
+            for c in (["git", "init", "-qb", "main"], ["git", "config", "user.email", "t@e.com"], ["git", "config", "user.name", "T"], ["git", "add", "."], ["git", "commit", "-qm", "init"]):
+                subprocess.run(c, cwd=r_nt, check=True, capture_output=True)
+            g_nt = td / "g_notranscript"
+            self.assertEqual(self._run_hook({"hook_event_name": "PreToolUse", "session_id": "snt", "cwd": str(r_nt), "tool_name": "Edit", "tool_input": {"file_path": str(r_nt / "src/a.py")}}, g_nt), {})
+            (r_nt / "src/a.py").write_text("a = 2\n", encoding="utf-8")
+            subprocess.run("git add src/a.py && git commit -qm ok", shell=True, cwd=r_nt, check=True, capture_output=True)
+            self.assertEqual(self._run_hook({"hook_event_name": "PreToolUse", "session_id": "snt", "cwd": str(r_nt), "tool_name": "Edit", "tool_input": {"file_path": str(r_nt / "src/b.py")}}, g_nt), {}, "Opus P2-2 no-transcript commit stayed locked")
+
+            r_ng = td / "t2_nongit_write"; r_ng.mkdir(parents=True)
+            subprocess.run([sys.executable, str(spec_cli), "init", "--dir", "specs", "--root", str(r_ng)], cwd=r_ng, check=True, capture_output=True)
+            ch_ng = r_ng / "specs" / "changes"
+            add_change(ch_ng, "c1", decisions="- [ ] [DEC-01] Need approval")
+            prop_ng = ch_ng / "c1/proposal.md"; g_ng = td / "g_ng_w"; tp_ng = td / "tp_ng_w.jsonl"
+            approved_body = VALID_PROPOSAL.format(decisions="- [x] [DEC-01] Need approval — approved")
+            tp_ng.write_text(
+                json.dumps({"type": "user", "uuid": "u1", "message": {"content": "turn1"}}) + "\n"
+                + json.dumps({"type": "user", "uuid": "u2", "message": {"content": "approved"}}) + "\n"
+                + json.dumps({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "w2", "name": "Write", "input": {"file_path": str(prop_ng), "content": approved_body}}]}}) + "\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(self._run_hook({"hook_event_name": "PreToolUse", "session_id": "sng", "tool_use_id": "w2", "transcript_path": str(tp_ng), "cwd": str(r_ng), "tool_name": "Write", "tool_input": {"file_path": str(prop_ng), "content": approved_body}}, g_ng), {}, "Opus P2-4 non-Git Turn-2 Write approval falsely blocked")
+
 
 if __name__ == "__main__":
     unittest.main()

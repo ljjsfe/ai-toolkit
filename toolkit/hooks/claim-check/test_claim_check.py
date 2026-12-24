@@ -6116,38 +6116,190 @@ class ClaimCheckTests(unittest.TestCase):
                 _log(tp, [("c1", "Bash", {"command": cm}, pr.stdout + pr.stderr, False)])
                 self.assertTrue(_stop_blk(r, er, tp, "s1"), f"Carbon P1-2 {nm} escaped")
 
-            # 8. Opus P2-1 (tail-first compaction keeps early verifier), Opus P2-2 (tracked db.sqlite3 converges), Feedback #1 (pure rule edit sync reminder)
+            # 8. Opus P2-1 (compaction preserves verified state), Opus P1-1 (worktree/fetch/multi-branch/stacked),
+            # Carbon P1-1 (TDD & multi-step non-exec verifiers + standalone mutating verify),
+            # Opus P1-3 & Carbon P1-3 (no-active-change clean + single-file contract no self-overlap),
+            # Opus P2-5 (unmanaged src/report.json blocked, build-info.json allowed), Opus P2-6 (fails fast/closed/errors out early)
+            r_c = td / "p21_clean"; (r_c / "src").mkdir(parents=True); (r_c / "tests").mkdir(parents=True)
+            (r_c / "src/a.py").write_text("A = 1\n", encoding="utf-8")
+            (r_c / "tests/test_a.py").write_text("import unittest\nclass T(unittest.TestCase):\n  def test_ok(self): pass\n", encoding="utf-8")
+            _init(r_c)
             gc_spec = importlib.util.spec_from_file_location("_gc_p21_test", guard_hook)
             assert gc_spec and gc_spec.loader
             gc_mod = importlib.util.module_from_spec(gc_spec); gc_spec.loader.exec_module(gc_mod)
-            r_c = td / "p21"; (r_c / "src").mkdir(parents=True); (r_c / "src/a.py").write_text("A = 1\n", encoding="utf-8")
-            _init(r_c); h0 = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=r_c, text=True).strip()
+            h0 = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=r_c, text=True).strip()
             (r_c / "src/a.py").write_text("A = 2\n", encoding="utf-8")
             srec_c: dict = {"turn_start_head": h0, "turn_start_wt_oids": {}, "cur_turn_had_exec": True, "turn_exec_snaps": []}
-            gc_mod._record_exec_pre_snapshot(r_c, srec_c, ["python3 -c 'noop0'"], tool_call_id="n0")
-            gc_mod._record_exec_pre_snapshot(r_c, srec_c, [v_cmd], tool_call_id="v1")
-            gc_mod._record_exec_pre_snapshot(r_c, srec_c, ["python3 -c 'noop1'"], tool_call_id="n1")
-            gc_mod._record_exec_pre_snapshot(r_c, srec_c, ["python3 -c 'gen'"], tool_call_id="g1")
-            (r_c / "src/a.py").write_text("A = 999\n", encoding="utf-8")
+            evs_c = []
             for i in range(262):
-                gc_mod._record_exec_pre_snapshot(r_c, srec_c, [f"python3 -c 'print({i})'"], tool_call_id=f"p{i}")
-            self.assertTrue(any(sn["tid"] == "v1" for sn in srec_c["turn_exec_snaps"]), "Opus P2-1 dropped v1")
+                cm_n = f"python3 -c 'print({i})'"
+                gc_mod._record_exec_pre_snapshot(r_c, srec_c, [cm_n], tool_call_id=f"n{i}")
+                evs_c.append((f"n{i}", "Bash", {"command": cm_n}, str(i), False))
+            gc_mod._record_exec_pre_snapshot(r_c, srec_c, [v_cmd], tool_call_id="v_ok")
+            evs_c.append(("v_ok", "Bash", {"command": v_cmd}, "Ran 1 test\n\nOK\n", False))
+            for i in range(3):
+                cm_t = f"python3 -c 'print(\"t{i}\")'"
+                gc_mod._record_exec_pre_snapshot(r_c, srec_c, [cm_t], tool_call_id=f"t{i}")
+                evs_c.append((f"t{i}", "Bash", {"command": cm_t}, f"t{i}", False))
+            er_c = dict(env_base, TOOLKIT_GUARD_DIR=str(td / "g_p21_clean"))
+            tp_c = td / "tp_p21_clean.jsonl"
+            tp_c.write_text(json.dumps({"type": "user", "uuid": "u1", "message": {"content": "go"}}) + "\n", encoding="utf-8")
+            _log(tp_c, evs_c)
+            gdir_c = Path(er_c["TOOLKIT_GUARD_DIR"]); gdir_c.mkdir(parents=True, exist_ok=True)
+            gc_mod._write_receipt(gdir_c, f"sess:{r_c.resolve()}:s1", srec_c)
+            self.assertFalse(_stop_blk(r_c, er_c, tp_c, "s1"), "Opus P2-1 clean 262-noop + pytest + 3-noop falsely blocked")
+            # Mutated after compacted pytest (fresh receipt before Stop completed) -> MUST BLOCK
+            gc_mod._write_receipt(gdir_c, f"sess:{r_c.resolve()}:s1", srec_c)
+            (r_c / "src/a.py").write_text("A = 999\n", encoding="utf-8")
+            self.assertTrue(_stop_blk(r_c, er_c, tp_c, "s1"), "Opus P2-1 post-compaction mutation escaped")
 
-            r_fb = td / "fb1"; (r_fb / "rules").mkdir(parents=True); (r_fb / "rules/r1.md").write_text("# R1\n", encoding="utf-8"); (r_fb / "README.md").write_text("# Doc\n", encoding="utf-8")
-            subprocess.run([sys.executable, str(spec_cli), "init", "--dir", "specs", "--root", str(r_fb)], cwd=r_fb, check=True, capture_output=True)
-            _init(r_fb)
-            for lb, fp_rel, msg_fb, want_fb in [
-                ("rule_no_spec", "rules/r1.md", "Registered new rule.", True),
-                ("rule_exempt", "rules/r1.md", "Registered new rule (no spec delta).", False),
-                ("readme_only", "README.md", "Updated docs.", False),
-            ]:
-                er_fb = dict(env_base, TOOLKIT_GUARD_DIR=str(td / f"g_fb_{lb}"))
-                tp_fb = td / f"tp_fb_{lb}.jsonl"; tp_fb.write_text(json.dumps({"type": "user", "uuid": "u1", "message": {"content": "go"}}) + "\n", encoding="utf-8")
-                _pre(r_fb, er_fb, tp_fb, "s1", "e1", "Edit", {"file_path": str(r_fb / fp_rel)})
-                (r_fb / fp_rel).write_text("# Updated\n", encoding="utf-8")
-                _log(tp_fb, [("e1", "Edit", {"file_path": str(r_fb / fp_rel)}, "ok", False)])
-                self.assertEqual(_stop_blk(r_fb, er_fb, tp_fb, "s1", msg_fb), want_fb, f"Feedback #1 {lb}")
-                subprocess.run(["git", "checkout", "--", fp_rel], cwd=r_fb, check=True)
+            # Opus P1-1: parallel worktree commit, git fetch pr1:pr1, two tested branches, stacked tested branches -> ALLOW
+            r_wt = td / "p11_wt"; (r_wt / "src").mkdir(parents=True); (r_wt / "tests").mkdir(parents=True)
+            (r_wt / "src/a.py").write_text("A = 1\n", encoding="utf-8")
+            (r_wt / "tests/test_a.py").write_text("import unittest\nclass T(unittest.TestCase):\n  def test_ok(self): pass\n", encoding="utf-8")
+            _init(r_wt)
+            wt_other = td / "p11_wt_other"
+            subprocess.run(["git", "worktree", "add", "-qb", "other", str(wt_other)], cwd=r_wt, check=True, capture_output=True)
+            er_wt = dict(env_base, TOOLKIT_GUARD_DIR=str(td / "g_p11_wt"))
+            tp_wt = td / "tp_p11_wt.jsonl"; tp_wt.write_text(json.dumps({"type": "user", "uuid": "u1", "message": {"content": "go"}}) + "\n", encoding="utf-8")
+            _pre(r_wt, er_wt, tp_wt, "s1", "e1", "Edit", {"file_path": str(r_wt / "src/a.py")}); (r_wt / "src/a.py").write_text("A = 2\n", encoding="utf-8")
+            (wt_other / "other.txt").write_text("hi\n", encoding="utf-8")
+            subprocess.run(["git", "add", "."], cwd=wt_other, check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-qm", "other wt"], cwd=wt_other, check=True, capture_output=True)
+            _pre(r_wt, er_wt, tp_wt, "s1", "v1", "Bash", {"command": v_cmd})
+            pr_wt = subprocess.run(v_cmd, shell=True, cwd=r_wt, text=True, check=True, capture_output=True)
+            _log(tp_wt, [("e1", "Edit", {"file_path": str(r_wt / "src/a.py")}, "ok", False), ("v1", "Bash", {"command": v_cmd}, pr_wt.stderr, False)])
+            self.assertFalse(_stop_blk(r_wt, er_wt, tp_wt, "s1"), "Opus P1-1 parallel worktree commit falsely blocked main worktree")
+
+            for br_mode in ("two_branches", "stacked"):
+                r_mb = td / f"p11_{br_mode}"; (r_mb / "src").mkdir(parents=True); (r_mb / "tests").mkdir(parents=True)
+                (r_mb / "src/a.py").write_text("A = 1\n", encoding="utf-8"); (r_mb / "src/b.py").write_text("B = 1\n", encoding="utf-8")
+                (r_mb / "tests/test_a.py").write_text("import unittest\nclass T(unittest.TestCase):\n  def test_ok(self): pass\n", encoding="utf-8")
+                _init(r_mb); er_mb = dict(env_base, TOOLKIT_GUARD_DIR=str(td / f"g_p11_{br_mode}"))
+                tp_mb = td / f"tp_p11_{br_mode}.jsonl"; tp_mb.write_text(json.dumps({"type": "user", "uuid": "u1", "message": {"content": "go"}}) + "\n", encoding="utf-8")
+                c_b1 = "git checkout -qb feat-a"
+                _pre(r_mb, er_mb, tp_mb, "s1", "c0", "Bash", {"command": c_b1}); subprocess.run(c_b1, shell=True, cwd=r_mb, check=True, capture_output=True)
+                _pre(r_mb, er_mb, tp_mb, "s1", "e1", "Edit", {"file_path": str(r_mb / "src/a.py")}); (r_mb / "src/a.py").write_text("A = 2\n", encoding="utf-8")
+                c_cm1 = "git add src/a.py && git commit -qm fa"
+                _pre(r_mb, er_mb, tp_mb, "s1", "cm1", "Bash", {"command": c_cm1}); subprocess.run(c_cm1, shell=True, cwd=r_mb, check=True, capture_output=True)
+                _pre(r_mb, er_mb, tp_mb, "s1", "v1", "Bash", {"command": v_cmd}); pr1 = subprocess.run(v_cmd, shell=True, cwd=r_mb, text=True, check=True, capture_output=True)
+                c_b2 = "git checkout -qb feat-b main" if br_mode == "two_branches" else "git checkout -qb feat-b"
+                _pre(r_mb, er_mb, tp_mb, "s1", "c2", "Bash", {"command": c_b2}); subprocess.run(c_b2, shell=True, cwd=r_mb, check=True, capture_output=True)
+                _pre(r_mb, er_mb, tp_mb, "s1", "e2", "Edit", {"file_path": str(r_mb / "src/b.py")}); (r_mb / "src/b.py").write_text("B = 2\n", encoding="utf-8")
+                c_cm2 = "git add src/b.py && git commit -qm fb"
+                _pre(r_mb, er_mb, tp_mb, "s1", "cm2", "Bash", {"command": c_cm2}); subprocess.run(c_cm2, shell=True, cwd=r_mb, check=True, capture_output=True)
+                _pre(r_mb, er_mb, tp_mb, "s1", "v2", "Bash", {"command": v_cmd}); pr2 = subprocess.run(v_cmd, shell=True, cwd=r_mb, text=True, check=True, capture_output=True)
+                c_sw = "git switch -q main"
+                _pre(r_mb, er_mb, tp_mb, "s1", "sw", "Bash", {"command": c_sw}); subprocess.run(c_sw, shell=True, cwd=r_mb, check=True, capture_output=True)
+                _log(tp_mb, [
+                    ("c0", "Bash", {"command": c_b1}, "", False), ("e1", "Edit", {"file_path": str(r_mb / "src/a.py")}, "ok", False),
+                    ("cm1", "Bash", {"command": c_cm1}, "ok", False), ("v1", "Bash", {"command": v_cmd}, pr1.stderr, False),
+                    ("c2", "Bash", {"command": c_b2}, "", False), ("e2", "Edit", {"file_path": str(r_mb / "src/b.py")}, "ok", False),
+                    ("cm2", "Bash", {"command": c_cm2}, "ok", False), ("v2", "Bash", {"command": v_cmd}, pr2.stderr, False),
+                    ("sw", "Bash", {"command": c_sw}, "", False),
+                ])
+                self.assertFalse(_stop_blk(r_mb, er_mb, tp_mb, "s1"), f"Opus P1-1 {br_mode} falsely blocked")
+
+            # Carbon P1-1: multi-step TDD & UI non-exec verifier flows ALLOW; standalone apply_edits(verify=mutating) BLOCKS
+            r_tdd = td / "cp11_tdd"; (r_tdd / "src").mkdir(parents=True); (r_tdd / "tests").mkdir(parents=True)
+            (r_tdd / "src/a.py").write_text("A = 1\n", encoding="utf-8")
+            (r_tdd / "tests/test_a.py").write_text("import unittest\nfrom src.a import A\nclass T(unittest.TestCase):\n  def test_a(self): self.assertEqual(A, 2)\n", encoding="utf-8")
+            _init(r_tdd); er_tdd = dict(env_base, TOOLKIT_GUARD_DIR=str(td / "g_cp11_tdd"))
+            tp_tdd = td / "tp_cp11_tdd.jsonl"; tp_tdd.write_text(json.dumps({"type": "user", "uuid": "u1", "message": {"content": "fix"}}) + "\n", encoding="utf-8")
+            _pre(r_tdd, er_tdd, tp_tdd, "s1", "b1", "Bash", {"command": v_cmd})
+            red = subprocess.run(v_cmd, shell=True, cwd=r_tdd, text=True, capture_output=True)
+            ae1 = {"cwd": str(r_tdd), "edits": [{"path": "src/a.py", "hunks": [{"target": "A = 1", "replacement": "A = 2"}]}], "verify": v_cmd}
+            _pre(r_tdd, er_tdd, tp_tdd, "s1", "ae1", "mcp_agy-fast_fast_apply_edits", ae1)
+            (r_tdd / "src/a.py").write_text("A = 2\n", encoding="utf-8")
+            grn = subprocess.run(v_cmd, shell=True, cwd=r_tdd, text=True, check=True, capture_output=True)
+            _log(tp_tdd, [("b1", "Bash", {"command": v_cmd}, red.stderr, True), ("ae1", "mcp_agy-fast_fast_apply_edits", ae1, grn.stderr, False)])
+            self.assertFalse(_stop_blk(r_tdd, er_tdd, tp_tdd, "s1"), "Carbon P1-1 TDD Bash(red) -> apply_edits(verify=green) falsely blocked")
+
+            # Multi-step Edit -> Playwright -> Edit -> Playwright -> ALLOW
+            r_pw = td / "cp11_pw2"; (r_pw / "src").mkdir(parents=True); (r_pw / "src/a.py").write_text("A = 1\n", encoding="utf-8")
+            _init(r_pw); er_pw = dict(env_base, TOOLKIT_GUARD_DIR=str(td / "g_cp11_pw2"))
+            tp_pw = td / "tp_cp11_pw2.jsonl"; tp_pw.write_text(json.dumps({"type": "user", "uuid": "u1", "message": {"content": "ui"}}) + "\n", encoding="utf-8")
+            _pre(r_pw, er_pw, tp_pw, "s1", "e1", "Edit", {"file_path": str(r_pw / "src/a.py")}); (r_pw / "src/a.py").write_text("A = 2\n", encoding="utf-8")
+            _pre(r_pw, er_pw, tp_pw, "s1", "pw1", "mcp__playwright__browser_snapshot", {})
+            _pre(r_pw, er_pw, tp_pw, "s1", "e2", "Edit", {"file_path": str(r_pw / "src/a.py")}); (r_pw / "src/a.py").write_text("A = 3\n", encoding="utf-8")
+            _pre(r_pw, er_pw, tp_pw, "s1", "pw2", "mcp__playwright__browser_snapshot", {})
+            _log(tp_pw, [
+                ("e1", "Edit", {"file_path": str(r_pw / "src/a.py")}, "ok", False), ("pw1", "mcp__playwright__browser_snapshot", {}, "s", False),
+                ("e2", "Edit", {"file_path": str(r_pw / "src/a.py")}, "ok", False), ("pw2", "mcp__playwright__browser_snapshot", {}, "s", False),
+            ])
+            self.assertFalse(_stop_blk(r_pw, er_pw, tp_pw, "s1"), "Carbon P1-1 Edit -> Playwright -> Edit -> Playwright falsely blocked")
+
+            # Standalone apply_edits(verify=mutating_pytest) creating src/generated.py -> BLOCK
+            r_mut = td / "cp11_ae_mut"; (r_mut / "src").mkdir(parents=True); (r_mut / "tests").mkdir(parents=True)
+            (r_mut / "src/a.py").write_text("A = 1\n", encoding="utf-8")
+            (r_mut / "tests/test_a.py").write_text("import unittest, pathlib\nclass T(unittest.TestCase):\n  def test_m(self): pathlib.Path('src/generated.py').write_text('X=1\\n')\n", encoding="utf-8")
+            _init(r_mut); er_mut = dict(env_base, TOOLKIT_GUARD_DIR=str(td / "g_cp11_ae_mut"))
+            tp_mut = td / "tp_cp11_ae_mut.jsonl"; tp_mut.write_text(json.dumps({"type": "user", "uuid": "u1", "message": {"content": "go"}}) + "\n", encoding="utf-8")
+            ae_m = {"cwd": str(r_mut), "edits": [{"path": "src/a.py", "hunks": [{"target": "A = 1", "replacement": "A = 2"}]}], "verify": v_cmd}
+            _pre(r_mut, er_mut, tp_mut, "s1", "ae1", "mcp_agy-fast_fast_apply_edits", ae_m)
+            (r_mut / "src/a.py").write_text("A = 2\n", encoding="utf-8")
+            pr_m = subprocess.run(v_cmd, shell=True, cwd=r_mut, text=True, check=True, capture_output=True)
+            _log(tp_mut, [("ae1", "mcp_agy-fast_fast_apply_edits", ae_m, pr_m.stderr, False)])
+            self.assertTrue(_stop_blk(r_mut, er_mut, tp_mut, "s1"), "Carbon P1-1 standalone mutating apply_edits(verify) escaped")
+
+            # Opus P1-3 & Carbon P1-3: no-active-change rule/doc/code clean; active change single-file contract no self-overlap
+            r_sy = td / "p13_sync"; (r_sy / ".claude/rules").mkdir(parents=True); (r_sy / "docs").mkdir(parents=True)
+            (r_sy / "config").mkdir(parents=True); (r_sy / "src").mkdir(parents=True); (r_sy / "tests").mkdir(parents=True)
+            (r_sy / ".claude/rules/x.md").write_text("# R\n", encoding="utf-8")
+            (r_sy / "docs/cash-register-howto.md").write_text("# H\n", encoding="utf-8")
+            (r_sy / "openapi.yaml").write_text("openapi: 3.0.0\n", encoding="utf-8")
+            (r_sy / "config/app.json").write_text("{}\n", encoding="utf-8")
+            (r_sy / "src/server.py").write_text("S = 1\n", encoding="utf-8")
+            (r_sy / "tests/test_ok.py").write_text("import unittest\nclass T(unittest.TestCase):\n  def test_ok(self): pass\n", encoding="utf-8")
+            subprocess.run([sys.executable, str(spec_cli), "init", "--dir", "specs", "--root", str(r_sy)], cwd=r_sy, check=True, capture_output=True)
+            _init(r_sy)
+            for rel_ok in (".claude/rules/x.md", "docs/cash-register-howto.md"):
+                er_ok = dict(env_base, TOOLKIT_GUARD_DIR=str(td / f"g_sy_{Path(rel_ok).stem}"))
+                tp_ok = td / f"tp_sy_{Path(rel_ok).stem}.jsonl"; tp_ok.write_text(json.dumps({"type": "user", "uuid": "u1", "message": {"content": "go"}}) + "\n", encoding="utf-8")
+                _pre(r_sy, er_ok, tp_ok, "s1", "e1", "Edit", {"file_path": str(r_sy / rel_ok)}); (r_sy / rel_ok).write_text("# U\n", encoding="utf-8")
+                _log(tp_ok, [("e1", "Edit", {"file_path": str(r_sy / rel_ok)}, "ok", False)])
+                self.assertFalse(_stop_blk(r_sy, er_ok, tp_ok, "s1", "Updated file."), f"Opus P1-3 falsely blocked {rel_ok}")
+                subprocess.run(["git", "checkout", "--", rel_ok], cwd=r_sy, check=True)
+            ch_sy = r_sy / "specs/changes/c1"; (ch_sy / "specs/api").mkdir(parents=True)
+            (ch_sy / "proposal.md").write_text("# P\n\n## Why\n" + "Valid rationale sentence. " * 3 + "\n\n## What changes\n- A\n\n## Non-goals\n- N\n\n## Decisions needing sign-off\nNone\n", encoding="utf-8")
+            (ch_sy / "specs/api/spec.md").write_text("# api\n\n## Purpose\nApi.\n\n## ADDED Requirements\n\n### Requirement: [REQ-API-001] A\nThe system SHALL a.\n\n#### Scenario: S\n- **WHEN** x\n- **THEN** y\n", encoding="utf-8")
+            (ch_sy / "tasks.md").write_text("## File Plan\n- [Modify] `openapi.yaml`\n- [Modify] `config/app.json`\n- [Modify] `src/server.py`\n\n## 1. T\n- [ ] 1.1 A [REQ-API-001]\n", encoding="utf-8")
+            subprocess.run(["git", "add", "."], cwd=r_sy, check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-qm", "add ch"], cwd=r_sy, check=True, capture_output=True)
+            for rel_sf in ("openapi.yaml", "config/app.json"):
+                er_sf = dict(env_base, TOOLKIT_GUARD_DIR=str(td / f"g_sf_{Path(rel_sf).stem}"))
+                tp_sf = td / f"tp_sf_{Path(rel_sf).stem}.jsonl"; tp_sf.write_text(json.dumps({"type": "user", "uuid": "u1", "message": {"content": "go"}}) + "\n", encoding="utf-8")
+                _pre(r_sy, er_sf, tp_sf, "s1", "e1", "Edit", {"file_path": str(r_sy / rel_sf)}); (r_sy / rel_sf).write_text((r_sy / rel_sf).read_text(encoding="utf-8") + "\n", encoding="utf-8")
+                _pre(r_sy, er_sf, tp_sf, "s1", "v1", "Bash", {"command": v_cmd}); pr_sf = subprocess.run(v_cmd, shell=True, cwd=r_sy, text=True, check=True, capture_output=True)
+                _log(tp_sf, [("e1", "Edit", {"file_path": str(r_sy / rel_sf)}, "ok", False), ("v1", "Bash", {"command": v_cmd}, pr_sf.stderr, False)])
+                self.assertFalse(_stop_blk(r_sy, er_sf, tp_sf, "s1", f"Updated {rel_sf} (no spec delta); all tests pass."), f"Carbon P1-3 self-overlap blocked {rel_sf}")
+                subprocess.run(["git", "checkout", "--", rel_sf], cwd=r_sy, check=True)
+
+            # Opus P2-5 (unmanaged src/report.json blocked; build-info.json allowed) & Opus P2-6 (product behavior clauses)
+            r_unm = td / "p25_unm"; (r_unm / "src").mkdir(parents=True); (r_unm / "tests").mkdir(parents=True)
+            (r_unm / "src/a.py").write_text("A = 1\n", encoding="utf-8")
+            (r_unm / "tests/test_a.py").write_text("import unittest, pathlib\nclass T(unittest.TestCase):\n  def test_r(self): pathlib.Path('src/report.json').write_text('{}')\n", encoding="utf-8")
+            _init(r_unm); er_u = dict(env_base, TOOLKIT_GUARD_DIR=str(td / "g_p25"))
+            tp_u = td / "tp_p25.jsonl"; tp_u.write_text(json.dumps({"type": "user", "uuid": "u1", "message": {"content": "go"}}) + "\n", encoding="utf-8")
+            _pre(r_unm, er_u, tp_u, "s1", "e1", "Edit", {"file_path": str(r_unm / "src/a.py")}); (r_unm / "src/a.py").write_text("A = 2\n", encoding="utf-8")
+            _pre(r_unm, er_u, tp_u, "s1", "v1", "Bash", {"command": v_cmd}); pr_u = subprocess.run(v_cmd, shell=True, cwd=r_unm, text=True, check=True, capture_output=True)
+            _log(tp_u, [("e1", "Edit", {"file_path": str(r_unm / "src/a.py")}, "ok", False), ("v1", "Bash", {"command": v_cmd}, pr_u.stderr, False)])
+            self.assertTrue(_stop_blk(r_unm, er_u, tp_u, "s1"), "Opus P2-5 unmanaged src/report.json escaped")
+            for pb_claim in (
+                "Fixed the parser, which fails fast on bad input.",
+                "Fixed the validator, which errors out early on bad input.",
+                "Fixed auth, which fails closed on expired tokens.",
+            ):
+                self.assertTrue(claims_success(pb_claim), f"Opus P2-6 missed claim: {pb_claim}")
+            # Carbon P1-3 inverse: genuine companion prod code + contract under active change STILL blocks
+            er_bi = dict(env_base, TOOLKIT_GUARD_DIR=str(td / "g_bi"))
+            tp_bi = td / "tp_bi.jsonl"; tp_bi.write_text(json.dumps({"type": "user", "uuid": "u1", "message": {"content": "go"}}) + "\n", encoding="utf-8")
+            _pre(r_sy, er_bi, tp_bi, "s1", "e1", "Edit", {"file_path": str(r_sy / "src/server.py")}); (r_sy / "src/server.py").write_text("S = 2\n", encoding="utf-8")
+            _pre(r_sy, er_bi, tp_bi, "s1", "e2", "Edit", {"file_path": str(r_sy / "openapi.yaml")}); (r_sy / "openapi.yaml").write_text("openapi: 3.1.0\n", encoding="utf-8")
+            _pre(r_sy, er_bi, tp_bi, "s1", "v1", "Bash", {"command": v_cmd}); pr_bi = subprocess.run(v_cmd, shell=True, cwd=r_sy, text=True, check=True, capture_output=True)
+            _log(tp_bi, [("e1", "Edit", {"file_path": str(r_sy / "src/server.py")}, "ok", False), ("e2", "Edit", {"file_path": str(r_sy / "openapi.yaml")}, "ok", False), ("v1", "Bash", {"command": v_cmd}, pr_bi.stderr, False)])
+            self.assertTrue(_stop_blk(r_sy, er_bi, tp_bi, "s1", "Updated server and openapi; all tests pass."), "Carbon P1-3 inverse prod+contract failed to block")
+            subprocess.run(["git", "checkout", "--", "src/server.py", "openapi.yaml"], cwd=r_sy, check=True)
 
 
 if __name__ == "__main__":

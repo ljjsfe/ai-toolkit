@@ -169,7 +169,6 @@ _EXTENSIONLESS_FILES = frozenset({
     "license", "readme", "changelog",
 })
 
-INTERPRETER_PROGS_RE = re.compile(r"^(?:python(?:\d+(?:\.\d+)*)?|node|perl|ruby|php|osascript)$")
 SHELL_PROGS = frozenset({"bash", "sh", "zsh", "dash", "ksh"})
 HEREDOC_INTERPRETER_RE = re.compile(
     r"^\s*(?:(?:[A-Za-z_][A-Za-z0-9_]*=\S*\s+)*)(?:(?:sudo|env|command|nohup|time|nice|exec|doas|stdbuf)\s+)*"
@@ -1401,6 +1400,67 @@ def _entry_is_failed(obj: dict) -> bool:
     if explicit_ok:
         return bool(HOOK_DENY_OUTPUT_RE.search(joined) or EXPLICIT_NONZERO_EXIT_RE.search(joined))
     return bool(FAILED_OUTPUT_RE.search(joined))
+
+
+def _collect_turn_tool_result_ids(entries: list[dict]) -> tuple[set[str], set[str]]:
+    """Return `(completed_call_ids, failed_call_ids)` for the current turn across Claude, Codex, and Antigravity."""
+    if not entries:
+        return set(), set()
+    start = max((i for i, e in enumerate(entries) if _is_user_prompt(e)), default=-1)
+    turn = entries[start + 1 :]
+    completed: set[str] = set()
+    failed: set[str] = set()
+    pending_agy: list[str] = []
+    for row_idx, e in enumerate(turn):
+        if not isinstance(e, dict):
+            continue
+        etype = e.get("type")
+        if etype == "PLANNER_RESPONSE":
+            pending_agy = [
+                str(tc.get("id") or tc.get("call_id") or f"agy:{row_idx}:{tc_idx}")
+                for tc_idx, tc in enumerate(e.get("tool_calls") or [])
+                if isinstance(tc, dict)
+            ]
+        elif etype == "user":
+            msg = e.get("message")
+            content = msg.get("content") if isinstance(msg, dict) else None
+            if isinstance(content, list):
+                for c in content:
+                    if isinstance(c, dict) and c.get("type") == "tool_result":
+                        cid = c.get("tool_use_id") or c.get("id")
+                        if cid:
+                            cs = str(cid)
+                            completed.add(cs)
+                            if _entry_is_failed(c):
+                                failed.add(cs)
+        elif etype == "response_item":
+            p = e.get("payload", {})
+            if isinstance(p, dict) and p.get("type") in ("function_call_output", "custom_tool_call_output"):
+                cid = p.get("call_id") or p.get("id")
+                if cid:
+                    cs = str(cid)
+                    completed.add(cs)
+                    if _entry_is_failed(p):
+                        failed.add(cs)
+        elif etype in ("TOOL_RESULT", "tool_result", "GENERIC"):
+            cid = e.get("tool_call_id") or e.get("call_id") or e.get("id")
+            if not cid and pending_agy:
+                cid = pending_agy.pop(0)
+            if cid:
+                cs = str(cid)
+                completed.add(cs)
+                if _entry_is_failed(e):
+                    failed.add(cs)
+        elif e.get("toolResult") or e.get("tool_result"):
+            tr = e.get("toolResult") or e.get("tool_result")
+            if isinstance(tr, dict):
+                cid = tr.get("toolCallId") or tr.get("tool_use_id") or tr.get("tool_call_id") or tr.get("id")
+                if cid:
+                    cs = str(cid)
+                    completed.add(cs)
+                    if _entry_is_failed(tr):
+                        failed.add(cs)
+    return completed, failed
 
 
 def _collect_failed_call_ids(entries: list[dict]) -> set[str]:

@@ -38,6 +38,7 @@ from _harness_common import (  # noqa: E402
     EDIT_TOOLS,
     EXEC_TOOLS,
     LIVING_SPEC_PATH_RE,
+    MAX_CONTENT_HASH_BYTES,
     PATCH_FILE_RE,
     REDIRECT_RE,
     RUN_TOOL_PREFIXES,
@@ -49,10 +50,12 @@ from _harness_common import (  # noqa: E402
     _change_declared_files,
     _check_same_turn_proposal_invariant,
     _collect_failed_call_ids,
+    _collect_turn_tool_result_ids,
     _command_of,
     _discover_active_change_dirs,
     _expand_tilde,
     _file_plan_matches,
+    _file_sha256,
     _find_git_worktree_root,
     _find_managed_root_for_path,
     _find_repo_root,
@@ -100,10 +103,10 @@ from _harness_git import (  # noqa: E402
     _git_dirty_files,
     _git_file_exists_in_head,
     _git_has_stash,
+    _git_head_reflog_count,
     _git_head_sha,
     _git_in_progress_op,
     _git_index_oids,
-    _git_local_branch_tips,
     _git_stash_oids,
     _git_unmerged_files,
     _git_working_tree_oids,
@@ -754,7 +757,11 @@ def _resolve_rel(path_str: str, cwd: Path, repo_root: Path, *, case_insensitive:
 
 
 def _iter_transcript_tool_calls(
-    entries: list[dict], only_current_turn: bool, before_current_turn: bool = False, skip_failed: bool = False
+    entries: list[dict],
+    only_current_turn: bool,
+    before_current_turn: bool = False,
+    skip_failed: bool = False,
+    exclude_call_id: str = "",
 ) -> list[tuple[str, object]]:
     failed_ids = _collect_failed_call_ids(entries) if skip_failed else set()
     start = max((i for i, e in enumerate(entries) if _is_user_prompt(e)), default=-1)
@@ -769,18 +776,24 @@ def _iter_transcript_tool_calls(
             for c in (msg.get("content", []) if isinstance(msg, dict) else []) or []:
                 if isinstance(c, dict) and c.get("type") == "tool_use":
                     cid = str(c.get("id") or "")
+                    if exclude_call_id and cid == exclude_call_id:
+                        continue
                     if not (skip_failed and cid and cid in failed_ids):
                         calls.append((str(c.get("name", "")), c.get("input")))
         elif etype == "PLANNER_RESPONSE":
             for tc_idx, tc in enumerate(e.get("tool_calls") or []):
                 if isinstance(tc, dict):
                     cid = str(tc.get("id") or tc.get("call_id") or f"agy:{row_idx}:{tc_idx}")
+                    if exclude_call_id and cid == exclude_call_id:
+                        continue
                     if not (skip_failed and cid and cid in failed_ids):
                         calls.append((str(tc.get("name", "")), tc.get("args")))
         elif etype == "response_item":
             p = e.get("payload", {})
             if isinstance(p, dict) and p.get("type") in ("function_call", "custom_tool_call"):
                 cid = str(p.get("call_id") or p.get("id") or "")
+                if exclude_call_id and cid == exclude_call_id:
+                    continue
                 if not (skip_failed and cid and cid in failed_ids):
                     calls.append((str(p.get("name", "")), p.get("arguments", p.get("input"))))
     return calls
@@ -1381,6 +1394,16 @@ def _is_git_commit_call(name: str, args: object) -> bool:
     return False
 
 
+def _is_git_stash_call(name: str, args: object) -> bool:
+    for cmd in _extract_shell_commands(name, args):
+        marked, _ = _parse_heredocs(cmd)
+        for raw_seg in _split_segments(marked):
+            sub = _git_subcommand(_strip_env_and_sudo(_shlex_tokens(_strip_subshell_parens(raw_seg))))
+            if sub and sub[0] == "stash":
+                return True
+    return False
+
+
 def _extract_git_head_revert_paths(
     name: str, args: object, cwd: Path | None = None, repo_root: Path | None = None
 ) -> tuple[bool, set[str]]:
@@ -1445,28 +1468,42 @@ def _is_denied_result(res: dict, is_agy: bool) -> bool:
     return isinstance(hso, dict) and hso.get("permissionDecision") == "deny"
 
 
-def _append_turn_snap(repo_root: Path, srec: dict, sig: str, tool_call_id: str = "") -> bool:
-    """Append a real ground-truth `(HEAD, dirty_wt_oids)` snapshot, compacting tail-first duplicate frames past 256."""
+def _append_turn_snap(
+    repo_root: Path,
+    srec: dict,
+    sig: str,
+    tool_call_id: str = "",
+    *,
+    wt_oids_override: dict[str, str] | None = None,
+    extra: dict[str, object] | None = None,
+) -> bool:
+    """Append a real ground-truth `(HEAD, dirty_wt_oids)` snapshot, compacting interior duplicate frames past 256."""
     if _find_git_worktree_root(repo_root) is None:
         return False
     if "turn_start_head" not in srec or srec.get("stop_completed") is True:
         return False
     snaps = list(srec.get("turn_exec_snaps") or []) if isinstance(srec.get("turn_exec_snaps"), list) else []
     head = read_git_head_fast(repo_root)
-    d_now = _git_dirty_files(repo_root)
-    if d_now is None:
-        return False
-    prev_hint = (
-        snaps[-1].get("wt_oids")
-        if snaps and isinstance(snaps[-1], dict) and isinstance(snaps[-1].get("wt_oids"), dict)
-        else (
-            srec.get("turn_start_wt_oids")
-            if isinstance(srec.get("turn_start_wt_oids"), dict)
-            else (srec.get("baseline_wt_oids") if isinstance(srec.get("baseline_wt_oids"), dict) else None)
+    if wt_oids_override is not None:
+        wt_oids = wt_oids_override
+    else:
+        d_now = _git_dirty_files(repo_root)
+        if d_now is None:
+            return False
+        prev_hint = (
+            snaps[-1].get("wt_oids")
+            if snaps and isinstance(snaps[-1], dict) and isinstance(snaps[-1].get("wt_oids"), dict)
+            else (
+                srec.get("turn_start_wt_oids")
+                if isinstance(srec.get("turn_start_wt_oids"), dict)
+                else (srec.get("baseline_wt_oids") if isinstance(srec.get("baseline_wt_oids"), dict) else None)
+            )
         )
-    )
-    wt_oids = _git_working_tree_oids(repo_root, d_now, expected_oids=prev_hint)
-    snaps.append({"sig": sig, "tid": tool_call_id, "head": head, "wt_oids": wt_oids})
+        wt_oids = _git_working_tree_oids(repo_root, d_now, expected_oids=prev_hint)
+    entry: dict[str, object] = {"sig": sig, "tid": tool_call_id, "head": head, "wt_oids": wt_oids}
+    if extra:
+        entry.update(extra)
+    snaps.append(entry)
     while len(snaps) > 256:
         drop_idx = next(
             (
@@ -1484,6 +1521,100 @@ def _append_turn_snap(repo_root: Path, srec: dict, sig: str, tool_call_id: str =
             srec["turn_exec_snaps_trimmed"] = True
     srec["turn_exec_snaps"] = snaps
     return True
+
+
+def _record_apply_edits_verif_snapshot(
+    repo_root: Path,
+    srec: dict,
+    tool_name: str,
+    tool_input: object,
+    targets: list[tuple[str, str]],
+    eff_cwd: Path,
+    *,
+    tool_call_id: str = "",
+) -> bool:
+    """Record a first-class post-edits snapshot for `mcp_*_apply_edits(..., verify=...)` by projecting simulated blob OIDs."""
+    if _find_git_worktree_root(repo_root) is None:
+        return False
+    if "turn_start_head" not in srec or srec.get("stop_completed") is True:
+        return False
+    d_now = _git_dirty_files(repo_root)
+    if d_now is None:
+        return False
+    snaps = srec.get("turn_exec_snaps") if isinstance(srec.get("turn_exec_snaps"), list) else []
+    prev_hint = (
+        snaps[-1].get("wt_oids")
+        if snaps and isinstance(snaps[-1], dict) and isinstance(snaps[-1].get("wt_oids"), dict)
+        else (srec.get("turn_start_wt_oids") if isinstance(srec.get("turn_start_wt_oids"), dict) else None)
+    )
+    proj_wt = dict(_git_working_tree_oids(repo_root, d_now, expected_oids=prev_hint))
+    ci_m = _is_case_insensitive_fs(repo_root)
+    sim_ok = True
+    seen_rels: set[str] = set()
+    for _, raw_t in targets:
+        rel_t = _resolve_rel(raw_t, eff_cwd, repo_root, case_insensitive=ci_m)
+        if not rel_t or rel_t in seen_rels:
+            continue
+        seen_rels.add(rel_t)
+        abs_p = repo_root / rel_t
+        try:
+            if abs_p.is_file():
+                with abs_p.open("r", encoding="utf-8", errors="surrogateescape", newline="") as fh:
+                    cur_txt = fh.read()
+            else:
+                cur_txt = ""
+        except OSError:
+            sim_ok = False
+            break
+        ok_s, after_txt = _simulate_file_edit(tool_name, tool_input, cur_txt, rel_t, cwd=eff_cwd, repo_root=repo_root)
+        if not ok_s:
+            sim_ok = False
+            break
+        raw_b = after_txt.encode("utf-8", errors="surrogateescape")
+        if len(raw_b) > MAX_CONTENT_HASH_BYTES:
+            sim_ok = False
+            break
+        proj_wt[rel_t] = hashlib.sha1(f"blob {len(raw_b)}\x00".encode("ascii") + raw_b).hexdigest()
+    if sim_ok:
+        return _append_turn_snap(repo_root, srec, "__apply_edits_verif__", tool_call_id, wt_oids_override=proj_wt)
+    return _append_turn_snap(repo_root, srec, "__apply_edits_verif__", tool_call_id, extra={"chained": True})
+
+
+def _promote_prior_tier0_reservations(repo_root: Path, srec: dict, dirty: set[str] | None) -> bool:
+    """Promote prior-turn Tier-0 reservations that genuinely mutated disk into `touched_source_files` and drop unchanged/reverted ones."""
+    changed = False
+    orig_shas = srec.get("tier0_orig_shas") if isinstance(srec.get("tier0_orig_shas"), dict) else {}
+    confirmed = [
+        r for r in (srec.get("touched_source_files") or [])
+        if isinstance(r, str)
+        and (dirty is None or r in dirty)
+        and not (r in orig_shas and (_file_sha256(repo_root / r) or "__ABSENT__") == orig_shas[r])
+    ]
+    confirmed_set = set(confirmed)
+    raw_resv = srec.get("cur_turn_tier0_reservations")
+    if isinstance(raw_resv, list):
+        for item in raw_resv:
+            if not isinstance(item, dict):
+                continue
+            r_path = str(item.get("path") or "")
+            r_pre = str(item.get("pre_sha") or "")
+            if not r_path or (dirty is not None and r_path not in dirty):
+                continue
+            cur_sha = _file_sha256(repo_root / r_path) or "__ABSENT__"
+            if (r_pre and cur_sha == r_pre) or (r_path in orig_shas and cur_sha == orig_shas[r_path]):
+                continue
+            confirmed_set.add(r_path)
+    new_touched = sorted(confirmed_set)
+    if srec.get("touched_source_files") != new_touched:
+        srec["touched_source_files"] = new_touched
+        changed = True
+    if srec.get("cur_turn_tier0_reservations"):
+        srec["cur_turn_tier0_reservations"] = []
+        changed = True
+    if srec.get("tier0_orig_shas"):
+        srec["tier0_orig_shas"] = {}
+        changed = True
+    return changed
 
 
 def _record_exec_pre_snapshot(
@@ -1586,18 +1717,14 @@ def _sync_session_receipt(
         ):
             s_changed = True
         is_new_turn = was_stop_completed or (bool(cur_turn_fp) and cur_turn_fp != prev_fp)
+        if is_new_turn:
+            if _promote_prior_tier0_reservations(repo_root, srec, _git_dirty_files(repo_root) if has_git else None):
+                s_changed = True
         if cur_turn_fp and cur_turn_fp != prev_fp:
             srec["cur_turn_write_paths"] = []
-            srec["cur_turn_tier0_reservations"] = []
             srec["cur_turn_had_exec"] = False
-            srec["cur_turn_had_non_exec_verif"] = False
             srec["cur_turn_had_write_or_commit"] = False
             s_changed = True
-        elif was_stop_completed:
-            if srec.get("cur_turn_tier0_reservations") or srec.get("cur_turn_had_non_exec_verif"):
-                srec["cur_turn_tier0_reservations"] = []
-                srec["cur_turn_had_non_exec_verif"] = False
-                s_changed = True
         if turn_transcript_fp and (is_new_turn or srec.get("turn_transcript_fp") != turn_transcript_fp):
             srec["turn_transcript_fp"] = turn_transcript_fp
             s_changed = True
@@ -1617,15 +1744,14 @@ def _sync_session_receipt(
             srec["turn_exec_snaps"] = []
             srec["turn_exec_snaps_trimmed"] = False
             srec["turn_exec_snaps_compacted"] = False
-            srec["cur_turn_had_non_exec_verif"] = False
             if has_git:
-                srec["turn_start_branch_tips"] = sorted(_git_local_branch_tips(repo_root))
+                srec["turn_start_reflog_len"] = _git_head_reflog_count(repo_root)
             s_changed = True
         if is_new_turn or "turn_start_head" not in srec or not turn_had_any_mutation:
             h_turn = read_git_head_fast(repo_root)
             srec["turn_start_head"] = h_turn
-            if has_git and "turn_start_branch_tips" not in srec:
-                srec["turn_start_branch_tips"] = sorted(_git_local_branch_tips(repo_root))
+            if has_git and "turn_start_reflog_len" not in srec:
+                srec["turn_start_reflog_len"] = _git_head_reflog_count(repo_root)
             if init_wt_oids is not None:
                 srec["turn_start_wt_oids"] = init_wt_oids
             elif has_git:
@@ -1663,7 +1789,6 @@ def _sync_unmanaged_turn_git_snapshot(
         srec["stop_completed"] = False
         srec["cur_turn_write_paths"] = []
         srec["cur_turn_had_exec"] = False
-        srec["cur_turn_had_non_exec_verif"] = False
         srec["turn_exec_snaps"] = []
         srec["turn_exec_snaps_trimmed"] = False
         srec["turn_exec_snaps_compacted"] = False
@@ -1675,7 +1800,7 @@ def _sync_unmanaged_turn_git_snapshot(
             srec["baseline_ts"] = int(time.time())
         h_turn = read_git_head_fast(repo_root)
         srec["turn_start_head"] = h_turn
-        srec["turn_start_branch_tips"] = sorted(_git_local_branch_tips(repo_root))
+        srec["turn_start_reflog_len"] = _git_head_reflog_count(repo_root)
         d_turn = _git_dirty_files(repo_root)
         if d_turn is not None:
             srec["turn_start_wt_oids"] = _git_working_tree_oids(repo_root, d_turn)
@@ -1704,10 +1829,17 @@ def _record_allowed_turn_action(
     is_structured_edit = tool_name in EDIT_TOOLS or _is_mcp_apply_edits(tool_name)
     parsed_ti = _parse_args(tool_input)
     tn_low = tool_name.lower()
-    is_non_exec_verif = bool(
-        (_is_mcp_apply_edits(tool_name) and isinstance(parsed_ti, dict) and isinstance(parsed_ti.get("verify"), str) and parsed_ti.get("verify").strip())
-        or tn_low.startswith(RUN_TOOL_PREFIXES)
+    is_apply_edits_verif = bool(
+        _is_mcp_apply_edits(tool_name)
+        and isinstance(parsed_ti, dict)
+        and not _is_truthy_flag(parsed_ti.get("dryRun"))
+        and isinstance(parsed_ti.get("verify"), str)
+        and parsed_ti.get("verify").strip()
+    )
+    is_browser_verif = bool(
+        tn_low.startswith(RUN_TOOL_PREFIXES)
         or "claude_browser__" in tn_low
+        or (_is_mcp_run_checks(tool_name) and not exec_cmds)
     )
     ci_m = _is_case_insensitive_fs(repo_root)
     cap_rels = _extract_capture_output_rels(tool_name, tool_input, eff_cwd, repo_root)
@@ -1717,13 +1849,18 @@ def _record_allowed_turn_action(
         if exec_cmds:
             if _record_exec_pre_snapshot(repo_root, srec, exec_cmds, tool_call_id=tool_call_id):
                 s_changed = True
-        elif is_structured_edit and (srec.get("turn_exec_snaps") or srec.get("cur_turn_had_non_exec_verif")):
-            # Post-verifier structured edit (incl. subagent Edit after Bash or non-exec MCP verifier)
+        elif is_apply_edits_verif:
+            if _record_apply_edits_verif_snapshot(
+                repo_root, srec, tool_name, tool_input, targets, eff_cwd, tool_call_id=tool_call_id
+            ):
+                s_changed = True
+        elif is_browser_verif:
+            if _append_turn_snap(repo_root, srec, "__browser_verif__", tool_call_id):
+                s_changed = True
+        elif is_structured_edit and srec.get("turn_exec_snaps"):
+            # Post-chained-exec structured edit (incl. subagent Edit after `codemod && pytest`)
             if _append_turn_snap(repo_root, srec, "__structured_edit__"):
                 s_changed = True
-        if is_non_exec_verif and not srec.get("cur_turn_had_non_exec_verif"):
-            srec["cur_turn_had_non_exec_verif"] = True
-            s_changed = True
         if "last_turn_head" not in srec or srec.get("stop_completed") is True:
             h_now = read_git_head_fast(repo_root)
             if h_now and srec.get("last_turn_head") != h_now:
@@ -1799,7 +1936,7 @@ def _record_allowed_turn_action(
 
 
 def _collect_turn_change_state(
-    entries: list[dict], cwd: Path, repo_root: Path, ci: bool, gdir: Path, turn_key: str, sess_key: str
+    entries: list[dict], cwd: Path, repo_root: Path, ci: bool, gdir: Path, turn_key: str, sess_key: str, *, exclude_call_id: str = ""
 ) -> tuple[set[str], set[str], set[str]]:
     """Return `(same_turn_created, same_turn_parked, same_turn_meta_written)` from receipts + current-turn transcript."""
     same_turn_created: set[str] = set(_read_receipt(gdir, turn_key).get("created_proposals", []))
@@ -1821,7 +1958,7 @@ def _collect_turn_change_state(
                 prior_changes.add(ck)
             if m_any:
                 prior_changes.add(m_any.group(1))
-    for t_name, t_args in _iter_transcript_tool_calls(entries, only_current_turn=True, skip_failed=True):
+    for t_name, t_args in _iter_transcript_tool_calls(entries, only_current_turn=True, skip_failed=True, exclude_call_id=exclude_call_id):
         for mode, raw_p in _extract_edit_targets(t_name, t_args, cwd=cwd, repo_root=repo_root):
             r = _resolve_rel(raw_p, cwd, repo_root, case_insensitive=ci)
             if not r:
@@ -1983,37 +2120,6 @@ def _check_change_metadata_and_ratchet(
     return None
 
 
-def _collect_turn_completed_call_ids(entries: list[dict]) -> tuple[set[str], set[str]]:
-    """Return `(completed_call_ids, failed_call_ids)` for the current turn in `entries`."""
-    if not entries:
-        return set(), set()
-    start = max((i for i, e in enumerate(entries) if _is_user_prompt(e)), default=-1)
-    turn = entries[start + 1 :]
-    failed = _collect_failed_call_ids(turn)
-    completed: set[str] = set(failed)
-    for e in turn:
-        if not isinstance(e, dict):
-            continue
-        etype = e.get("type")
-        if etype == "user":
-            content = (e.get("message") or {}).get("content") if isinstance(e.get("message"), dict) else None
-            if isinstance(content, list):
-                for blk in content:
-                    if isinstance(blk, dict) and blk.get("type") == "tool_result" and blk.get("tool_use_id"):
-                        completed.add(str(blk["tool_use_id"]))
-        elif etype == "response_item":
-            pl = e.get("payload") if isinstance(e.get("payload"), dict) else {}
-            if pl.get("type") in ("function_call_output", "custom_tool_call_output") and pl.get("call_id"):
-                completed.add(str(pl["call_id"]))
-        elif e.get("toolResult") or e.get("tool_result"):
-            tr = e.get("toolResult") or e.get("tool_result")
-            if isinstance(tr, dict):
-                cid = tr.get("toolCallId") or tr.get("tool_use_id") or tr.get("id")
-                if cid:
-                    completed.add(str(cid))
-    return completed, failed
-
-
 def _run_tier0_gate(
     *,
     repo_root: Path,
@@ -2061,14 +2167,14 @@ def _run_tier0_gate(
             )
 
     dirty = _git_dirty_files(repo_root)
-    completed_tids, failed_tids = _collect_turn_completed_call_ids(entries)
+    cur_head = read_git_head_fast(repo_root)
+    completed_tids, failed_tids = _collect_turn_tool_result_ids(entries)
     turn_edits: set[str] = set()
+    had_commit_or_stash = False
     if entries:
-        for t_name, t_args in _iter_transcript_tool_calls(entries, only_current_turn=True, skip_failed=True):
-            if _is_git_commit_call(t_name, t_args) or (
-                t_name in EXEC_TOOLS
-                and re.search(r"\bgit\b(?:\s+-\S+(?:\s+\S+)?)*\s+stash\b", str(_command_of(_parse_args(t_args)) or ""))
-            ):
+        for t_name, t_args in _iter_transcript_tool_calls(entries, only_current_turn=True, skip_failed=True, exclude_call_id=tool_call_id):
+            if _is_git_commit_call(t_name, t_args) or _is_git_stash_call(t_name, t_args):
+                had_commit_or_stash = True
                 turn_edits = {f for f in turn_edits if dirty is not None and f in dirty}
                 continue
             is_rev, rev_paths = _extract_git_head_revert_paths(t_name, t_args, cwd=cwd, repo_root=repo_root)
@@ -2087,6 +2193,12 @@ def _run_tier0_gate(
                     turn_edits.add(r)
 
     t0_state: dict[str, object] = {"projected": set(turn_edits) | set(prod_targets_tier0), "allow_cap_del": False, "is_single_mv": False}
+    cur_sha_cache: dict[str, str] = {}
+
+    def _cur_sha(rel_p: str) -> str:
+        if rel_p not in cur_sha_cache:
+            cur_sha_cache[rel_p] = _file_sha256(repo_root / rel_p) or "__ABSENT__"
+        return cur_sha_cache[rel_p]
 
     def _check_and_record_t0(srec_t0: dict) -> bool:
         changed = False
@@ -2097,35 +2209,67 @@ def _run_tier0_gate(
         if targets and all(m == "delete" for m, _ in targets) and all(p in t0_captured for p in prod_targets_tier0):
             t0_state["allow_cap_del"] = True
             return changed
-        touched_now = set(turn_edits)
+        orig_shas = dict(srec_t0.get("tier0_orig_shas") or {}) if isinstance(srec_t0.get("tier0_orig_shas"), dict) else {}
+        confirmed_touched: set[str] = set()
         for r in srec_t0.get("touched_source_files", []):
-            if r not in t0_captured and (dirty is None or r in dirty) and _is_production_source(r, allow_companion_configs=True, repo_root=repo_root):
-                touched_now.add(r)
+            if (
+                isinstance(r, str)
+                and r not in t0_captured
+                and (dirty is None or r in dirty)
+                and _is_production_source(r, allow_companion_configs=True, repo_root=repo_root)
+                and not (r in orig_shas and _cur_sha(r) == orig_shas[r])
+            ):
+                confirmed_touched.add(r)
         raw_resv = srec_t0.get("cur_turn_tier0_reservations")
         active_resv: list[dict[str, str]] = []
+        active_resv_paths: set[str] = set()
         if isinstance(raw_resv, list):
             for item in raw_resv:
                 if not isinstance(item, dict):
                     continue
                 r_tid = str(item.get("tid") or "")
                 r_path = str(item.get("path") or "")
+                r_pre = str(item.get("pre_sha") or "")
+                r_head = str(item.get("head") or "")
                 if not r_path or r_path in t0_captured:
                     continue
-                # Release any reservation whose call failed, was user-rejected, reverted, stashed, or committed (clean on disk)
+                # 1. Failed / rejected call -> release immediately (works on pre-existing dirty files & non-Git repos)
                 if r_tid and r_tid in failed_tids:
                     continue
-                if dirty is not None and r_path not in dirty:
-                    if (r_tid and r_tid in completed_tids) or (not r_tid and bool(failed_tids)):
+                # 2. Committed since reservation (even without transcript) -> release when clean on disk
+                if r_head and cur_head and r_head != cur_head and dirty is not None and r_path not in dirty:
+                    continue
+                # 3. Completed call (Claude / Codex / AGY TOOL_RESULT): promote ONLY if disk genuinely mutated
+                if r_tid and r_tid in completed_tids:
+                    if dirty is not None and r_path not in dirty:
                         continue
-                active_resv.append({"tid": r_tid, "path": r_path})
-                touched_now.add(r_path)
+                    cur_s = _cur_sha(r_path)
+                    if (r_pre and cur_s == r_pre) or (r_path in orig_shas and cur_s == orig_shas[r_path]):
+                        continue
+                    confirmed_touched.add(r_path)
+                    continue
+                # 4. ID-less PreToolUse payload: release if clean after any completed/failed/commit/stash, or promote if mutated
+                if not r_tid:
+                    if dirty is not None and r_path not in dirty and (bool(completed_tids) or bool(failed_tids) or had_commit_or_stash):
+                        continue
+                    cur_s = _cur_sha(r_path)
+                    if bool(failed_tids) and r_pre and cur_s == r_pre:
+                        continue
+                    if r_pre and cur_s != r_pre and (dirty is None or r_path in dirty):
+                        if not (r_path in orig_shas and cur_s == orig_shas[r_path]):
+                            confirmed_touched.add(r_path)
+                        continue
+                active_resv.append({"tid": r_tid, "path": r_path, "pre_sha": r_pre, "head": r_head})
+                active_resv_paths.add(r_path)
             if active_resv != raw_resv:
                 srec_t0["cur_turn_tier0_reservations"] = active_resv
                 changed = True
-        if turn_key:
-            for r in _read_receipt(gdir, turn_key).get("touched_source_files", []):
-                if r not in t0_captured and (dirty is None or r in dirty) and _is_production_source(r, allow_companion_configs=True, repo_root=repo_root):
-                    touched_now.add(r)
+        # Drop transcript `turn_edits` entries whose file was restored via Edit/Write back to its pre-turn SHA
+        eff_turn_edits = {
+            r for r in turn_edits
+            if r in active_resv_paths or not (r in orig_shas and _cur_sha(r) == orig_shas[r])
+        }
+        touched_now = eff_turn_edits | confirmed_touched | active_resv_paths
         projected_now = touched_now | set(prod_targets_tier0)
         is_single_mv = (
             len(targets) == 2 and targets[0][0] == "delete" and targets[1][0] == "update"
@@ -2133,23 +2277,30 @@ def _run_tier0_gate(
         )
         t0_state["projected"] = projected_now
         t0_state["is_single_mv"] = is_single_mv
+        new_confirmed = sorted(confirmed_touched)
+        if srec_t0.get("touched_source_files") != new_confirmed:
+            srec_t0["touched_source_files"] = new_confirmed
+            changed = True
         if len(projected_now) <= 1 or is_single_mv:
-            new_list = sorted(projected_now)
-            if srec_t0.get("touched_source_files") != new_list:
-                srec_t0["touched_source_files"] = new_list
-                changed = True
             seen_r = {(it["tid"], it["path"]) for it in active_resv}
             for p_t in prod_targets_tier0:
+                pre_s = _cur_sha(p_t)
+                if p_t not in orig_shas:
+                    orig_shas[p_t] = pre_s
                 if (tool_call_id, p_t) not in seen_r:
-                    active_resv.append({"tid": tool_call_id, "path": p_t})
+                    active_resv.append({"tid": tool_call_id, "path": p_t, "pre_sha": pre_s, "head": cur_head})
                     seen_r.add((tool_call_id, p_t))
             if srec_t0.get("cur_turn_tier0_reservations") != active_resv:
                 srec_t0["cur_turn_tier0_reservations"] = active_resv
                 changed = True
+            if srec_t0.get("tier0_orig_shas") != orig_shas:
+                srec_t0["tier0_orig_shas"] = orig_shas
+                changed = True
         return changed
 
-    if sess_key:
-        _update_receipt(gdir, sess_key, _check_and_record_t0)
+    t0_rk = sess_key or turn_key
+    if t0_rk:
+        _update_receipt(gdir, t0_rk, _check_and_record_t0)
     else:
         _check_and_record_t0({})
 
@@ -2187,8 +2338,6 @@ def _run_tier0_gate(
             is_claude=is_claude,
         )
 
-    if turn_key:
-        _add_receipt_items(gdir, turn_key, "touched_source_files", projected)
     return _allow(is_agy)
 
 
@@ -2240,7 +2389,7 @@ def _evaluate_for_root(
     sess_base_head = str(srec_init.get("baseline_head") or "") or "HEAD" if sess_key else "HEAD"
 
     same_turn_created, same_turn_parked, same_turn_meta_written = _collect_turn_change_state(
-        entries, cwd, repo_root, ci, gdir, turn_key, sess_key
+        entries, cwd, repo_root, ci, gdir, turn_key, sess_key, exclude_call_id=tool_call_id
     )
     _emergency_checked: list[bool] = []
 
@@ -2671,7 +2820,12 @@ def evaluate(payload: dict) -> dict:
     elif cwd_managed is None and session_id and cwd_repo_root is not None:
         is_exec_u = tool_name in EXEC_TOOLS or _is_mcp_run_checks(tool_name) or tool_name == "exec"
         tn_low_u = tool_name.lower()
-        is_non_exec_verif_u = tn_low_u.startswith(RUN_TOOL_PREFIXES) or "claude_browser__" in tn_low_u
+        parsed_u = _parse_args(tool_input)
+        is_non_exec_verif_u = bool(
+            tn_low_u.startswith(RUN_TOOL_PREFIXES)
+            or "claude_browser__" in tn_low_u
+            or (_is_mcp_apply_edits(tool_name) and isinstance(parsed_u, dict) and isinstance(parsed_u.get("verify"), str) and parsed_u.get("verify").strip())
+        )
         is_mutating_or_exec = bool(early_targets) or is_non_exec_verif_u or (
             is_exec_u and any(not _is_strictly_readonly_shell_cmd(c) for c in _extract_shell_commands(tool_name, tool_input))
         )
@@ -2697,6 +2851,7 @@ def evaluate(payload: dict) -> dict:
                 early_targets
                 or tool_name in EXEC_TOOLS
                 or _is_mcp_run_checks(tool_name)
+                or _is_mcp_apply_edits(tool_name)
                 or tool_name == "exec"
                 or tn_low_a.startswith(RUN_TOOL_PREFIXES)
                 or "claude_browser__" in tn_low_a
