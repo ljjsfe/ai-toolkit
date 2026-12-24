@@ -603,9 +603,9 @@ def _is_production_source(
     if not norm or norm == "." or norm.startswith(".."):
         return False
     low = norm.lower()
-    if low.startswith(NON_PROD_PREFIXES) or low.endswith(DOC_SUFFIXES) or low.endswith(BACKUP_SUFFIXES):
+    if low.startswith(NON_PROD_PREFIXES) or f"{low}/".startswith(NON_PROD_PREFIXES) or low.endswith(DOC_SUFFIXES) or low.endswith(BACKUP_SUFFIXES):
         return False
-    if _is_test_dir_path(low) or low.endswith(SNAPSHOT_SUFFIXES) or TEST_FILE_RE.search(norm):
+    if _is_test_dir_path(low) or _is_test_dir_path(f"{low}/") or low.endswith(SNAPSHOT_SUFFIXES) or TEST_FILE_RE.search(norm):
         return False
     base = posixpath.basename(low)
     if base.startswith(".env") or base == ".openspec.yaml":
@@ -635,8 +635,28 @@ def _gitignore_mtime_ns(rr_str: str) -> int:
         return 0
 
 
-@lru_cache(maxsize=4096)
+@lru_cache(maxsize=16)
+def _git_tracked_files_cached(rr_str: str, index_mtime_ns: int) -> frozenset[str] | None:
+    try:
+        r = subprocess.run(
+            ["git", "-c", "core.quotepath=false", "ls-files", "-z"],
+            cwd=rr_str, capture_output=True, check=False, timeout=3,
+        )
+        if r.returncode != 0:
+            return frozenset()
+        return frozenset(
+            _norm_repo_rel(p)
+            for p in r.stdout.decode("utf-8", errors="replace").split("\x00")
+            if p
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
 def _git_is_tracked_cached(rr_str: str, index_mtime_ns: int, rel: str) -> bool:
+    tracked = _git_tracked_files_cached(rr_str, index_mtime_ns)
+    if tracked is not None:
+        return _norm_repo_rel(rel) in tracked
     try:
         r = subprocess.run(["git", "ls-files", "--error-unmatch", "--", rel], cwd=rr_str, capture_output=True, check=False, timeout=1)
         return r.returncode == 0
@@ -705,7 +725,8 @@ def _git_index_mtime_ns(rr_str: str) -> int:
             if txt.startswith("gitdir:"):
                 gd = Path(txt.split(":", 1)[1].strip())
                 git_entry = gd if gd.is_absolute() else (git_root / gd)
-        return (git_entry / "index").stat().st_mtime_ns
+        st_idx = (git_entry / "index").stat()
+        return st_idx.st_mtime_ns ^ (st_idx.st_size << 1)
     except OSError:
         return 0
 

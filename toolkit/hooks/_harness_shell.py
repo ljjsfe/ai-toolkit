@@ -25,6 +25,7 @@ from _harness_common import (
     CAPTURE_SUFFIXES,
     CONFIG_TXT_BASENAMES,
     CONTENT_WRITERS_RE,
+    DOC_SUFFIXES,
     EPHEMERAL_ARTIFACT_BASENAME_RE,
     EPHEMERAL_CLEANUP_DIRS,
     EPHEMERAL_GLOB_SUFFIXES,
@@ -2650,6 +2651,32 @@ def _extract_command_write_ops(
         _extract_git_write_ops(tokens, seg_cwd, input_redirs, seg_hd_ids, hd_by_idx, emit_fn, emit_copy_fn, out)
 
 
+def _sample_dir_copy_files(dir_path: Path, limit: int = 16, max_walk: int = 5000) -> list[Path]:
+    """Bounded file sample for large (>200-file) directory copies, prioritizing non-doc files."""
+    non_docs: list[Path] = []
+    docs: list[Path] = []
+    walked = 0
+    try:
+        for root_s, dirs, fnames in os.walk(dir_path):
+            dirs[:] = sorted(d for d in dirs if d != ".git" and d not in EPHEMERAL_CLEANUP_DIRS)
+            root_p = Path(root_s)
+            for fn in sorted(fnames):
+                walked += 1
+                fp = root_p / fn
+                if fn.lower().endswith(DOC_SUFFIXES):
+                    if len(docs) < limit:
+                        docs.append(fp)
+                else:
+                    non_docs.append(fp)
+                    if len(non_docs) >= limit:
+                        return non_docs
+                if walked >= max_walk:
+                    return non_docs if non_docs else docs
+    except OSError:
+        pass
+    return non_docs if non_docs else docs
+
+
 def _emit_copy_or_move_target(
     prog_name: str,
     srcs: list[str],
@@ -2729,10 +2756,9 @@ def _emit_copy_or_move_target(
                 base_dst = dest_abs if (src in (".", "./") or src.endswith(("/.", "/"))) else (dest_abs / src_abs.name if _safe_is_dir(dest_abs) else dest_abs)
                 children = _walk_dir_files(src_abs)
                 if children is None:
-                    out.append(("update", "<inline-script-write>"))
-                else:
-                    for ch in children:
-                        emit_concrete_fn("update", str(base_dst / ch.relative_to(src_abs)), base_cwd)
+                    children = _sample_dir_copy_files(src_abs)
+                for ch in children:
+                    emit_concrete_fn("update", str(base_dst / ch.relative_to(src_abs)), base_cwd)
             elif is_recursive and not _safe_is_file(src_abs):
                 if _not_scratch_target(str(dest_abs), cwd=base_cwd, repo_root=repo_root):
                     out.append(("update", "<inline-script-write>"))
@@ -2746,10 +2772,9 @@ def _emit_copy_or_move_target(
         if _safe_is_dir(src_abs) and (is_recursive or prog_name == "mv"):
             children = _walk_dir_files(src_abs)
             if children is None:
-                out.append(("update", "<inline-script-write>"))
-            else:
-                for ch in children:
-                    emit_concrete_fn("update", str(dest_abs / ch.relative_to(src_abs)), base_cwd, allow_secret_outside=True)
+                children = _sample_dir_copy_files(src_abs)
+            for ch in children:
+                emit_concrete_fn("update", str(dest_abs / ch.relative_to(src_abs)), base_cwd, allow_secret_outside=True)
             emit_concrete_fn("update", str(dest_abs), base_cwd, allow_secret_outside=True)
             return
         if is_recursive and not _safe_is_file(src_abs):

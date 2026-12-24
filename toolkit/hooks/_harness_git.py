@@ -591,19 +591,63 @@ def _extract_fetch_source_from_reflog(gs_raw: str) -> str:
     return ""
 
 
+def _git_upstream_and_default_remote_refs(repo_root: Path) -> tuple[set[str], set[str]]:
+    """Return `(allowed_remote_refnames, allowed_branch_names)` for current branch upstream and remote default branches."""
+    allowed_refs: set[str] = set()
+    allowed_branches: set[str] = {"main", "master"}
+    try:
+        r_up = subprocess.run(
+            ["git", "rev-parse", "--symbolic-full-name", "@{upstream}"],
+            cwd=repo_root, capture_output=True, text=True, check=False, timeout=1,
+        )
+        up_ref = r_up.stdout.strip() if r_up.returncode == 0 else ""
+        if up_ref.startswith("refs/remotes/"):
+            allowed_refs.add(up_ref)
+            parts = up_ref.split("/", 3)
+            if len(parts) == 4 and parts[3]:
+                allowed_branches.add(parts[3])
+    except (OSError, subprocess.SubprocessError):
+        pass
+    try:
+        r_sym = subprocess.run(
+            ["git", "for-each-ref", "--format=%(refname)\t%(symref)", "refs/remotes"],
+            cwd=repo_root, capture_output=True, text=True, check=False, timeout=1,
+        )
+        if r_sym.returncode == 0:
+            for ln in r_sym.stdout.splitlines():
+                parts_ln = ln.split("\t", 1)
+                if len(parts_ln) == 2 and parts_ln[1].startswith("refs/remotes/"):
+                    sym = parts_ln[1].strip()
+                    allowed_refs.add(sym)
+                    sp = sym.split("/", 3)
+                    if len(sp) == 4 and sp[3]:
+                        allowed_branches.add(sp[3])
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return allowed_refs, allowed_branches
+
+
 def _git_fetched_remote_shas(
     repo_root: Path,
     baseline_refs: dict[str, str],
     *,
     local_session_shas: set[str] | None = None,
+    only_upstream_or_default: bool = False,
 ) -> set[str]:
     """Return remote-tracking & FETCH_HEAD commit SHAs genuinely fetched from external remotes (never self-fetches, linked worktrees, or local session commits)."""
     cur_refs = _git_all_refs(repo_root)
     self_dirs = _git_self_repo_dirs(repo_root)
+    allowed_refs, allowed_branches = (
+        _git_upstream_and_default_remote_refs(repo_root) if only_upstream_or_default else (set(), set())
+    )
     fetched: set[str] = set()
     for refname, sha in cur_refs.items():
         if not refname.startswith("refs/remotes/"):
             continue
+        if only_upstream_or_default:
+            rparts = refname.split("/", 3)
+            if refname not in allowed_refs and not (len(rparts) == 4 and rparts[3] in ("main", "master")):
+                continue
         if baseline_refs.get(refname) == sha:
             fetched.add(sha)
             continue
@@ -634,6 +678,10 @@ def _git_fetched_remote_shas(
                 desc = parts[2].strip()
                 if not re.fullmatch(r"[0-9a-f]{40}", sha):
                     continue
+                if only_upstream_or_default:
+                    m_br = re.search(r"\bbranch\s+'([^']+)'\s+of\b", desc)
+                    if m_br is not None and m_br.group(1) not in allowed_branches:
+                        continue
                 m_src = re.search(r"\bof\s+(.+)$", desc)
                 if m_src and _is_self_fetch_source(m_src.group(1), repo_root, self_dirs):
                     continue
@@ -1154,7 +1202,9 @@ def _git_committed_files_since(
             local_created = _git_local_session_commit_shas(
                 repo_root, baseline_head, baseline_refs, ext_shas, baseline_ts=baseline_ts
             )
-            fetched_shas = _git_fetched_remote_shas(repo_root, baseline_refs, local_session_shas=local_created)
+            fetched_shas = _git_fetched_remote_shas(
+                repo_root, baseline_refs, local_session_shas=local_created, only_upstream_or_default=only_remote_exempt
+            )
             pre_pool = (
                 ({baseline_head} | fetched_shas | ext_shas)
                 if only_remote_exempt
@@ -1175,7 +1225,11 @@ def _git_committed_files_since(
                 return set(), set()
 
             r_log = subprocess.run(
-                ["git", "-c", "core.quotepath=false", "log", "--format=", "--name-only", "-z", "-m", "--first-parent", "HEAD", "--not", *pre_shas_list],
+                [
+                    "git", "-c", "core.quotepath=false", "log", "--format=", "--name-only", "-z", "-m",
+                    *([] if only_remote_exempt else ["--first-parent"]),
+                    "HEAD", "--not", *pre_shas_list,
+                ],
                 cwd=repo_root, capture_output=True, check=False, timeout=2,
             )
             r_net = subprocess.run(
@@ -1198,7 +1252,7 @@ def _git_committed_files_since(
                     base_oids = _ls_blob_oids(repo_root, baseline_head, sorted(out), prefix)
                     matched_ext: set[str] = set()
                     rem = set(out)
-                    for tip in raw_ext_tips[:100]:
+                    for tip in raw_ext_tips:
                         if not rem:
                             break
                         r_anc = subprocess.run(

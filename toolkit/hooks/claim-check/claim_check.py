@@ -198,8 +198,8 @@ ADVISORY_SENTENCE_RE = re.compile(
     re.IGNORECASE,
 )
 ADVISORY_PREFIX_RE = re.compile(
-    r"\b(?:make\s+sure|ensure|be\s+sure|remember\s+to|need(?:s)?\s+to|should|must|verify\s+that|"
-    r"check\s+(?:that|if|whether)|(?:please|need\s+to|should|must|to)\s+confirm\s+(?:that|if|whether)|before\s+\w+ing)\b"
+    r"\b(?:make(?:s)?\s+sure|ensures?|be\s+sure|remember\s+to|need(?:s)?\s+to|should|must|verif(?:y|ies)\s+that|"
+    r"check(?:s)?\s+(?:that|if|whether)|(?:please|need(?:s)?\s+to|should|must|to)\s+confirm\s+(?:that|if|whether)|confirms\s+(?:that|if|whether)|before\s+\w+ing)\b"
     r"|(?:请确保|确保|需要(?!的)|应该|务必|确认一下|先确认|合并前|发布前)",
     re.IGNORECASE,
 )
@@ -541,13 +541,10 @@ _PRESENT_SUBORD_CHECK_PAT = (
 _EXEMPT_ADVISORY_SPLIT_START_PAT = (
     r"^\s*(?:before\s+\w+ing|(?:did|have|has)\s+(?:a\s+|an\s+|the\s+)?(?:\w+\s+){0,2}check)\b"
 )
-_COMPLETED_WORK_LEAD_PAT = (
-    r"^\s*(?:(?:i|we)\s+(?:(?:have|just|also)\s+)*)?"
-    r"(?:added|implemented|refactored|fixed|updated|created|built|wrote|shipped|wired|migrated|"
-    r"changed|removed|deleted|replaced|introduced|moved|renamed|cleaned|resolved|hardened|simplified|"
-    r"split|merged|extracted|ported|patched|upgraded)\b"
+_CLAUSE_GOV_VERB_PAT = (
+    r"\b(?:make(?:s)?\s+sure|ensures?|be\s+sure|verif(?:y|ies)\s+that|"
+    r"(?:please|need(?:s)?\s+to|should|must|to)\s+confirm\s+(?:that|if|whether)|confirms\s+(?:that|if|whether))\b"
 )
-_RELATIVE_CLAUSE_LEAD_PAT = r"^\s*(?:that|which|who|where)\b"
 
 
 def _is_present_subord_check(text: str) -> bool:
@@ -662,19 +659,10 @@ def _has_claim_assertion(text: str, pattern: re.Pattern[str]) -> bool:
                     if j_prev < ci_start - 1 and sent_body[cl_ends[j_prev] : cl_starts[j_prev + 1]].strip() != ",":
                         break
                     prev_cl = cl_texts[j_prev].strip()
-                    if re.match(_RELATIVE_CLAUSE_LEAD_PAT, prev_cl, re.I) or re.match(_COMPLETED_WORK_LEAD_PAT, prev_cl, re.I):
-                        continue
-                    if is_and_cl:
-                        if (
-                            (ADVISORY_SENTENCE_RE.match(prev_cl) and not re.match(_EXEMPT_ADVISORY_SPLIT_START_PAT, prev_cl, re.I))
-                            or re.search(_GOVERNING_MODAL_PAT, prev_cl, re.I)
-                            or _is_present_subord_check(prev_cl)
-                        ):
-                            comma_governed = True
-                            break
-                    elif (
-                        re.search(r"\b(?:make\s+sure|ensure|be\s+sure|verify\s+that|confirm\s+(?:that|if|whether))\b", prev_cl, re.I)
-                        or _is_present_subord_check(prev_cl)
+                    if (
+                        (is_and_cl and ADVISORY_SENTENCE_RE.match(prev_cl) and not re.match(_EXEMPT_ADVISORY_SPLIT_START_PAT, prev_cl, re.I))
+                        or re.search(_CLAUSE_GOV_VERB_PAT, prev_cl, re.I)
+                        or (re.match(r"^\s*(?:it|this|that)\s+", prev_cl, re.I) and _is_present_subord_check(prev_cl))
                     ):
                         comma_governed = True
                         break
@@ -688,8 +676,8 @@ def _has_claim_assertion(text: str, pattern: re.Pattern[str]) -> bool:
                 if ADVISORY_PREFIX_RE.search(eff_prefix):
                     continue
                 if re.search(_GOVERNING_MODAL_PAT, left_prefix, re.I) and not (
-                    re.match(_COMPLETED_WORK_LEAD_PAT, left_prefix, re.I)
-                    and re.search(r"\b(?:that|which|who|when)\s+(?:\w+\s+){0,2}(?:must|should|need(?:s)?\s+to)\b", left_prefix, re.I)
+                    re.search(r"\b(?:that|which|who|when)\s+(?:\w+\s+){0,2}(?:must|should|need(?:s)?\s+to)\b", left_prefix, re.I)
+                    and not re.search(_CLAUSE_GOV_VERB_PAT, left_prefix, re.I)
                 ):
                     continue
             elif ADVISORY_SENTENCE_RE.match(full_clause) or ADVISORY_PREFIX_RE.search(raw_clause):
@@ -2328,7 +2316,7 @@ def _git_code_changed_since(
             baseline_refs=srec.get("baseline_refs") if isinstance(srec.get("baseline_refs"), dict) else None,
             external_commit_shas=srec.get("external_commit_shas") if isinstance(srec.get("external_commit_shas"), list) else None,
             baseline_ts=int(srec.get("baseline_ts") or 0),
-            only_remote_exempt=for_passing_verif,
+            only_remote_exempt=True,
         )
         if _is_git_ancestor(verif_root, cur_head, ref_head):
             committed_since |= _git_paths_changed_between(verif_root, ref_head, cur_head) or set()

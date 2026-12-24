@@ -3970,6 +3970,45 @@ class GuardCheckTests(unittest.TestCase):
                     subprocess.run([sys.executable, str(spec_cli), "init", "--dir", "specs", "--root", str(t0_big)], cwd=t0_big, check=True, capture_output=True)
                     self.assertEqual(self._run_hook({"hook_event_name": "PreToolUse", "session_id": "st0", "tool_use_id": "tt0", "transcript_path": str(tp_fx), "cwd": str(t0_big), "tool_name": "Bash", "tool_input": {"command": "rm -rf src"}}, td / "g_t0b").get("hookSpecificOutput", {}).get("permissionDecision"), "deny")
                     self.assertEqual(self._run_hook({"hook_event_name": "PreToolUse", "session_id": "st0d", "tool_use_id": "tt0d", "transcript_path": str(tp_fx), "cwd": str(t0_big), "tool_name": "Bash", "tool_input": {"command": "rm -rf docs"}}, td / "g_t0d"), {})
+
+                    # 6. 28ea994 regressions: Opus P1-2 (scratch git repo rm -rf), Opus P2-2 (parent of linked wt), Carbon P1-3 (cp docs/ & >200-file cp -r)
+                    fx_git = Path(tempfile.mkdtemp(prefix="fx_git_", dir="/tmp"))
+                    wt_par = Path(tempfile.mkdtemp(prefix="wt_par_", dir="/tmp"))
+                    wt_nested = wt_par / "wt"
+                    try:
+                        (fx_git / "t.py").write_text("x = 1\n", encoding="utf-8")
+                        for c in (["git", "init", "-qb", "main"], ["git", "config", "user.email", "t@e.com"], ["git", "config", "user.name", "T"], ["git", "add", "."], ["git", "commit", "-qm", "fx"]):
+                            subprocess.run(c, cwd=fx_git, check=True, capture_output=True)
+                        self.assertEqual(
+                            self._run_hook({"hook_event_name": "PreToolUse", "session_id": "sfxg", "tool_use_id": "tfxg", "transcript_path": str(tp_fx), "cwd": str(web), "tool_name": "Bash", "tool_input": {"command": f"cd {fx_git} && python3 -m unittest; rm -rf {fx_git}"}}, td / "g_fxg"),
+                            {},
+                            "Opus P1-2 scratch git repo rm -rf falsely denied",
+                        )
+                        subprocess.run(["git", "worktree", "add", "-qb", "wt-par-br", str(wt_nested)], cwd=mono, check=True, capture_output=True)
+                        for mode_p in ("enforce", "warn"):
+                            out_p = self._run_hook({"hook_event_name": "PreToolUse", "session_id": f"sp_{mode_p}", "tool_use_id": f"tp_{mode_p}", "transcript_path": str(tp_fx), "cwd": str(web), "tool_name": "Bash", "tool_input": {"command": f"rm -rf {wt_par}"}}, td / f"g_sp_{mode_p}", mode=mode_p)
+                            self.assertEqual(out_p.get("hookSpecificOutput", {}).get("permissionDecision"), "deny", f"Opus P2-2 parent of linked wt escaped ({mode_p})")
+                    finally:
+                        subprocess.run(["rm", "-rf", str(fx_git), str(wt_par)], check=False)
+
+                    # Carbon P1-3: cp a.md b.md docs/ and 205-file cp -r md205 docs/ ALLOW; 205-file Tier-0 non-Git cp -r src src_copy DENY
+                    (mono / "packages/web/docs").mkdir(parents=True, exist_ok=True)
+                    (mono / "packages/web/a.md").write_text("# a\n", encoding="utf-8")
+                    (mono / "packages/web/b.md").write_text("# b\n", encoding="utf-8")
+                    (mono / "packages/web/md205").mkdir(exist_ok=True)
+                    for i_m in range(205):
+                        (mono / f"packages/web/md205/d{i_m:03d}.md").write_text("# d\n", encoding="utf-8")
+                    self.assertEqual(self._run_hook({"hook_event_name": "PreToolUse", "session_id": "scp1", "tool_use_id": "tcp1", "transcript_path": str(tp_fx), "cwd": str(web), "tool_name": "Bash", "tool_input": {"command": "cp a.md b.md docs/"}}, td / "g_cp1"), {})
+                    self.assertEqual(self._run_hook({"hook_event_name": "PreToolUse", "session_id": "scp2", "tool_use_id": "tcp2", "transcript_path": str(tp_fx), "cwd": str(web), "tool_name": "Bash", "tool_input": {"command": "cp -r md205 docs/"}}, td / "g_cp2"), {})
+                    self.assertEqual(self._run_hook({"hook_event_name": "PreToolUse", "session_id": "scp3", "tool_use_id": "tcp3", "transcript_path": str(tp_fx), "cwd": str(t0_big), "tool_name": "Bash", "tool_input": {"command": "cp -r src src_copy"}}, td / "g_cp3").get("hookSpecificOutput", {}).get("permissionDecision"), "deny")
+
+                    # Opus P1-1: 300 untracked PNGs in screenshots/ MUST NOT trigger N+1 git ls-files slowdown
+                    (mono / "packages/web/screenshots").mkdir(exist_ok=True)
+                    for i_p in range(300):
+                        (mono / f"packages/web/screenshots/s{i_p:03d}.png").write_bytes(b"\x89PNG\r\n\x1a\n")
+                    t0_png = time.monotonic()
+                    self.assertEqual(self._run_hook({"hook_event_name": "PreToolUse", "session_id": "spng", "tool_use_id": "tpng", "transcript_path": str(tp_fx), "cwd": str(web), "tool_name": "Bash", "tool_input": {"command": "rm -rf screenshots"}}, td / "g_png"), {})
+                    self.assertLess(time.monotonic() - t0_png, 2.0, "Opus P1-1 rm -rf screenshots (300 PNGs) too slow!")
                 finally:
                     if wt_m.exists():
                         subprocess.run(["rm", "-rf", str(wt_m)], check=False)

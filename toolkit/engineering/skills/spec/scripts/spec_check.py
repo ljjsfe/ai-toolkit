@@ -545,9 +545,57 @@ def is_structural_boundary_pattern(pattern: str) -> bool:
     return False
 
 
+def _git_index_sig(repo_root: Path) -> int:
+    try:
+        cur = repo_root.resolve()
+        while True:
+            ge = cur / ".git"
+            if ge.is_dir():
+                st = (ge / "index").stat()
+                return st.st_mtime_ns ^ (st.st_size << 1)
+            if ge.is_file():
+                txt = ge.read_text(encoding="utf-8", errors="replace").strip()
+                if txt.startswith("gitdir:"):
+                    gd = Path(txt.split(":", 1)[1].strip())
+                    gd = gd if gd.is_absolute() else (cur / gd)
+                    st = (gd / "index").stat()
+                    return st.st_mtime_ns ^ (st.st_size << 1)
+                return 0
+            if cur.parent == cur:
+                return 0
+            cur = cur.parent
+    except OSError:
+        return 0
+
+
+@lru_cache(maxsize=16)
+def _git_tracked_files_cached(rr_str: str, idx_sig: int) -> frozenset[str] | None:
+    try:
+        r = subprocess.run(
+            ["git", "-c", "core.quotepath=false", "ls-files", "-z"],
+            cwd=rr_str, capture_output=True, check=False, timeout=3,
+        )
+        if r.returncode != 0:
+            return frozenset()
+        return frozenset(
+            _norm_repo_rel(p)
+            for p in r.stdout.decode("utf-8", errors="replace").split("\x00")
+            if p
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
 def _is_git_tracked_rel(repo_root: Path | None, norm_p: str) -> bool:
     if repo_root is None or not norm_p:
         return False
+    try:
+        rr = repo_root.resolve()
+    except OSError:
+        rr = repo_root
+    tracked = _git_tracked_files_cached(str(rr), _git_index_sig(rr))
+    if tracked is not None:
+        return _norm_repo_rel(norm_p) in tracked
     out = _git_output(repo_root, ["ls-files", "--", norm_p])
     return bool(out and out.strip())
 

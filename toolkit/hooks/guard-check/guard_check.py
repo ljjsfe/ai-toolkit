@@ -73,6 +73,7 @@ from _harness_common import (  # noqa: E402
     _is_secret_path,
     _is_structural_boundary,
     _is_truthy_flag,
+    _is_untracked_runtime_artifact,
     _is_user_prompt,
     _latest_user_turn_fingerprint,
     _load_spec_check,
@@ -1150,16 +1151,49 @@ def _check_global_cmd(
                     return True
                 except ValueError:
                     pass
-            wt_res = _find_git_worktree_root(seg_cwd) or _find_git_worktree_root(cwd) or _find_git_worktree_root(repo_root)
-            if wt_res is not None:
+            sess_wt = _find_git_worktree_root(cwd) or _find_git_worktree_root(repo_root)
+            sess_common = _read_git_common_dir_fast(sess_wt) if sess_wt is not None else None
+            prot_wts: list[Path] = [sess_wt] if sess_wt is not None else []
+            seg_wt = _find_git_worktree_root(seg_cwd)
+            if seg_wt is not None and seg_wt not in prot_wts:
+                is_scratch_seg = bool(SCRATCH_TARGET_RE.match(str(seg_wt)) or str(seg_wt).startswith("/private/var/folders/"))
+                if not is_scratch_seg or (sess_common is not None and _read_git_common_dir_fast(seg_wt) == sess_common):
+                    prot_wts.append(seg_wt)
+            for wt_res in prot_wts:
                 try:
                     wt_res.relative_to(rp_t)
                     return True
                 except ValueError:
                     pass
-                wt_common = _read_git_common_dir_fast(wt_res)
-                if wt_common is not None and _safe_exists(rp_t / ".git") and _read_git_common_dir_fast(rp_t) == wt_common:
+            if sess_common is not None:
+                if _safe_exists(rp_t / ".git") and _read_git_common_dir_fast(rp_t) == sess_common:
                     return True
+                main_wt = _safe_resolve(sess_common.parent)
+                if main_wt is not None:
+                    try:
+                        main_wt.relative_to(rp_t)
+                        return True
+                    except ValueError:
+                        pass
+                wt_meta_dir = sess_common / "worktrees"
+                if _safe_is_dir(wt_meta_dir):
+                    try:
+                        for ent in os.scandir(wt_meta_dir):
+                            gd_txt = _safe_read_text(Path(ent.path) / "gitdir").strip()
+                            if not gd_txt:
+                                continue
+                            gd_p = Path(gd_txt)
+                            if not gd_p.is_absolute():
+                                gd_p = Path(ent.path) / gd_p
+                            lwt = _safe_resolve(gd_p.parent)
+                            if lwt is not None:
+                                try:
+                                    lwt.relative_to(rp_t)
+                                    return True
+                                except ValueError:
+                                    pass
+                    except OSError:
+                        pass
         return False
 
     def _inspect_inline_rule1(lang: str, code: str, seg_cwd: Path, seg_vars: dict[str, str]) -> str | None:
@@ -2226,13 +2260,6 @@ def _run_tier0_gate(
 ) -> dict:
     if not prod_targets_tier0:
         return _allow(is_agy)
-    if "<inline-script-write>" in prod_targets_tier0:
-        return _deny(
-            is_agy,
-            "Blocked (Tier 0 boundary): dynamic or bulk shell write (<inline-script-write>) cannot be bounded "
-            "to a single production file. Edit explicit file path(s) directly, or create and obtain sign-off on a `changes/<slug>/` package first.",
-            is_claude=is_claude,
-        )
     for rel in prod_targets_tier0:
         if _is_structural_boundary(rel):
             if approved_fileplan_slugs:
@@ -2567,10 +2594,12 @@ def _evaluate_for_root(
             if len(batch) >= 4:
                 _prime_git_ignored_cache(repo_root, batch)
             for rel_c in batch:
-                if len(s_t0) < limit and _is_production_source(rel_c, allow_companion_configs=True, repo_root=repo_root, allow_untracked_runtime_artifacts=allow_untracked_runtime_artifacts):
-                    s_t0.append(rel_c)
-                if len(s_st) < limit and _is_production_source(rel_c, allow_companion_configs=False, repo_root=repo_root, allow_untracked_runtime_artifacts=allow_untracked_runtime_artifacts):
+                if not _is_production_source(rel_c, allow_companion_configs=False, repo_root=repo_root, allow_untracked_runtime_artifacts=allow_untracked_runtime_artifacts):
+                    continue
+                if len(s_st) < limit:
                     s_st.append(rel_c)
+                if len(s_t0) < limit and _is_production_source(rel_c, allow_companion_configs=True, repo_root=None):
+                    s_t0.append(rel_c)
                 if len(s_t0) >= limit and len(s_st) >= limit:
                     batch.clear()
                     return True
@@ -2590,8 +2619,13 @@ def _evaluate_for_root(
                     if not rel_f or rel_f in captured_outs:
                         continue
                     if _is_production_source(rel_f, allow_companion_configs=False, repo_root=None):
+                        if allow_untracked_runtime_artifacts and _is_untracked_runtime_artifact(rel_f, repo_root):
+                            if walked >= max_walk:
+                                _flush_batch()
+                                return s_t0, s_st
+                            continue
                         batch.append(rel_f)
-                        if len(batch) >= 64 and _flush_batch():
+                        if len(batch) >= 400 and _flush_batch():
                             return s_t0, s_st
                     if walked >= max_walk:
                         _flush_batch()

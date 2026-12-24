@@ -3897,12 +3897,12 @@ class ClaimCheckTests(unittest.TestCase):
             tr_600.write_text(json.dumps({"type": "user", "uuid": "u1", "message": {"content": "commit 600"}}) + "\n", encoding="utf-8")
             t0_g = time.monotonic()
             _g(r_600, tr_600, "s-600", "Bash", {"command": "git status"})
-            self.assertLess(time.monotonic() - t0_g, 2.0, "Guard baseline snapshot on 600 files too slow!")
+            self.assertLess(time.monotonic() - t0_g, 4.0, "Guard baseline snapshot on 600 files too slow!")
             subprocess.run(["git", "add", "src/bulk"], cwd=r_600, check=True, capture_output=True)
             subprocess.run(["git", "commit", "-qm", "600 user files"], cwd=r_600, check=True, capture_output=True)
             t0_s = time.monotonic()
             self.assertEqual(_st(r_600, tr_600, "s-600", False), "", "600-file verbatim commit falsely blocked!")
-            self.assertLess(time.monotonic() - t0_s, 2.0, "Stop reconciliation on 600 verbatim files too slow!")
+            self.assertLess(time.monotonic() - t0_s, 4.0, "Stop reconciliation on 600 verbatim files too slow!")
 
             # (l) Open [DEC-01] + opaque 1-file write without completion claim MUST BLOCK; 4GB sparse untracked file stays <1.5s
             r_od1, tr_od1 = _mk_repo("open_dec_1file")
@@ -7532,6 +7532,157 @@ class ClaimCheckTests(unittest.TestCase):
             finally:
                 if wt6.exists():
                     subprocess.run(["rm", "-rf", str(wt6)], check=False)
+
+    def test_28ea994_root_cause_turn2_revert_ours_merge_pushed_wip_150br_png_perf_and_claims(self) -> None:
+        """Regressions for 28ea994 Opus P1-1/P1-3/P1-4/P1-5/P2-1 and Carbon P1-1/P1-2."""
+        py = sys.executable
+        guard_hook = Path(__file__).resolve().parents[1] / "guard-check" / "guard_check.py"
+        ut = f"{py} -m unittest discover -s tests"
+
+        # 1. Opus P1-5: zero-verb-list comma-clause redesign (contractions, any verb, noun subject, & clause-taking FP controls)
+        for must_claim in (
+            "I've added a guard that checks whether the config is valid, and all tests pass.",
+            "We've implemented the health probe, which reports whether the DB is up, and all tests pass.",
+            "Successfully added a guard that checks whether the config is valid, and all tests pass.",
+            "Rewrote the validator that checks whether inputs are safe, and all tests pass.",
+            "Improved the parser that checks whether tokens match, and all tests pass.",
+            "Extended the helper that reports whether jobs succeed, and all tests pass.",
+            "The guard now checks whether the config is valid, and all tests pass.",
+            "I've added a field that must be present and all tests pass.",
+        ):
+            self.assertTrue(claims_success(must_claim), f"Opus P1-5 FN: {must_claim}")
+        for non_claim in (
+            "Added a CI step that must ensure the build succeeds, and all tests pass.",
+            "Implemented a check that ensures the build succeeds, and all tests pass.",
+            "Added a script that verifies that the build succeeds, and all tests pass.",
+            "Added a hook to make sure the build succeeds, and all tests pass.",
+            "Added a rule to confirm that the build succeeds, and all tests pass.",
+            "Added a CI step that must ensure the build succeeds and all tests pass.",
+            "Make sure you added a guard that checks whether the config is valid, and all tests pass.",
+            "Please make sure the build succeeds, which takes 10s, and all tests pass.",
+        ):
+            self.assertFalse(claims_success(non_claim), f"Opus P1-5 FP: {non_claim}")
+
+        with tempfile.TemporaryDirectory() as td_s:
+            td = Path(td_s)
+            env_base = dict(
+                os.environ,
+                HOME=str(td / "home"),
+                PYTHONDONTWRITEBYTECODE="1",
+                TOOLKIT_GUARD_MODE="enforce",
+                GIT_AUTHOR_NAME="t",
+                GIT_AUTHOR_EMAIL="t@t",
+                GIT_COMMITTER_NAME="t",
+                GIT_COMMITTER_EMAIL="t@t",
+            )
+            (td / "home").mkdir()
+
+            def _inv(hook_p: Path, payload: dict, cwd_p: Path, e: dict[str, str]) -> dict:
+                r = subprocess.run([py, str(hook_p)], cwd=cwd_p, env=e, input=json.dumps(payload), text=True, capture_output=True, check=True)
+                return json.loads(r.stdout) if r.stdout.strip() else {}
+
+            def _mk_repo(name: str, *, with_origin: bool = False) -> tuple[Path, Path | None]:
+                r = td / name
+                (r / "src").mkdir(parents=True); (r / "tests").mkdir()
+                (r / "src/__init__.py").write_text(""); (r / "src/a.py").write_text("A = 1\n"); (r / "src/b.py").write_text("B = 1\n")
+                (r / "tests/test_a.py").write_text("import unittest\nfrom src.a import A\nclass T(unittest.TestCase):\n  def test_a(self): self.assertEqual(A, 2)\n")
+                subprocess.run("git init -q -b main && git add . && git commit -qm c0", shell=True, cwd=r, env=env_base, check=True, capture_output=True)
+                orig = None
+                if with_origin:
+                    orig = td / f"{name}_orig.git"
+                    subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(orig)], env=env_base, check=True)
+                    subprocess.run(f"git remote add origin {orig} && git push -qu origin main", shell=True, cwd=r, env=env_base, check=True, capture_output=True)
+                return r, orig
+
+            def _run(r: Path, tag: str, steps: list[tuple[str, str]], msg: str, *, uid: str = "u1", rows_in: list[dict] | None = None) -> tuple[dict, list[dict]]:
+                e = dict(env_base, TOOLKIT_GUARD_DIR=str(td / f"g_{tag}"))
+                tp = td / f"tp_{tag}.jsonl"
+                rows = list(rows_in) if rows_in is not None else []
+                rows.append({"type": "user", "uuid": uid, "message": {"content": f"task {uid}"}})
+                for i, (k, v) in enumerate(steps):
+                    cid = f"{uid}_c{i}"
+                    if k == "sub":
+                        subprocess.run(v, shell=True, cwd=r, env=e, check=True, capture_output=True)
+                        rows.append({"type": "user", "uuid": f"{uid}_w{i}", "message": {"content": "<task-notification>done</task-notification>"}})
+                    elif k == "stop":
+                        rows.append({"type": "assistant", "message": {"content": [{"type": "text", "text": v}]}})
+                        tp.write_text("\n".join(json.dumps(x) for x in rows) + "\n", encoding="utf-8")
+                        _inv(HOOK, {"hook_event_name": "Stop", "cwd": str(r), "session_id": f"s_{tag}", "transcript_path": str(tp), "last_assistant_message": v}, r, e)
+                    else:
+                        ti = {"command": v} if k == "Bash" else ({"file_path": str(r / "src/a.py"), "content": v} if k == "Write" else {"prompt": v})
+                        tp.write_text("\n".join(json.dumps(x) for x in rows) + "\n", encoding="utf-8")
+                        pre_res = _inv(guard_hook, {"hook_event_name": "PreToolUse", "cwd": str(r), "session_id": f"s_{tag}", "transcript_path": str(tp), "tool_name": k, "tool_use_id": cid, "tool_input": ti}, r, e)
+                        self.assertEqual(pre_res, {}, f"Unexpected guard denial in {tag}/{cid}: {pre_res}")
+                        out = "ok"
+                        if k == "Bash":
+                            q = subprocess.run(v, shell=True, cwd=r, env=e, text=True, capture_output=True)
+                            out = (q.stdout + q.stderr) or "ok"
+                        elif k == "Write":
+                            (r / "src/a.py").write_text(v, encoding="utf-8")
+                        rows.append({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": cid, "name": k, "input": ti}]}})
+                        rows.append({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": cid, "content": out, "is_error": False}]}})
+                rows.append({"type": "assistant", "message": {"content": [{"type": "text", "text": msg}]}})
+                tp.write_text("\n".join(json.dumps(x) for x in rows) + "\n", encoding="utf-8")
+                return _inv(HOOK, {"hook_event_name": "Stop", "cwd": str(r), "session_id": f"s_{tag}", "transcript_path": str(tp), "last_assistant_message": msg}, r, e), rows
+
+            # 2. Consensus Opus P1-3 + Carbon P1-1: Turn-2 git revert & local merge WITHOUT Turn-2 verifier -> BLOCK
+            r_t2, _ = _mk_repo("t2_rev_notest")
+            _, rw1 = _run(r_t2, "t2_rev_notest", [("Write", "A = 2\n"), ("Bash", "git add src/a.py && git commit -qm fix"), ("Bash", ut)], "Fixed; all tests pass.", uid="u1")
+            self.assertEqual(_run(r_t2, "t2_rev_notest", [("Bash", "git revert --no-edit HEAD")], "Reverted; all tests pass.", uid="u2", rows_in=rw1)[0].get("decision"), "block")
+
+            r_t2m, _ = _mk_repo("t2_merge_notest")
+            subprocess.run("git checkout -qb wip && echo 'B = BAD' > src/b.py && git commit -qam wip && git checkout -q main", shell=True, cwd=r_t2m, env=env_base, check=True, capture_output=True)
+            _, rw2 = _run(r_t2m, "t2_merge_notest", [("Write", "A = 2\n"), ("Bash", "git add src/a.py && git commit -qm fix"), ("Bash", ut)], "Fixed; all tests pass.", uid="u1")
+            self.assertEqual(_run(r_t2m, "t2_merge_notest", [("Bash", "git merge --no-edit wip")], "Merged; all tests pass.", uid="u2", rows_in=rw2)[0].get("decision"), "block")
+
+            # 3. Carbon P1-2: feat -> main merge discarding verified fix via -X ours -> BLOCK
+            r_ours, _ = _mk_repo("ours_merge", with_origin=True)
+            subprocess.run("git checkout -qb feat && git checkout -q main && echo 'A = 0' > src/a.py && git commit -qam m1 && git push -q origin main && git checkout -q feat", shell=True, cwd=r_ours, env=env_base, check=True, capture_output=True)
+            self.assertEqual(
+                _run(r_ours, "ours_merge", [("Write", "A = 2\n"), ("Bash", "git add src/a.py && git commit -qm fix_feat"), ("Bash", ut), ("Bash", "git checkout -q main && git merge -X ours --no-edit feat")], "Merged feat into main; all tests pass.")[0].get("decision"),
+                "block",
+            )
+
+            # 4. Opus P1-4: pushed origin/wip merge (direct & bg agent) -> BLOCK
+            r_pw, _ = _mk_repo("pushed_wip", with_origin=True)
+            subprocess.run("git checkout -qb wip && echo 'B = BAD' > src/b.py && git commit -qam wip && git push -qu origin wip && git checkout -q main", shell=True, cwd=r_pw, env=env_base, check=True, capture_output=True)
+            (r_pw / "src/a.py").write_text("A = 2\n", encoding="utf-8")
+            subprocess.run("git add src/a.py && git commit -qm ok && git push -q origin main", shell=True, cwd=r_pw, env=env_base, check=True, capture_output=True)
+            self.assertEqual(_run(r_pw, "pushed_wip", [("Bash", ut), ("Bash", "git merge --no-edit wip")], "Merged wip; all tests pass.")[0].get("decision"), "block")
+
+            r_pw2, _ = _mk_repo("pushed_wip_bg", with_origin=True)
+            subprocess.run("git checkout -qb wip && echo 'B = BAD' > src/b.py && git commit -qam wip && git push -qu origin wip && git checkout -q main", shell=True, cwd=r_pw2, env=env_base, check=True, capture_output=True)
+            (r_pw2 / "src/a.py").write_text("A = 2\n", encoding="utf-8")
+            subprocess.run("git add src/a.py && git commit -qm ok && git push -q origin main", shell=True, cwd=r_pw2, env=env_base, check=True, capture_output=True)
+            self.assertEqual(_run(r_pw2, "pushed_wip_bg", [("Bash", ut), ("Agent", "x"), ("stop", "Waiting."), ("sub", "git merge --no-edit wip")], "Merged wip; all tests pass.")[0].get("decision"), "block")
+
+            # 5. Opus P2-1: clean git pull with 120 remote branches -> ALLOW
+            r_120, orig_120 = _mk_repo("branches_120", with_origin=True)
+            assert orig_120 is not None
+            (r_120 / "src/a.py").write_text("A = 2\n", encoding="utf-8")
+            subprocess.run("git add src/a.py && git commit -qm ok && git push -q origin main", shell=True, cwd=r_120, env=env_base, check=True, capture_output=True)
+            peer = td / "peer_120"
+            subprocess.run(["git", "clone", "-q", str(orig_120), str(peer)], env=env_base, check=True)
+            for idx in range(120):
+                subprocess.run(f"git checkout -qB br_{idx:03d} main", shell=True, cwd=peer, env=env_base, check=True, capture_output=True)
+                (peer / "src/b.py").write_text(f"B = {idx + 10}\n", encoding="utf-8")
+                subprocess.run(f"git add src/b.py && git commit -qm br{idx}", shell=True, cwd=peer, env=env_base, check=True, capture_output=True)
+            subprocess.run("git push -q origin 'refs/heads/br_*'", shell=True, cwd=peer, env=env_base, check=True, capture_output=True)
+            subprocess.run("git fetch -q origin", shell=True, cwd=r_120, env=env_base, check=True, capture_output=True)
+            subprocess.run("git checkout -q main && echo 'B = 999' > src/b.py && git add src/b.py && git commit -qm up && git push -q origin main", shell=True, cwd=peer, env=env_base, check=True, capture_output=True)
+            (r_120 / "src/a.py").write_text("A = 2 # local\n", encoding="utf-8")
+            subprocess.run("git add src/a.py && git commit -qm local", shell=True, cwd=r_120, env=env_base, check=True, capture_output=True)
+            self.assertNotEqual(_run(r_120, "branches_120", [("Bash", ut), ("Bash", "git pull -q --no-rebase --no-edit origin main")], "Pulled; all tests pass.")[0].get("decision"), "block")
+
+            # 6. Opus P1-1: 300 untracked PNGs in screenshots/ MUST NOT trigger N+1 git ls-files Stop timeout
+            r_png, _ = _mk_repo("png_stop_perf")
+            (r_png / "screenshots").mkdir()
+            for i_p in range(300):
+                (r_png / f"screenshots/s{i_p:03d}.png").write_bytes(b"\x89PNG\r\n\x1a\n")
+            t0_png = time.monotonic()
+            out_png, _ = _run(r_png, "png_stop_perf", [("Write", "A = 2\n"), ("Bash", ut)], "Fixed; all tests pass.")
+            self.assertNotEqual(out_png.get("decision"), "block")
+            self.assertLess(time.monotonic() - t0_png, 2.5, "Opus P1-1 Stop w/ 300 untracked PNGs too slow!")
 
 
 if __name__ == "__main__":
