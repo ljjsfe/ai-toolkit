@@ -59,6 +59,7 @@ _DOCKER_EXEC_VALUE_FLAGS = frozenset({
     "-v", "--volume", "-p", "--publish", "--name", "--network", "--entrypoint", "--label", "-l",
     "--mount", "--platform", "--pull", "--restart", "--memory", "-m", "--cpus",
 })
+_SHELL_KEYWORDS = frozenset({"if", "then", "elif", "else", "do", "while", "until", "!", "done", "fi"})
 # Wrapper -> (consumes_options, value_flags_taking_next_token, consumes_duration_positional)
 _WRAPPER_SPEC: dict[str, tuple[bool, frozenset[str], bool]] = {
     "sudo": (True, frozenset({"-u", "-g", "-C", "-h", "-p", "-r", "-t", "-U", "--user", "--group"}), False),
@@ -1297,7 +1298,7 @@ def _strip_shell_wrappers(tokens: list[str]) -> list[str]:
     i = 0
     while i < len(toks):
         tok = toks[i]
-        if tok in ("if", "then", "elif", "else", "do", "while", "until", "!", "done", "fi"):
+        if tok in _SHELL_KEYWORDS:
             i += 1
             continue
         if re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", tok):
@@ -1588,14 +1589,19 @@ def _expand_seg_tokens(
     if "GIT_TOPLEVEL" in shell_vars and "git rev-parse" in expandable_text and "--show-toplevel" in expandable_text:
         eff_vars["GIT_TOPLEVEL"] = shell_vars["GIT_TOPLEVEL"]
     out: list[str] = []
+    if not eff_vars:
+        return [_expand_tilde(tok) if tok.startswith("~") else tok for tok in raw_toks]
     for tok in raw_toks:
-        m_exact = re.fullmatch(r"\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?", tok)
-        if m_exact and m_exact.group(1) in unquoted_vars and m_exact.group(1) in eff_vars:
-            val = eff_vars[m_exact.group(1)]
-            if any(ch.isspace() for ch in val):
-                out.extend(_expand_tilde(p) for p in _shlex_tokens(val))
-                continue
-        out.append(_expand_tilde(_expand_shell_vars_rich(tok, eff_vars)[0]) if ("$" in tok and eff_vars) else _expand_tilde(tok))
+        if "$" in tok:
+            m_exact = re.fullmatch(r"\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?", tok)
+            if m_exact and m_exact.group(1) in unquoted_vars and m_exact.group(1) in eff_vars:
+                val = eff_vars[m_exact.group(1)]
+                if any(ch.isspace() for ch in val):
+                    out.extend(_expand_tilde(p) for p in _shlex_tokens(val))
+                    continue
+            out.append(_expand_tilde(_expand_shell_vars_rich(tok, eff_vars)[0]))
+        else:
+            out.append(_expand_tilde(tok) if tok.startswith("~") else tok)
     return out
 
 
@@ -2455,12 +2461,25 @@ def _extract_command_write_ops(
     emit_fn: Callable[..., None],
     emit_copy_fn: Callable[..., None],
     out: list[tuple[str, str]],
+    *,
+    capture_pipe_src: bool = False,
 ) -> None:
     """Extract direct write targets for everyday shell commands (obscure tools are reconciled on disk by Stop Git OIDs)."""
     if prog == "tee":
         for t in _non_flag_args(rest):
-            if t != "-" and not t.lower().endswith(CAPTURE_SUFFIXES):
-                emit_fn("update", t, seg_cwd)
+            if t == "-" or t.lower().endswith(CAPTURE_SUFFIXES):
+                continue
+            if capture_pipe_src and t.lower().endswith(".txt"):
+                low_t = t.lower()
+                base_t = Path(low_t).name
+                norm_t = _norm_repo_rel(low_t)
+                if (
+                    base_t not in CONFIG_TXT_BASENAMES
+                    and not base_t.startswith(("requirements", "constraints"))
+                    and not any(s in f"/{norm_t}" for s in ("/specs/", "/openspec/", "/changes/", "/.harness/"))
+                ):
+                    continue
+            emit_fn("update", t, seg_cwd)
     elif prog in ("rm", "unlink"):
         is_rec = prog == "rm" and any(
             t in ("-r", "-R", "--recursive") or (t.startswith("-") and not t.startswith("--") and ("r" in t[1:] or "R" in t[1:]))
@@ -2808,7 +2827,7 @@ def iter_parsed_shell_segments(
             seg_no_redir = _subst_known_dir_cmdsubsts(seg_no_redir, shell_vars)
             raw_seg_toks = _shlex_tokens(seg_no_redir)
             for idx_ev, rt in enumerate(raw_seg_toks):
-                if Path(rt).name == "env":
+                if rt == "env" or rt.endswith("/env"):
                     j_ev = idx_ev + 1
                     while j_ev < len(raw_seg_toks) and raw_seg_toks[j_ev].startswith("-"):
                         opt_ev = raw_seg_toks[j_ev]
@@ -2822,6 +2841,14 @@ def iter_parsed_shell_segments(
                             break
                         j_ev += 2 if opt_ev in ("-u", "-S") else 1
                     break
+                if "=" in rt and re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", rt):
+                    continue
+                base_ev = rt.rsplit("/", 1)[-1] if "/" in rt else rt
+                if base_ev in _WRAPPER_SPEC or base_ev in _SHELL_KEYWORDS:
+                    continue
+                if idx_ev < 8 and (rt.startswith("-") or (idx_ev > 0 and raw_seg_toks[idx_ev - 1].startswith("-"))):
+                    continue
+                break
             seg_cwd = cur_cwd
             seg_env_vars = dict(shell_vars)
             if seg_cwd is not None:
@@ -2894,6 +2921,7 @@ def extract_shell_write_targets(
     *,
     _depth: int = 0,
     segment_sink: list[dict[str, object]] | None = None,
+    raw_segments_sink: list[dict[str, object]] | None = None,
     _folded_map: dict[str, str] | None = None,
 ) -> list[tuple[str, str]]:
     """Single-source Shell write-effect extractor shared by Guard & Stop (opaque/dynamic scripts reconcile on disk via Git OIDs)."""
@@ -2962,8 +2990,12 @@ def extract_shell_write_targets(
             _emit, _emit_concrete, out, is_recursive=is_recursive, is_symlink=is_symlink, quoted_vals=cur_quoted_vals,
         )
 
+    prev_pipe_is_capture = False
     for info in iter_parsed_shell_segments(cmd, cwd=cwd, repo_root=repo_root, folded_map=_folded_map):
+        if raw_segments_sink is not None and _depth == 0:
+            raw_segments_sink.append(info)
         if info.get("empty"):
+            prev_pipe_is_capture = False
             continue
         out_start = len(out)
         seg = str(info["seg"])
@@ -2987,6 +3019,7 @@ def extract_shell_write_targets(
             out.extend(extract_shell_write_targets(str(sub_cmd), cwd=seg_cwd, repo_root=repo_root, _depth=_depth + 1, _folded_map=fmap))
 
         if info.get("is_assign_only"):
+            prev_pipe_is_capture = False
             if segment_sink is not None and _depth == 0:
                 sink_a_toks = [_unfold_literals(t, fmap) for t in tokens] if fmap else tokens
                 segment_sink.append({
@@ -3027,6 +3060,7 @@ def extract_shell_write_targets(
                     out.extend(extract_shell_write_targets(sp_body, cwd=seg_cwd, repo_root=repo_root, _depth=_depth + 1))
 
         if info.get("is_cd_op"):
+            prev_pipe_is_capture = False
             if segment_sink is not None and _depth == 0:
                 segment_sink.append({
                     "seg": seg, "seg_clean": seg_clean_hd, "sep_after": sep_after, "cwd": seg_cwd, "tokens": tokens,
@@ -3042,7 +3076,17 @@ def extract_shell_write_targets(
 
         # 4. Direct everyday command write targets
         if tokens:
-            _extract_command_write_ops(prog, tokens, rest, seg_cwd, repo_root, input_redirs, seg_hd_ids, hd_by_idx, _emit, _emit_copy_or_move, out)
+            _extract_command_write_ops(
+                prog, tokens, rest, seg_cwd, repo_root, input_redirs, seg_hd_ids, hd_by_idx,
+                _emit, _emit_copy_or_move, out, capture_pipe_src=prev_pipe_is_capture,
+            )
+        if sep_after == "|":
+            prev_pipe_is_capture = (
+                (_effective_capture_prog(tokens) in CAPTURE_ONLY_PROGS)
+                or (prev_pipe_is_capture and prog in ("tee", "cat", "tail", "head", "sed", "awk", "grep", "tr", "cut", "sort", "uniq"))
+            )
+        else:
+            prev_pipe_is_capture = False
 
         if segment_sink is not None and _depth == 0:
             sink_toks = [_unfold_literals(t, fmap) for t in tokens] if fmap else tokens

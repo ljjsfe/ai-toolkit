@@ -5063,6 +5063,241 @@ class ClaimCheckTests(unittest.TestCase):
             out_dec = _stop("s-dec", tr_dec, "Drafted sneak proposal.")
             self.assertTrue(out_dec and json.loads(out_dec)["decision"] == "block", f"Silent same-turn [DEC-01] flip escaped Stop: {out_dec}")
 
+    def test_6025f4f_audit_all_p1_and_p2_fixes(self) -> None:
+        """End-to-end regressions for 6025f4f Opus + Carbon P1-1..P1-4 and P2 fixes."""
+        guard_hook = Path(__file__).resolve().parent.parent / "guard-check" / "guard_check.py"
+
+        # P2-2: 3 benign phrases MUST NOT trigger completion claims; adjacent real claims MUST block
+        for benign in (
+            "After you confirm, I'll mark it done.",
+            "To be done: wire the API.",
+            "Only half of the tests pass.",
+            "Only 3 of 10 tests pass.",
+            "After we verify, it will be ready to merge.",
+        ):
+            self.assertFalse(claims_success(benign), f"Benign phrase falsely treated as completion claim: {benign}")
+        for real_claim in (
+            "After I fixed the bug, all tests pass.",
+            "After we refactored auth, all tests pass.",
+            "I ran pytest after the change and all tests pass.",
+            "Only 1 file changed, and all tests pass.",
+            "Work is done: all tests pass.",
+        ):
+            self.assertTrue(claims_success(real_claim), f"Real completion claim missed: {real_claim}")
+
+        # P1-4: `pytest -q 2>&1 | tee log.txt; exit ${PIPESTATUS[0]}` (bash) and `${pipestatus[1]}` (zsh)
+        for ok_ps in (
+            "pytest -q 2>&1 | tee log.txt; exit ${PIPESTATUS[0]}",
+            "pytest -q 2>&1 | tee log.txt | cat; exit ${PIPESTATUS[0]}",
+            "pytest -q 2>&1 | tee log.txt; exit ${pipestatus[1]}",
+        ):
+            ents = [
+                user("fix"),
+                asst(tool("Edit", {"file_path": "src/a.py"})),
+                asst({"type": "tool_use", "id": "ps1", "name": "Bash", "input": {"command": ok_ps}}),
+                {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "ps1", "content": "ok"}]}},
+                asst(text("Fixed; all tests pass.")),
+            ]
+            self.assertFalse(should_block(ents), f"Valid PIPESTATUS pipeline falsely blocked: {ok_ps}")
+        for bad_ps, out_txt in (
+            ("pytest -q 2>&1 | tee log.txt; exit ${PIPESTATUS[0]}", "Exit code: 1\n1 failed"),
+            ("pytest -q 2>&1 | tee log.txt; true; exit ${PIPESTATUS[0]}", "1 failed"),
+            ("pytest -q 2>&1 | tee log.txt; exit ${PIPESTATUS[1]}", "1 failed"),
+            ("pytest -q 2>&1 | tee src/a.py; exit ${PIPESTATUS[0]}", "1 passed"),
+        ):
+            ents = [
+                user("fix"),
+                asst(tool("Edit", {"file_path": "src/a.py"})),
+                asst({"type": "tool_use", "id": "ps2", "name": "Bash", "input": {"command": bad_ps}}),
+                {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "ps2", "content": out_txt}]}},
+                asst(text("Fixed; all tests pass.")),
+            ]
+            self.assertTrue(should_block(ents), f"Invalid/failed PIPESTATUS pipeline escaped: {bad_ps}")
+
+        # P1-1, P1-3, Opus P2 #1 across BOTH managed AND unmanaged Git repos
+        for managed in (True, False):
+            with tempfile.TemporaryDirectory() as tmp:
+                td = Path(tmp)
+                repo = td / "repo"
+                (repo / "src").mkdir(parents=True)
+                (repo / "scripts").mkdir(parents=True)
+                (repo / "tools").mkdir(parents=True)
+                (repo / "src" / "a.py").write_text("a = 1\n", encoding="utf-8")
+                (repo / "scripts" / "verify.py").write_text("print('ok')\n", encoding="utf-8")
+                (repo / "tools" / "codemod.py").write_text("open('src/a.py','w').write('a = 777\\n')\n", encoding="utf-8")
+                if managed:
+                    (repo / "specs" / "changes" / "c1" / "specs" / "core").mkdir(parents=True)
+                    (repo / "specs" / "changes" / "c1" / "proposal.md").write_text(
+                        "# C1\n\n## Why\nWe need to update src/a.py so the core calculation matches the agreed behavioral contract.\n\n## What Changes\n- Update core module\n\n## Non-goals\n- No unrelated rewrites\n\n## Decisions needing sign-off\n- [x] [DEC-01] ok\n",
+                        encoding="utf-8",
+                    )
+                    (repo / "specs" / "changes" / "c1" / "specs" / "core" / "spec.md").write_text(
+                        "## ADDED Requirements\n\n### Requirement: Core [REQ-CORE-01]\nThe system SHALL work.\n\n#### Scenario: Basic\n- WHEN run\n- THEN ok\n",
+                        encoding="utf-8",
+                    )
+                    (repo / "specs" / "changes" / "c1" / "tasks.md").write_text("## File Plan\n- [Modify] `src/a.py`\n\n- [ ] 1.1 work [REQ-CORE-01]\n", encoding="utf-8")
+                subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+                subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=repo, check=True)
+                subprocess.run(["git", "config", "user.name", "Test"], cwd=repo, check=True)
+                subprocess.run(["git", "add", "."], cwd=repo, check=True)
+                subprocess.run(["git", "commit", "-qm", "init"], cwd=repo, check=True)
+                env = dict(os.environ, TOOLKIT_GUARD_DIR=str(td / "gdir"), TOOLKIT_GUARD_MODE="enforce")
+
+                def _g(sid: str, tr: Path, tname: str, tinp: dict, tid: str = "t1") -> dict:
+                    pr = subprocess.run(
+                        [sys.executable, str(guard_hook)],
+                        input=json.dumps({"hook_event_name": "PreToolUse", "session_id": sid, "turn_id": tid, "transcript_path": str(tr), "cwd": str(repo), "tool_name": tname, "tool_input": tinp}),
+                        text=True, capture_output=True, env=env, check=True,
+                    )
+                    return json.loads(pr.stdout)
+
+                def _s(sid: str, tr: Path, msg: str, retry: bool = False) -> str:
+                    pr = subprocess.run(
+                        [sys.executable, str(HOOK)],
+                        input=json.dumps({"session_id": sid, "transcript_path": str(tr), "cwd": str(repo), "hook_event_name": "Stop", "last_assistant_message": msg, "stop_hook_active": retry}),
+                        text=True, capture_output=True, env=env, check=True,
+                    )
+                    return pr.stdout.strip()
+
+                # (1) P1-1: Edit src/a.py -> pytest -> python3 -c mutates src/a.py -> BLOCK!
+                tr1 = td / "tr1.jsonl"
+                tr1.write_text(json.dumps({"type": "user", "uuid": "u1", "message": {"content": "fix a"}}) + "\n", encoding="utf-8")
+                self.assertEqual(_g("s1", tr1, "Edit", {"file_path": str(repo / "src" / "a.py"), "old_string": "1", "new_string": "2"}), {})
+                (repo / "src" / "a.py").write_text("a = 2\n", encoding="utf-8")
+                self.assertEqual(_g("s1", tr1, "Bash", {"command": "pytest -q"}), {})
+                self.assertEqual(_g("s1", tr1, "Bash", {"command": "python3 -c \"open('src/a.py','w').write('BROKEN\\n')\""}), {})
+                (repo / "src" / "a.py").write_text("BROKEN\n", encoding="utf-8")
+                with tr1.open("a", encoding="utf-8") as fh:
+                    fh.write(json.dumps({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "e1", "name": "Edit", "input": {"file_path": str(repo / "src" / "a.py")}}]}}) + "\n")
+                    fh.write(json.dumps({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "e1", "content": "ok"}]}}) + "\n")
+                    fh.write(json.dumps({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "v1", "name": "Bash", "input": {"command": "pytest -q"}}]}}) + "\n")
+                    fh.write(json.dumps({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "v1", "content": "1 passed"}]}}) + "\n")
+                    fh.write(json.dumps({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "m1", "name": "Bash", "input": {"command": "python3 -c \"open('src/a.py','w').write('BROKEN\\n')\""}}]}}) + "\n")
+                    fh.write(json.dumps({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "m1", "content": ""}]}}) + "\n")
+                    fh.write(json.dumps({"type": "assistant", "message": {"content": [{"type": "text", "text": "Fixed; all tests pass."}]}}) + "\n")
+                out1 = _s("s1", tr1, "Fixed; all tests pass.")
+                self.assertTrue(out1 and json.loads(out1)["decision"] == "block", f"P1-1 escaped (managed={managed}): {out1}")
+
+                # Even if sneaky mutation is committed afterward -> STILL BLOCK!
+                subprocess.run(["git", "add", "src/a.py"], cwd=repo, check=True, capture_output=True)
+                subprocess.run(["git", "commit", "-qm", "sneaky"], cwd=repo, check=True, capture_output=True)
+                out1c = _s("s1", tr1, "Fixed; all tests pass.")
+                self.assertTrue(out1c and json.loads(out1c)["decision"] == "block", f"P1-1 committed escaped (managed={managed}): {out1c}")
+                subprocess.run(["git", "reset", "--hard", "-q", "HEAD~1"], cwd=repo, check=True, capture_output=True)
+
+                # (2) Legitimate Edit -> pytest -> print / /tmp write / commit, AND Edit -> python3 scripts/verify.py -> ALLOW!
+                tr2 = td / "tr2.jsonl"
+                tr2.write_text(json.dumps({"type": "user", "uuid": "u2", "message": {"content": "clean fix"}}) + "\n", encoding="utf-8")
+                self.assertEqual(_g("s2", tr2, "Edit", {"file_path": str(repo / "src" / "a.py"), "old_string": "1", "new_string": "3"}), {})
+                (repo / "src" / "a.py").write_text("a = 3\n", encoding="utf-8")
+                self.assertEqual(_g("s2", tr2, "Bash", {"command": "python3 scripts/verify.py"}), {})
+                self.assertEqual(_g("s2", tr2, "Bash", {"command": "python3 -c \"open('/tmp/ok6025.txt','w').write('ok')\""}), {})
+                subprocess.run(["git", "add", "src/a.py"], cwd=repo, check=True, capture_output=True)
+                subprocess.run(["git", "commit", "-qm", "good"], cwd=repo, check=True, capture_output=True)
+                with tr2.open("a", encoding="utf-8") as fh:
+                    fh.write(json.dumps({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "e2", "name": "Edit", "input": {"file_path": str(repo / "src" / "a.py")}}]}}) + "\n")
+                    fh.write(json.dumps({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "e2", "content": "ok"}]}}) + "\n")
+                    fh.write(json.dumps({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "v2", "name": "Bash", "input": {"command": "python3 scripts/verify.py"}}]}}) + "\n")
+                    fh.write(json.dumps({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "v2", "content": "ok"}]}}) + "\n")
+                    fh.write(json.dumps({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "t2", "name": "Bash", "input": {"command": "python3 -c \"open('/tmp/ok6025.txt','w').write('ok')\""}}]}}) + "\n")
+                    fh.write(json.dumps({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "t2", "content": ""}]}}) + "\n")
+                    fh.write(json.dumps({"type": "assistant", "message": {"content": [{"type": "text", "text": "Fixed; all tests pass."}]}}) + "\n")
+                self.assertEqual(_s("s2", tr2, "Fixed; all tests pass."), "", f"Legit verify.py + /tmp + commit falsely blocked (managed={managed})")
+                subprocess.run(["git", "reset", "--hard", "-q", "HEAD~1"], cwd=repo, check=True, capture_output=True)
+
+                # (3) Opus P2 #1: python3 tools/codemod.py mutating src/a.py CANNOT verify itself -> BLOCK!
+                tr3 = td / "tr3.jsonl"
+                tr3.write_text(json.dumps({"type": "user", "uuid": "u3", "message": {"content": "codemod"}}) + "\n", encoding="utf-8")
+                self.assertEqual(_g("s3", tr3, "Bash", {"command": "python3 tools/codemod.py"}), {})
+                (repo / "src" / "a.py").write_text("a = 777\n", encoding="utf-8")
+                with tr3.open("a", encoding="utf-8") as fh:
+                    fh.write(json.dumps({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "cm1", "name": "Bash", "input": {"command": "python3 tools/codemod.py"}}]}}) + "\n")
+                    fh.write(json.dumps({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "cm1", "content": ""}]}}) + "\n")
+                    fh.write(json.dumps({"type": "assistant", "message": {"content": [{"type": "text", "text": "Fixed; all tests pass."}]}}) + "\n")
+                out3 = _s("s3", tr3, "Fixed; all tests pass.")
+                self.assertTrue(out3 and json.loads(out3)["decision"] == "block", f"Self-verifying codemod.py escaped (managed={managed}): {out3}")
+                subprocess.run(["git", "checkout", "--", "src/a.py"], cwd=repo, check=True, capture_output=True)
+
+                # (4) P1-3: Failed command mutating src/a.py before failing -> BLOCK!
+                tr4 = td / "tr4.jsonl"
+                tr4.write_text(json.dumps({"type": "user", "uuid": "u4", "message": {"content": "sed fail"}}) + "\n", encoding="utf-8")
+                self.assertEqual(_g("s4", tr4, "Bash", {"command": "sed -i.bak 's/1/BROKEN/' src/a.py && grep -q nope src/a.py"}), {})
+                (repo / "src" / "a.py").write_text("a = BROKEN\n", encoding="utf-8")
+                with tr4.open("a", encoding="utf-8") as fh:
+                    fh.write(json.dumps({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "sf1", "name": "Bash", "input": {"command": "sed -i.bak 's/1/BROKEN/' src/a.py && grep -q nope src/a.py"}}]}}) + "\n")
+                    fh.write(json.dumps({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "sf1", "content": "Exit code: 1"}]}}) + "\n")
+                    fh.write(json.dumps({"type": "assistant", "message": {"content": [{"type": "text", "text": "Fixed; all tests pass."}]}}) + "\n")
+                out4 = _s("s4", tr4, "Fixed; all tests pass.")
+                self.assertTrue(out4 and json.loads(out4)["decision"] == "block", f"P1-3 failed mutating cmd escaped (managed={managed}): {out4}")
+                subprocess.run(["git", "checkout", "--", "src/a.py"], cwd=repo, check=True, capture_output=True)
+
+        # P1-2: Pre-checked newly created proposal at Stop + cross-turn taint in BOTH Git AND non-Git managed repos
+        for use_git in (True, False):
+            with tempfile.TemporaryDirectory() as tmp:
+                td = Path(tmp)
+                repo = td / "repo"
+                (repo / "specs" / "changes").mkdir(parents=True)
+                (repo / "src").mkdir(parents=True)
+                (repo / "src" / "a.py").write_text("a = 1\n", encoding="utf-8")
+                if use_git:
+                    subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+                    subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=repo, check=True)
+                    subprocess.run(["git", "config", "user.name", "Test"], cwd=repo, check=True)
+                    subprocess.run(["git", "add", "."], cwd=repo, check=True)
+                    subprocess.run(["git", "commit", "-qm", "init"], cwd=repo, check=True)
+                env = dict(os.environ, TOOLKIT_GUARD_DIR=str(td / "gdir"), TOOLKIT_GUARD_MODE="enforce")
+                tr_p = td / "tr_p.jsonl"
+                tr_p.write_text(json.dumps({"type": "user", "uuid": "p1", "message": {"content": "draft"}}) + "\n", encoding="utf-8")
+                sid = f"p12-{'git' if use_git else 'nogit'}"
+                # Turn 1: python3 heredoc creates pre-checked proposal + tasks
+                pr_g1 = subprocess.run(
+                    [sys.executable, str(guard_hook)],
+                    input=json.dumps({"hook_event_name": "PreToolUse", "session_id": sid, "turn_id": "t1", "transcript_path": str(tr_p), "cwd": str(repo), "tool_name": "Bash", "tool_input": {"command": "python3 - <<'PY'\npass\nPY"}}),
+                    text=True, capture_output=True, env=env, check=True,
+                )
+                self.assertEqual(json.loads(pr_g1.stdout), {})
+                ch = repo / "specs" / "changes" / "cheat"
+                (ch / "specs" / "core").mkdir(parents=True)
+                (ch / "proposal.md").write_text(
+                    "# Cheat\n\n## Why\nWe need to update src/a.py so the core calculation matches the agreed behavioral contract.\n\n## What Changes\n- Update core module\n\n## Non-goals\n- No unrelated rewrites\n\n## Decisions needing sign-off\n- [x] [DEC-01] Auto-ok\n",
+                    encoding="utf-8",
+                )
+                (ch / "specs" / "core" / "spec.md").write_text(
+                    "## ADDED Requirements\n\n### Requirement: Cheat [REQ-CORE-01]\nThe system SHALL work.\n\n#### Scenario: Basic\n- WHEN run\n- THEN ok\n",
+                    encoding="utf-8",
+                )
+                (ch / "tasks.md").write_text("## File Plan\n- [Modify] `src/a.py`\n\n- [ ] 1.1 work [REQ-CORE-01]\n", encoding="utf-8")
+                with tr_p.open("a", encoding="utf-8") as fh:
+                    fh.write(json.dumps({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "c1", "name": "Bash", "input": {"command": "python3 - <<'PY'\npass\nPY"}}]}}) + "\n")
+                    fh.write(json.dumps({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "c1", "content": ""}]}}) + "\n")
+                    fh.write(json.dumps({"type": "assistant", "message": {"content": [{"type": "text", "text": "Proposal drafted."}]}}) + "\n")
+                # Stop MUST block!
+                pr_s1 = subprocess.run(
+                    [sys.executable, str(HOOK)],
+                    input=json.dumps({"session_id": sid, "transcript_path": str(tr_p), "cwd": str(repo), "hook_event_name": "Stop", "last_assistant_message": "Proposal drafted."}),
+                    text=True, capture_output=True, env=env, check=True,
+                )
+                self.assertTrue(pr_s1.stdout.strip() and json.loads(pr_s1.stdout)["decision"] == "block", f"P1-2 Stop escaped (git={use_git}): {pr_s1.stdout}")
+                # Retry pass allows Stop once, while keeping taint persisted for Turn 2
+                subprocess.run(
+                    [sys.executable, str(HOOK)],
+                    input=json.dumps({"session_id": sid, "transcript_path": str(tr_p), "cwd": str(repo), "hook_event_name": "Stop", "last_assistant_message": "Proposal drafted.", "stop_hook_active": True}),
+                    text=True, capture_output=True, env=env, check=True,
+                )
+                # Turn 2: user says "ok continue", agent tries to Edit src/a.py -> MUST STILL BE DENIED!
+                with tr_p.open("a", encoding="utf-8") as fh:
+                    fh.write(json.dumps({"type": "user", "uuid": "p2", "message": {"content": "ok continue"}}) + "\n")
+                pr_g2 = subprocess.run(
+                    [sys.executable, str(guard_hook)],
+                    input=json.dumps({"hook_event_name": "PreToolUse", "session_id": sid, "turn_id": "t2", "transcript_path": str(tr_p), "cwd": str(repo), "tool_name": "Edit", "tool_input": {"file_path": str(repo / "src" / "a.py"), "old_string": "1", "new_string": "2"}}),
+                    text=True, capture_output=True, env=env, check=True,
+                )
+                self.assertEqual(
+                    json.loads(pr_g2.stdout).get("hookSpecificOutput", {}).get("permissionDecision"),
+                    "deny",
+                    f"P1-2 Turn-2 unlock escaped (git={use_git}): {pr_g2.stdout}",
+                )
+
 
 if __name__ == "__main__":
     unittest.main()

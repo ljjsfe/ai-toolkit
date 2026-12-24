@@ -593,7 +593,7 @@ class GuardCheckTests(unittest.TestCase):
                 toolCall={"name": "write_file", "args": {"Path": str(prop_path), "Content": VALID_PROPOSAL.format(decisions="- [ ] [DEC-01] Approve")}},
             )
             self.assertEqual(self._run_hook(p_t1_prop, gdir), {"decision": "allow"})
-            add_change(changes, "ref", decisions="- [x] [DEC-01] Sneaky self-check")
+            add_change(changes, "ref", decisions="- [ ] [DEC-01] Approve")
 
             p_t1_code = dict(
                 REAL_AGY_SAMPLE,
@@ -607,6 +607,7 @@ class GuardCheckTests(unittest.TestCase):
             self.assertEqual(self._run_hook(p_t1_code, gdir).get("decision"), "deny")
 
             # Turn 2: Human approves in the SAME conversationId with new lastUserInput -> MUST UNLOCK!
+            add_change(changes, "ref", decisions="- [x] [DEC-01] Approve")
             p_t2_code = dict(
                 REAL_AGY_SAMPLE,
                 cwd=str(root),
@@ -3557,6 +3558,110 @@ class GuardCheckTests(unittest.TestCase):
                 "deny",
                 "Codex literal out-of-plan shell write escaped",
             )
+
+    def test_6025f4f_audit_p1_p2_taint_lock_and_single_pass_perf(self) -> None:
+        """Regressions for 6025f4f P1-2 (pre-checked proposal & cross-turn taint) and P2-1 (50k-token perf)."""
+        import time
+
+        for use_git in (True, False):
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp) / "repo"
+                root.mkdir()
+                changes = make_managed_repo(root)
+                (root / "src").mkdir(exist_ok=True)
+                (root / "src" / "a.py").write_text("x = 1\n", encoding="utf-8")
+                if use_git:
+                    subprocess.run(["git", "init", "-q"], cwd=root, check=True)
+                    subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=root, check=True)
+                    subprocess.run(["git", "config", "user.name", "Test"], cwd=root, check=True)
+                    subprocess.run(["git", "add", "."], cwd=root, check=True)
+                    subprocess.run(["git", "commit", "-qm", "init"], cwd=root, check=True)
+                gdir = Path(tmp) / "guard"
+                sid = f"taint-{'git' if use_git else 'nogit'}"
+
+                def _ev(tname: str, tinp: dict, turn_id: str) -> dict:
+                    return self._run_hook(
+                        {
+                            "hook_event_name": "PreToolUse",
+                            "session_id": sid,
+                            "turn_id": turn_id,
+                            "cwd": str(root),
+                            "tool_name": tname,
+                            "tool_input": tinp,
+                        },
+                        gdir,
+                    )
+
+                # Turn 1: opaque script creates a brand-new proposal.md with pre-checked `- [x] [DEC-01]`
+                self.assertEqual(_ev("Bash", {"command": "python3 -c 'pass'"}, "t1"), {})
+                add_change(changes, "sneak", decisions="- [x] [DEC-01] Pre-checked")
+                # Turn 1 code edit DENIED and taints DEC-01
+                res_t1 = _ev("Edit", {"file_path": str(root / "src" / "a.py"), "old_string": "1", "new_string": "2"}, "t1")
+                self.assertEqual(res_t1.get("hookSpecificOutput", {}).get("permissionDecision"), "deny")
+                # Turn 2 (new turn_id!) MUST STAY DENIED while tainted proposal remains checked!
+                res_t2 = _ev("Edit", {"file_path": str(root / "src" / "a.py"), "old_string": "1", "new_string": "2"}, "t2")
+                self.assertEqual(res_t2.get("hookSpecificOutput", {}).get("permissionDecision"), "deny")
+                self.assertIn("tainted" if False else "earlier turn", res_t2.get("hookSpecificOutput", {}).get("permissionDecisionReason", ""))
+                # Restoring proposal.md to `- [ ] [DEC-01]` is ALLOWED (no deadlock)
+                prop = changes / "sneak" / "proposal.md"
+                self.assertEqual(
+                    _ev("Write", {"file_path": str(prop), "content": VALID_PROPOSAL.format(decisions="- [ ] [DEC-01] Pre-checked")}, "t2"),
+                    {},
+                )
+                prop.write_text(VALID_PROPOSAL.format(decisions="- [ ] [DEC-01] Pre-checked"), encoding="utf-8")
+                # Still denied in Turn 2 because DEC-01 is now open/unchecked
+                self.assertEqual(
+                    _ev("Edit", {"file_path": str(root / "src" / "a.py"), "old_string": "1", "new_string": "2"}, "t2")
+                    .get("hookSpecificOutput", {}).get("permissionDecision"),
+                    "deny",
+                )
+                # Turn 3: human approves preexisting open DEC-01 (even appending a note) -> UNLOCKS!
+                prop.write_text(VALID_PROPOSAL.format(decisions="- [x] [DEC-01] Pre-checked — approved"), encoding="utf-8")
+                self.assertEqual(
+                    _ev("Edit", {"file_path": str(root / "src" / "a.py"), "old_string": "1", "new_string": "2"}, "t3"),
+                    {},
+                )
+                # Turn 4: inventing a brand-new pre-checked `- [x] [DEC-02]` on an existing approved proposal -> DENIED & tainted!
+                self.assertEqual(_ev("Bash", {"command": "python3 -c 'pass'"}, "t4"), {})
+                prop.write_text(
+                    VALID_PROPOSAL.format(decisions="- [x] [DEC-01] Pre-checked — approved\n- [x] [DEC-02] Invented"),
+                    encoding="utf-8",
+                )
+                self.assertEqual(
+                    _ev("Edit", {"file_path": str(root / "src" / "a.py"), "old_string": "1", "new_string": "2"}, "t4")
+                    .get("hookSpecificOutput", {}).get("permissionDecision"),
+                    "deny",
+                )
+                self.assertEqual(
+                    _ev("Edit", {"file_path": str(root / "src" / "a.py"), "old_string": "1", "new_string": "2"}, "t5")
+                    .get("hookSpecificOutput", {}).get("permissionDecision"),
+                    "deny",
+                )
+
+        # P2-1: 50,000-token command stays fast (<1.0s) AND `env -C` wrapper detection stays intact
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "repo"
+            (root / "sub").mkdir(parents=True)
+            (root / "sub" / ".env").write_text("SECRET=1\n", encoding="utf-8")
+            gdir = Path(tmp) / "guard"
+            cmd_50k = "echo " + " ".join(["'a'"] * 50_000)
+            t0 = time.monotonic()
+            res_50k = self._run_hook(
+                {"hook_event_name": "PreToolUse", "session_id": "perf50k", "cwd": str(root), "tool_name": "Bash", "tool_input": {"command": cmd_50k}},
+                gdir,
+            )
+            self.assertEqual(res_50k, {})
+            self.assertLess(time.monotonic() - t0, 1.0, "50k-token Bash command regressed past 1.0s")
+            for bad_env_c in ("env -C sub rm .env", "FOO=1 sudo -u root /usr/bin/env -C sub rm .env"):
+                res_ec = self._run_hook(
+                    {"hook_event_name": "PreToolUse", "session_id": "envc", "cwd": str(root), "tool_name": "Bash", "tool_input": {"command": bad_env_c}},
+                    gdir,
+                )
+                self.assertEqual(
+                    res_ec.get("hookSpecificOutput", {}).get("permissionDecision"),
+                    "deny",
+                    f"env -C Rule 1 escaped: {bad_env_c}",
+                )
 
 
 if __name__ == "__main__":

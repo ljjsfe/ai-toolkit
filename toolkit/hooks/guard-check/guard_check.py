@@ -35,6 +35,7 @@ for _mod_dir in (str(_HOOK_DIR), str(_HOOK_DIR.parent)):
 import _harness_common as _hc  # noqa: E402
 from _harness_common import (  # noqa: E402
     CHECKED_DEC_RE,
+    DOC_SUFFIXES,
     EDIT_TOOLS,
     EXEC_TOOLS,
     LIVING_SPEC_PATH_RE,
@@ -81,6 +82,7 @@ from _harness_common import (  # noqa: E402
     _safe_is_file,
     _safe_read_text,
     _safe_resolve,
+    _snapshot_active_checked_proposals,
     _snapshot_active_proposals,
     _strip_markdown_fences,
     _tool_cwd,
@@ -280,15 +282,27 @@ def _patch_text_of(parsed: object) -> str:
 
 
 def _extract_edit_targets(
-    name: str, args: object, cwd: Path | None = None, repo_root: Path | None = None
+    name: str,
+    args: object,
+    cwd: Path | None = None,
+    repo_root: Path | None = None,
+    *,
+    parsed_segments_out: dict[tuple[str, str, str], list[dict[str, object]]] | None = None,
 ) -> list[tuple[str, str]]:
     if name == "exec":
         out: list[tuple[str, str]] = []
         for sub_name, sub_args in _extract_codex_exec_calls(args):
-            out.extend(_extract_edit_targets(sub_name, sub_args, cwd=cwd, repo_root=repo_root))
+            out.extend(_extract_edit_targets(sub_name, sub_args, cwd=cwd, repo_root=repo_root, parsed_segments_out=parsed_segments_out))
         return out
     parsed = _parse_args(args)
     eff_cwd = _tool_cwd(parsed, cwd)
+    def _scan_shell_targets(cmd_s: str, c_cwd: Path | None) -> list[tuple[str, str]]:
+        if parsed_segments_out is not None:
+            raw_segs: list[dict[str, object]] = []
+            res = _extract_shell_write_targets(cmd_s, cwd=c_cwd, repo_root=repo_root, raw_segments_sink=raw_segs)
+            parsed_segments_out[(cmd_s, str(c_cwd or repo_root or ""), str(repo_root or ""))] = raw_segs
+            return res
+        return _extract_shell_write_targets(cmd_s, cwd=c_cwd, repo_root=repo_root)
     if _is_mcp_apply_edits(name):
         if not isinstance(parsed, dict) or _is_truthy_flag(parsed.get("dryRun")):
             return []
@@ -308,12 +322,12 @@ def _extract_edit_targets(
                 out.append((mode, raw_p))
         vcmd = parsed.get("verify")
         if isinstance(vcmd, str) and vcmd.strip():
-            out.extend(_extract_shell_write_targets(vcmd, cwd=eff_cwd, repo_root=repo_root))
+            out.extend(_scan_shell_targets(vcmd, eff_cwd))
         return out
     if _is_mcp_run_checks(name):
         out = []
         for cmd, cmd_cwd in _extract_shell_commands_with_cwd(name, parsed, base_cwd=cwd):
-            out.extend(_extract_shell_write_targets(cmd, cwd=cmd_cwd, repo_root=repo_root))
+            out.extend(_scan_shell_targets(cmd, cmd_cwd))
         return out
     if name == "apply_patch":
         patch_text = _patch_text_of(parsed)
@@ -335,7 +349,7 @@ def _extract_edit_targets(
         ]
     if name in EXEC_TOOLS:
         cmd = _command_of(parsed)
-        return _extract_shell_write_targets(cmd, cwd=eff_cwd, repo_root=repo_root) if cmd else []
+        return _scan_shell_targets(cmd, eff_cwd) if cmd else []
     return []
 
 
@@ -1067,6 +1081,7 @@ def _check_global_cmd(
     _depth: int = 0,
     _inherited_stdin: str | None = None,
     _folded_map: dict[str, str] | None = None,
+    parsed_segments: list[dict[str, object]] | None = None,
 ) -> str | None:
     """Rule 1 static safety tripwire over shared `iter_parsed_shell_segments` (pair with OS sandboxes for adversarial isolation)."""
     if _depth > 3 or not cmd or not cmd.strip():
@@ -1133,7 +1148,10 @@ def _check_global_cmd(
     prev_find_roots: list[str] = []
     prev_find_secrets: list[str] = []
     prev_sep = ""
-    for info in iter_parsed_shell_segments(cmd, cwd=cwd or repo_root, repo_root=repo_root, folded_map=_folded_map):
+    seg_iter = parsed_segments if parsed_segments is not None else iter_parsed_shell_segments(
+        cmd, cwd=cwd or repo_root, repo_root=repo_root, folded_map=_folded_map
+    )
+    for info in seg_iter:
         sep_after = str(info.get("sep_after") or "")
         if info.get("empty"):
             prev_pipe_text, prev_find_roots, prev_find_secrets, prev_sep = None, [], [], sep_after
@@ -1316,9 +1334,14 @@ def _check_global_guardrails(
     cwd: Path | None = None,
     *,
     precomputed_targets: list[tuple[str, str]] | None = None,
+    parsed_segments_map: dict[tuple[str, str, str], list[dict[str, object]]] | None = None,
 ) -> str | None:
     for cmd, cmd_cwd in _extract_shell_commands_with_cwd(tool_name, tool_input, base_cwd=cwd):
-        err = _check_global_cmd(cmd, repo_root, cwd=cmd_cwd)
+        pre_segs = (
+            parsed_segments_map.get((cmd, str(cmd_cwd or repo_root or ""), str(repo_root or "")))
+            if parsed_segments_map is not None else None
+        )
+        err = _check_global_cmd(cmd, repo_root, cwd=cmd_cwd, parsed_segments=pre_segs)
         if err:
             return err
     targets_to_check = (
@@ -1471,6 +1494,37 @@ def _is_denied_result(res: dict, is_agy: bool) -> bool:
     return isinstance(hso, dict) and hso.get("permissionDecision") == "deny"
 
 
+def _flush_pending_write_oids(repo_root: Path, srec: dict) -> bool:
+    """Hash recently-allowed structured/shell write targets on disk before the next tool runs (O(edited files))."""
+    if not _safe_exists(repo_root / ".git"):
+        return False
+    changed = False
+    for pend_key, oid_key in (
+        ("pending_structured_paths", "structured_edit_wt_oids"),
+        ("pending_shell_write_paths", "shell_write_wt_oids"),
+    ):
+        pend = srec.get(pend_key)
+        if not isinstance(pend, list) or not pend:
+            continue
+        uniq = sorted({str(p) for p in pend if isinstance(p, str) and p})
+        if uniq:
+            cur_map = dict(srec.get(oid_key) or {}) if isinstance(srec.get(oid_key), dict) else {}
+            cur_map.update(_git_working_tree_oids(repo_root, uniq))
+            srec[oid_key] = cur_map
+        srec[pend_key] = []
+        changed = True
+    return changed
+
+
+def _persist_proposal_taint(gdir: Path, sess_key: str, srec: dict, tainted_map: dict[str, list[str]]) -> None:
+    if not sess_key:
+        return
+    prev = srec.get("tainted_proposal_decs") if isinstance(srec.get("tainted_proposal_decs"), dict) else {}
+    if tainted_map != prev:
+        srec["tainted_proposal_decs"] = tainted_map
+        _write_receipt(gdir, sess_key, srec)
+
+
 def _sync_session_receipt(gdir: Path, repo_root: Path, session_id: str, cur_turn_fp: str) -> tuple[str, dict]:
     """Initialize baseline snapshots once and absorb verified inter-turn human edits for `(repo_root, session_id)`."""
     if not session_id:
@@ -1524,18 +1578,27 @@ def _sync_session_receipt(gdir: Path, repo_root: Path, session_id: str, cur_turn
         srec["cur_turn_had_exec"] = False
         srec["cur_turn_had_write_or_commit"] = False
         s_changed = True
-    # Invariant A: turn-start disk snapshot of active proposals & open [DEC-NN] IDs
-    # Refresh if new turn OR if no allowed shell exec / proposal write has run yet this turn (so human IDE edits aren't blamed on agent)
-    cur_props_snap = _snapshot_active_proposals(repo_root)
+    # Invariant A: turn-start disk snapshot of active proposals (open + checked [DEC-NN] IDs)
+    # Refresh on new turn or before any allowed exec/proposal write this turn (never blame human IDE edits between turns)
     turn_can_mutate_proposals = bool(srec.get("cur_turn_had_exec")) or any(
         str(p).endswith("/proposal.md") or str(p) == "proposal.md" for p in (srec.get("cur_turn_write_paths") or [])
     )
-    if is_new_turn or "turn_start_proposals" not in srec or not turn_can_mutate_proposals:
+    cur_props_snap = _snapshot_active_proposals(repo_root)
+    if is_new_turn or "turn_start_proposals" not in srec or "turn_start_checked_decs" not in srec or not turn_can_mutate_proposals:
         srec["turn_start_proposals"] = cur_props_snap
+        srec["turn_start_checked_decs"] = _snapshot_active_checked_proposals(repo_root)
         srec["turn_added_decs"] = {}
         s_changed = True
-    # Invariant B: turn-start Git snapshot for language-agnostic unverified-edit detection
+    # Invariant B: turn-start Git snapshot & post-Edit OID tracking for language-agnostic unverified-edit detection
     turn_had_any_mutation = bool(srec.get("cur_turn_had_exec")) or bool(srec.get("cur_turn_write_paths"))
+    if is_new_turn:
+        srec["pending_structured_paths"] = []
+        srec["structured_edit_wt_oids"] = {}
+        srec["pending_shell_write_paths"] = []
+        srec["shell_write_wt_oids"] = {}
+        s_changed = True
+    elif _flush_pending_write_oids(repo_root, srec):
+        s_changed = True
     if is_new_turn or "turn_start_head" not in srec or not turn_had_any_mutation:
         h_turn = read_git_head_fast(repo_root)
         srec["turn_start_head"] = h_turn
@@ -1556,7 +1619,7 @@ def _sync_session_receipt(gdir: Path, repo_root: Path, session_id: str, cur_turn
 def _sync_unmanaged_turn_git_snapshot(
     gdir: Path, repo_root: Path, session_id: str, cur_turn_fp: str
 ) -> None:
-    """Snapshot turn-start Git OIDs & HEAD once per turn in unmanaged Git repos for Stop Invariant B."""
+    """Snapshot turn-start Git OIDs & flush post-Edit OIDs in unmanaged Git repos for Stop Invariant B."""
     if not session_id or not _safe_exists(repo_root / ".git"):
         return
     sess_key = f"sess:{repo_root}:{session_id}"
@@ -1565,9 +1628,15 @@ def _sync_unmanaged_turn_git_snapshot(
     prev_fp = str(srec.get("turn_verif_fp") or "")
     is_new_turn = was_stop or (bool(cur_turn_fp) and cur_turn_fp != prev_fp) or ("turn_start_head" not in srec)
     if not is_new_turn:
+        if _flush_pending_write_oids(repo_root, srec):
+            _write_receipt(gdir, sess_key, srec)
         return
     srec["turn_verif_fp"] = cur_turn_fp
     srec["stop_completed"] = False
+    srec["pending_structured_paths"] = []
+    srec["structured_edit_wt_oids"] = {}
+    srec["pending_shell_write_paths"] = []
+    srec["shell_write_wt_oids"] = {}
     if "baseline_refs" not in srec:
         r0 = _git_all_refs(repo_root)
         if r0:
@@ -1605,12 +1674,21 @@ def _record_allowed_turn_action(
     if targets:
         ci_m = _is_case_insensitive_fs(repo_root)
         turn_w = set(srec.get("cur_turn_write_paths") or [])
+        is_structured = tool_name in EDIT_TOOLS or _is_mcp_apply_edits(tool_name)
+        pend_key = "pending_structured_paths" if is_structured else "pending_shell_write_paths"
+        pend_w = set(srec.get(pend_key) or [])
         for _, raw_t in targets:
             rel_t = _resolve_rel(raw_t, eff_cwd, repo_root, case_insensitive=ci_m)
             if rel_t:
                 turn_w.add(rel_t)
+                rl_t = rel_t.strip().lower()
+                if not (rl_t.endswith(DOC_SUFFIXES) or Path(rl_t).name == ".openspec.yaml"):
+                    pend_w.add(rel_t)
         if sorted(turn_w) != (srec.get("cur_turn_write_paths") or []):
             srec["cur_turn_write_paths"] = sorted(turn_w)
+            s_changed = True
+        if _safe_exists(repo_root / ".git") and sorted(pend_w) != (srec.get(pend_key) or []):
+            srec[pend_key] = sorted(pend_w)
             s_changed = True
         if srec.get("stop_completed") is True:
             srec["stop_completed"] = False
@@ -2036,7 +2114,9 @@ def _evaluate_for_root(
         return res
 
     if sess_key and srec_init and not _has_valid_emergency():
-        prop_inv_err, disk_created_props = _check_same_turn_proposal_invariant(repo_root, srec_init)
+        t_map_root: dict[str, list[str]] = {}
+        prop_inv_err, disk_created_props = _check_same_turn_proposal_invariant(repo_root, srec_init, tainted_out=t_map_root)
+        _persist_proposal_taint(gdir, sess_key, srec_init, t_map_root)
         if prop_inv_err:
             only_proposal_targets = bool(targets) and all(
                 (r := _resolve_rel(rt, cwd, repo_root, case_insensitive=ci)) and _rx_search(CHANGE_PROPOSAL_RE, r, ci)
@@ -2366,11 +2446,14 @@ def evaluate(payload: dict) -> dict:
     cwd = Path(str(cwd_raw)) if cwd_raw else Path.cwd()
     eff_cwd = _tool_cwd(_parse_args(tool_input), cwd) or cwd
     cwd_repo_root = _find_repo_root(eff_cwd)
-    early_targets = _extract_edit_targets(tool_name, tool_input, cwd=cwd, repo_root=cwd_repo_root)
+    early_segs: dict[tuple[str, str, str], list[dict[str, object]]] = {}
+    early_targets = _extract_edit_targets(
+        tool_name, tool_input, cwd=cwd, repo_root=cwd_repo_root, parsed_segments_out=early_segs
+    )
 
     # Always evaluate Rule 1 global safety BEFORE git baseline snapshots so large working trees can never timeout Rule 1
     global_err = _check_global_guardrails(
-        tool_name, tool_input, cwd_repo_root, cwd=cwd, precomputed_targets=early_targets
+        tool_name, tool_input, cwd_repo_root, cwd=cwd, precomputed_targets=early_targets, parsed_segments_map=early_segs
     )
     if global_err:
         return _deny(is_agy, global_err, hard=True, is_claude=is_claude)
@@ -2391,9 +2474,11 @@ def evaluate(payload: dict) -> dict:
                 resolved_turn_fp = hashlib.sha256(raw_fp.encode("utf-8")).hexdigest()[:12]
             elif ev_entries or (tp_path_ev is not None and _safe_is_file(tp_path_ev) and tp_path_ev.stat().st_size > 0):
                 resolved_turn_fp = str(_read_receipt(gdir, f"sess:{cwd_managed}:{session_id}").get("last_turn_fp") or "")
-        _, early_srec = _sync_session_receipt(gdir, cwd_managed, session_id, resolved_turn_fp)
+        early_sess_key, early_srec = _sync_session_receipt(gdir, cwd_managed, session_id, resolved_turn_fp)
         early_base_head = str(early_srec.get("baseline_head") or "") or None
-        prop_inv_err_early, _ = _check_same_turn_proposal_invariant(cwd_managed, early_srec)
+        t_map_early: dict[str, list[str]] = {}
+        prop_inv_err_early, _ = _check_same_turn_proposal_invariant(cwd_managed, early_srec, tainted_out=t_map_early)
+        _persist_proposal_taint(gdir, early_sess_key, early_srec, t_map_early)
         if prop_inv_err_early and not _emergency_active(cwd_managed, set(early_srec.get("created_emergencies") or [])):
             ci_ev = _is_case_insensitive_fs(cwd_managed)
             is_ro_exec = (tool_name in EXEC_TOOLS or _is_mcp_run_checks(tool_name)) and all(

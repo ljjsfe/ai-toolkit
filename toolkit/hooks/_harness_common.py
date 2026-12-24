@@ -50,6 +50,7 @@ PATCH_FILE_RE = re.compile(r"^\*\*\*\s+(?:(Add|Update|Delete)\s+File|(Move)\s+to
 UNCHECKED_DEC_RE = re.compile(r"^\s*(?:[-*+]|\d{1,9}[.)])\s*\[[^xX\]]\]\s*.*\[DEC-[A-Z0-9-]+\]", re.M)
 CHECKED_DEC_RE = re.compile(r"^\s*(?:[-*+]|\d{1,9}[.)])\s*\[[xX]\]\s*.*\[DEC-[A-Z0-9-]+\]", re.M)
 UNCHECKED_BOX_RE = re.compile(r"^\s*(?:[-*+]|\d{1,9}[.)])\s*\[[^xX\]]\]\s*(.*)$")
+CHECKED_BOX_RE = re.compile(r"^\s*(?:[-*+]|\d{1,9}[.)])\s*\[[xX]\]\s*(.*)$")
 
 INJECTED_PREFIXES = (
     "<task-notification", "<system-reminder", "<local-command", "<command-",
@@ -121,7 +122,7 @@ EPHEMERAL_ARTIFACT_BASENAME_RE = re.compile(
     re.I,
 )
 CAPTURE_TXT_BASENAME_RE = re.compile(
-    r"^(?:results|test[-_]?results|pytest[-_]?out|test[-_]?out|out|output|stdout|stderr|benchmark|profile)[^/]*\.txt$",
+    r"^(?:log|results|test[-_]?results|pytest[-_]?out|test[-_]?out|out|output|stdout|stderr|benchmark|profile)[^/]*\.txt$",
     re.I,
 )
 CONFIG_TXT_BASENAMES = frozenset({
@@ -825,17 +826,43 @@ def _proposal_open_dec_keys(proposal: Path) -> list[str]:
     if not _safe_is_file(proposal):
         return []
     txt = _strip_markdown_fences(_safe_read_text(proposal))
-    keys: set[str] = {m.upper() for m in UNCHECKED_DEC_RE.findall(txt)}
+    keys: set[str] = set()
+    for ln in txt.splitlines():
+        if UNCHECKED_DEC_RE.match(ln):
+            for dec_id in re.findall(r"\[(DEC-[A-Z0-9-]+)\]", ln, re.I):
+                keys.add(dec_id.upper())
     for item in _proposal_unchecked_decisions(proposal):
         m = re.search(r"\[(DEC-[A-Z0-9-]+)\]", item, re.I)
         keys.add(m.group(1).upper() if m else item.strip())
-    return sorted(keys)
+    return sorted(k for k in keys if k)
 
 
-def _snapshot_active_proposals(repo_root: Path) -> dict[str, list[str]]:
-    """Snapshot all non-archive `changes/<slug>/proposal.md` files on disk -> sorted open DEC keys."""
+def _proposal_checked_dec_keys(proposal: Path) -> list[str]:
+    """Return canonical checked sign-off identifiers (`DEC-NN` or checked sign-off item text) from a proposal."""
+    if not _safe_is_file(proposal):
+        return []
+    txt = _strip_markdown_fences(_safe_read_text(proposal))
+    keys: set[str] = set()
+    in_sec = False
+    for ln in txt.splitlines():
+        if CHECKED_DEC_RE.match(ln):
+            for dec_id in re.findall(r"\[(DEC-[A-Z0-9-]+)\]", ln, re.I):
+                keys.add(dec_id.upper())
+        if ln.startswith("## "):
+            in_sec = ln[3:].strip().lower() == "decisions needing sign-off"
+            continue
+        if in_sec:
+            m_cb = CHECKED_BOX_RE.match(ln)
+            if m_cb:
+                item = m_cb.group(1).strip()
+                m_id = re.search(r"\[(DEC-[A-Z0-9-]+)\]", item, re.I)
+                keys.add(m_id.group(1).upper() if m_id else item)
+    return sorted(k for k in keys if k)
+
+
+def _iter_active_proposal_files(repo_root: Path) -> list[tuple[str, Path]]:
     rr = _safe_resolve(repo_root) or repo_root
-    snap: dict[str, list[str]] = {}
+    out: list[tuple[str, Path]] = []
     for changes_root in (repo_root / "openspec" / "changes", repo_root / "specs" / "changes", repo_root / "changes"):
         if not _safe_is_dir(changes_root):
             continue
@@ -854,17 +881,98 @@ def _snapshot_active_proposals(repo_root: Path) -> dict[str, list[str]]:
                 rel = rp.relative_to(rr).as_posix()
             except ValueError:
                 continue
-            snap[rel] = _proposal_open_dec_keys(prop)
-    return snap
+            out.append((rel, prop))
+    return out
 
 
-def _check_same_turn_proposal_invariant(repo_root: Path, srec: dict) -> tuple[str | None, set[str]]:
-    """Language-agnostic disk invariant: block same-turn self-approval of newly-added `[DEC-NN]` & newly-created proposals."""
+def _snapshot_active_proposals(repo_root: Path) -> dict[str, list[str]]:
+    """Snapshot all non-archive `changes/<slug>/proposal.md` files on disk -> sorted open DEC keys."""
+    return {rel: _proposal_open_dec_keys(prop) for rel, prop in _iter_active_proposal_files(repo_root)}
+
+
+def _snapshot_active_checked_proposals(repo_root: Path) -> dict[str, list[str]]:
+    """Snapshot all non-archive `changes/<slug>/proposal.md` files on disk -> sorted checked DEC keys."""
+    return {rel: _proposal_checked_dec_keys(prop) for rel, prop in _iter_active_proposal_files(repo_root)}
+
+
+def _checked_dec_matches_open(checked_key: str, open_keys: set[str]) -> bool:
+    if checked_key in open_keys:
+        return True
+    if not checked_key.startswith("DEC-"):
+        return any(checked_key.startswith(ok) for ok in open_keys if ok and not ok.startswith("DEC-"))
+    return False
+
+
+def _check_same_turn_proposal_invariant(
+    repo_root: Path,
+    srec: dict,
+    *,
+    tainted_out: dict[str, list[str]] | None = None,
+) -> tuple[str | None, set[str]]:
+    """Language-agnostic disk invariant: block same-turn pre-checked/self-approved `[DEC-NN]` & cross-turn taint."""
+    cur_props = _snapshot_active_proposals(repo_root)
+    cur_checked = _snapshot_active_checked_proposals(repo_root)
+
+    # 0. Cross-turn taint lock: keep blocking until previously self-checked items are restored to `- [ ]` or removed
+    prev_tainted = srec.get("tainted_proposal_decs") if isinstance(srec.get("tainted_proposal_decs"), dict) else {}
+    eff_tainted: dict[str, list[str]] = {}
+    for rel, raw_decs in prev_tainted.items():
+        if not isinstance(raw_decs, list):
+            continue
+        cur_chk_set = set(cur_checked.get(str(rel)) or [])
+        still_bad = sorted({str(d) for d in raw_decs if d and str(d) in cur_chk_set})
+        if still_bad:
+            eff_tainted[str(rel)] = still_bad
+
+    def _finish_taint(err_msg: str | None, created: set[str]) -> tuple[str | None, set[str]]:
+        if tainted_out is not None:
+            tainted_out.clear()
+            tainted_out.update(eff_tainted)
+        return err_msg, created
+
+    if eff_tainted:
+        t_rel, t_decs = next(iter(sorted(eff_tainted.items())))
+        return _finish_taint(
+            f"Blocked: `{t_rel}` still contains unapproved self-checked sign-off item(s) ({', '.join(t_decs[:3])}) "
+            "from an earlier turn. Restore them to `- [ ]` and wait for human sign-off in a later turn.",
+            set(),
+        )
+
     start_props = srec.get("turn_start_proposals")
     if not isinstance(start_props, dict):
-        return None, set()
+        return _finish_taint(None, set())
+    start_checked = srec.get("turn_start_checked_decs") if isinstance(srec.get("turn_start_checked_decs"), dict) else {}
     added_decs = srec.get("turn_added_decs") if isinstance(srec.get("turn_added_decs"), dict) else {}
-    cur_props = _snapshot_active_proposals(repo_root)
+
+    # 1A. Newly created proposal already containing pre-checked `[DEC-NN]` / sign-off items
+    newly_created_rels = sorted(set(cur_props) - set(start_props))
+    for rel in newly_created_rels:
+        bad_checked = cur_checked.get(rel) or []
+        if bad_checked:
+            eff_tainted[rel] = sorted(bad_checked)
+            return _finish_taint(
+                f"Blocked: newly created `{rel}` already contains pre-checked sign-off item(s) ({', '.join(bad_checked[:3])}). "
+                "Create decisions unchecked (`- [ ]`) and wait for human sign-off in the next turn.",
+                set(),
+            )
+
+    # 1B. Preexisting proposal gaining newly invented & pre-checked `[DEC-NN]` / sign-off items in the same turn
+    for rel in sorted(set(cur_checked) & set(start_props)):
+        start_open_set = {str(x) for x in (start_props.get(rel) or []) if x}
+        start_chk_set = {str(x) for x in (start_checked.get(rel) or []) if x}
+        invented = [
+            d for d in (cur_checked.get(rel) or [])
+            if d not in start_chk_set and not _checked_dec_matches_open(d, start_open_set)
+        ]
+        if invented:
+            eff_tainted[rel] = sorted(invented)
+            return _finish_taint(
+                f"Blocked: `{rel}` gained newly pre-checked sign-off item(s) ({', '.join(invented[:3])}) in the same turn "
+                "without human approval. Create decisions unchecked (`- [ ]`) and wait for human sign-off in the next turn.",
+                set(),
+            )
+
+    # 1C. Unchecked sign-off item added earlier in this turn was checked off or removed in the same turn
     for rel in sorted(added_decs):
         expected = {str(x) for x in (added_decs.get(rel) or []) if x}
         if not expected:
@@ -872,19 +980,24 @@ def _check_same_turn_proposal_invariant(repo_root: Path, srec: dict) -> tuple[st
         cur_open = set(cur_props.get(rel) or [])
         missing = sorted(expected - cur_open)
         if missing:
-            return (
+            cur_chk_set = set(cur_checked.get(rel) or [])
+            checked_missing = sorted(d for d in missing if d in cur_chk_set)
+            if checked_missing:
+                eff_tainted[rel] = checked_missing
+            return _finish_taint(
                 f"Blocked: `{rel}` had newly added unchecked sign-off item(s) ({', '.join(missing[:3])}) earlier in this turn "
                 "that were checked off or removed within the same turn without human approval. "
                 "Restore them and wait for the human's reply in the next turn.",
                 set(),
             )
+
     newly_created: set[str] = set()
-    for rel in set(cur_props) - set(start_props):
+    for rel in newly_created_rels:
         ch_rel = rel.rsplit("/proposal.md", 1)[0]
         slug = ch_rel.rsplit("/", 1)[-1]
         newly_created.add(ch_rel)
         newly_created.add(slug)
-    return None, newly_created
+    return _finish_taint(None, newly_created)
 
 
 def _change_phase(change: Path) -> str:

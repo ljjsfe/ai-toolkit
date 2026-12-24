@@ -61,6 +61,7 @@ from _harness_common import (  # noqa: E402
     _latest_user_turn_fingerprint,
     _load_spec_check,
     _load_transcript_entries as _entries,
+    _norm_repo_rel,
     _parse_args,
     _parse_yaml_simple_exact,
     _prime_git_ignored_cache,
@@ -88,7 +89,9 @@ from _harness_git import (  # noqa: E402
     _git_ls_tree_ref,
     _git_paths_changed_between,
     _git_show_ref,
+    _git_toplevel_prefix,
     _git_working_tree_oids,
+    _ls_blob_oids,
     read_git_head_fast,
 )
 from _harness_shell import (  # noqa: E402
@@ -154,7 +157,7 @@ VERIFICATION_CLAIM = re.compile(
     re.IGNORECASE,
 )
 HEADING_LABEL_RE = re.compile(
-    r"^\s*(?:acceptance\s+criteria|definition\s+of\s+done|requirements?|criteria|goal|expected)\s*:|^\s*验收标准\s*[:：]",
+    r"^\s*(?:acceptance\s+criteria|definition\s+of\s+done|to\s+be\s+done|requirements?|criteria|goal|expected)\s*:|^\s*验收标准\s*[:：]",
     re.IGNORECASE,
 )
 ADVISORY_SENTENCE_RE = re.compile(
@@ -181,7 +184,12 @@ CLAUSE_SPLIT = re.compile(r"[.!?;:,\n—–。！？；：，、]")
 SENTENCE_SPLIT = re.compile(r"[.!?;；\n。！？]")
 CONDITIONAL_SENTENCE_RE = re.compile(
     r"^\s*(?:if|once(?!\s+(?:i|we)\s+(?!can\b|will\b|shall\b|should\b|may\b|might\b|have\b|get\b|run\b|verify\b|confirm\b|finish\b|merge\b|ship\b|deploy\b|pass\b)[a-z]+\b)|"
+    r"after\s+(?:you|we|the\s+user|they)\s+(?:confirm|approve|review|sign\s+off|reply|respond|agree|decide|check|verify|test|run|finish)\b|"
     r"when|unless|assuming|provided|should|whether)\b|^\s*(?:如果|若|一旦|只要|等)",
+    re.IGNORECASE,
+)
+_PARTIAL_PASS_RE = re.compile(
+    r"\bonly\s+(?:half|some|part|a\s+few|\d+\s+(?:of|out\s+of)\s+\d+)\s+(?:of\s+)?(?:the\s+|our\s+|these\s+)?$",
     re.IGNORECASE,
 )
 _EXPLICIT_CLAIM_SUBJ_RE = re.compile(
@@ -475,7 +483,7 @@ def _negated(text: str, start: int, end: int) -> bool:
     prefix = text[:start]
     raw_clause = CLAUSE_SPLIT.split(prefix)[-1]
     matched = text[start:end].strip()
-    if _NEGATED_THAT_RE.search(raw_clause) or re.search(r"\b(?:until|unless)\b", raw_clause, re.IGNORECASE):
+    if _NEGATED_THAT_RE.search(raw_clause) or _PARTIAL_PASS_RE.search(raw_clause) or re.search(r"\b(?:until|unless)\b", raw_clause, re.IGNORECASE):
         return True
     has_subj = bool(_EXPLICIT_CLAIM_SUBJ_RE.match(matched))
     if (
@@ -1153,7 +1161,14 @@ def _entry_writes(entry: dict[str, object]) -> bool:
     if "archive" in seg_c and _archive_segment_kind(seg_c):
         return False
     writes = entry.get("writes")
-    if isinstance(writes, list) and any(m != "archive" for m, _ in writes):
+    if isinstance(writes, list) and any(
+        m != "archive"
+        and (
+            t == "<inline-script-write>"
+            or not (str(t).strip().lower().endswith(DOC_SUFFIXES) or Path(str(t).strip()).name.lower() == ".openspec.yaml")
+        )
+        for m, t in writes
+    ):
         return True
     toks = entry.get("tokens") if isinstance(entry.get("tokens"), list) else []
     if toks and Path(str(toks[0])).name == "git":
@@ -1502,6 +1517,17 @@ def _verification_run_accepted(
         m_exit_rc = re.fullmatch(r"""exit\s+["']?\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?["']?""", last_t)
         if m_exit_rc and m_exit_rc.group(1) in last_rc_vars and prev_last_sep not in ("&&", "||", "|") and not _basic_unreachable_mask(trailing)[-1]:
             return True
+    if v_sep == "|" and trailing and not inline_masked and not has_trap_mask and not has_or_mask:
+        pipe_end = 0
+        while pipe_end < len(trailing) and str(trailing[pipe_end].get("sep_after") or "") == "|":
+            pipe_end += 1
+        if len(trailing) == pipe_end + 2 and str(trailing[pipe_end].get("sep_after") or "") in (";", "\n"):
+            last_t = str(trailing[-1]["seg_clean"]).strip()
+            if (
+                re.fullmatch(r"""exit\s+["']?(?:\$\{PIPESTATUS\[0\]\}|\$\{pipestatus\[1\]\})["']?""", last_t)
+                and not _basic_unreachable_mask(trailing)[-1]
+            ):
+                return True
     if printed_rc_ok is not None:
         return printed_rc_ok
 
@@ -1725,26 +1751,31 @@ _STOP_NON_MUTATING_GIT_SUBS = frozenset({
 
 
 def _is_weak_inline_or_tmp_interpreter(toks: list[str]) -> bool:
-    """True for inline `-c`/`-e` or `/tmp` script interpreter runs that could silently mutate repo files."""
+    """True for inline `-c`/`-e` or custom script invocations that can silently mutate repo files while running."""
     u = _unwrap_transparent_runners(toks)
     if not u:
         return False
-    prog = Path(u[0]).name
+    raw_head = u[0]
+    prog = Path(raw_head).name
     rest = u[1:]
     if re.match(r"^python(?:\d+(?:\.\d+)*)?$", prog):
         if any(t == "-m" for t in rest):
             return False
         if any(t == "-c" or (t.startswith("-") and not t.startswith("--") and "c" in t[1:]) or t == "-" for t in rest):
             return True
-        pos = [t for t in rest if not t.startswith("-")]
-        return bool(pos and pos[0].startswith(("/tmp/", "/var/tmp/", "/private/tmp/")))
+        return any(not t.startswith("-") for t in rest)
     if prog in ("node", "ruby", "perl", "php"):
         if prog == "node" and ("--test" in rest or any(t.startswith("--test-") for t in rest)):
             return False
         if _inline_code_arg(prog, rest) is not None or "-" in rest:
             return True
-        pos = [t for t in rest if not t.startswith("-")]
-        return bool(pos and pos[0].startswith(("/tmp/", "/var/tmp/", "/private/tmp/")))
+        return any(not t.startswith("-") for t in rest)
+    if (
+        (raw_head.startswith(("./", "../")) or ("/" in raw_head and not raw_head.startswith(_SYSTEM_BIN_PREFIXES)))
+        and prog not in _DEDICATED_VERIFY_PROGS
+        and prog not in _SUBCMD_VERIFY_PROGS
+    ):
+        return True
     return False
 
 
@@ -1788,20 +1819,21 @@ def _cmd_may_mutate_code_silently(cmd: str, cwd: Path | None, repo_root: Path | 
     return may_mutate, has_strong
 
 
-def _git_turn_changed_code_files(verif_root: Path | None, session_id: str) -> set[str]:
-    """Invariant B: non-doc code files actually changed on disk or committed during this turn (language-agnostic)."""
+def _git_turn_changed_code_files(verif_root: Path | None, session_id: str) -> dict[str, str]:
+    """Invariant B: `{rel: cur_blob_oid}` for non-doc code files changed on disk or committed during this turn."""
     if verif_root is None or not session_id or not (verif_root / ".git").exists():
-        return set()
+        return {}
     srec = _read_guard_session_receipt(verif_root, session_id)
     if not isinstance(srec, dict) or srec.get("stop_completed") is True or "turn_start_head" not in srec:
-        return set()
+        return {}
     start_head = str(srec.get("turn_start_head") or "").strip()
     start_wt_oids = srec.get("turn_start_wt_oids") if isinstance(srec.get("turn_start_wt_oids"), dict) else {}
     captured_outs = {str(x) for x in (srec.get("captured_output_files") or []) if isinstance(x, str)}
     cur_dirty = _git_dirty_files(verif_root)
     if cur_dirty is None:
-        return set()
+        return {}
     changed_paths: set[str] = set()
+    cur_oids: dict[str, str] = {}
     if cur_dirty:
         cur_oids = _git_working_tree_oids(verif_root, cur_dirty, expected_oids=start_wt_oids)
         for rel in cur_dirty:
@@ -1819,17 +1851,27 @@ def _git_turn_changed_code_files(verif_root: Path | None, session_id: str) -> se
             )
             changed_paths.update(committed_turn)
     if not changed_paths:
-        return set()
+        return {}
     _prime_git_ignored_cache(verif_root, changed_paths)
-    out: set[str] = set()
-    for rel in changed_paths:
+    kept: list[str] = []
+    for rel in sorted(changed_paths):
         if rel in captured_outs or _is_reconcile_noise(rel, repo_root=verif_root):
             continue
         rl = rel.strip().lower()
         if rl.endswith(DOC_SUFFIXES) or rl.endswith(BACKUP_SUFFIXES) or Path(rl).name == ".openspec.yaml":
             continue
-        out.add(rel)
-    return out
+        kept.append(rel)
+    if not kept:
+        return {}
+    clean_committed = [rel for rel in kept if rel not in cur_dirty]
+    head_oids = (
+        _ls_blob_oids(verif_root, "HEAD", clean_committed, _git_toplevel_prefix(verif_root))
+        if clean_committed else {}
+    )
+    return {
+        rel: (cur_oids.get(rel, "__DELETED__") if rel in cur_dirty else head_oids.get(rel, "__DELETED__"))
+        for rel in kept
+    }
 
 
 def _eval_verification_state(
@@ -1851,9 +1893,11 @@ def _eval_verification_state(
     base_repo = _find_repo_root(base_cwd) if base_cwd is not None else None
     step, last_edit, last_run, last_strong_run, transcript_text = 0, -1.0, -1.0, -1.0, ""
     edited_file_steps: dict[str, float] = {}
+    known_shell_edited_steps: dict[str, float] = {}
     opaque_edit_step = -1.0
     last_non_revert_shell_step = -1.0
     last_opaque_exec_step = -1.0
+    last_failed_exec_step = -1.0
     committed_paths_cache: dict[str, set[str] | None] = {}
 
     def _turn_committed_paths(t_repo: Path) -> set[str] | None:
@@ -1917,7 +1961,7 @@ def _eval_verification_state(
         return (reverted, has_commit) if reverted else None
 
     def record(name: str, args: object, call_id: str | None = None) -> None:
-        nonlocal last_edit, last_run, last_strong_run, opaque_edit_step, last_non_revert_shell_step, last_opaque_exec_step
+        nonlocal last_edit, last_run, last_strong_run, opaque_edit_step, last_non_revert_shell_step, last_opaque_exec_step, last_failed_exec_step
         if name == "exec":
             for sub_name, sub_args in _extract_codex_exec_calls(args):
                 record(sub_name, sub_args, call_id)
@@ -1965,9 +2009,15 @@ def _eval_verification_state(
                 if any_writes and not failed:
                     opaque_edit_step = float(step)
                     _recompute_last_edit()
+                if failed and not hook_denied:
+                    last_opaque_exec_step = float(step)
+                    last_failed_exec_step = float(step)
                 if any_runs and not failed:
                     last_run = step + 0.5 if any_writes else step
                     last_strong_run = max(last_strong_run, last_run)
+            elif failed and not hook_denied:
+                last_opaque_exec_step = float(step)
+                last_failed_exec_step = float(step)
             elif not failed:
                 last_run = step
                 last_strong_run = max(last_strong_run, float(step))
@@ -2019,11 +2069,18 @@ def _eval_verification_state(
                         for t in sh_tgts
                     ):
                         writes = False
+                    elif not failed:
+                        for st_p in sh_tgts:
+                            if st_p != "<inline-script-write>" and not (st_p.strip().lower().endswith(DOC_SUFFIXES) or Path(st_p.strip()).name.lower() == ".openspec.yaml"):
+                                known_shell_edited_steps[_norm_turn_path(st_p, t_cwd_p, t_repo_p)] = float(step)
                 if writes:
                     opaque_edit_step = float(step)
                     _recompute_last_edit()
             may_mut_silently, has_strong_v = (False, False)
-            if not failed and not is_pure_revert:
+            if failed and not hook_denied:
+                last_opaque_exec_step = float(step)
+                last_failed_exec_step = float(step)
+            elif not failed and not is_pure_revert:
                 last_non_revert_shell_step = float(step)
                 may_mut_silently, has_strong_v = _cmd_may_mutate_code_silently(cmd, t_cwd_p, t_repo_p)
                 if may_mut_silently:
@@ -2048,16 +2105,37 @@ def _eval_verification_state(
     unverified = last_edit >= 0 and last_run < last_edit
     eff_root = verif_root or base_repo
     if not unverified and eff_root is not None and session_id and last_opaque_exec_step >= 0:
-        git_changed = _git_turn_changed_code_files(eff_root, session_id)
-        silent_git_edits = git_changed - set(edited_file_steps.keys())
-        if silent_git_edits and last_strong_run < last_opaque_exec_step:
-            unverified = True
-            if git_changed_sink is not None:
-                git_changed_sink.update(silent_git_edits)
-        elif git_changed and last_run < 0:
-            unverified = True
-            if git_changed_sink is not None:
-                git_changed_sink.update(git_changed)
+        git_changed_map = _git_turn_changed_code_files(eff_root, session_id)
+        if git_changed_map:
+            srec_v = _read_guard_session_receipt(eff_root, session_id) or {}
+            raw_struct_oids = srec_v.get("structured_edit_wt_oids")
+            struct_oids = {_norm_repo_rel(k): str(v) for k, v in raw_struct_oids.items()} if isinstance(raw_struct_oids, dict) else {}
+            raw_shell_oids = srec_v.get("shell_write_wt_oids")
+            shell_oids = {_norm_repo_rel(k): str(v) for k, v in raw_shell_oids.items()} if isinstance(raw_shell_oids, dict) else {}
+            silent_git_edits: set[str] = set()
+            for rel, cur_oid in git_changed_map.items():
+                nrel = _norm_repo_rel(rel)
+                if nrel in edited_file_steps:
+                    if nrel in struct_oids and struct_oids[nrel] == cur_oid:
+                        continue
+                    if not struct_oids and last_opaque_exec_step < edited_file_steps[nrel]:
+                        continue
+                if (
+                    nrel in known_shell_edited_steps
+                    and last_failed_exec_step < known_shell_edited_steps[nrel]
+                    and nrel in shell_oids
+                    and shell_oids[nrel] == cur_oid
+                ):
+                    continue
+                silent_git_edits.add(rel)
+            if silent_git_edits and last_strong_run < last_opaque_exec_step:
+                unverified = True
+                if git_changed_sink is not None:
+                    git_changed_sink.update(silent_git_edits)
+            elif last_run < 0:
+                unverified = True
+                if git_changed_sink is not None:
+                    git_changed_sink.update(git_changed_map.keys())
     return unverified, unverified and claims_success(text), (last_strong_run >= 0 if unverified else last_run >= 0)
 
 
@@ -3089,6 +3167,10 @@ def _persist_reconciled_git_state(
             srec["stop_blocked_head"] = ""
             srec.pop("turn_start_head", None)
             srec.pop("turn_start_wt_oids", None)
+            srec.pop("pending_structured_paths", None)
+            srec.pop("structured_edit_wt_oids", None)
+            srec.pop("pending_shell_write_paths", None)
+            srec.pop("shell_write_wt_oids", None)
             changed = True
     if changed:
         srec["reconciled_living_hashes"] = rec_liv
@@ -3199,6 +3281,7 @@ def _sync_unverified_edit_receipt(
     unverified_files: set[str] | None = None,
     clear: bool = False,
     turn_committed: bool = False,
+    mark_stop_completed: bool = True,
 ) -> None:
     """Persist or clear `unverified_prod_hashes` without requiring a spec-managed baseline (works in unmanaged & warn-mode repos)."""
     if verif_root is None or not session_id:
@@ -3211,9 +3294,11 @@ def _sync_unverified_edit_receipt(
         if unver:
             unver = {}
             changed = True
-        if srec.get("cur_turn_write_paths") or srec.get("stop_completed") is not True:
+        if mark_stop_completed and (srec.get("cur_turn_write_paths") or srec.get("stop_completed") is not True):
             srec["cur_turn_write_paths"] = []
             srec["stop_completed"] = True
+            for k in ("turn_start_head", "turn_start_wt_oids", "pending_structured_paths", "structured_edit_wt_oids", "pending_shell_write_paths", "shell_write_wt_oids"):
+                srec.pop(k, None)
             changed = True
     elif unverified_files:
         resolved_files: set[str] = set()
@@ -3263,9 +3348,11 @@ def _sync_unverified_edit_receipt(
             if unver.get(rel) != h:
                 unver[rel] = h
                 changed = True
-        if srec.get("cur_turn_write_paths") or srec.get("stop_completed") is not True:
+        if mark_stop_completed and (srec.get("cur_turn_write_paths") or srec.get("stop_completed") is not True):
             srec["cur_turn_write_paths"] = []
             srec["stop_completed"] = True
+            for k in ("turn_start_head", "turn_start_wt_oids", "pending_structured_paths", "structured_edit_wt_oids", "pending_shell_write_paths", "shell_write_wt_oids"):
+                srec.pop(k, None)
             changed = True
     if changed:
         srec["unverified_prod_hashes"] = unver
@@ -3698,10 +3785,20 @@ def active_harness_block_reason(
             return arch_err
 
     same_turn_created_proposals: set[str] = set()
-    if repo_root is not None and session_id and st["had_any_tool"] and not _emergency_active(repo_root, agent_emergencies):
+    if repo_root is not None and session_id and not _emergency_active(repo_root, agent_emergencies):
         srec_inv = _read_guard_session_receipt(repo_root, session_id)
-        if isinstance(srec_inv, dict) and srec_inv.get("stop_completed") is not True:
-            prop_inv_err, disk_created_props = _check_same_turn_proposal_invariant(repo_root, srec_inv)
+        if isinstance(srec_inv, dict) and (
+            (st["had_any_tool"] and srec_inv.get("stop_completed") is not True)
+            or bool(srec_inv.get("tainted_proposal_decs"))
+        ):
+            t_map_stop: dict[str, list[str]] = {}
+            prop_inv_err, disk_created_props = _check_same_turn_proposal_invariant(
+                repo_root, srec_inv, tainted_out=t_map_stop
+            )
+            prev_t = srec_inv.get("tainted_proposal_decs") if isinstance(srec_inv.get("tainted_proposal_decs"), dict) else {}
+            if t_map_stop != prev_t:
+                srec_inv["tainted_proposal_decs"] = t_map_stop
+                _write_guard_session_receipt(repo_root, session_id, srec_inv)
             if prop_inv_err and not retry_pass:
                 return prop_inv_err
             if disk_created_props:
@@ -3980,13 +4077,25 @@ def main() -> int:
         if unverified:
             c_flag2: list[bool] = []
             ed_f2 = _collect_turn_edited_files(entries, cwd, commit_flag=c_flag2) | git_unver_files
-            _sync_unverified_edit_receipt(verif_root, sid, unverified_files=ed_f2 or {"__TURN_EDITED__"}, turn_committed=bool(c_flag2 and c_flag2[0]) or _turn_head_changed())
+            _sync_unverified_edit_receipt(
+                verif_root,
+                sid,
+                unverified_files=ed_f2 or {"__TURN_EDITED__"},
+                turn_committed=bool(c_flag2 and c_flag2[0]) or _turn_head_changed(),
+                mark_stop_completed=not (sb or ah_reason or review_block),
+            )
         elif ran_verify and not sb and not ah_reason and not review_block:
             _sync_unverified_edit_receipt(verif_root, sid, clear=True)
         elif not sb and not ah_reason and not review_block and verif_root is not None and sid:
             srec_done = _read_guard_session_receipt(verif_root, sid)
             if isinstance(srec_done, dict) and srec_done.get("stop_completed") is not True:
                 srec_done["stop_completed"] = True
+                srec_done.pop("turn_start_head", None)
+                srec_done.pop("turn_start_wt_oids", None)
+                srec_done.pop("pending_structured_paths", None)
+                srec_done.pop("structured_edit_wt_oids", None)
+                srec_done.pop("pending_shell_write_paths", None)
+                srec_done.pop("shell_write_wt_oids", None)
                 _write_guard_session_receipt(verif_root, sid, srec_done)
 
         sb_reason = PENDING_UNVERIFIED_REASON if sb_from_pending else REASON
