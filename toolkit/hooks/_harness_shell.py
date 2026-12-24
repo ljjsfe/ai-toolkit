@@ -1981,7 +1981,8 @@ def _expand_shell_glob(pat: str, eff_cwd: Path | None, limit: int = 200) -> list
 def _walk_dir_files(dir_path: Path, limit: int = 200) -> list[Path] | None:
     files: list[Path] = []
     try:
-        for root_s, _dirs, fnames in os.walk(dir_path):
+        for root_s, dirs, fnames in os.walk(dir_path):
+            dirs[:] = sorted(d for d in dirs if d != ".git" and d not in EPHEMERAL_CLEANUP_DIRS)
             for fn in sorted(fnames):
                 files.append(Path(root_s) / fn)
                 if len(files) > limit:

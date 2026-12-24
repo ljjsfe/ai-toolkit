@@ -3951,6 +3951,25 @@ class GuardCheckTests(unittest.TestCase):
                     for idx_m, cmd_m in enumerate(("rm -rf ../api", f"rm -rf {wt_m}/packages/api", f"rm -rf {wt_m}", f"rm -rf {mono}")):
                         out_m = self._run_hook({"hook_event_name": "PreToolUse", "session_id": f"sm{idx_m}", "tool_use_id": f"tm{idx_m}", "transcript_path": str(tp_fx), "cwd": str(web), "tool_name": "Bash", "tool_input": {"command": cmd_m}}, td / f"g_m{idx_m}")
                         self.assertEqual(out_m.get("hookSpecificOutput", {}).get("permissionDecision"), "deny", f"Monorepo delete escaped: {cmd_m}")
+
+                    # 5. Carbon P1-1 & P1-2: >200-file rm -rf in monorepo/worktree/Tier-0 + Rule 1 monorepo sub-pkg `rm -rf ../..` (enforce & warn)
+                    for i_f in range(205):
+                        (mono / f"packages/api/src/f{i_f:03d}.py").write_text("X = 1\n", encoding="utf-8")
+                        (wt_m / f"packages/api/src/f{i_f:03d}.py").write_text("X = 1\n", encoding="utf-8")
+                    for idx_l, cmd_l in enumerate(("rm -rf ../api", f"rm -rf {wt_m}/packages/api", f"rm -rf {wt_m}", f"rm -rf {mono}", "rm -rf ../..")):
+                        out_l = self._run_hook({"hook_event_name": "PreToolUse", "session_id": f"sl{idx_l}", "tool_use_id": f"tl{idx_l}", "transcript_path": str(tp_fx), "cwd": str(web), "tool_name": "Bash", "tool_input": {"command": cmd_l}}, td / f"g_l{idx_l}")
+                        self.assertEqual(out_l.get("hookSpecificOutput", {}).get("permissionDecision"), "deny", f"205-file delete escaped: {cmd_l}")
+                    out_w = self._run_hook({"hook_event_name": "PreToolUse", "session_id": "sw", "tool_use_id": "tw", "transcript_path": str(tp_fx), "cwd": str(web), "tool_name": "Bash", "tool_input": {"command": "rm -rf ../.."}}, td / "g_sw", mode="warn")
+                    self.assertEqual(out_w.get("hookSpecificOutput", {}).get("permissionDecision"), "deny", "Rule 1 warn-mode monorepo rm -rf ../.. escaped")
+
+                    t0_big = td / "t0_big"
+                    (t0_big / "src").mkdir(parents=True); (t0_big / "docs").mkdir(parents=True)
+                    for i_f in range(205):
+                        (t0_big / f"src/f{i_f:03d}.py").write_text("X = 1\n", encoding="utf-8")
+                        (t0_big / f"docs/d{i_f:03d}.md").write_text("# d\n", encoding="utf-8")
+                    subprocess.run([sys.executable, str(spec_cli), "init", "--dir", "specs", "--root", str(t0_big)], cwd=t0_big, check=True, capture_output=True)
+                    self.assertEqual(self._run_hook({"hook_event_name": "PreToolUse", "session_id": "st0", "tool_use_id": "tt0", "transcript_path": str(tp_fx), "cwd": str(t0_big), "tool_name": "Bash", "tool_input": {"command": "rm -rf src"}}, td / "g_t0b").get("hookSpecificOutput", {}).get("permissionDecision"), "deny")
+                    self.assertEqual(self._run_hook({"hook_event_name": "PreToolUse", "session_id": "st0d", "tool_use_id": "tt0d", "transcript_path": str(tp_fx), "cwd": str(t0_big), "tool_name": "Bash", "tool_input": {"command": "rm -rf docs"}}, td / "g_t0d"), {})
                 finally:
                     if wt_m.exists():
                         subprocess.run(["rm", "-rf", str(wt_m)], check=False)

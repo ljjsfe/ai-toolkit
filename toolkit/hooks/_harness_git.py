@@ -1155,7 +1155,12 @@ def _git_committed_files_since(
                 repo_root, baseline_head, baseline_refs, ext_shas, baseline_ts=baseline_ts
             )
             fetched_shas = _git_fetched_remote_shas(repo_root, baseline_refs, local_session_shas=local_created)
-            pre_shas_list = _filter_valid_commits(repo_root, {baseline_head} | set(baseline_refs.values()) | fetched_shas | ext_shas)
+            pre_pool = (
+                ({baseline_head} | fetched_shas | ext_shas)
+                if only_remote_exempt
+                else ({baseline_head} | set(baseline_refs.values()) | fetched_shas | ext_shas)
+            )
+            pre_shas_list = _filter_valid_commits(repo_root, pre_pool)
             if not pre_shas_list:
                 return set(), set()
             pre_shas_set = set(pre_shas_list)
@@ -1183,29 +1188,56 @@ def _git_committed_files_since(
             if not out:
                 return set(), session_created_shas
 
-            # Subtract files whose HEAD blob state matches any pre-session / fetched / human-committed ref
             if only_remote_exempt:
-                ext_tips = [
+                raw_ext_tips = [
                     s for s in _filter_valid_commits(repo_root, fetched_shas | ext_shas)
                     if s != baseline_head and s not in session_created_shas
                 ]
-                orig_pre = _filter_valid_commits(repo_root, set(baseline_refs.values()) | fetched_shas | ext_shas)
-                ref_local_touched: set[str] = set()
-                if orig_pre and baseline_head not in set(orig_pre):
-                    r_ref = subprocess.run(
-                        ["git", "-c", "core.quotepath=false", "log", "--format=", "--name-only", "-z", "-m", "--first-parent", baseline_head, "--not", *orig_pre],
-                        cwd=repo_root, capture_output=True, check=False, timeout=2,
-                    )
-                    if r_ref.returncode == 0:
-                        ref_local_touched = _parse_git_z_paths(r_ref.stdout, prefix_slash)
-            else:
-                ext_tips = [s for s in pre_shas_list if s != baseline_head and s not in session_created_shas]
-                ref_local_touched = set()
+                if raw_ext_tips:
+                    head_oids = _ls_blob_oids(repo_root, "HEAD", sorted(out), prefix)
+                    base_oids = _ls_blob_oids(repo_root, baseline_head, sorted(out), prefix)
+                    matched_ext: set[str] = set()
+                    rem = set(out)
+                    for tip in raw_ext_tips[:100]:
+                        if not rem:
+                            break
+                        r_anc = subprocess.run(
+                            ["git", "merge-base", "--is-ancestor", tip, "HEAD"],
+                            cwd=repo_root, capture_output=True, check=False, timeout=2,
+                        )
+                        if r_anc.returncode != 0:
+                            continue
+                        r_mb = subprocess.run(
+                            ["git", "merge-base", tip, baseline_head],
+                            cwd=repo_root, capture_output=True, text=True, check=False, timeout=2,
+                        )
+                        mb = r_mb.stdout.strip() if r_mb.returncode == 0 else ""
+                        verif_side_changed = _git_paths_changed_between(repo_root, mb, baseline_head) if mb else None
+                        tip_cands = [p for p in sorted(rem) if verif_side_changed is not None and p not in verif_side_changed]
+                        if not tip_cands:
+                            continue
+                        tip_oids = _ls_blob_oids(repo_root, tip, tip_cands, prefix)
+                        for p in tip_cands:
+                            h_oid, t_oid = head_oids.get(p), tip_oids.get(p)
+                            if h_oid is not None:
+                                if t_oid == h_oid:
+                                    matched_ext.add(p)
+                                    rem.discard(p)
+                            elif base_oids.get(p) is not None and t_oid is None:
+                                matched_ext.add(p)
+                                rem.discard(p)
+                    if exempt_sink is not None:
+                        exempt_sink.update(matched_ext)
+                    out -= matched_ext
+                return out, session_created_shas
+
+            # Subtract files whose HEAD blob state matches any pre-session / fetched / human-committed ref
+            ext_tips = [s for s in pre_shas_list if s != baseline_head and s not in session_created_shas]
             if ext_tips:
                 head_oids = _ls_blob_oids(repo_root, "HEAD", sorted(out), prefix)
                 base_oids = _ls_blob_oids(repo_root, baseline_head, sorted(out), prefix)
-                matched_ext: set[str] = set()
-                rem = set(out) - ref_local_touched
+                matched_ext = set()
+                rem = set(out)
                 for tip in ext_tips[:100]:
                     if not rem:
                         break
@@ -1224,7 +1256,7 @@ def _git_committed_files_since(
                 out -= matched_ext
 
             # Also exempt conflict-resolved merge files of pre-session branches & cryptographically verified reverts
-            if out and not only_remote_exempt:
+            if out:
                 mr_exempt = _merge_and_revert_exempt_paths(
                     repo_root, session_created_shas, pre_shas_set, baseline_head, out, prefix, prefix_slash
                 )

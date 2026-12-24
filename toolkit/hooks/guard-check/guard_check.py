@@ -36,6 +36,7 @@ import _harness_common as _hc  # noqa: E402
 from _harness_common import (  # noqa: E402
     CHECKED_DEC_RE,
     EDIT_TOOLS,
+    EPHEMERAL_CLEANUP_DIRS,
     EXEC_TOOLS,
     LIVING_SPEC_PATH_RE,
     MAX_CONTENT_HASH_BYTES,
@@ -78,7 +79,9 @@ from _harness_common import (  # noqa: E402
     _norm_repo_rel,
     _parse_args,
     _parse_yaml_simple_exact as _parse_meta_text,
+    _prime_git_ignored_cache,
     _proposal_unchecked_decisions,
+    _read_git_common_dir_fast,
     _read_receipt,
     _receipt_dir,
     _resolve_agy_transcript,
@@ -1147,6 +1150,16 @@ def _check_global_cmd(
                     return True
                 except ValueError:
                     pass
+            wt_res = _find_git_worktree_root(seg_cwd) or _find_git_worktree_root(cwd) or _find_git_worktree_root(repo_root)
+            if wt_res is not None:
+                try:
+                    wt_res.relative_to(rp_t)
+                    return True
+                except ValueError:
+                    pass
+                wt_common = _read_git_common_dir_fast(wt_res)
+                if wt_common is not None and _safe_exists(rp_t / ".git") and _read_git_common_dir_fast(rp_t) == wt_common:
+                    return True
         return False
 
     def _inspect_inline_rule1(lang: str, code: str, seg_cwd: Path, seg_vars: dict[str, str]) -> str | None:
@@ -2527,7 +2540,7 @@ def _evaluate_for_root(
                 not is_index_md and _rx_match(LIVING_SPEC_DIR_RE, rel, ci)
                 and (mode == "delete" or tool_name in EXEC_TOOLS or _is_mcp_run_checks(tool_name))
             )
-            if _rx_search(LIVING_SPEC_PATH_RE, rel, ci) or is_living_dir:
+            if (mode == "delete" and rel == ".") or _rx_search(LIVING_SPEC_PATH_RE, rel, ci) or is_living_dir:
                 slugs_str = ", ".join(f"`changes/{ch.name}/`" for ch in active)
                 return _deny(
                     is_agy,
@@ -2540,10 +2553,72 @@ def _evaluate_for_root(
     is_structured_edit_ev = tool_name in EDIT_TOOLS or _is_mcp_apply_edits(tool_name)
     prod_targets_tier0: list[str] = []
     prod_targets_strict: list[str] = []
+    def _sample_dir_prod_files(dir_p: Path, *, allow_untracked_runtime_artifacts: bool, limit: int = 3, max_walk: int = 5000) -> tuple[list[str], list[str]]:
+        s_t0: list[str] = []
+        s_st: list[str] = []
+        rr_s = _safe_resolve(repo_root) or repo_root
+        dir_r = _safe_resolve(dir_p) or dir_p
+        batch: list[str] = []
+        walked = 0
+
+        def _flush_batch() -> bool:
+            if not batch:
+                return False
+            if len(batch) >= 4:
+                _prime_git_ignored_cache(repo_root, batch)
+            for rel_c in batch:
+                if len(s_t0) < limit and _is_production_source(rel_c, allow_companion_configs=True, repo_root=repo_root, allow_untracked_runtime_artifacts=allow_untracked_runtime_artifacts):
+                    s_t0.append(rel_c)
+                if len(s_st) < limit and _is_production_source(rel_c, allow_companion_configs=False, repo_root=repo_root, allow_untracked_runtime_artifacts=allow_untracked_runtime_artifacts):
+                    s_st.append(rel_c)
+                if len(s_t0) >= limit and len(s_st) >= limit:
+                    batch.clear()
+                    return True
+            batch.clear()
+            return False
+
+        try:
+            for root_s, dirs, fnames in os.walk(dir_r):
+                dirs[:] = sorted(d for d in dirs if d != ".git" and d not in EPHEMERAL_CLEANUP_DIRS)
+                root_p = Path(root_s)
+                for fn in sorted(fnames):
+                    walked += 1
+                    try:
+                        rel_f = _norm_repo_rel((root_p / fn).relative_to(rr_s).as_posix())
+                    except ValueError:
+                        continue
+                    if not rel_f or rel_f in captured_outs:
+                        continue
+                    if _is_production_source(rel_f, allow_companion_configs=False, repo_root=None):
+                        batch.append(rel_f)
+                        if len(batch) >= 64 and _flush_batch():
+                            return s_t0, s_st
+                    if walked >= max_walk:
+                        _flush_batch()
+                        return s_t0, s_st
+        except OSError:
+            pass
+        _flush_batch()
+        return s_t0, s_st
+
     for t_mode, raw_target in targets:
         rel = _resolve_rel(raw_target, cwd, repo_root, case_insensitive=ci)
         if not rel or (t_mode == "delete" and rel in captured_outs):
             continue
+        p_t = repo_root if rel == "." else (repo_root / rel)
+        if t_mode == "delete" and _safe_is_dir(p_t):
+            has_child_t = any(
+                (r_c := _resolve_rel(rt_c, cwd, repo_root, case_insensitive=ci))
+                and r_c != rel
+                and (rel == "." or r_c.startswith(rel.rstrip("/") + "/"))
+                for m_c, rt_c in targets
+                if m_c == "delete"
+            )
+            if not has_child_t:
+                s_t0, s_st = _sample_dir_prod_files(p_t, allow_untracked_runtime_artifacts=not is_structured_edit_ev)
+                prod_targets_tier0.extend(s_t0)
+                prod_targets_strict.extend(s_st)
+                continue
         if _is_production_source(rel, allow_companion_configs=True, repo_root=repo_root, allow_untracked_runtime_artifacts=not is_structured_edit_ev):
             prod_targets_tier0.append(rel)
         if _is_production_source(rel, allow_companion_configs=False, repo_root=repo_root, allow_untracked_runtime_artifacts=not is_structured_edit_ev):
@@ -2980,17 +3055,6 @@ def evaluate(payload: dict) -> dict:
     if not targets:
         return _allow_with_notice()
 
-    root_groups: dict[Path, list[tuple[str, str]]] = {}
-    fallback_root = cwd_managed if cwd_managed is not None else cwd_repo_root
-    for mode, raw_t in targets:
-        target_root: Path | None = None
-        if raw_t != "<inline-script-write>":
-            p = Path(_expand_tilde(raw_t))
-            if not p.is_absolute():
-                p = eff_cwd / p
-            target_root = _find_managed_root_for_path(p)
-        root_groups.setdefault(target_root if target_root is not None else fallback_root, []).append((mode, raw_t))
-
     def _is_external_scratch_root_delete(t_root: Path, g_targets: list[tuple[str, str]]) -> bool:
         rt = _safe_resolve(t_root)
         if rt is None:
@@ -3027,6 +3091,47 @@ def evaluate(payload: dict) -> dict:
             if _safe_resolve(pd) == rt:
                 return True
         return False
+
+    def _discover_nested_managed_roots(dir_p: Path, max_depth: int = 3, max_roots: int = 16) -> list[Path]:
+        found: list[Path] = []
+        base_r = _safe_resolve(dir_p)
+        if base_r is None or not _safe_is_dir(base_r):
+            return found
+        base_depth = len(base_r.parts)
+        try:
+            for root_s, dirs, _fnames in os.walk(base_r):
+                cur_p = Path(root_s)
+                if cur_p != base_r and _is_managed_repo_dir(cur_p):
+                    found.append(cur_p)
+                    dirs[:] = []
+                    if len(found) >= max_roots:
+                        break
+                    continue
+                if len(cur_p.parts) - base_depth >= max_depth:
+                    dirs[:] = []
+                    continue
+                dirs[:] = sorted(d for d in dirs if d != ".git" and d not in EPHEMERAL_CLEANUP_DIRS)
+        except OSError:
+            pass
+        return found
+
+    root_groups: dict[Path, list[tuple[str, str]]] = {}
+    fallback_root = cwd_managed if cwd_managed is not None else cwd_repo_root
+    for mode, raw_t in targets:
+        target_root: Path | None = None
+        if raw_t != "<inline-script-write>":
+            p = Path(_expand_tilde(raw_t))
+            if not p.is_absolute():
+                p = eff_cwd / p
+            target_root = _find_managed_root_for_path(p)
+            if target_root is None and mode == "delete" and _safe_is_dir(p):
+                if not _is_external_scratch_root_delete(p, [(mode, raw_t)]):
+                    nested_roots = _discover_nested_managed_roots(p)
+                    if nested_roots:
+                        for nr in nested_roots:
+                            root_groups.setdefault(nr, []).append((mode, str(nr)))
+                        continue
+        root_groups.setdefault(target_root if target_root is not None else fallback_root, []).append((mode, raw_t))
 
     kept_roots: list[Path] = []
     for target_root, group_targets in root_groups.items():

@@ -74,6 +74,7 @@ from _harness_common import (  # noqa: E402
     _parse_args,
     _parse_yaml_simple_exact,
     _prime_git_ignored_cache,
+    _read_git_common_dir_fast,
     _read_receipt,
     _receipt_dir,
     _receipt_path,
@@ -540,6 +541,13 @@ _PRESENT_SUBORD_CHECK_PAT = (
 _EXEMPT_ADVISORY_SPLIT_START_PAT = (
     r"^\s*(?:before\s+\w+ing|(?:did|have|has)\s+(?:a\s+|an\s+|the\s+)?(?:\w+\s+){0,2}check)\b"
 )
+_COMPLETED_WORK_LEAD_PAT = (
+    r"^\s*(?:(?:i|we)\s+(?:(?:have|just|also)\s+)*)?"
+    r"(?:added|implemented|refactored|fixed|updated|created|built|wrote|shipped|wired|migrated|"
+    r"changed|removed|deleted|replaced|introduced|moved|renamed|cleaned|resolved|hardened|simplified|"
+    r"split|merged|extracted|ported|patched|upgraded)\b"
+)
+_RELATIVE_CLAUSE_LEAD_PAT = r"^\s*(?:that|which|who|where)\b"
 
 
 def _is_present_subord_check(text: str) -> bool:
@@ -654,6 +662,8 @@ def _has_claim_assertion(text: str, pattern: re.Pattern[str]) -> bool:
                     if j_prev < ci_start - 1 and sent_body[cl_ends[j_prev] : cl_starts[j_prev + 1]].strip() != ",":
                         break
                     prev_cl = cl_texts[j_prev].strip()
+                    if re.match(_RELATIVE_CLAUSE_LEAD_PAT, prev_cl, re.I) or re.match(_COMPLETED_WORK_LEAD_PAT, prev_cl, re.I):
+                        continue
                     if is_and_cl:
                         if (
                             (ADVISORY_SENTENCE_RE.match(prev_cl) and not re.match(_EXEMPT_ADVISORY_SPLIT_START_PAT, prev_cl, re.I))
@@ -677,7 +687,10 @@ def _has_claim_assertion(text: str, pattern: re.Pattern[str]) -> bool:
                     continue
                 if ADVISORY_PREFIX_RE.search(eff_prefix):
                     continue
-                if re.search(_GOVERNING_MODAL_PAT, left_prefix, re.I):
+                if re.search(_GOVERNING_MODAL_PAT, left_prefix, re.I) and not (
+                    re.match(_COMPLETED_WORK_LEAD_PAT, left_prefix, re.I)
+                    and re.search(r"\b(?:that|which|who|when)\s+(?:\w+\s+){0,2}(?:must|should|need(?:s)?\s+to)\b", left_prefix, re.I)
+                ):
                     continue
             elif ADVISORY_SENTENCE_RE.match(full_clause) or ADVISORY_PREFIX_RE.search(raw_clause):
                 continue
@@ -2752,18 +2765,23 @@ def _eval_verification_state(
                     rr_ev = (_safe_resolve(t_repo_p) or t_repo_p) if t_repo_p is not None else None
 
                     def _is_external_scratch_tgt(raw_t: str) -> bool:
-                        if raw_t == "<inline-script-write>" or not _hc.SCRATCH_TARGET_RE.match(raw_t.strip()):
+                        s_t = raw_t.strip()
+                        if s_t == "<inline-script-write>" or not _hc.SCRATCH_TARGET_RE.match(s_t):
                             return False
                         if rr_ev is None:
                             return True
-                        tp_s = _safe_resolve(Path(_expand_tilde(raw_t.strip())))
+                        tp_s = _safe_resolve(Path(_expand_tilde(s_t)))
                         if tp_s is None:
                             return True
                         try:
                             tp_s.relative_to(rr_ev)
                             return False
                         except ValueError:
-                            return True
+                            pass
+                        t_gdir = _read_git_common_dir_fast(tp_s)
+                        if t_gdir is not None and t_gdir == _read_git_common_dir_fast(rr_ev):
+                            return False
+                        return True
 
                     if sh_tgts and all(
                         t != "<inline-script-write>"
@@ -2807,7 +2825,10 @@ def _eval_verification_state(
             unverified = False
     def _check_wakeup_changed(wref_h: str, wref_wt: dict[str, str]) -> set[str]:
         assert eff_root is not None and isinstance(srec_v, dict)
-        ch_w = _git_code_changed_since(eff_root, srec_v, wref_h, wref_wt)
+        ch_w = _git_code_changed_since(
+            eff_root, srec_v, wref_h, wref_wt,
+            for_passing_verif=bool(srec_v.get("turn_wakeup_ref_clean") is True),
+        )
         if cur_tfp and cur_tfp == str(srec_v.get("turn_wakeup_dirty_fp") or ""):
             if srec_v.get("turn_wakeup_ref_clean") is not True:
                 ls_h_d = str(srec_v.get("last_stop_head") or "")

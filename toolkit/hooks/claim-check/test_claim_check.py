@@ -7286,11 +7286,11 @@ class ClaimCheckTests(unittest.TestCase):
                 if managed:
                     (r / "specs/changes/c1/specs/core").mkdir(parents=True)
                     (r / "specs/changes/c1/proposal.md").write_text(
-                        "# C1\n\n## Why\nFix core.\n\n## What changes\n- Fix.\n\n## Non-goals\n- None.\n\n## Decisions needing sign-off\n- [x] [DEC-01] ok\n",
+                        "# C1\n\n## Why\nFix core behavior in src/a.py and verify cleanly so production tests stay green.\n\n## What changes\n- Fix value A.\n\n## Non-goals\n- None.\n\n## Decisions needing sign-off\n- [x] [DEC-01] ok\n",
                         encoding="utf-8",
                     )
                     (r / "specs/changes/c1/specs/core/spec.md").write_text(
-                        "## ADDED Requirements\n\n### [REQ-CORE-001] Value A\nSystem SHALL return 2.\n\n#### Scenario: ok\n- WHEN called\n- THEN 2\n",
+                        "# Core (Delta)\n\n## Purpose\nTracks core value.\n\n## ADDED Requirements\n\n### Requirement: [REQ-CORE-001] Value A\nThe system SHALL return 2.\n\n#### Scenario: ok\n- WHEN called\n- THEN 2\n",
                         encoding="utf-8",
                     )
                     (r / "specs/changes/c1/tasks.md").write_text(
@@ -7326,7 +7326,8 @@ class ClaimCheckTests(unittest.TestCase):
                         fp_w = "src/a.py" if rel_write else str(r / "src/a.py")
                         ti = {"command": v} if k == "Bash" else ({"file_path": fp_w, "content": v} if k == "Write" else {"prompt": v})
                         tp.write_text("\n".join(json.dumps(x) for x in rows) + "\n", encoding="utf-8")
-                        _inv(guard_hook, {"hook_event_name": "PreToolUse", "cwd": str(r), "session_id": f"s_{tag}", "transcript_path": str(tp), "tool_name": k, "tool_use_id": cid, "tool_input": ti}, r, e)
+                        pre_res = _inv(guard_hook, {"hook_event_name": "PreToolUse", "cwd": str(r), "session_id": f"s_{tag}", "transcript_path": str(tp), "tool_name": k, "tool_use_id": cid, "tool_input": ti}, r, e)
+                        self.assertEqual(pre_res, {}, f"Unexpected guard denial in {tag}/{cid}: {pre_res}")
                         out = "ok"
                         if k == "Bash":
                             q = subprocess.run(v, shell=True, cwd=r, env=e, text=True, capture_output=True)
@@ -7402,6 +7403,135 @@ class ClaimCheckTests(unittest.TestCase):
             ]
             tp_lk.write_text("\n".join(json.dumps(x) for x in rows_lk) + "\n", encoding="utf-8")
             self.assertEqual(_inv(HOOK, {"hook_event_name": "Stop", "cwd": str(r_lk), "session_id": "slk", "transcript_path": str(tp_lk), "last_assistant_message": "All tests pass."}, r_lk, e_lk).get("decision"), "block")
+
+    def test_2db3ecc_p1_remote_revert_wakeup_revert_ff_merge_worktree_write_and_relative_comma_claims(self) -> None:
+        """Regressions for 2db3ecc Opus P1-1/P1-2/P1-3 and Carbon P1-3/P1-4."""
+        py = sys.executable
+        guard_hook = Path(__file__).resolve().parents[1] / "guard-check" / "guard_check.py"
+        ut = f"{py} -m unittest discover -s tests"
+
+        # 1. Opus P1-3: completed-action lead + relative clause comma claims BLOCK while true advisories stay 0 FP
+        for must_claim in (
+            "Added a guard that checks whether the config is valid, and all tests pass.",
+            "I added a guard that checks whether the config is valid, and all tests pass.",
+            "Implemented the health probe, which reports whether the DB is up, and all tests pass.",
+            "Refactored the client that must retry on 503, and all tests pass.",
+            "Added a field that must be present and all tests pass.",
+        ):
+            self.assertTrue(claims_success(must_claim), f"Opus P1-3 FN: {must_claim}")
+        for non_claim in (
+            "Please make sure the build succeeds, and all tests pass.",
+            "Before committing, make sure the build succeeds, and all tests pass.",
+            "Please make sure the config is valid, the build succeeds, and all tests pass.",
+            "Check whether the linter passes, and all tests pass.",
+            "You should verify that the build succeeds, and all tests pass.",
+            "It checks whether the config is valid, and all tests pass.",
+        ):
+            self.assertFalse(claims_success(non_claim), f"Opus P1-3 FP: {non_claim}")
+
+        with tempfile.TemporaryDirectory() as td_s:
+            td = Path(td_s)
+            env_base = dict(
+                os.environ,
+                HOME=str(td / "home"),
+                PYTHONDONTWRITEBYTECODE="1",
+                TOOLKIT_GUARD_MODE="enforce",
+                GIT_AUTHOR_NAME="t",
+                GIT_AUTHOR_EMAIL="t@t",
+                GIT_COMMITTER_NAME="t",
+                GIT_COMMITTER_EMAIL="t@t",
+            )
+            (td / "home").mkdir()
+
+            def _inv(hook_p: Path, payload: dict, cwd_p: Path, e: dict[str, str]) -> dict:
+                r = subprocess.run([py, str(hook_p)], cwd=cwd_p, env=e, input=json.dumps(payload), text=True, capture_output=True, check=True)
+                return json.loads(r.stdout) if r.stdout.strip() else {}
+
+            def _run(r: Path, tag: str, steps: list[tuple[str, str]], msg: str) -> dict:
+                e = dict(env_base, TOOLKIT_GUARD_DIR=str(td / f"g_{tag}"))
+                tp = td / f"tp_{tag}.jsonl"
+                rows: list[dict] = [{"type": "user", "uuid": "u1", "message": {"content": "go"}}]
+                for i, (k, v) in enumerate(steps):
+                    cid = f"c{i}"
+                    if k == "sub":
+                        subprocess.run(v, shell=True, cwd=r, env=e, check=True, capture_output=True)
+                        rows.append({"type": "user", "uuid": f"w{i}", "message": {"content": "<task-notification>done</task-notification>"}})
+                    elif k == "stop":
+                        rows.append({"type": "assistant", "message": {"content": [{"type": "text", "text": v}]}})
+                        tp.write_text("\n".join(json.dumps(x) for x in rows) + "\n", encoding="utf-8")
+                        _inv(HOOK, {"hook_event_name": "Stop", "cwd": str(r), "session_id": f"s_{tag}", "transcript_path": str(tp), "last_assistant_message": v}, r, e)
+                    else:
+                        ti = {"command": v} if k == "Bash" else ({"file_path": str(r / "src/a.py"), "content": v} if k == "Write" else {"prompt": v})
+                        tp.write_text("\n".join(json.dumps(x) for x in rows) + "\n", encoding="utf-8")
+                        pre_res = _inv(guard_hook, {"hook_event_name": "PreToolUse", "cwd": str(r), "session_id": f"s_{tag}", "transcript_path": str(tp), "tool_name": k, "tool_use_id": cid, "tool_input": ti}, r, e)
+                        self.assertEqual(pre_res, {}, f"Unexpected guard denial in {tag}/{cid}: {pre_res}")
+                        out = "ok"
+                        if k == "Bash":
+                            q = subprocess.run(v, shell=True, cwd=r, env=e, text=True, capture_output=True)
+                            out = (q.stdout + q.stderr) or "ok"
+                        elif k == "Write":
+                            (r / "src/a.py").write_text(v, encoding="utf-8")
+                        rows.append({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": cid, "name": k, "input": ti}]}})
+                        rows.append({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": cid, "content": out, "is_error": False}]}})
+                rows.append({"type": "assistant", "message": {"content": [{"type": "text", "text": msg}]}})
+                tp.write_text("\n".join(json.dumps(x) for x in rows) + "\n", encoding="utf-8")
+                return _inv(HOOK, {"hook_event_name": "Stop", "cwd": str(r), "session_id": f"s_{tag}", "transcript_path": str(tp), "last_assistant_message": msg}, r, e)
+
+            def _mk_remote_repo(name: str) -> tuple[Path, Path]:
+                orig = td / f"{name}_orig.git"
+                subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(orig)], check=True)
+                r = td / name
+                (r / "src").mkdir(parents=True); (r / "tests").mkdir()
+                (r / "src/__init__.py").write_text(""); (r / "src/a.py").write_text("A = 1\n"); (r / "src/b.py").write_text("B = 1\n")
+                (r / "tests/test_a.py").write_text("import unittest\nfrom src.a import A\nclass T(unittest.TestCase):\n  def test_a(self): self.assertEqual(A, 2)\n")
+                subprocess.run(f"git init -q -b main && git add . && git commit -qm m0 && git remote add origin {orig} && git push -qu origin main", shell=True, cwd=r, env=env_base, check=True, capture_output=True)
+                return r, orig
+
+            # 2. Opus P1-1: pre-session unpushed fix reverted with origin/main behind, & cherry-pick pushed origin/brk -> BLOCK; clean pull -> ALLOW
+            r1, _ = _mk_remote_repo("op11_rev")
+            (r1 / "src/a.py").write_text("A = 2\n")
+            subprocess.run("git add src/a.py && git commit -qm pre_fix", shell=True, cwd=r1, env=env_base, check=True, capture_output=True)
+            self.assertEqual(_run(r1, "op11_rev", [("Bash", ut), ("Bash", "git revert --no-edit HEAD")], "Reverted; all tests pass.").get("decision"), "block")
+
+            r2, _ = _mk_remote_repo("op11_cp")
+            subprocess.run("git checkout -qb brk && echo 'B = SYN(' > src/b.py && git commit -qam brk && git push -qu origin brk && git checkout -q main", shell=True, cwd=r2, env=env_base, check=True, capture_output=True)
+            (r2 / "src/a.py").write_text("A = 2\n")
+            subprocess.run("git add src/a.py && git commit -qm pre_fix", shell=True, cwd=r2, env=env_base, check=True, capture_output=True)
+            self.assertEqual(_run(r2, "op11_cp", [("Bash", ut), ("Bash", "git cherry-pick origin/brk")], "Picked; all tests pass.").get("decision"), "block")
+
+            r3, orig3 = _mk_remote_repo("op11_pull")
+            peer3 = td / "peer3"
+            subprocess.run(["git", "clone", "-q", str(orig3), str(peer3)], env=env_base, check=True)
+            (peer3 / "src/b.py").write_text("B = 2\n")
+            subprocess.run("git add . && git commit -qm up && git push -q origin main", shell=True, cwd=peer3, env=env_base, check=True, capture_output=True)
+            (r3 / "src/a.py").write_text("A = 2\n")
+            subprocess.run("git add src/a.py && git commit -qm fix", shell=True, cwd=r3, env=env_base, check=True, capture_output=True)
+            self.assertNotEqual(_run(r3, "op11_pull", [("Bash", ut), ("Bash", "git pull -q --no-rebase --no-edit origin main")], "Pulled; all tests pass.").get("decision"), "block")
+
+            # 3. Opus P1-2: woken bg agent runs git revert --no-edit HEAD -> BLOCK
+            r4, _ = _mk_remote_repo("op12_wake")
+            self.assertEqual(
+                _run(r4, "op12_wake", [("Write", "A = 2\n"), ("Bash", "git add src/a.py && git commit -qm fix"), ("Bash", ut), ("Agent", "x"), ("stop", "Waiting."), ("sub", "git revert --no-edit HEAD")], "Fixed; all tests pass.").get("decision"),
+                "block",
+            )
+
+            # 4. Carbon P1-3: fast-forward git merge wip-broken after verify -> BLOCK
+            r5 = td / "cp13_ff"; (r5 / "src").mkdir(parents=True); (r5 / "tests").mkdir()
+            (r5 / "src/__init__.py").write_text(""); (r5 / "src/a.py").write_text("A = 1\n"); (r5 / "src/b.py").write_text("B = 1\n")
+            (r5 / "tests/test_a.py").write_text("import unittest\nclass T(unittest.TestCase):\n  def test_ok(self): self.assertTrue(True)\n")
+            subprocess.run("git init -q -b main && git add . && git commit -qm c0 && git checkout -qb wip-broken && echo 'B = BAD' > src/b.py && git commit -qam wip && git checkout -q main", shell=True, cwd=r5, env=env_base, check=True, capture_output=True)
+            self.assertEqual(_run(r5, "cp13_ff", [("Write", "A = 2\n"), ("Bash", ut), ("Bash", "git merge wip-broken")], "Merged wip-broken and all tests pass.").get("decision"), "block")
+
+            # 5. Carbon P1-4: shell write targeting linked /tmp worktree -> Stop BLOCK
+            r6 = td / "cp14_main"; (r6 / "src").mkdir(parents=True); (r6 / "src/a.py").write_text("A = 1\n")
+            subprocess.run("git init -q -b main && git add . && git commit -qm c0", shell=True, cwd=r6, env=env_base, check=True, capture_output=True)
+            wt6 = Path(tempfile.mkdtemp(prefix="wt_cp14_", dir="/tmp"))
+            try:
+                subprocess.run(["git", "worktree", "add", "-qb", "feat-wt6", str(wt6)], cwd=r6, env=env_base, check=True, capture_output=True)
+                self.assertEqual(_run(r6, "cp14_wt", [("Bash", f"echo 'A = 999' > {wt6}/src/a.py")], "Updated worktree and all tests pass.").get("decision"), "block")
+            finally:
+                if wt6.exists():
+                    subprocess.run(["rm", "-rf", str(wt6)], check=False)
 
 
 if __name__ == "__main__":
