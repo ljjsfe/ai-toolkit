@@ -820,6 +820,73 @@ def _proposal_unchecked_decisions(proposal: Path) -> list[str]:
     return found
 
 
+def _proposal_open_dec_keys(proposal: Path) -> list[str]:
+    """Return canonical open sign-off identifiers (`DEC-NN` or trimmed item text) from a proposal."""
+    if not _safe_is_file(proposal):
+        return []
+    txt = _strip_markdown_fences(_safe_read_text(proposal))
+    keys: set[str] = {m.upper() for m in UNCHECKED_DEC_RE.findall(txt)}
+    for item in _proposal_unchecked_decisions(proposal):
+        m = re.search(r"\[(DEC-[A-Z0-9-]+)\]", item, re.I)
+        keys.add(m.group(1).upper() if m else item.strip())
+    return sorted(keys)
+
+
+def _snapshot_active_proposals(repo_root: Path) -> dict[str, list[str]]:
+    """Snapshot all non-archive `changes/<slug>/proposal.md` files on disk -> sorted open DEC keys."""
+    rr = _safe_resolve(repo_root) or repo_root
+    snap: dict[str, list[str]] = {}
+    for changes_root in (repo_root / "openspec" / "changes", repo_root / "specs" / "changes", repo_root / "changes"):
+        if not _safe_is_dir(changes_root):
+            continue
+        try:
+            entries = sorted(changes_root.iterdir())
+        except OSError:
+            continue
+        for d in entries:
+            if not _safe_is_dir(d) or d.name == "archive" or d.name.startswith("."):
+                continue
+            prop = d / "proposal.md"
+            if not _safe_is_file(prop):
+                continue
+            rp = _safe_resolve(prop) or prop
+            try:
+                rel = rp.relative_to(rr).as_posix()
+            except ValueError:
+                continue
+            snap[rel] = _proposal_open_dec_keys(prop)
+    return snap
+
+
+def _check_same_turn_proposal_invariant(repo_root: Path, srec: dict) -> tuple[str | None, set[str]]:
+    """Language-agnostic disk invariant: block same-turn self-approval of newly-added `[DEC-NN]` & newly-created proposals."""
+    start_props = srec.get("turn_start_proposals")
+    if not isinstance(start_props, dict):
+        return None, set()
+    added_decs = srec.get("turn_added_decs") if isinstance(srec.get("turn_added_decs"), dict) else {}
+    cur_props = _snapshot_active_proposals(repo_root)
+    for rel in sorted(added_decs):
+        expected = {str(x) for x in (added_decs.get(rel) or []) if x}
+        if not expected:
+            continue
+        cur_open = set(cur_props.get(rel) or [])
+        missing = sorted(expected - cur_open)
+        if missing:
+            return (
+                f"Blocked: `{rel}` had newly added unchecked sign-off item(s) ({', '.join(missing[:3])}) earlier in this turn "
+                "that were checked off or removed within the same turn without human approval. "
+                "Restore them and wait for the human's reply in the next turn.",
+                set(),
+            )
+    newly_created: set[str] = set()
+    for rel in set(cur_props) - set(start_props):
+        ch_rel = rel.rsplit("/proposal.md", 1)[0]
+        slug = ch_rel.rsplit("/", 1)[-1]
+        newly_created.add(ch_rel)
+        newly_created.add(slug)
+    return None, newly_created
+
+
 def _change_phase(change: Path) -> str:
     """Return lowercased `phase:` from `<change>/.openspec.yaml` (empty string if unset)."""
     mod = _load_spec_check()

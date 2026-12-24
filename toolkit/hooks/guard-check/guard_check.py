@@ -37,7 +37,6 @@ from _harness_common import (  # noqa: E402
     CHECKED_DEC_RE,
     EDIT_TOOLS,
     EXEC_TOOLS,
-    INPUT_REDIRECT_RE,
     LIVING_SPEC_PATH_RE,
     PATCH_FILE_RE,
     REDIRECT_RE,
@@ -47,6 +46,7 @@ from _harness_common import (  # noqa: E402
     UNCHECKED_DEC_RE,
     _canonicalize_on_disk,
     _change_declared_files,
+    _check_same_turn_proposal_invariant,
     _collect_failed_call_ids,
     _command_of,
     _discover_active_change_dirs,
@@ -81,6 +81,7 @@ from _harness_common import (  # noqa: E402
     _safe_is_file,
     _safe_read_text,
     _safe_resolve,
+    _snapshot_active_proposals,
     _strip_markdown_fences,
     _tool_cwd,
     _write_receipt,
@@ -106,14 +107,9 @@ from _harness_git import (  # noqa: E402
 )
 from _harness_shell import (  # noqa: E402
     _DOCKER_GLOBAL_VALUE_FLAGS,
-    _consume_var_assignments,
-    _decode_ansi_c_quotes,
     _expand_shell_vars_rich as _expand_shell_vars,
-    _expand_tokens_with_wordsplit,
-    _extract_cmd_substitutions,
     _extract_codex_exec_calls,
     _extract_git_head_revert_paths_from_tokens,
-    _extract_herestring_texts,
     _extract_nested_shell_scripts,
     _extract_quoted_bracket_vals,
     _extract_redir_matches,
@@ -122,8 +118,6 @@ from _harness_shell import (  # noqa: E402
     _find_roots_before_predicates,
     _find_secret_names,
     _find_targets_only_ephemeral,
-    _fold_large_shell_literals_with_map,
-    _format_printf_args,
     _git_subcommand,
     _git_subcommand_with_cwd,
     _has_glob_meta,
@@ -131,6 +125,7 @@ from _harness_shell import (  # noqa: E402
     _is_output_capture_redirect,
     _non_flag_args,
     _parse_heredocs,
+    _render_simple_printf,
     _shlex_tokens,
     _split_segments,
     _split_segments_with_scopes,
@@ -138,12 +133,12 @@ from _harness_shell import (  # noqa: E402
     _strip_shell_wrappers as _strip_env_and_sudo,
     _strip_sql_literals_and_comments,
     _strip_subshell_parens,
-    _subst_known_dir_cmdsubsts,
     _unfold_literals,
     _unfold_small_literals,
-    extract_node_script_info,
-    extract_python_ast_info,
     extract_shell_write_targets as _extract_shell_write_targets,
+    inspect_node_rule1,
+    inspect_python_rule1,
+    iter_parsed_shell_segments,
 )
 
 PROTECTED_BRANCH_TARGETS = frozenset({"main", "master", "refs/heads/main", "refs/heads/master"})
@@ -1073,31 +1068,21 @@ def _check_global_cmd(
     _inherited_stdin: str | None = None,
     _folded_map: dict[str, str] | None = None,
 ) -> str | None:
-    """Rule 1 static safety tripwire over normalized shell segments (pair with OS sandboxes for adversarial isolation)."""
+    """Rule 1 static safety tripwire over shared `iter_parsed_shell_segments` (pair with OS sandboxes for adversarial isolation)."""
     if _depth > 3 or not cmd or not cmd.strip():
         return None
 
-    marked, heredocs = _parse_heredocs(cmd)
-    folded_map: dict[str, str] = dict(_folded_map) if _folded_map else {}
-    cleaned_cmd, folded_map = _fold_large_shell_literals_with_map(marked, _out_map=folded_map)
-    hd_by_idx = {hd["idx"]: hd for hd in heredocs}
-    cur_cwd = cwd or repo_root
-    dir_stack: list[Path] = []
     dirty_cache: list[bool] = []
     home_res = _safe_resolve(Path.home())
     repo_res = _safe_resolve(repo_root)
-    global_vars: dict[str, str] = {"HOME": str(Path.home()), "PWD": str(cur_cwd)}
-    if _safe_exists(repo_root / ".git"):
-        global_vars["GIT_TOPLEVEL"] = str(repo_root)
-    scope_stack: list[tuple[Path, list[Path], dict[str, str]]] = []
 
     def _has_dirty() -> bool:
         if not dirty_cache:
             dirty_cache.append(bool(_git_dirty_files(repo_root)))
         return dirty_cache[0]
 
-    def _is_catastrophic_dir_target(raw_t: str) -> bool:
-        for cand in _expand_shell_vars(raw_t, global_vars):
+    def _is_catastrophic_dir_target(raw_t: str, seg_cwd: Path, seg_vars: dict[str, str]) -> bool:
+        for cand in _expand_shell_vars(raw_t, seg_vars):
             exp_t = _expand_tilde(cand)
             if exp_t in ("*", "**", "./*", "./**"):
                 base_t = "."
@@ -1109,7 +1094,7 @@ def _check_global_cmd(
                 return True
             p_t = Path(base_t)
             if not p_t.is_absolute():
-                p_t = cur_cwd / p_t
+                p_t = seg_cwd / p_t
             rp_t = _safe_resolve(p_t)
             if rp_t is None:
                 continue
@@ -1129,268 +1114,198 @@ def _check_global_cmd(
                     pass
         return False
 
-    def _inspect_python_code(py_code: str) -> str | None:
-        py_info = extract_python_ast_info(py_code, cwd=cur_cwd, repo_root=repo_root)
-        if py_info is None:
-            return None
-        py_writes, py_sub_cmds, py_dels = py_info
-        for sub_c, sub_cwd in py_sub_cmds:
-            err = _check_global_cmd(sub_c, repo_root, cwd=sub_cwd or cur_cwd, _depth=_depth + 1)
+    def _inspect_inline_rule1(lang: str, code: str, seg_cwd: Path, seg_vars: dict[str, str]) -> str | None:
+        secrets, dels, sub_cmds = inspect_python_rule1(code) if lang == "Python" else inspect_node_rule1(code)
+        for sub_c in sub_cmds:
+            err = _check_global_cmd(sub_c, repo_root, cwd=seg_cwd, _depth=_depth + 1)
             if err:
                 return err
-        for del_t in py_dels:
-            if _is_catastrophic_dir_target(del_t):
-                return f"Blocked: catastrophic recursive delete `{del_t}` in Python script requires explicit human confirmation."
+        for del_t in dels:
+            if _is_catastrophic_dir_target(del_t, seg_cwd, seg_vars):
+                return f"Blocked: catastrophic recursive delete `{del_t}` in {lang} script requires explicit human confirmation."
             if _is_secret_path(del_t):
-                return f"Blocked: deleting secret/key file `{del_t}` in Python script is forbidden."
-        for _, w_t in py_writes:
-            if w_t != "<inline-script-write>" and _is_secret_path(w_t):
-                return f"Blocked: modifying secret/key file `{w_t}` in Python script is forbidden."
-        return None
-
-    def _inspect_node_code(js_code: str) -> str | None:
-        js_writes, js_cmds, js_dels = extract_node_script_info(js_code, cwd=cur_cwd, repo_root=repo_root)
-        for n_cmd in js_cmds:
-            err = _check_global_cmd(n_cmd, repo_root, cwd=cur_cwd, _depth=_depth + 1)
-            if err:
-                return err
-        for del_t in js_dels:
-            if _is_catastrophic_dir_target(del_t):
-                return f"Blocked: catastrophic recursive delete `{del_t}` in Node script requires explicit human confirmation."
-            if _is_secret_path(del_t):
-                return f"Blocked: deleting secret/key file `{del_t}` in Node script is forbidden."
-        for _, w_t in js_writes:
-            if w_t != "<inline-script-write>" and _is_secret_path(w_t):
-                return f"Blocked: modifying secret/key file `{w_t}` in Node script is forbidden."
+                return f"Blocked: deleting secret/key file `{del_t}` in {lang} script is forbidden."
+        for sec_t in secrets:
+            return f"Blocked: modifying secret/key file `{sec_t}` in {lang} script is forbidden."
         return None
 
     prev_pipe_text: str | None = None
     prev_find_roots: list[str] = []
     prev_find_secrets: list[str] = []
     prev_sep = ""
-    for raw_seg, enters, exits, sep_after in _split_segments_with_scopes(cleaned_cmd, folded=True):
-        for _ in range(enters):
-            scope_stack.append((cur_cwd, list(dir_stack), dict(global_vars)))
-        try:
-            seg = _strip_subshell_parens(raw_seg)
-            if not seg:
-                prev_pipe_text, prev_find_roots, prev_find_secrets, prev_sep = None, [], [], sep_after
-                continue
-            seg_hd_ids = re.findall(r"<<HEREDOC_(\d+)", seg) if "<<HEREDOC_" in seg else []
-            seg_clean = re.sub(r"<<HEREDOC_\d+", " ", seg) if seg_hd_ids else seg
-            if "$'" in seg_clean:
-                seg_clean = _decode_ansi_c_quotes(seg_clean)
-            seg_clean, hs_texts = _extract_herestring_texts(seg_clean, global_vars)
-            if folded_map and hs_texts:
-                hs_texts = [_unfold_literals(h, folded_map) for h in hs_texts]
+    for info in iter_parsed_shell_segments(cmd, cwd=cwd or repo_root, repo_root=repo_root, folded_map=_folded_map):
+        sep_after = str(info.get("sep_after") or "")
+        if info.get("empty"):
+            prev_pipe_text, prev_find_roots, prev_find_secrets, prev_sep = None, [], [], sep_after
+            continue
+        seg_cwd = info["cwd"] if isinstance(info.get("cwd"), Path) else (cwd or repo_root)
+        seg_vars: dict[str, str] = dict(info["env_vars"])  # type: ignore[arg-type]
+        fmap: dict[str, str] = info["folded_map"]  # type: ignore[assignment]
 
-            for sub_cmd in _extract_cmd_substitutions(seg_clean):
-                err = _check_global_cmd(sub_cmd, repo_root, cwd=cur_cwd, _depth=_depth + 1, _folded_map=folded_map)
+        for sub_cmd in info["cmd_substs"]:  # type: ignore[attr-defined]
+            err = _check_global_cmd(str(sub_cmd), repo_root, cwd=seg_cwd, _depth=_depth + 1, _folded_map=fmap)
+            if err:
+                return err
+
+        if info.get("is_assign_only") or info.get("is_cd_op"):
+            prev_pipe_text, prev_find_roots, prev_find_secrets, prev_sep = None, [], [], sep_after
+            continue
+
+        exp_tokens = list(info["tokens"])  # type: ignore[arg-type]
+        prog = str(info["prog"])
+        rest = list(info["rest"])  # type: ignore[arg-type]
+        seg_hd_ids = list(info["hd_ids"])  # type: ignore[arg-type]
+        hd_by_idx: dict[str, dict[str, str]] = info["hd_by_idx"]  # type: ignore[assignment]
+        hs_texts = list(info["hs_texts"])  # type: ignore[arg-type]
+        input_redirs = list(info["input_redirs"])  # type: ignore[arg-type]
+
+        # Direct `find <catastrophic|secret> | xargs rm` check (`_strip_shell_wrappers` unwraps `xargs` to `rm`)
+        if prev_sep == "|" and (prev_find_roots or prev_find_secrets) and prog in ("rm", "unlink"):
+            for sn in prev_find_secrets:
+                return f"Blocked: deleting secret/key target `{sn}` via `find | xargs rm` is forbidden."
+            for fr in prev_find_roots:
+                if _is_catastrophic_dir_target(fr, seg_cwd, seg_vars):
+                    return f"Blocked: catastrophic `find {fr} | xargs rm` requires explicit human confirmation."
+
+        in_file_texts = [_read_local_text_file(_expand_shell_vars(in_raw, seg_vars)[0], seg_cwd) for in_raw in input_redirs if in_raw]
+        stdin_texts: list[str] = list(hs_texts) + in_file_texts
+        if prev_sep == "|" and prev_pipe_text:
+            stdin_texts.append(prev_pipe_text)
+        if _inherited_stdin:
+            stdin_texts.append(_inherited_stdin)
+        for hd_id in seg_hd_ids:
+            if hd_id in hd_by_idx:
+                stdin_texts.append(hd_by_idx[hd_id]["body"])
+        joined_stdin = "\n".join(t for t in stdin_texts if t) or None
+
+        if joined_stdin:
+            if prog in SHELL_PROGS:
+                err = _check_global_cmd(joined_stdin, repo_root, cwd=seg_cwd, _depth=_depth + 1)
                 if err:
                     return err
-
-            raw_toks_g = [_unfold_small_literals(t, folded_map) for t in _shlex_tokens(seg_clean)] if folded_map else _shlex_tokens(seg_clean)
-            if _consume_var_assignments(raw_toks_g, global_vars, raw_seg=seg_clean):
-                prev_pipe_text, prev_find_roots, prev_find_secrets, prev_sep = None, [], [], sep_after
-                continue
-
-            in_file_texts: list[str] = []
-            seg_no_in = seg_clean
-            in_matches = _extract_redir_matches(seg_clean, regex=INPUT_REDIRECT_RE, folded_map=folded_map)
-            for m_i, _ in reversed(in_matches):
-                seg_no_in = seg_no_in[: m_i.start()] + " " + seg_no_in[m_i.end() :]
-
-            seg_vars = dict(global_vars)
-            seg_vars["PWD"] = str(cur_cwd)
-            seg_no_in = _subst_known_dir_cmdsubsts(seg_no_in, seg_vars)
-            raw_toks_in = [_unfold_small_literals(t, folded_map) for t in _shlex_tokens(seg_no_in)] if folded_map else _shlex_tokens(seg_no_in)
-            for rt in raw_toks_in:
-                if not re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", rt):
-                    break
-                k, _, v = rt.partition("=")
-                if "$(" not in v and "`" not in v:
-                    seg_vars[k] = _expand_tilde(_expand_shell_vars(v, seg_vars)[0])
-            for _, in_raw in in_matches:
-                if in_raw:
-                    in_file_texts.append(_read_local_text_file(_expand_shell_vars(in_raw, seg_vars)[0], cur_cwd))
-
-            pre_toks = _strip_env_and_sudo(raw_toks_in)
-            exp_tokens = _expand_tokens_with_wordsplit(seg_no_in, pre_toks, seg_vars)
-            prog = "." if (exp_tokens and exp_tokens[0] == ".") else (Path(exp_tokens[0]).name if exp_tokens else "")
-            rest = exp_tokens[1:] if exp_tokens else []
-
-            # Direct `find <catastrophic|secret> | xargs rm` check (note `_strip_env_and_sudo` unwraps `xargs` to `rm`)
-            if prev_sep == "|" and (prev_find_roots or prev_find_secrets) and prog in ("rm", "unlink"):
-                for sn in prev_find_secrets:
-                    return f"Blocked: deleting secret/key target `{sn}` via `find | xargs rm` is forbidden."
-                for fr in prev_find_roots:
-                    if _is_catastrophic_dir_target(fr):
-                        return f"Blocked: catastrophic `find {fr} | xargs rm` requires explicit human confirmation."
-
-            if prog in ("cd", "pushd"):
-                if prog == "pushd":
-                    dir_stack.append(cur_cwd)
-                pos_cd = _non_flag_args(rest)
-                if not pos_cd:
-                    cur_cwd = Path.home()
-                elif "$" not in pos_cd[0]:
-                    p_d = Path(pos_cd[0])
-                    cur_cwd = p_d if p_d.is_absolute() else (cur_cwd / p_d)
-                global_vars["PWD"] = str(cur_cwd)
-                prev_pipe_text, prev_find_roots, prev_find_secrets, prev_sep = None, [], [], sep_after
-                continue
-            if prog == "popd":
-                if dir_stack:
-                    cur_cwd = dir_stack.pop()
-                    global_vars["PWD"] = str(cur_cwd)
-                prev_pipe_text, prev_find_roots, prev_find_secrets, prev_sep = None, [], [], sep_after
-                continue
-
-            stdin_texts: list[str] = list(hs_texts) + in_file_texts
-            if prev_sep == "|" and prev_pipe_text:
-                stdin_texts.append(prev_pipe_text)
-            if _inherited_stdin:
-                stdin_texts.append(_inherited_stdin)
-            for hd_id in seg_hd_ids:
-                if hd_id in hd_by_idx:
-                    stdin_texts.append(hd_by_idx[hd_id]["body"])
-            joined_stdin = "\n".join(t for t in stdin_texts if t) or None
-
-            if joined_stdin:
-                if prog in SHELL_PROGS:
-                    err = _check_global_cmd(joined_stdin, repo_root, cwd=cur_cwd, _depth=_depth + 1)
-                    if err:
-                        return err
-                elif prog.startswith("python"):
-                    err = _inspect_python_code(joined_stdin)
-                    if err:
-                        return err
-                elif prog == "node":
-                    err = _inspect_node_code(joined_stdin)
-                    if err:
-                        return err
-
-            if prog.startswith("python"):
-                for idx_c, tok in enumerate(rest):
-                    if (tok == "-c" or (tok.startswith("-") and not tok.startswith("--") and "c" in tok[1:])) and idx_c + 1 < len(rest):
-                        err = _inspect_python_code(_unfold_literals(rest[idx_c + 1], folded_map))
-                        if err:
-                            return err
-                        break
+            elif prog.startswith("python"):
+                err = _inspect_inline_rule1("Python", joined_stdin, seg_cwd, seg_vars)
+                if err:
+                    return err
             elif prog == "node":
-                for idx_e, tok in enumerate(rest):
-                    if tok in ("-e", "--eval", "-p", "--print") and idx_e + 1 < len(rest):
-                        err = _inspect_node_code(_unfold_literals(rest[idx_e + 1], folded_map))
-                        if err:
-                            return err
-                        break
-
-            for nested in _extract_nested_shell_scripts(exp_tokens, folded_map=folded_map):
-                err = _check_global_cmd(nested, repo_root, cwd=cur_cwd, _depth=_depth + 1, _inherited_stdin=joined_stdin, _folded_map=folded_map)
+                err = _inspect_inline_rule1("Node", joined_stdin, seg_cwd, seg_vars)
                 if err:
                     return err
 
-            if prog == "rm":
-                is_rec_rm = any(
-                    t == "--recursive" or (t.startswith("-") and not t.startswith("--") and ("r" in t[1:] or "R" in t[1:]))
-                    for t in rest
-                )
-                if is_rec_rm:
-                    for raw_t in _non_flag_args(rest):
-                        if _is_catastrophic_dir_target(raw_t):
-                            return f"Blocked: catastrophic recursive delete `{raw_t}` requires explicit human confirmation."
-            if prog == "shred":
+        if prog.startswith("python"):
+            for idx_c, tok in enumerate(rest):
+                if (tok == "-c" or (tok.startswith("-") and not tok.startswith("--") and "c" in tok[1:])) and idx_c + 1 < len(rest):
+                    err = _inspect_inline_rule1("Python", _unfold_literals(rest[idx_c + 1], fmap), seg_cwd, seg_vars)
+                    if err:
+                        return err
+                    break
+        elif prog == "node":
+            for idx_e, tok in enumerate(rest):
+                if tok in ("-e", "--eval", "-p", "--print") and idx_e + 1 < len(rest):
+                    err = _inspect_inline_rule1("Node", _unfold_literals(rest[idx_e + 1], fmap), seg_cwd, seg_vars)
+                    if err:
+                        return err
+                    break
+
+        for nested in _extract_nested_shell_scripts(exp_tokens, folded_map=fmap):
+            err = _check_global_cmd(nested, repo_root, cwd=seg_cwd, _depth=_depth + 1, _inherited_stdin=joined_stdin, _folded_map=fmap)
+            if err:
+                return err
+
+        if prog == "rm":
+            is_rec_rm = any(
+                t == "--recursive" or (t.startswith("-") and not t.startswith("--") and ("r" in t[1:] or "R" in t[1:]))
+                for t in rest
+            )
+            if is_rec_rm:
                 for raw_t in _non_flag_args(rest):
-                    if _is_secret_path(raw_t) or _is_catastrophic_dir_target(raw_t):
-                        return f"Blocked: `shred` on protected target `{raw_t}` is forbidden."
-            if prog == "find":
-                has_find_del = "-delete" in rest or any(_find_exec_is_pure_rm_placeholder(cl) for cl in _find_extract_exec_clauses(rest))
-                if has_find_del and not _find_targets_only_ephemeral(rest):
-                    for sec_n in _find_secret_names(rest):
-                        return f"Blocked: `find` deleting secret/key target `{sec_n}` is forbidden."
-                    for fr in _find_roots_before_predicates(rest):
-                        if _is_catastrophic_dir_target(fr):
-                            return f"Blocked: catastrophic `find {fr} -delete` requires explicit human confirmation."
+                    if _is_catastrophic_dir_target(raw_t, seg_cwd, seg_vars):
+                        return f"Blocked: catastrophic recursive delete `{raw_t}` requires explicit human confirmation."
+        if prog == "shred":
+            for raw_t in _non_flag_args(rest):
+                if _is_secret_path(raw_t) or _is_catastrophic_dir_target(raw_t, seg_cwd, seg_vars):
+                    return f"Blocked: `shred` on protected target `{raw_t}` is forbidden."
+        if prog == "find":
+            has_find_del = "-delete" in rest or any(_find_exec_is_pure_rm_placeholder(cl) for cl in _find_extract_exec_clauses(rest))
+            if has_find_del and not _find_targets_only_ephemeral(rest):
+                for sec_n in _find_secret_names(rest):
+                    return f"Blocked: `find` deleting secret/key target `{sec_n}` is forbidden."
+                for fr in _find_roots_before_predicates(rest):
+                    if _is_catastrophic_dir_target(fr, seg_cwd, seg_vars):
+                        return f"Blocked: catastrophic `find {fr} -delete` requires explicit human confirmation."
 
-            if prog == "dropdb" or (prog == "mysqladmin" and "drop" in _non_flag_args(rest)):
-                return f"Blocked: `{prog}` permanently destroys a database; ask the user for explicit confirmation first."
-            if prog in _SQL_CLIENT_PROGS and (prog != "clickhouse" or any(t in ("client", "local") for t in rest)):
-                sql_rest = rest[next(idx_c for idx_c, tc in enumerate(rest) if tc in ("client", "local")) + 1 :] if prog == "clickhouse" else rest
-                sql_parts: list[str] = []
-                i_sq = 0
-                while i_sq < len(sql_rest):
-                    tok = sql_rest[i_sq]
-                    if tok in _SQL_QUERY_VALUE_FLAGS and i_sq + 1 < len(sql_rest):
-                        sql_parts.append(_unfold_literals(sql_rest[i_sq + 1], folded_map))
-                        i_sq += 2
-                    elif tok in ("-f", "--file") and i_sq + 1 < len(sql_rest):
-                        sql_parts.append(_read_local_text_file(_unfold_small_literals(sql_rest[i_sq + 1], folded_map), cur_cwd))
-                        i_sq += 2
-                    elif tok.startswith("-f") and len(tok) > 2 and not tok.startswith("--"):
-                        sql_parts.append(_read_local_text_file(_unfold_small_literals(tok[2:], folded_map), cur_cwd))
-                        i_sq += 1
-                    elif tok.startswith("--file=") and len(tok) > 7:
-                        sql_parts.append(_read_local_text_file(_unfold_small_literals(tok.split("=", 1)[1], folded_map), cur_cwd))
-                        i_sq += 1
-                    elif tok in _SQL_NON_QUERY_VALUE_FLAGS and i_sq + 1 < len(sql_rest):
-                        i_sq += 2
-                    elif tok.startswith("--") and "=" in tok and not any(ch.isspace() for ch in tok.partition("=")[0]):
-                        opt_k, _, opt_v = tok.partition("=")
-                        if opt_k in _SQL_QUERY_VALUE_FLAGS:
-                            sql_parts.append(_unfold_literals(opt_v, folded_map))
-                        i_sq += 1
-                    elif tok.startswith(("-c", "-e", "-q")) and len(tok) > 2 and not tok.startswith("--"):
-                        sql_parts.append(_unfold_literals(tok[2:], folded_map))
-                        i_sq += 1
-                    elif tok.startswith("-") and not any(ch.isspace() for ch in tok):
-                        i_sq += 1
-                    else:
-                        sql_parts.append(_unfold_literals(tok, folded_map))
-                        i_sq += 1
-                if joined_stdin:
-                    sql_parts.append(joined_stdin)
+        if prog == "dropdb" or (prog == "mysqladmin" and "drop" in _non_flag_args(rest)):
+            return f"Blocked: `{prog}` permanently destroys a database; ask the user for explicit confirmation first."
+        if prog in _SQL_CLIENT_PROGS and (prog != "clickhouse" or any(t in ("client", "local") for t in rest)):
+            sql_rest = rest[next(idx_c for idx_c, tc in enumerate(rest) if tc in ("client", "local")) + 1 :] if prog == "clickhouse" else rest
+            sql_parts: list[str] = []
+            i_sq = 0
+            while i_sq < len(sql_rest):
+                tok = sql_rest[i_sq]
+                if tok in _SQL_QUERY_VALUE_FLAGS and i_sq + 1 < len(sql_rest):
+                    sql_parts.append(_unfold_literals(sql_rest[i_sq + 1], fmap))
+                    i_sq += 2
+                elif tok in ("-f", "--file") and i_sq + 1 < len(sql_rest):
+                    sql_parts.append(_read_local_text_file(_unfold_small_literals(sql_rest[i_sq + 1], fmap), seg_cwd))
+                    i_sq += 2
+                elif tok.startswith("-f") and len(tok) > 2 and not tok.startswith("--"):
+                    sql_parts.append(_read_local_text_file(_unfold_small_literals(tok[2:], fmap), seg_cwd))
+                    i_sq += 1
+                elif tok.startswith("--file=") and len(tok) > 7:
+                    sql_parts.append(_read_local_text_file(_unfold_small_literals(tok.split("=", 1)[1], fmap), seg_cwd))
+                    i_sq += 1
+                elif tok in _SQL_NON_QUERY_VALUE_FLAGS and i_sq + 1 < len(sql_rest):
+                    i_sq += 2
+                elif tok.startswith("--") and "=" in tok and not any(ch.isspace() for ch in tok.partition("=")[0]):
+                    opt_k, _, opt_v = tok.partition("=")
+                    if opt_k in _SQL_QUERY_VALUE_FLAGS:
+                        sql_parts.append(_unfold_literals(opt_v, fmap))
+                    i_sq += 1
+                elif tok.startswith(("-c", "-e", "-q")) and len(tok) > 2 and not tok.startswith("--"):
+                    sql_parts.append(_unfold_literals(tok[2:], fmap))
+                    i_sq += 1
+                elif tok.startswith("-") and not any(ch.isspace() for ch in tok):
+                    i_sq += 1
+                else:
+                    sql_parts.append(_unfold_literals(tok, fmap))
+                    i_sq += 1
+            if joined_stdin:
+                sql_parts.append(joined_stdin)
+            raw_sql = "\n".join(sql_parts)
+            if prog == "sqlite3":
+                for m_rd in re.finditer(r"(?m)(?:^|\s)\.read\s+(['\"]?)([^\s'\";]+)\1", raw_sql):
+                    sql_parts.append(_read_local_text_file(m_rd.group(2), seg_cwd))
                 raw_sql = "\n".join(sql_parts)
-                if prog == "sqlite3":
-                    for m_rd in re.finditer(r"(?m)(?:^|\s)\.read\s+(['\"]?)([^\s'\";]+)\1", raw_sql):
-                        sql_parts.append(_read_local_text_file(m_rd.group(2), cur_cwd))
-                    raw_sql = "\n".join(sql_parts)
-                is_bs_sql = prog in ("mysql", "mariadb", "clickhouse-client", "clickhouse-local", "clickhouse")
-                stripped_sql = _strip_sql_literals_and_comments(raw_sql, backslash_escapes=is_bs_sql)
-                is_mem_sqlite = prog in ("sqlite3", "duckdb") and ":memory:" in _non_flag_args(sql_rest)[:1] and not re.search(r"\bATTACH\b", stripped_sql, re.I)
-                if not is_mem_sqlite and SQL_DESTRUCTIVE_RE.search(stripped_sql):
-                    return f"Blocked: destructive database statement in `{prog}` requires explicit human confirmation."
+            is_bs_sql = prog in ("mysql", "mariadb", "clickhouse-client", "clickhouse-local", "clickhouse")
+            stripped_sql = _strip_sql_literals_and_comments(raw_sql, backslash_escapes=is_bs_sql)
+            is_mem_sqlite = prog in ("sqlite3", "duckdb") and ":memory:" in _non_flag_args(sql_rest)[:1] and not re.search(r"\bATTACH\b", stripped_sql, re.I)
+            if not is_mem_sqlite and SQL_DESTRUCTIVE_RE.search(stripped_sql):
+                return f"Blocked: destructive database statement in `{prog}` requires explicit human confirmation."
 
-            if prog in ("docker", "docker-compose", "podman", "podman-compose"):
-                dk_err = _check_docker_rule1(prog, rest)
-                if dk_err:
-                    return dk_err
+        if prog in ("docker", "docker-compose", "podman", "podman-compose"):
+            dk_err = _check_docker_rule1(prog, rest)
+            if dk_err:
+                return dk_err
 
-            git_err = _check_git_rule1(exp_tokens, cur_cwd, repo_root, _has_dirty)
-            if git_err:
-                return git_err
+        git_err = _check_git_rule1(exp_tokens, seg_cwd, repo_root, _has_dirty)
+        if git_err:
+            return git_err
 
-            # Minimal direct pipe feed: `echo`/`printf`/`cat` into `| sh/psql` and `find` roots into `| xargs rm`
-            prev_pipe_text = None
-            prev_find_roots = []
-            prev_find_secrets = []
-            if sep_after == "|":
-                if prog == "echo":
-                    prev_pipe_text = _unfold_literals(" ".join(a for a in rest if a not in ("-n", "-e", "-E")).replace("\\n", "\n"), folded_map)
-                elif prog == "printf" and rest:
-                    rend = _format_printf_args(rest)
-                    prev_pipe_text = _unfold_literals(rend if rend is not None else " ".join(rest), folded_map)
-                elif prog == "cat":
-                    cat_files = _non_flag_args(rest)
-                    chunks = [t for t in stdin_texts if t] if not cat_files else [_read_local_text_file(fn, cur_cwd) for fn in cat_files if fn != "-"]
-                    prev_pipe_text = "\n".join(c for c in chunks if c) or None
-                elif prog == "find" and not _find_targets_only_ephemeral(rest):
-                    prev_find_roots = _find_roots_before_predicates(rest)
-                    prev_find_secrets = _find_secret_names(rest)
-            prev_sep = sep_after
-        finally:
-            for _ in range(exits):
-                if scope_stack:
-                    cur_cwd, dir_stack, global_vars = scope_stack.pop()
+        prev_pipe_text, prev_find_roots, prev_find_secrets = None, [], []
+        if sep_after == "|":
+            if prog == "echo":
+                prev_pipe_text = _unfold_literals(" ".join(a for a in rest if a not in ("-n", "-e", "-E")).replace("\\n", "\n"), fmap)
+            elif prog == "printf" and rest:
+                rend = _render_simple_printf(rest)
+                prev_pipe_text = _unfold_literals(rend if rend is not None else " ".join(rest), fmap)
+            elif prog == "cat":
+                cat_files = _non_flag_args(rest)
+                chunks = [t for t in stdin_texts if t] if not cat_files else [_read_local_text_file(fn, seg_cwd) for fn in cat_files if fn != "-"]
+                prev_pipe_text = "\n".join(c for c in chunks if c) or None
+            elif prog == "find" and not _find_targets_only_ephemeral(rest):
+                prev_find_roots = _find_roots_before_predicates(rest)
+                prev_find_secrets = _find_secret_names(rest)
+        prev_sep = sep_after
     return None
 
 
@@ -1592,6 +1507,7 @@ def _sync_session_receipt(gdir: Path, repo_root: Path, session_id: str, cur_turn
     if "baseline_ts" not in srec:
         srec["baseline_ts"] = int(time.time())
         s_changed = True
+    was_stop_completed = bool(srec.get("stop_completed"))
     prev_fp = str(srec.get("last_turn_fp") or "")
     if _absorb_inter_turn_human_edits(
         srec,
@@ -1602,14 +1518,68 @@ def _sync_session_receipt(gdir: Path, repo_root: Path, session_id: str, cur_turn
         precomputed_wt_oids=init_wt_oids,
     ):
         s_changed = True
+    is_new_turn = was_stop_completed or (bool(cur_turn_fp) and cur_turn_fp != prev_fp)
     if cur_turn_fp and cur_turn_fp != prev_fp:
         srec["cur_turn_write_paths"] = []
         srec["cur_turn_had_exec"] = False
         srec["cur_turn_had_write_or_commit"] = False
         s_changed = True
+    # Invariant A: turn-start disk snapshot of active proposals & open [DEC-NN] IDs
+    # Refresh if new turn OR if no allowed shell exec / proposal write has run yet this turn (so human IDE edits aren't blamed on agent)
+    cur_props_snap = _snapshot_active_proposals(repo_root)
+    turn_can_mutate_proposals = bool(srec.get("cur_turn_had_exec")) or any(
+        str(p).endswith("/proposal.md") or str(p) == "proposal.md" for p in (srec.get("cur_turn_write_paths") or [])
+    )
+    if is_new_turn or "turn_start_proposals" not in srec or not turn_can_mutate_proposals:
+        srec["turn_start_proposals"] = cur_props_snap
+        srec["turn_added_decs"] = {}
+        s_changed = True
+    # Invariant B: turn-start Git snapshot for language-agnostic unverified-edit detection
+    turn_had_any_mutation = bool(srec.get("cur_turn_had_exec")) or bool(srec.get("cur_turn_write_paths"))
+    if is_new_turn or "turn_start_head" not in srec or not turn_had_any_mutation:
+        h_turn = read_git_head_fast(repo_root)
+        srec["turn_start_head"] = h_turn
+        if init_wt_oids is not None:
+            srec["turn_start_wt_oids"] = init_wt_oids
+        elif _safe_exists(repo_root / ".git"):
+            d_turn = _git_dirty_files(repo_root)
+            if d_turn is not None:
+                srec["turn_start_wt_oids"] = _git_working_tree_oids(
+                    repo_root, d_turn, expected_oids=srec.get("baseline_wt_oids") if isinstance(srec.get("baseline_wt_oids"), dict) else None
+                )
+        s_changed = True
     if s_changed:
         _write_receipt(gdir, sess_key, srec)
     return sess_key, srec
+
+
+def _sync_unmanaged_turn_git_snapshot(
+    gdir: Path, repo_root: Path, session_id: str, cur_turn_fp: str
+) -> None:
+    """Snapshot turn-start Git OIDs & HEAD once per turn in unmanaged Git repos for Stop Invariant B."""
+    if not session_id or not _safe_exists(repo_root / ".git"):
+        return
+    sess_key = f"sess:{repo_root}:{session_id}"
+    srec = _read_receipt(gdir, sess_key)
+    was_stop = bool(srec.get("stop_completed"))
+    prev_fp = str(srec.get("turn_verif_fp") or "")
+    is_new_turn = was_stop or (bool(cur_turn_fp) and cur_turn_fp != prev_fp) or ("turn_start_head" not in srec)
+    if not is_new_turn:
+        return
+    srec["turn_verif_fp"] = cur_turn_fp
+    srec["stop_completed"] = False
+    if "baseline_refs" not in srec:
+        r0 = _git_all_refs(repo_root)
+        if r0:
+            srec["baseline_refs"] = r0
+    if "baseline_ts" not in srec:
+        srec["baseline_ts"] = int(time.time())
+    h_turn = read_git_head_fast(repo_root)
+    srec["turn_start_head"] = h_turn
+    d_turn = _git_dirty_files(repo_root)
+    if d_turn is not None:
+        srec["turn_start_wt_oids"] = _git_working_tree_oids(repo_root, d_turn)
+    _write_receipt(gdir, sess_key, srec)
 
 
 def _record_allowed_turn_action(
@@ -1657,6 +1627,19 @@ def _record_allowed_turn_action(
         if merged_cap != srec.get("captured_output_files"):
             srec["captured_output_files"] = merged_cap
             s_changed = True
+    # Record any newly-added open [DEC-NN] on disk ONLY after an allowed action (never on denied calls)
+    if _is_managed_repo_dir(repo_root) and isinstance(srec.get("turn_start_proposals"), dict):
+        start_props = srec["turn_start_proposals"]
+        added_decs = dict(srec.get("turn_added_decs") or {}) if isinstance(srec.get("turn_added_decs"), dict) else {}
+        for p_rel, open_ids in _snapshot_active_proposals(repo_root).items():
+            if not open_ids:
+                continue
+            known = set(start_props.get(p_rel) or []) | set(added_decs.get(p_rel) or [])
+            extra = [d for d in open_ids if d not in known]
+            if extra:
+                added_decs[p_rel] = sorted(set(added_decs.get(p_rel) or []) | set(extra))
+                srec["turn_added_decs"] = added_decs
+                s_changed = True
     if s_changed:
         _write_receipt(gdir, sess_key, srec)
 
@@ -2052,6 +2035,18 @@ def _evaluate_for_root(
         _emergency_checked.append(res)
         return res
 
+    if sess_key and srec_init and not _has_valid_emergency():
+        prop_inv_err, disk_created_props = _check_same_turn_proposal_invariant(repo_root, srec_init)
+        if prop_inv_err:
+            only_proposal_targets = bool(targets) and all(
+                (r := _resolve_rel(rt, cwd, repo_root, case_insensitive=ci)) and _rx_search(CHANGE_PROPOSAL_RE, r, ci)
+                for _, rt in targets
+            )
+            if not only_proposal_targets:
+                return _deny(is_agy, prop_inv_err, is_claude=is_claude)
+        if disk_created_props:
+            same_turn_created.update(disk_created_props)
+
     meta_deny = _check_change_metadata_and_ratchet(
         targets=targets, repo_root=repo_root, cwd=cwd, ci=ci, tool_name=tool_name, tool_input=tool_input,
         gdir=gdir, turn_key=turn_key, sess_key=sess_key, sess_base_head=sess_base_head,
@@ -2062,14 +2057,9 @@ def _evaluate_for_root(
         return _deny(is_agy, meta_deny, is_claude=is_claude)
 
     managed, active = _active_changes(repo_root, include_parked_slugs=same_turn_parked)
-    resolved_rels = [_resolve_rel(raw_t, cwd, repo_root, case_insensitive=ci) for _, raw_t in targets]
-    if managed and not _has_valid_emergency() and any(r == "<inline-script-write>" for r in resolved_rels):
-        return _deny(
-            is_agy,
-            "Blocked: dynamic, unexpandable, or unresolvable shell/script write (<inline-script-write>) cannot be statically bounded to "
-            "File Plan, living-spec, or metadata rules. Use explicit literal paths or structured edit tools.",
-            is_claude=is_claude,
-        )
+    targets = [(m, t) for m, t in targets if t != "<inline-script-write>"]
+    if not targets:
+        return _allow(is_agy)
 
     is_only_revert, cur_reverted = _extract_git_head_revert_paths(tool_name, tool_input, cwd=cwd, repo_root=repo_root)
 
@@ -2403,6 +2393,35 @@ def evaluate(payload: dict) -> dict:
                 resolved_turn_fp = str(_read_receipt(gdir, f"sess:{cwd_managed}:{session_id}").get("last_turn_fp") or "")
         _, early_srec = _sync_session_receipt(gdir, cwd_managed, session_id, resolved_turn_fp)
         early_base_head = str(early_srec.get("baseline_head") or "") or None
+        prop_inv_err_early, _ = _check_same_turn_proposal_invariant(cwd_managed, early_srec)
+        if prop_inv_err_early and not _emergency_active(cwd_managed, set(early_srec.get("created_emergencies") or [])):
+            ci_ev = _is_case_insensitive_fs(cwd_managed)
+            is_ro_exec = (tool_name in EXEC_TOOLS or _is_mcp_run_checks(tool_name)) and all(
+                _is_strictly_readonly_shell_cmd(c) for c in _extract_shell_commands(tool_name, tool_input)
+            )
+            is_readonly_tool = (not early_targets and tool_name not in EXEC_TOOLS and not _is_mcp_run_checks(tool_name)) or is_ro_exec
+            only_prop_restore = bool(early_targets) and all(
+                (r := _resolve_rel(rt, eff_cwd, cwd_managed, case_insensitive=ci_ev)) and _rx_search(CHANGE_PROPOSAL_RE, r, ci_ev)
+                for _, rt in early_targets
+            )
+            if not is_readonly_tool and not only_prop_restore:
+                return _deny(is_agy, prop_inv_err_early, is_claude=is_claude)
+    elif cwd_managed is None and session_id and cwd_repo_root is not None:
+        is_mutating_or_exec = bool(early_targets) or (
+            (tool_name in EXEC_TOOLS or _is_mcp_run_checks(tool_name))
+            and any(not _is_strictly_readonly_shell_cmd(c) for c in _extract_shell_commands(tool_name, tool_input))
+        )
+        if is_mutating_or_exec:
+            if not resolved_turn_fp:
+                ev_entries_u = _load_transcript(transcript_path)
+                raw_fp_u = _latest_user_turn_fingerprint(
+                    ev_entries_u,
+                    fallback=str(payload.get("lastUserInput") or "") if is_agy else "",
+                    raw_path=tp_path_ev,
+                )
+                if raw_fp_u:
+                    resolved_turn_fp = hashlib.sha256(raw_fp_u.encode("utf-8")).hexdigest()[:12]
+            _sync_unmanaged_turn_git_snapshot(gdir, cwd_repo_root, session_id, resolved_turn_fp)
 
     def _allow_with_notice(extra_roots: list[Path] | None = None) -> dict:
         if session_id:
