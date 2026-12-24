@@ -28,6 +28,7 @@ from _harness_common import (
     MAX_CONTENT_HASH_BYTES,
     MAX_TOTAL_HASH_BYTES,
     _file_sha256,
+    _find_git_worktree_root,
     _norm_repo_rel,
     _parse_iso_timestamp,
     _safe_read_text,
@@ -50,13 +51,16 @@ _CORE_DIGEST_FILES = (
 # ---- Fast 0-subprocess HEAD & core version digest ------------------------------------------
 
 def read_git_head_fast(repo_dir: Path) -> str:
-    """Read git HEAD SHA directly from `.git/` without spawning a subprocess (~0.1ms)."""
-    git_entry = repo_dir / ".git"
+    """Read git HEAD SHA directly from `.git/` (walking up for monorepo sub-packages) without spawning a subprocess."""
+    git_root = _find_git_worktree_root(repo_dir)
+    if git_root is None:
+        return ""
+    git_entry = git_root / ".git"
     if git_entry.is_file():
         txt = _safe_read_text(git_entry).strip()
         if txt.startswith("gitdir:"):
             gd = Path(txt.split(":", 1)[1].strip())
-            git_entry = gd if gd.is_absolute() else (repo_dir / gd)
+            git_entry = gd if gd.is_absolute() else (git_root / gd)
     if not git_entry.is_dir():
         return ""
     head = _safe_read_text(git_entry / "HEAD").strip()
@@ -76,6 +80,29 @@ def read_git_head_fast(repo_dir: Path) -> str:
                 if len(parts) >= 2 and parts[1] == ref_name:
                     return parts[0]
     return ""
+
+
+def _is_preexisting_commit(repo_root: Path, head_sha: str, srec: dict) -> bool:
+    """True when `head_sha` existed before this turn/session (e.g. `git switch main` after committing on a feature branch)."""
+    if not head_sha:
+        return False
+    turn_h = str(srec.get("turn_start_head") or "").strip()
+    base_h = str(srec.get("baseline_head") or "").strip()
+    base_refs = srec.get("baseline_refs") if isinstance(srec.get("baseline_refs"), dict) else {}
+    known = {h for h in (turn_h, base_h, *(str(v).strip() for v in base_refs.values())) if h}
+    if head_sha in known:
+        return True
+    valid_refs = _filter_valid_commits(repo_root, known)
+    if not valid_refs:
+        return False
+    try:
+        r = subprocess.run(
+            ["git", "rev-list", "-n", "1", head_sha, "--not", *valid_refs[:64]],
+            cwd=repo_root, capture_output=True, text=True, check=False, timeout=2,
+        )
+        return r.returncode == 0 and not r.stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        return False
 
 
 def compute_core_digest(repo_dir: Path) -> str:

@@ -3673,6 +3673,29 @@ class GuardCheckTests(unittest.TestCase):
                     _ev("Edit", {"file_path": str(root / "src" / "a.py"), "old_string": "1", "new_string": "2"}, "t8"),
                     {},
                 )
+                # Carbon P2-2: interrupted restore (no Stop) followed by human IDE sign-off unlocks Turn 10!
+                self.assertEqual(
+                    _ev("Write", {"file_path": str(prop), "content": VALID_PROPOSAL.format(decisions="- [x] [DEC-01] ok\n- [ ] [DEC-04] New")}, "t9"),
+                    {},
+                )
+                prop.write_text(VALID_PROPOSAL.format(decisions="- [x] [DEC-01] ok\n- [ ] [DEC-04] New"), encoding="utf-8")
+                self.assertEqual(_ev("Bash", {"command": "python3 -c 'pass'"}, "t9"), {})
+                prop.write_text(VALID_PROPOSAL.format(decisions="- [x] [DEC-01] ok"), encoding="utf-8")
+                self.assertEqual(
+                    _ev("Edit", {"file_path": str(root / "src" / "a.py"), "old_string": "1", "new_string": "2"}, "t9")
+                    .get("hookSpecificOutput", {}).get("permissionDecision"),
+                    "deny",
+                )
+                # Turn 10 writes `- [ ] [DEC-04]`, then gets interrupted (no Stop); human checks `[x]` in IDE -> Turn 11 ALLOW!
+                self.assertEqual(
+                    _ev("Write", {"file_path": str(prop), "content": VALID_PROPOSAL.format(decisions="- [x] [DEC-01] ok\n- [ ] [DEC-04] New")}, "t10"),
+                    {},
+                )
+                prop.write_text(VALID_PROPOSAL.format(decisions="- [x] [DEC-01] ok\n- [x] [DEC-04] New — approved"), encoding="utf-8")
+                self.assertEqual(
+                    _ev("Edit", {"file_path": str(root / "src" / "a.py"), "old_string": "1", "new_string": "2"}, "t11"),
+                    {},
+                )
 
         # P2-1: 50,000-token command stays fast (<1.0s) AND `env -C` wrapper detection stays intact
         with tempfile.TemporaryDirectory() as tmp:

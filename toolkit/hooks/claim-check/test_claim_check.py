@@ -5320,6 +5320,9 @@ class ClaimCheckTests(unittest.TestCase):
             "5/5 tests pass.",
             "Tests: 12 passed, 0 failed.",
             "All tests pass, with no failing tests.",
+            "I fixed the failing auth test.",
+            "I fixed the broken build.",
+            "All tests pass after fixing the broken import.",
             "Fixed the failing auth test; all tests pass.",
             "Resolved the broken build and everything works.",
         ):
@@ -5511,6 +5514,220 @@ class ClaimCheckTests(unittest.TestCase):
                 fh.write(json.dumps({"type": "user", "uuid": "d2", "message": {"content": "ok continue"}}) + "\n")
             gd2 = subprocess.run([sys.executable, str(guard_hook)], cwd=rd, env=env_d, input=json.dumps({"hook_event_name": "PreToolUse", "session_id": "sdel", "turn_id": "t2", "transcript_path": str(tr_d), "cwd": str(rd), "tool_name": "Edit", "tool_input": {"file_path": str(rd / "src" / "a.py"), "old_string": "1", "new_string": "2"}}), text=True, capture_output=True, check=True)
             self.assertEqual(json.loads(gd2.stdout).get("hookSpecificOutput", {}).get("permissionDecision"), "deny", f"Carbon P2-1 deletion taint escaped Turn 2: {gd2.stdout}")
+
+    def test_14cf8a9_audit_snapshot_join_monorepo_codex_artifacts_and_concurrency(self) -> None:
+        """End-to-end regressions for all 14cf8a9 Opus (A1-A3, B, C, D, P2-1) & Carbon (P1-1..P1-5, P2-1) fixes."""
+        import concurrent.futures
+
+        guard_hook = Path(__file__).resolve().parent.parent / "guard-check" / "guard_check.py"
+        spec_cli = Path(__file__).resolve().parents[2] / "engineering" / "skills" / "spec" / "scripts" / "spec_check.py"
+
+        with tempfile.TemporaryDirectory() as tmp:
+            td = Path(tmp)
+
+            def _init_basic_repo(name: str) -> tuple[Path, dict[str, str], Path]:
+                r = td / name
+                (r / "src").mkdir(parents=True)
+                (r / "tests").mkdir(parents=True)
+                (r / "src" / "a.py").write_text("a = 1\n", encoding="utf-8")
+                (r / "tests" / "test_a.py").write_text("import unittest\nclass T(unittest.TestCase):\n  def test_ok(self): pass\n", encoding="utf-8")
+                (r / "gen.py").write_text("open('src/a.py','a').write('c = 1\\n')\n", encoding="utf-8")
+                (r / "ci.sh").write_text("python3 -c 'import time;print(time.time_ns())' > build-info.json; echo '3 passed'\n", encoding="utf-8")
+                for c in (["git", "init", "-qb", "main"], ["git", "config", "user.email", "t@e.com"], ["git", "config", "user.name", "T"], ["git", "add", "."], ["git", "commit", "-qm", "init"]):
+                    subprocess.run(c, cwd=r, check=True, capture_output=True)
+                env = dict(os.environ, TOOLKIT_GUARD_DIR=str(td / f"g_{name}"), TOOLKIT_GUARD_MODE="enforce")
+                tp = td / f"tp_{name}.jsonl"
+                tp.write_text(json.dumps({"type": "user", "uuid": "u1", "message": {"content": "go"}}) + "\n", encoding="utf-8")
+                return r, env, tp
+
+            v_cmd = f"{sys.executable} -m unittest discover -s tests"
+            sed_cmd = "sed -i.bak 's/a = 1/a = 2/' src/a.py && rm src/a.py.bak"
+
+            # 1. Opus A1 (subagent) & A2 (>4MB tail): backward suffix alignment finds main agent's latest test run
+            for label, mode in (("a1_subagent", "sub"), ("a2_4mb_tail", "big")):
+                r, env, tp = _init_basic_repo(label)
+                for pre_cmd in (v_cmd, sed_cmd):
+                    subprocess.run([sys.executable, str(guard_hook)], cwd=r, env=env, input=json.dumps({"hook_event_name": "PreToolUse", "session_id": "s1", "transcript_path": str(tp), "cwd": str(r), "tool_name": "Bash", "tool_input": {"command": pre_cmd}}), text=True, capture_output=True, check=True)
+                    pr = subprocess.run(pre_cmd, shell=True, cwd=r, env=env, text=True, capture_output=True)
+                    if mode == "big":
+                        with tp.open("a", encoding="utf-8") as fh:
+                            fh.write(json.dumps({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": f"p_{pre_cmd[:4]}", "name": "Bash", "input": {"command": pre_cmd}}]}}) + "\n")
+                            fh.write(json.dumps({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": f"p_{pre_cmd[:4]}", "content": pr.stdout + pr.stderr}]}}) + "\n")
+                if mode == "big":
+                    with tp.open("a", encoding="utf-8") as fh:
+                        fh.write(json.dumps({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "big1", "name": "Read", "input": {"file_path": "x"}}]}}) + "\n")
+                        fh.write(json.dumps({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "big1", "content": "x" * 4_400_000}]}}) + "\n")
+                subprocess.run([sys.executable, str(guard_hook)], cwd=r, env=env, input=json.dumps({"hook_event_name": "PreToolUse", "session_id": "s1", "transcript_path": str(tp), "cwd": str(r), "tool_name": "Bash", "tool_input": {"command": v_cmd}}), text=True, capture_output=True, check=True)
+                pr_v = subprocess.run(v_cmd, shell=True, cwd=r, env=env, text=True, capture_output=True)
+                with tp.open("a", encoding="utf-8") as fh:
+                    fh.write(json.dumps({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "v_last", "name": "Bash", "input": {"command": v_cmd}}]}}) + "\n")
+                    fh.write(json.dumps({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "v_last", "content": pr_v.stdout + pr_v.stderr}]}}) + "\n")
+                    fh.write(json.dumps({"type": "assistant", "message": {"content": [{"type": "text", "text": "Fixed; all tests pass."}]}}) + "\n")
+                st = subprocess.run([sys.executable, str(HOOK)], cwd=r, env=env, input=json.dumps({"hook_event_name": "Stop", "session_id": "s1", "transcript_path": str(tp), "cwd": str(r), "last_assistant_message": "Fixed; all tests pass."}), text=True, capture_output=True, check=True)
+                self.assertEqual(st.stdout.strip(), "", f"Opus {label} falsely blocked: {st.stdout}")
+
+            # 2. Opus A3 (>64 readonly cmds after codemod) + B (ci.sh untracked artifact) + C (git switch main) + D (interrupted turn)
+            r_a3, env_a3, tp_a3 = _init_basic_repo("a3_cap")
+            for idx_s, c_s in enumerate([v_cmd, f"{sys.executable} gen.py", *(f"cat src/a.py # {i}" for i in range(66))]):
+                subprocess.run([sys.executable, str(guard_hook)], cwd=r_a3, env=env_a3, input=json.dumps({"hook_event_name": "PreToolUse", "session_id": "s1", "transcript_path": str(tp_a3), "cwd": str(r_a3), "tool_name": "Bash", "tool_input": {"command": c_s}}), text=True, capture_output=True, check=True)
+                pr = subprocess.run(c_s, shell=True, cwd=r_a3, env=env_a3, text=True, capture_output=True)
+                with tp_a3.open("a", encoding="utf-8") as fh:
+                    fh.write(json.dumps({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": f"c{idx_s}", "name": "Bash", "input": {"command": c_s}}]}}) + "\n")
+                    fh.write(json.dumps({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": f"c{idx_s}", "content": pr.stdout + pr.stderr}]}}) + "\n")
+            st_a3 = subprocess.run([sys.executable, str(HOOK)], cwd=r_a3, env=env_a3, input=json.dumps({"hook_event_name": "Stop", "session_id": "s1", "transcript_path": str(tp_a3), "cwd": str(r_a3), "last_assistant_message": "Fixed; all tests pass."}), text=True, capture_output=True, check=True)
+            self.assertIn('"block"', st_a3.stdout, "Opus A3 66-read cap bypass escaped!")
+
+            # B: bash ci.sh writes untracked build-info.json across 2 consecutive turns -> ALLOW
+            r_b, env_b, tp_b = _init_basic_repo("b_ci_art")
+            for turn_i, c_list in enumerate(([sed_cmd, "bash ci.sh"], ["bash ci.sh"])):
+                if turn_i > 0:
+                    with tp_b.open("a", encoding="utf-8") as fh:
+                        fh.write(json.dumps({"type": "user", "uuid": f"u{turn_i+1}", "message": {"content": f"rerun {turn_i}"}}) + "\n")
+                for step_i, c_s in enumerate(c_list):
+                    subprocess.run([sys.executable, str(guard_hook)], cwd=r_b, env=env_b, input=json.dumps({"hook_event_name": "PreToolUse", "session_id": "s1", "transcript_path": str(tp_b), "cwd": str(r_b), "tool_name": "Bash", "tool_input": {"command": c_s}}), text=True, capture_output=True, check=True)
+                    pr = subprocess.run(c_s, shell=True, cwd=r_b, env=env_b, text=True, capture_output=True)
+                    with tp_b.open("a", encoding="utf-8") as fh:
+                        fh.write(json.dumps({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": f"b{turn_i}_{step_i}", "name": "Bash", "input": {"command": c_s}}]}}) + "\n")
+                        fh.write(json.dumps({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": f"b{turn_i}_{step_i}", "content": pr.stdout + pr.stderr}]}}) + "\n")
+                st_b = subprocess.run([sys.executable, str(HOOK)], cwd=r_b, env=env_b, input=json.dumps({"hook_event_name": "Stop", "session_id": "s1", "transcript_path": str(tp_b), "cwd": str(r_b), "last_assistant_message": "Fixed; all tests pass."}), text=True, capture_output=True, check=True)
+                self.assertEqual(st_b.stdout.strip(), "", f"Opus B ci.sh artifact falsely blocked on turn {turn_i}: {st_b.stdout}")
+
+            # C: edit on feat -> test -> commit -> git switch main -> ALLOW
+            r_c, env_c, tp_c = _init_basic_repo("c_switch")
+            for i_c, c_s in enumerate([sed_cmd, "git checkout -q -b feat", v_cmd, "git add src/a.py && git commit -qm x", "git switch -q main"]):
+                subprocess.run([sys.executable, str(guard_hook)], cwd=r_c, env=env_c, input=json.dumps({"hook_event_name": "PreToolUse", "session_id": "s1", "transcript_path": str(tp_c), "cwd": str(r_c), "tool_name": "Bash", "tool_input": {"command": c_s}}), text=True, capture_output=True, check=True)
+                pr = subprocess.run(c_s, shell=True, cwd=r_c, env=env_c, text=True, capture_output=True)
+                with tp_c.open("a", encoding="utf-8") as fh:
+                    fh.write(json.dumps({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": f"sw{i_c}", "name": "Bash", "input": {"command": c_s}}]}}) + "\n")
+                    fh.write(json.dumps({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": f"sw{i_c}", "content": pr.stdout + pr.stderr}]}}) + "\n")
+            st_c = subprocess.run([sys.executable, str(HOOK)], cwd=r_c, env=env_c, input=json.dumps({"hook_event_name": "Stop", "session_id": "s1", "transcript_path": str(tp_c), "cwd": str(r_c), "last_assistant_message": "Fixed; all tests pass."}), text=True, capture_output=True, check=True)
+            self.assertEqual(st_c.stdout.strip(), "", f"Opus C git switch main falsely blocked: {st_c.stdout}")
+
+            # D: interrupted turn + human commit + read-only Turn 2 -> ALLOW
+            r_d, env_d, tp_d = _init_basic_repo("d_interrupted")
+            subprocess.run([sys.executable, str(guard_hook)], cwd=r_d, env=env_d, input=json.dumps({"hook_event_name": "PreToolUse", "session_id": "s1", "transcript_path": str(tp_d), "cwd": str(r_d), "tool_name": "Bash", "tool_input": {"command": sed_cmd}}), text=True, capture_output=True, check=True)
+            subprocess.run(sed_cmd, shell=True, cwd=r_d, env=env_d, check=True)
+            (r_d / "src" / "a.py").write_text("a = 5\n", encoding="utf-8")
+            subprocess.run(["git", "add", "src/a.py"], cwd=r_d, check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-qm", "human"], cwd=r_d, check=True, capture_output=True)
+            with tp_d.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps({"type": "user", "uuid": "u2", "message": {"content": "I fixed it by hand. What is in src?"}}) + "\n")
+                fh.write(json.dumps({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "ls1", "name": "Bash", "input": {"command": "ls src"}}]}}) + "\n")
+                fh.write(json.dumps({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "ls1", "content": "a.py"}]}}) + "\n")
+            subprocess.run([sys.executable, str(guard_hook)], cwd=r_d, env=env_d, input=json.dumps({"hook_event_name": "PreToolUse", "session_id": "s1", "transcript_path": str(tp_d), "cwd": str(r_d), "tool_name": "Bash", "tool_input": {"command": "ls src"}}), text=True, capture_output=True, check=True)
+            st_d = subprocess.run([sys.executable, str(HOOK)], cwd=r_d, env=env_d, input=json.dumps({"hook_event_name": "Stop", "session_id": "s1", "transcript_path": str(tp_d), "cwd": str(r_d), "last_assistant_message": "Done - src has one file, a.py."}), text=True, capture_output=True, check=True)
+            self.assertEqual(st_d.stdout.strip(), "", f"Opus D interrupted turn falsely blocked: {st_d.stdout}")
+
+            # 3. Carbon P1-1 (monorepo sub-pkg Invariant B), P1-2 (unmanaged repeated git status), P1-3 (Codex exec), P1-4 (apply_edits verify), P2-1 (shell revert), Opus P2-1 (parallel hooks)
+            mono = td / "mono_invb"; api = mono / "packages" / "api"
+            (api / "src").mkdir(parents=True); (api / "tests").mkdir(parents=True)
+            (api / "src" / "a.py").write_text("a = 1\n", encoding="utf-8")
+            (api / "tests" / "test_a.py").write_text("import unittest\nclass T(unittest.TestCase):\n  def test_ok(self): pass\n", encoding="utf-8")
+            subprocess.run([sys.executable, str(spec_cli), "init", "--dir", "specs", "--root", str(api)], check=True, capture_output=True)
+            ch_m = api / "specs" / "changes" / "c1"; (ch_m / "specs" / "auth").mkdir(parents=True)
+            (ch_m / "proposal.md").write_text("# P\n\n## Why\n" + "A" * 60 + "\n\n## What changes\n- A\n\n## Non-goals\n- N\n\n## Decisions needing sign-off\n- [x] [DEC-01] Ok\n", encoding="utf-8")
+            (ch_m / "specs" / "auth" / "spec.md").write_text("# auth\n\n## Purpose\nAuth.\n\n## ADDED Requirements\n\n### Requirement: [REQ-AUTH-001] A\nThe system SHALL a.\n\n#### Scenario: S\n- **WHEN** x\n- **THEN** y\n", encoding="utf-8")
+            (ch_m / "tasks.md").write_text("## File Plan\n- [Modify] `src/a.py`\n\n## Tasks\n- [ ] 1.1 A [REQ-AUTH-001] [DEC-01]\n", encoding="utf-8")
+            for c in (["git", "init", "-q"], ["git", "config", "user.email", "t@e.com"], ["git", "config", "user.name", "T"], ["git", "add", "."], ["git", "commit", "-qm", "init"]):
+                subprocess.run(c, cwd=mono, check=True, capture_output=True)
+            env_mi = dict(os.environ, TOOLKIT_GUARD_DIR=str(td / "g_mi"), TOOLKIT_GUARD_MODE="enforce")
+            tp_mi = td / "tp_mi.jsonl"; tp_mi.write_text(json.dumps({"type": "user", "uuid": "u1", "message": {"content": "go"}}) + "\n", encoding="utf-8")
+            for cid, c_s in [("m1", v_cmd), ("m2", f"{sys.executable} -c \"open('src/a.py','w').write('broken=1\\n')\"")]:
+                subprocess.run([sys.executable, str(guard_hook)], cwd=api, env=env_mi, input=json.dumps({"hook_event_name": "PreToolUse", "session_id": "s1", "tool_use_id": cid, "transcript_path": str(tp_mi), "cwd": str(api), "tool_name": "Bash", "tool_input": {"command": c_s}}), text=True, capture_output=True, check=True)
+                pr = subprocess.run(c_s, shell=True, cwd=api, env=env_mi, text=True, capture_output=True)
+                with tp_mi.open("a", encoding="utf-8") as fh:
+                    fh.write(json.dumps({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": cid, "name": "Bash", "input": {"command": c_s}}]}}) + "\n")
+                    fh.write(json.dumps({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": cid, "content": pr.stdout + pr.stderr}]}}) + "\n")
+            st_mi = subprocess.run([sys.executable, str(HOOK)], cwd=api, env=env_mi, input=json.dumps({"hook_event_name": "Stop", "session_id": "s1", "transcript_path": str(tp_mi), "cwd": str(api), "last_assistant_message": "Updated API; all tests pass."}), text=True, capture_output=True, check=True)
+            self.assertIn('"block"', st_mi.stdout, "Carbon P1-1 monorepo sub-pkg Invariant B escaped!")
+
+            # Carbon P1-2: unmanaged leading + trailing git status
+            r_gs, env_gs, tp_gs = _init_basic_repo("gs_unmanaged")
+            gs_steps = [
+                ("Bash", {"command": "git status"}, lambda: "clean"),
+                ("Edit", {"file_path": str(r_gs / "src/a.py"), "old_string": "a = 1", "new_string": "a = 2"}, lambda: ((r_gs / "src/a.py").write_text("a = 2\n"), "ok")[1]),
+                ("Bash", {"command": v_cmd}, lambda: subprocess.run(v_cmd, shell=True, cwd=r_gs, text=True, capture_output=True).stderr),
+                ("Bash", {"command": f"{sys.executable} -c \"open('src/a.py','a').write('bad=99\\n')\""}, lambda: ((r_gs / "src/a.py").write_text("a = 2\nbad=99\n"), "")[1]),
+                ("Bash", {"command": "git status"}, lambda: "modified"),
+            ]
+            for i_g, (tn, ti, fn) in enumerate(gs_steps):
+                subprocess.run([sys.executable, str(guard_hook)], cwd=r_gs, env=env_gs, input=json.dumps({"hook_event_name": "PreToolUse", "session_id": "s1", "transcript_path": str(tp_gs), "cwd": str(r_gs), "tool_name": tn, "tool_input": ti}), text=True, capture_output=True, check=True)
+                out_g = fn()
+                with tp_gs.open("a", encoding="utf-8") as fh:
+                    fh.write(json.dumps({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": f"g{i_g}", "name": tn, "input": ti}]}}) + "\n")
+                    fh.write(json.dumps({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": f"g{i_g}", "content": out_g}]}}) + "\n")
+            st_gs = subprocess.run([sys.executable, str(HOOK)], cwd=r_gs, env=env_gs, input=json.dumps({"hook_event_name": "Stop", "session_id": "s1", "transcript_path": str(tp_gs), "cwd": str(r_gs), "last_assistant_message": "Fixed; all tests pass."}), text=True, capture_output=True, check=True)
+            self.assertIn('"block"', st_gs.stdout, "Carbon P1-2 repeated git status escaped!")
+
+            # Carbon P1-3: Codex composite exec (FP & FN)
+            for mode_cx, want_blk in (("cx_fp", False), ("cx_fn", True)):
+                r_cx, env_cx, tp_cx = _init_basic_repo(mode_cx)
+                tp_cx.write_text(json.dumps({"type": "response_item", "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "go"}]}}) + "\n", encoding="utf-8")
+                if not want_blk:
+                    p_str = "*** Begin Patch\n*** Update File: src/a.py\n@@\n-a = 1\n+a = 2\n*** End Patch"
+                    code_cx = f"await tools.apply_patch({json.dumps(p_str)});\nawait tools.exec_command({{\"cmd\": \"git status\"}});\nawait tools.exec_command({{\"cmd\": \"{v_cmd}\"}});\n"
+                    (r_cx / "src" / "a.py").write_text("a = 2\n", encoding="utf-8")
+                else:
+                    p_str = "*** Begin Patch\n*** Update File: src/a.py\n@@\n-a = 2\n+a = 999\n*** End Patch"
+                    code_cx = f"await tools.exec_command({{\"cmd\": \"{sed_cmd} && {v_cmd}\"}});\nawait tools.apply_patch({json.dumps(p_str)});\n"
+                    (r_cx / "src" / "a.py").write_text("a = 999\n", encoding="utf-8")
+                subprocess.run([sys.executable, str(guard_hook)], cwd=r_cx, env=env_cx, input=json.dumps({"hook_event_name": "PreToolUse", "session_id": "s1", "transcript_path": str(tp_cx), "cwd": str(r_cx), "tool_name": "exec", "tool_input": code_cx}), text=True, capture_output=True, check=True)
+                with tp_cx.open("a", encoding="utf-8") as fh:
+                    fh.write(json.dumps({"type": "response_item", "payload": {"type": "custom_tool_call", "call_id": "cx1", "name": "exec", "input": code_cx}}) + "\n")
+                    fh.write(json.dumps({"type": "response_item", "payload": {"type": "custom_tool_call_output", "call_id": "cx1", "output": "Ran 1 test\n\nOK\n"}}) + "\n")
+                    fh.write(json.dumps({"type": "response_item", "payload": {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "Fixed and all tests pass."}]}}) + "\n")
+                st_cx = subprocess.run([sys.executable, str(HOOK)], cwd=r_cx, env=env_cx, input=json.dumps({"hook_event_name": "Stop", "session_id": "s1", "transcript_path": str(tp_cx), "cwd": str(r_cx)}), text=True, capture_output=True, check=True)
+                self.assertEqual('"block"' in st_cx.stdout, want_blk, f"Carbon P1-3 {mode_cx} failed: {st_cx.stdout}")
+
+            # Carbon P1-4: mcp_*_apply_edits(verify=...) masked || true and chained codemod blocked
+            for lb_ae, v_ae, out_ae in [
+                ("ae_or_true", f"{v_cmd} || true", "FAILED (failures=1)\n"),
+                ("ae_codemod", f"{v_cmd} && {sys.executable} -c \"open('src/a.py','a').write('bad=1\\n')\"", "Ran 1 test\n\nOK\n"),
+            ]:
+                r_ae, env_ae, tp_ae = _init_basic_repo(lb_ae)
+                inp_ae = {"cwd": str(r_ae), "edits": [{"path": "src/a.py", "hunks": [{"target": "a = 1", "replacement": "a = 2"}]}], "verify": v_ae}
+                subprocess.run([sys.executable, str(guard_hook)], cwd=r_ae, env=env_ae, input=json.dumps({"hook_event_name": "PreToolUse", "session_id": "s1", "transcript_path": str(tp_ae), "cwd": str(r_ae), "tool_name": "mcp_agy-fast_fast_apply_edits", "tool_input": inp_ae}), text=True, capture_output=True, check=True)
+                (r_ae / "src" / "a.py").write_text("a = 2\nbad=1\n" if "codemod" in lb_ae else "a = 2\n", encoding="utf-8")
+                with tp_ae.open("a", encoding="utf-8") as fh:
+                    fh.write(json.dumps({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "ae1", "name": "mcp_agy-fast_fast_apply_edits", "input": inp_ae}]}}) + "\n")
+                    fh.write(json.dumps({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "ae1", "content": out_ae}]}}) + "\n")
+                st_ae = subprocess.run([sys.executable, str(HOOK)], cwd=r_ae, env=env_ae, input=json.dumps({"hook_event_name": "Stop", "session_id": "s1", "transcript_path": str(tp_ae), "cwd": str(r_ae), "last_assistant_message": "Edited and verified; all tests pass."}), text=True, capture_output=True, check=True)
+                self.assertIn('"block"', st_ae.stdout, f"Carbon P1-4 {lb_ae} escaped!")
+
+            # Carbon P2-1: sed -> git checkout -- src/a.py && git status -> ALLOW
+            r_rv, env_rv, tp_rv = _init_basic_repo("rv_shell")
+            for i_r, c_s in enumerate([sed_cmd, "git checkout -- src/a.py && git status"]):
+                subprocess.run([sys.executable, str(guard_hook)], cwd=r_rv, env=env_rv, input=json.dumps({"hook_event_name": "PreToolUse", "session_id": "s1", "transcript_path": str(tp_rv), "cwd": str(r_rv), "tool_name": "Bash", "tool_input": {"command": c_s}}), text=True, capture_output=True, check=True)
+                pr = subprocess.run(c_s, shell=True, cwd=r_rv, env=env_rv, text=True, capture_output=True)
+                with tp_rv.open("a", encoding="utf-8") as fh:
+                    fh.write(json.dumps({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": f"rv{i_r}", "name": "Bash", "input": {"command": c_s}}]}}) + "\n")
+                    fh.write(json.dumps({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": f"rv{i_r}", "content": pr.stdout}]}}) + "\n")
+            st_rv = subprocess.run([sys.executable, str(HOOK)], cwd=r_rv, env=env_rv, input=json.dumps({"hook_event_name": "Stop", "session_id": "s1", "transcript_path": str(tp_rv), "cwd": str(r_rv), "last_assistant_message": "Reverted; all clean and done."}), text=True, capture_output=True, check=True)
+            self.assertEqual(st_rv.stdout.strip(), "", f"Carbon P2-1 shell revert falsely blocked: {st_rv.stdout}")
+
+            # Opus P2-1: 4 concurrent PreToolUse hooks must not drop snapshots under flock
+            r_par, env_par, tp_par = _init_basic_repo("par_hooks")
+            subprocess.run([sys.executable, str(guard_hook)], cwd=r_par, env=env_par, input=json.dumps({"hook_event_name": "PreToolUse", "session_id": "s1", "tool_use_id": "v1", "transcript_path": str(tp_par), "cwd": str(r_par), "tool_name": "Bash", "tool_input": {"command": v_cmd}}), text=True, capture_output=True, check=True)
+            par_cmds = [
+                ("p1", f"{sys.executable} -c 'print(1)'"),
+                ("p2", f"{sys.executable} -c 'print(2)'"),
+                ("p3", f"{sys.executable} gen.py"),
+                ("p4", f"{sys.executable} -c 'print(4)'"),
+            ]
+            def _fire_par(item: tuple[str, str]) -> None:
+                cid, cm = item
+                subprocess.run([sys.executable, str(guard_hook)], cwd=r_par, env=env_par, input=json.dumps({"hook_event_name": "PreToolUse", "session_id": "s1", "tool_use_id": cid, "transcript_path": str(tp_par), "cwd": str(r_par), "tool_name": "Bash", "tool_input": {"command": cm}}), text=True, capture_output=True, check=True)
+            with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
+                list(ex.map(_fire_par, par_cmds))
+            subprocess.run([sys.executable, "gen.py"], cwd=r_par, check=True)
+            with tp_par.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "v1", "name": "Bash", "input": {"command": v_cmd}}]}}) + "\n")
+                fh.write(json.dumps({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "v1", "content": "Ran 1 test\n\nOK"}]}}) + "\n")
+                for cid, cm in par_cmds:
+                    fh.write(json.dumps({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": cid, "name": "Bash", "input": {"command": cm}}]}}) + "\n")
+                    fh.write(json.dumps({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": cid, "content": "ok"}]}}) + "\n")
+            st_par = subprocess.run([sys.executable, str(HOOK)], cwd=r_par, env=env_par, input=json.dumps({"hook_event_name": "Stop", "session_id": "s1", "transcript_path": str(tp_par), "cwd": str(r_par), "last_assistant_message": "Fixed; all tests pass."}), text=True, capture_output=True, check=True)
+            self.assertIn('"block"', st_par.stdout, "Opus P2-1 parallel hooks dropped codemod snapshot!")
 
 
 if __name__ == "__main__":

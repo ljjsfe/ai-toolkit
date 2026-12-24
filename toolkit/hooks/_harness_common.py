@@ -28,6 +28,7 @@ import tempfile
 import time
 import unicodedata
 from pathlib import Path
+from typing import Callable
 
 # ---- Shared constants & canonical declarative regexes --------------------------------------
 
@@ -501,6 +502,18 @@ def _find_managed_root_for_path(start: Path | str | None) -> Path | None:
     return None
 
 
+def _find_git_worktree_root(path: Path | None) -> Path | None:
+    """Return the enclosing directory containing `.git` (file or dir) with zero subprocesses."""
+    if path is None:
+        return None
+    p = _safe_resolve(path) or path
+    cur = p if _safe_is_dir(p) else p.parent
+    for cand in (cur, *cur.parents):
+        if _safe_exists(cand / ".git"):
+            return cand
+    return None
+
+
 def _find_repo_root(start: Path) -> Path:
     managed = _find_managed_root_for_path(start)
     if managed is not None:
@@ -614,7 +627,14 @@ def _git_is_ignored_cached(rr_str: str, gi_mtime_ns: int, rel: str, also_dir: bo
 
 def _git_index_mtime_ns(rr_str: str) -> int:
     try:
-        return (Path(rr_str) / ".git" / "index").stat().st_mtime_ns
+        git_root = _find_git_worktree_root(Path(rr_str)) or Path(rr_str)
+        git_entry = git_root / ".git"
+        if git_entry.is_file():
+            txt = _safe_read_text(git_entry).strip()
+            if txt.startswith("gitdir:"):
+                gd = Path(txt.split(":", 1)[1].strip())
+                git_entry = gd if gd.is_absolute() else (git_root / gd)
+        return (git_entry / "index").stat().st_mtime_ns
     except OSError:
         return 0
 
@@ -1124,11 +1144,41 @@ def _write_receipt(gdir: Path | None, key: str, data: dict) -> None:
     if gdir is None or not key:
         return
     p = _receipt_path(gdir, key)
+    tmp_p = gdir / f".{p.name}.{os.getpid()}.tmp"
     try:
-        p.write_text(json.dumps(data), encoding="utf-8")
-        os.chmod(p, 0o600)
+        tmp_p.write_text(json.dumps(data), encoding="utf-8")
+        os.chmod(tmp_p, 0o600)
+        os.replace(tmp_p, p)
     except OSError:
-        pass
+        try:
+            tmp_p.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def _update_receipt(gdir: Path | None, key: str, mutator: Callable[[dict], bool]) -> dict:
+    """Atomically read-modify-write a receipt under `fcntl.flock` so parallel hooks never drop updates."""
+    if gdir is None or not key:
+        return {}
+    lock_p = _receipt_path(gdir, key).with_suffix(".lock")
+    lock_fd: int | None = None
+    try:
+        try:
+            import fcntl
+            lock_fd = os.open(str(lock_p), os.O_CREAT | os.O_RDWR, 0o600)
+            fcntl.flock(lock_fd, fcntl.LOCK_EX)
+        except (ImportError, OSError):
+            lock_fd = None
+        data = _read_receipt(gdir, key)
+        if mutator(data):
+            _write_receipt(gdir, key, data)
+        return data
+    finally:
+        if lock_fd is not None:
+            try:
+                os.close(lock_fd)
+            except OSError:
+                pass
 
 
 # ---- 3-Host protocol & transcript loading helpers ------------------------------------------

@@ -3103,3 +3103,56 @@ def extract_shell_write_targets(
         for m_op, tgt in out
         if not ("$" in tgt and not SCRATCH_TARGET_RE.match(tgt) and not _is_secret_path(tgt))
     ]
+
+
+_STRICT_READONLY_PROGS = frozenset({
+    "ls", "pwd", "cat", "head", "tail", "wc", "grep", "egrep", "fgrep", "rg", "ag",
+    "stat", "file", "which", "type", "dirname", "basename", "realpath", "readlink",
+    "date", "uname", "whoami", "id", "echo", "printf", "true", "false", "test", "[",
+    "tree", "du", "df", "diff", "cmp", "comm", "sort", "uniq", "cut", "tr", "jq",
+    "cd", "pushd", "popd",
+})
+_STRICT_READONLY_GIT_SUBS = frozenset({
+    "status", "diff", "log", "show", "branch", "tag", "rev-parse", "rev-list",
+    "ls-files", "ls-tree", "merge-base", "check-ignore", "describe", "shortlog",
+    "blame", "reflog", "remote",
+})
+
+
+def _is_strictly_readonly_shell_cmd(cmd: str) -> bool:
+    """Single-source predicate shared by Guard & Stop: True only when every segment is guaranteed read-only."""
+    if not cmd or not cmd.strip():
+        return True
+    if "<<" in cmd or "$(" in cmd or "`" in cmd:
+        return False
+    for raw_seg, _, _, _ in _split_segments_with_scopes(cmd):
+        seg = _strip_subshell_parens(raw_seg)
+        if not seg:
+            continue
+        if _extract_redir_matches(seg, regex=REDIRECT_RE):
+            return False
+        toks = _strip_shell_wrappers(_shlex_tokens(seg))
+        if not toks:
+            continue
+        prog = Path(toks[0]).name
+        rest = toks[1:]
+        if prog in _STRICT_READONLY_PROGS:
+            continue
+        if prog == "git":
+            sub = _git_subcommand(toks)
+            if not sub or sub[0] not in _STRICT_READONLY_GIT_SUBS:
+                return False
+            if sub[0] in ("branch", "tag") and any(
+                t in ("-d", "-D", "-m", "-M", "-c", "-C", "-f", "--delete", "--move", "--copy", "--force")
+                for t in sub[1]
+            ):
+                return False
+            if sub[0] == "remote" and any(not t.startswith("-") for t in sub[1]):
+                return False
+            continue
+        if prog == "find":
+            if any(t in ("-delete", "-exec", "-execdir", "-ok", "-okdir") or t.startswith(("-fprint", "-fls")) for t in rest):
+                return False
+            continue
+        return False
+    return True
