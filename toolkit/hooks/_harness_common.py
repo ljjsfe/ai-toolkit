@@ -47,7 +47,7 @@ RUN_TOOL_PREFIXES = (
 )
 SUBAGENT_TOOLS = frozenset({
     "Agent", "Task", "SendMessage",
-    "invoke_subagent", "send_message", "swarm",
+    "invoke_subagent", "send_message", "swarm", "run_workflow",
     "spawn_agent", "subagent", "dispatch_agent",
 })
 MCP_APPLY_EDITS_RE = re.compile(r"(?:^|[_-])(?:fast_)?apply_edits$")

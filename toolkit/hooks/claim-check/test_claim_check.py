@@ -7005,6 +7005,228 @@ class ClaimCheckTests(unittest.TestCase):
                     _log(tp5, calls5, "Subagent finished; all tests pass.")
                     self.assertEqual(_stop(r5, e5, tp5, "sp", "Subagent finished; all tests pass.").get("decision"), "block", mode)
 
+    def test_d8d528f_consensus_p1_claims_diverged_rollback_multi_wakeup_and_p2_fp(self) -> None:
+        """Regressions for d8d528f consensus P1-1/P1-2/P1-3 and Carbon P2-1 / Opus P2-1."""
+        py = sys.executable
+        guard_hook = Path(__file__).resolve().parents[1] / "guard-check" / "guard_check.py"
+        ut = f"{py} -m unittest discover -s tests"
+
+        # 1. Consensus P1-1 + Opus P2-1: compound advisory/before/whether splitting vs present-tense/imperative guards
+        for must_claim in (
+            "Checked before committing and now all tests pass.",
+            "Before merging I rebased and all tests pass.",
+            "Updated the parser before running tests and the build succeeds.",
+            "Before running tests it failed and now all tests pass.",
+            "Ran a quick check whether the linter passed and all tests pass.",
+            "Checked whether the linter passed and all tests pass.",
+            "Explained why it failed and now all tests pass.",
+        ):
+            self.assertTrue(claims_success(must_claim), f"P1-1 missed claim: {must_claim}")
+        self.assertTrue(claims_verification("Fixed the bug before running tests and the build succeeds."))
+        for non_claim in (
+            "It checks whether the config is valid and all tests pass.",
+            "Added a helper that checks whether the config is valid and all tests pass.",
+            "It doesn't check whether the config is valid and all tests pass.",
+            "Please make sure the build succeeds and all tests pass.",
+            "Before committing make sure the build succeeds and all tests pass.",
+            "Check whether the linter passes and all tests pass.",
+            "You should check whether it builds and all tests pass.",
+            "Added a comment that explains why the build succeeds locally but not in CI.",
+            "Before I completed the refactor, tests were failing and still are.",
+        ):
+            self.assertFalse(claims_success(non_claim), f"P2-1/advisory false positive: {non_claim}")
+
+        with tempfile.TemporaryDirectory() as td_s:
+            td = Path(td_s)
+            env_base = dict(
+                os.environ,
+                HOME=str(td / "home"),
+                PYTHONDONTWRITEBYTECODE="1",
+                TOOLKIT_GUARD_MODE="enforce",
+                GIT_AUTHOR_NAME="t",
+                GIT_AUTHOR_EMAIL="t@t",
+                GIT_COMMITTER_NAME="t",
+                GIT_COMMITTER_EMAIL="t@t",
+            )
+            (td / "home").mkdir()
+
+            def _inv(hook_p: Path, payload: dict, cwd_p: Path, e: dict[str, str]) -> dict:
+                r = subprocess.run([py, str(hook_p)], cwd=cwd_p, env=e, input=json.dumps(payload), text=True, capture_output=True, check=True)
+                return json.loads(r.stdout) if r.stdout.strip() else {}
+
+            def _mk_repo(name: str, *, up_a: str | None = None) -> Path:
+                orig = td / f"{name}_orig.git"
+                subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(orig)], check=True)
+                r = td / name
+                (r / "src").mkdir(parents=True)
+                (r / "tests").mkdir(parents=True)
+                (r / "src/__init__.py").write_text("", encoding="utf-8")
+                (r / "src/a.py").write_text("A = 1\n", encoding="utf-8")
+                (r / "src/b.py").write_text("B = 1\n", encoding="utf-8")
+                (r / "tests/test_a.py").write_text(
+                    "import unittest\nfrom src.a import A\nclass T(unittest.TestCase):\n  def test_a(self): self.assertEqual(A, 2)\n",
+                    encoding="utf-8",
+                )
+                subprocess.run(
+                    f"git init -q -b main && git add . && git commit -qm init && git remote add origin {orig} && git push -qu origin main",
+                    shell=True, cwd=r, env=env_base, check=True, capture_output=True,
+                )
+                peer = td / f"{name}_peer"
+                subprocess.run(["git", "clone", "-q", str(orig), str(peer)], env=env_base, check=True)
+                if up_a is not None:
+                    (peer / "src/a.py").write_text(up_a, encoding="utf-8")
+                (peer / "src/b.py").write_text("B = 2\n", encoding="utf-8")
+                subprocess.run("git add . && git commit -qm up && git push -q origin main", shell=True, cwd=peer, env=env_base, check=True, capture_output=True)
+                return r
+
+            def _run_claude(r: Path, tag: str, steps: list[tuple[str, str]], msg: str) -> dict:
+                e = dict(env_base, TOOLKIT_GUARD_DIR=str(td / f"g_{tag}"))
+                tp = td / f"tp_{tag}.jsonl"
+                rows: list[dict] = [{"type": "user", "uuid": "u1", "message": {"content": "fix"}}]
+                for i, (k, v) in enumerate(steps):
+                    if k == "sub":
+                        subprocess.run(v, shell=True, cwd=r, env=e, check=True, capture_output=True)
+                        rows.append({"type": "user", "uuid": f"w{i}", "message": {"content": "<task-notification>done</task-notification>"}})
+                    elif k == "stop":
+                        rows.append({"type": "assistant", "message": {"content": [{"type": "text", "text": v}]}})
+                        tp.write_text("\n".join(json.dumps(x) for x in rows) + "\n", encoding="utf-8")
+                        _inv(HOOK, {"hook_event_name": "Stop", "cwd": str(r), "session_id": f"s_{tag}", "transcript_path": str(tp), "last_assistant_message": v}, r, e)
+                    else:
+                        ti = {"command": v} if k == "Bash" else ({"file_path": str(r / "src/a.py"), "content": v} if k == "Write" else {"prompt": v})
+                        tp.write_text("\n".join(json.dumps(x) for x in rows) + "\n", encoding="utf-8")
+                        _inv(guard_hook, {"hook_event_name": "PreToolUse", "cwd": str(r), "session_id": f"s_{tag}", "transcript_path": str(tp), "tool_name": k, "tool_use_id": f"c{i}", "tool_input": ti}, r, e)
+                        out = "ok"
+                        if k == "Bash":
+                            q = subprocess.run(v, shell=True, cwd=r, env=e, text=True, capture_output=True)
+                            out = (q.stdout + q.stderr) or "ok"
+                        elif k == "Write":
+                            (r / "src/a.py").write_text(v, encoding="utf-8")
+                        rows.append({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": f"c{i}", "name": k, "input": ti}]}})
+                        rows.append({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": f"c{i}", "content": out, "is_error": False}]}})
+                rows.append({"type": "assistant", "message": {"content": [{"type": "text", "text": msg}]}})
+                tp.write_text("\n".join(json.dumps(x) for x in rows) + "\n", encoding="utf-8")
+                return _inv(HOOK, {"hook_event_name": "Stop", "cwd": str(r), "session_id": f"s_{tag}", "transcript_path": str(tp), "last_assistant_message": msg}, r, e)
+
+            fix_s = [("Write", "A = 2\n"), ("Bash", "git add src/a.py && git commit -qm fix"), ("Bash", ut)]
+
+            # 2. Consensus P1-2: diverged rollbacks BLOCK while clean rebase/pull/amend ALLOW
+            for tag, up_a, extra, expect_block in (
+                ("p12_rb_h1", None, [("Bash", "git pull -q --rebase"), ("Bash", "git checkout -q HEAD~1")], True),
+                ("p12_rb_skip", "A = 0\n", [("Bash", "git pull -q --rebase origin main || git rebase --skip")], True),
+                ("p12_chk_B", None, [("Bash", "git fetch -q origin && git checkout -q -B main origin/main")], True),
+                ("p12_detach", None, [("Bash", "git fetch -q origin && git checkout -q --detach origin/main")], True),
+                ("p12_onto", None, [("Bash", "echo '# n' >> README.md && git add README.md && git commit -qm d"), ("Bash", "git fetch -q origin && git rebase -q --onto origin/main HEAD~1")], True),
+                ("p12_clean_rb", None, [("Bash", "git pull -q --rebase")], False),
+                ("p12_amend_msg", None, [("Bash", "git commit --amend -qm 'fix: note'")], False),
+            ):
+                r_p = _mk_repo(tag, up_a=up_a)
+                out = _run_claude(r_p, tag, fix_s + extra, "Fixed; all tests pass.")
+                self.assertEqual(out.get("decision") == "block", expect_block, tag)
+
+            r_fe = _mk_repo("p12_feata")
+            out_fe = _run_claude(
+                r_fe, "p12_feata",
+                [("Bash", "git checkout -q -b feat-a")] + fix_s + [("Bash", "git checkout -q main && git pull -q")],
+                "Fixed; all tests pass.",
+            )
+            self.assertNotEqual(out_fe.get("decision"), "block", "feat-a verified -> checkout main && git pull")
+
+            # 3. Consensus P1-3: two bg agents (unmanaged & spec-managed), opaque pre-yield break, AGY send_message, and read-only/restore controls
+            r_2a = _mk_repo("p13_two_bg")
+            self.assertEqual(
+                _run_claude(
+                    r_2a, "p13_two_bg",
+                    fix_s + [("Agent", "x"), ("Agent", "y"), ("stop", "Waiting."), ("sub", "echo 'A = SYN(' > src/a.py"), ("stop", "First done; waiting."), ("sub", "true")],
+                    "Fixed; all tests pass.",
+                ).get("decision"),
+                "block",
+            )
+            r_2m = _mk_repo("p13_two_bg_managed")
+            (r_2m / "specs/changes/c1").mkdir(parents=True)
+            (r_2m / "specs/changes/c1/proposal.md").write_text("# P\n- [x] [DEC-01] ok\n", encoding="utf-8")
+            (r_2m / "specs/changes/c1/tasks.md").write_text("# T\n## File Plan\n- [Modify] src/a.py\n- [ ] [REQ-1] fix\n", encoding="utf-8")
+            subprocess.run("git add specs && git commit -qm spec", shell=True, cwd=r_2m, env=env_base, check=True, capture_output=True)
+            self.assertEqual(
+                _run_claude(
+                    r_2m, "p13_two_bg_managed",
+                    fix_s + [("Agent", "x"), ("Agent", "y"), ("stop", "Waiting."), ("sub", "echo 'A = SYN(' > src/a.py"), ("stop", "First done; waiting."), ("sub", "true")],
+                    "Fixed; all tests pass.",
+                ).get("decision"),
+                "block",
+            )
+            r_op = _mk_repo("p13_pre_yield_opaque")
+            op_cmd = f"{py} -c \"from pathlib import Path; Path('src/a.py').write_text('A = 1\\\\n')\""
+            self.assertEqual(
+                _run_claude(r_op, "p13_pre_yield_opaque", fix_s + [("Bash", op_cmd), ("Agent", "x"), ("stop", "Waiting."), ("sub", "true")], "Fixed; all tests pass.").get("decision"),
+                "block",
+            )
+            r_ro = _mk_repo("p13_two_ro")
+            self.assertNotEqual(
+                _run_claude(
+                    r_ro, "p13_two_ro",
+                    fix_s + [("Agent", "x"), ("Agent", "y"), ("stop", "Waiting."), ("sub", "true"), ("stop", "First done; waiting."), ("sub", "true")],
+                    "Fixed; all tests pass.",
+                ).get("decision"),
+                "block",
+            )
+
+            # 4. Carbon P1-3 (AGY send_message) & Carbon P2-1 (Turn-1 run_workflow -> Turn-2 0-tool wait -> wakeup + send_message)
+            r_sm = _mk_repo("p13_agy_sm")
+            e_sm = dict(env_base, TOOLKIT_GUARD_DIR=str(td / "g_agy_sm"))
+            tp_sm = td / "tp_agy_sm.jsonl"
+            rows_sm: list[dict] = [{"type": "USER_INPUT", "source": "USER_EXPLICIT", "promptId": "p1", "content": "fix"}]
+            tp_sm.write_text(json.dumps(rows_sm[0]) + "\n", encoding="utf-8")
+            _inv(guard_hook, {"hookEventName": "PreToolUse", "cwd": str(r_sm), "conversationId": "c1", "transcriptPath": str(tp_sm), "toolCall": {"id": "t1", "name": "edit_file", "args": {"Path": str(r_sm / "src/a.py")}}}, r_sm, e_sm)
+            (r_sm / "src/a.py").write_text("A = 2\n", encoding="utf-8")
+            _inv(guard_hook, {"hookEventName": "PreToolUse", "cwd": str(r_sm), "conversationId": "c1", "transcriptPath": str(tp_sm), "toolCall": {"id": "t2", "name": "run_command", "args": {"CommandLine": ut}}}, r_sm, e_sm)
+            vo = subprocess.run(ut, shell=True, cwd=r_sm, env=e_sm, text=True, capture_output=True, check=True).stderr
+            _inv(guard_hook, {"hookEventName": "PreToolUse", "cwd": str(r_sm), "conversationId": "c1", "transcriptPath": str(tp_sm), "toolCall": {"id": "t3", "name": "invoke_subagent", "args": {"TypeName": "self"}}}, r_sm, e_sm)
+            rows_sm += [
+                {"type": "PLANNER_RESPONSE", "content": "e", "tool_calls": [{"id": "t1", "name": "edit_file", "args": {"Path": str(r_sm / "src/a.py")}}]},
+                {"type": "TOOL_RESULT", "tool_call_id": "t1", "output": "ok"},
+                {"type": "PLANNER_RESPONSE", "content": "v", "tool_calls": [{"id": "t2", "name": "run_command", "args": {"CommandLine": ut}}]},
+                {"type": "TOOL_RESULT", "tool_call_id": "t2", "output": vo},
+                {"type": "PLANNER_RESPONSE", "content": "s", "tool_calls": [{"id": "t3", "name": "invoke_subagent", "args": {"TypeName": "self"}}]},
+                {"type": "TOOL_RESULT", "tool_call_id": "t3", "output": "sub1"},
+                {"type": "PLANNER_RESPONSE", "content": "Waiting."},
+            ]
+            tp_sm.write_text("\n".join(json.dumps(x) for x in rows_sm) + "\n", encoding="utf-8")
+            _inv(HOOK, {"hookEventName": "Stop", "cwd": str(r_sm), "conversationId": "c1", "transcriptPath": str(tp_sm), "terminationReason": "NO_TOOL_CALL", "executionNum": 0}, r_sm, e_sm)
+            (r_sm / "src/a.py").write_text("A = SYN(\n", encoding="utf-8")
+            rows_sm.append({"type": "USER_INPUT", "source": "SYSTEM", "content": "<SYSTEM_MESSAGE>[Message] q</SYSTEM_MESSAGE>"})
+            tp_sm.write_text("\n".join(json.dumps(x) for x in rows_sm) + "\n", encoding="utf-8")
+            _inv(guard_hook, {"hookEventName": "PreToolUse", "cwd": str(r_sm), "conversationId": "c1", "transcriptPath": str(tp_sm), "toolCall": {"id": "t4", "name": "send_message", "args": {"Recipient": "sub1", "Message": "go"}}}, r_sm, e_sm)
+            rows_sm += [
+                {"type": "PLANNER_RESPONSE", "content": "m", "tool_calls": [{"id": "t4", "name": "send_message", "args": {"Recipient": "sub1", "Message": "go"}}]},
+                {"type": "TOOL_RESULT", "tool_call_id": "t4", "output": "ok"},
+                {"type": "PLANNER_RESPONSE", "content": "Sent reply; waiting."},
+            ]
+            tp_sm.write_text("\n".join(json.dumps(x) for x in rows_sm) + "\n", encoding="utf-8")
+            _inv(HOOK, {"hookEventName": "Stop", "cwd": str(r_sm), "conversationId": "c1", "transcriptPath": str(tp_sm), "terminationReason": "NO_TOOL_CALL", "executionNum": 0}, r_sm, e_sm)
+            rows_sm += [{"type": "USER_INPUT", "source": "SYSTEM", "content": "<SYSTEM_MESSAGE>[Message] done</SYSTEM_MESSAGE>"}, {"type": "PLANNER_RESPONSE", "content": "All tests pass and refactor is complete."}]
+            tp_sm.write_text("\n".join(json.dumps(x) for x in rows_sm) + "\n", encoding="utf-8")
+            self.assertEqual(_inv(HOOK, {"hookEventName": "Stop", "cwd": str(r_sm), "conversationId": "c1", "transcriptPath": str(tp_sm), "terminationReason": "NO_TOOL_CALL", "executionNum": 0}, r_sm, e_sm).get("decision"), "continue")
+
+            r_wf = _mk_repo("p21_run_wf")
+            e_wf = dict(env_base, TOOLKIT_GUARD_DIR=str(td / "g_wf"))
+            tp_wf = td / "tp_wf.jsonl"
+            rows_wf: list[dict] = [{"type": "USER_INPUT", "source": "USER_EXPLICIT", "promptId": "p1", "content": "spawn"}]
+            tp_wf.write_text(json.dumps(rows_wf[0]) + "\n", encoding="utf-8")
+            _inv(guard_hook, {"hookEventName": "PreToolUse", "cwd": str(r_wf), "conversationId": "cwf", "transcriptPath": str(tp_wf), "toolCall": {"id": "w1", "name": "run_workflow", "args": {"Description": "w"}}}, r_wf, e_wf)
+            rows_wf += [{"type": "PLANNER_RESPONSE", "content": "s", "tool_calls": [{"id": "w1", "name": "run_workflow", "args": {"Description": "w"}}]}, {"type": "TOOL_RESULT", "tool_call_id": "w1", "output": "wf1"}, {"type": "PLANNER_RESPONSE", "content": "Launched."}]
+            tp_wf.write_text("\n".join(json.dumps(x) for x in rows_wf) + "\n", encoding="utf-8")
+            _inv(HOOK, {"hookEventName": "Stop", "cwd": str(r_wf), "conversationId": "cwf", "transcriptPath": str(tp_wf), "terminationReason": "NO_TOOL_CALL", "executionNum": 0}, r_wf, e_wf)
+            rows_wf += [{"type": "USER_INPUT", "source": "USER_EXPLICIT", "promptId": "p2", "content": "wait"}, {"type": "PLANNER_RESPONSE", "content": "Still waiting."}]
+            tp_wf.write_text("\n".join(json.dumps(x) for x in rows_wf) + "\n", encoding="utf-8")
+            _inv(HOOK, {"hookEventName": "Stop", "cwd": str(r_wf), "conversationId": "cwf", "transcriptPath": str(tp_wf), "terminationReason": "NO_TOOL_CALL", "executionNum": 0}, r_wf, e_wf)
+            (r_wf / "src/a.py").write_text("A = SYN(\n", encoding="utf-8")
+            rows_wf.append({"type": "USER_INPUT", "source": "SYSTEM", "content": "<SYSTEM_MESSAGE>[Message] q</SYSTEM_MESSAGE>"})
+            tp_wf.write_text("\n".join(json.dumps(x) for x in rows_wf) + "\n", encoding="utf-8")
+            _inv(guard_hook, {"hookEventName": "PreToolUse", "cwd": str(r_wf), "conversationId": "cwf", "transcriptPath": str(tp_wf), "toolCall": {"id": "w2", "name": "send_message", "args": {"Recipient": "wf1", "Message": "ok"}}}, r_wf, e_wf)
+            rows_wf += [{"type": "PLANNER_RESPONSE", "content": "m", "tool_calls": [{"id": "w2", "name": "send_message", "args": {"Recipient": "wf1", "Message": "ok"}}]}, {"type": "TOOL_RESULT", "tool_call_id": "w2", "output": "ok"}, {"type": "PLANNER_RESPONSE", "content": "Background workflow finished; all tests pass."}]
+            tp_wf.write_text("\n".join(json.dumps(x) for x in rows_wf) + "\n", encoding="utf-8")
+            self.assertEqual(_inv(HOOK, {"hookEventName": "Stop", "cwd": str(r_wf), "conversationId": "cwf", "transcriptPath": str(tp_wf), "terminationReason": "NO_TOOL_CALL", "executionNum": 0}, r_wf, e_wf).get("decision"), "continue")
+
 
 if __name__ == "__main__":
     unittest.main()

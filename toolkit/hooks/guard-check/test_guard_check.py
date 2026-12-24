@@ -3893,6 +3893,49 @@ class GuardCheckTests(unittest.TestCase):
             )
             self.assertEqual(self._run_hook({"hook_event_name": "PreToolUse", "session_id": "sng", "tool_use_id": "w2", "transcript_path": str(tp_ng), "cwd": str(r_ng), "tool_name": "Write", "tool_input": {"file_path": str(prop_ng), "content": approved_body}}, g_ng), {}, "Opus P2-4 non-Git Turn-2 Write approval falsely blocked")
 
+    def test_d8d528f_external_scratch_root_cleanup_allowed_while_active_and_worktree_guarded(self) -> None:
+        """Opus P2-2: deleting an entire external scratch fixture root via `rm -rf` is allowed, while active/worktree roots stay guarded."""
+        spec_cli = Path(__file__).resolve().parents[3] / "toolkit" / "engineering" / "skills" / "spec" / "scripts" / "spec_check.py"
+        with tempfile.TemporaryDirectory() as td_s:
+            td = Path(td_s)
+            real_r = td / "real_repo"
+            (real_r / "src").mkdir(parents=True)
+            (real_r / "src/app.py").write_text("x = 1\n", encoding="utf-8")
+            subprocess.run([sys.executable, str(spec_cli), "init", "--dir", "specs", "--root", str(real_r)], cwd=real_r, check=True, capture_output=True)
+            add_change(real_r / "specs/changes", "act", decisions="- [x] [DEC-01] ok")
+            (real_r / "specs/changes/act/tasks.md").write_text("# T\n## File Plan\n- [Modify] src/other.py\n- [ ] [REQ-1] t\n", encoding="utf-8")
+            for c in (["git", "init", "-qb", "main"], ["git", "config", "user.email", "t@e.com"], ["git", "config", "user.name", "T"], ["git", "add", "."], ["git", "commit", "-qm", "init"]):
+                subprocess.run(c, cwd=real_r, check=True, capture_output=True)
+            wt = td / "sib_wt"
+            subprocess.run(["git", "worktree", "add", "-qb", "wt-b", str(wt)], cwd=real_r, check=True, capture_output=True)
+
+            fx = Path(tempfile.mkdtemp(prefix="fx_cleanup_ut_"))
+            try:
+                (fx / "src").mkdir(parents=True)
+                (fx / "src/app.py").write_text("x = 1\n", encoding="utf-8")
+                (fx / "specs/changes/a").mkdir(parents=True)
+                (fx / "specs/changes/archive").mkdir(parents=True)
+                (fx / "specs/changes/a/proposal.md").write_text("# P\n- [x] [DEC-01] ok\n", encoding="utf-8")
+                (fx / "specs/changes/a/tasks.md").write_text("# T\n## File Plan\n- [Modify] src/other.py\n- [ ] [REQ-1] t\n", encoding="utf-8")
+                g_fx = td / "g_fx"
+                tp_fx = td / "tp_fx.jsonl"
+                tp_fx.write_text(json.dumps({"type": "user", "uuid": "u1", "message": {"content": "clean"}}) + "\n", encoding="utf-8")
+                # 1. External scratch root cleanup -> ALLOW
+                cmd_allow = f"mv {fx}/specs/changes/a {fx}/specs/changes/archive/2026-01-01-a && rm -rf {fx}"
+                self.assertEqual(
+                    self._run_hook({"hook_event_name": "PreToolUse", "session_id": "sfx", "tool_use_id": "t1", "transcript_path": str(tp_fx), "cwd": str(real_r), "tool_name": "Bash", "tool_input": {"command": cmd_allow}}, g_fx),
+                    {},
+                )
+                # 2. Deleting only a file inside external managed fixture (NOT tearing down root) -> still guarded (DENY)
+                out_file = self._run_hook({"hook_event_name": "PreToolUse", "session_id": "sfx2", "tool_use_id": "t2", "transcript_path": str(tp_fx), "cwd": str(real_r), "tool_name": "Bash", "tool_input": {"command": f"rm -f {fx}/src/app.py"}}, td / "g_fx2")
+                self.assertEqual(out_file.get("hookSpecificOutput", {}).get("permissionDecision"), "deny")
+                # 3. Deleting a sibling git worktree of the active repo -> still guarded (DENY)
+                out_wt = self._run_hook({"hook_event_name": "PreToolUse", "session_id": "sfx3", "tool_use_id": "t3", "transcript_path": str(tp_fx), "cwd": str(real_r), "tool_name": "Bash", "tool_input": {"command": f"rm -rf {wt}"}}, td / "g_fx3")
+                self.assertEqual(out_wt.get("hookSpecificOutput", {}).get("permissionDecision"), "deny")
+            finally:
+                if fx.exists():
+                    subprocess.run(["rm", "-rf", str(fx)], check=False)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -20,6 +20,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import time
 import unicodedata
 from functools import lru_cache
 from pathlib import Path
@@ -90,6 +91,7 @@ from _harness_git import (  # noqa: E402
     _absorb_inter_turn_human_edits,
     _emergency_active,
     _filter_external_working_tree_files,
+    _git_all_refs,
     _git_committed_files_since,
     _git_common_dir_path,
     _git_current_branch,
@@ -99,6 +101,7 @@ from _harness_git import (  # noqa: E402
     _git_local_branch_tips,
     _git_ls_tree_ref,
     _git_paths_changed_between,
+    _git_paths_in_rev_range,
     _git_show_ref,
     _git_toplevel_prefix,
     _git_working_tree_oids,
@@ -526,13 +529,8 @@ def _iter_sentences(text: str):
         yield text[pos:], ""
 
 
-def _clause_negated(raw_clause: str, matched: str) -> bool:
-    m_part = _PARTIAL_PREFIX_RE.search(raw_clause)
-    if (
-        (m_part is not None and (m_part.group(1) is None or int(m_part.group(1)) < int(m_part.group(2))))
-        or re.search(r"\b(?:until|unless)\b|(?:\b(?:not|never|no|cannot)\b|n't\b)\s+(?:\w+\s+){0,3}that\b", raw_clause, re.I)
-    ):
-        return True
+def _split_compound_claim_prefix(raw_clause: str, matched: str) -> tuple[str, str, bool]:
+    """Return `(left_prefix, effective_prefix, was_split)` for coordinate `and`/`but` claim clauses."""
     has_subj = bool(_EXPLICIT_CLAIM_SUBJ_RE.match(matched))
     if (
         has_subj
@@ -540,11 +538,38 @@ def _clause_negated(raw_clause: str, matched: str) -> bool:
         and re.search(r"\b(?:and|but)\s+(?:now\s+)?$|\b(?:and|but)\s*$", raw_clause, re.I)
         and not re.search(r"\bno\s+(?!longer\b)(?:\w+\s+){1,2}and\s*$", raw_clause, re.I)
     ):
-        clause = re.split(r"\b(?:and|but)\b", raw_clause, flags=re.I)[-1]
-    else:
-        clause = raw_clause
-        if not has_subj and re.search(r"(?:\b(?:not|never|no|cannot|without)\b|n't\b)\s+(?:\w+\s+){0,4}\b(?:and|or)\b", raw_clause, re.I):
-            return True
+        is_present_subord_check = bool(
+            re.search(
+                r"\b(?:checks?|verif(?:y|ies)|tests?|reports?|returns?|confirms?|validates?|ensures?|determines?)\s+(?:whether|if|that)\b",
+                raw_clause,
+                re.I,
+            )
+            and not re.search(
+                r"\b(?:ran|did|made|performed)\s+(?:a\s+|an\s+|the\s+)?(?:\w+\s+){0,2}check\s+(?:whether|if|that)\b",
+                raw_clause,
+                re.I,
+            )
+        )
+        if not is_present_subord_check:
+            m_sep = None
+            for m_c in re.finditer(r"\b(?:and|but)\b", raw_clause, re.I):
+                m_sep = m_c
+            if m_sep is not None:
+                return raw_clause[: m_sep.start()], raw_clause[m_sep.end() :], True
+    return "", raw_clause, False
+
+
+def _clause_negated(raw_clause: str, matched: str, *, split_prefix: tuple[str, str, bool] | None = None) -> bool:
+    m_part = _PARTIAL_PREFIX_RE.search(raw_clause)
+    if (
+        (m_part is not None and (m_part.group(1) is None or int(m_part.group(1)) < int(m_part.group(2))))
+        or re.search(r"\b(?:until|unless)\b|(?:\b(?:not|never|no|cannot)\b|n't\b)\s+(?:\w+\s+){0,3}that\b", raw_clause, re.I)
+    ):
+        return True
+    has_subj = bool(_EXPLICIT_CLAIM_SUBJ_RE.match(matched))
+    _, clause, was_split = split_prefix if split_prefix is not None else _split_compound_claim_prefix(raw_clause, matched)
+    if not was_split and not has_subj and re.search(r"(?:\b(?:not|never|no|cannot|without)\b|n't\b)\s+(?:\w+\s+){0,4}\b(?:and|or)\b", raw_clause, re.I):
+        return True
     if re.search(
         r"(?<!regardless of )\bwhether\b|^\s*before\b|"
         r"\b(?:explains?|explained|explaining|describ(?:e|es|ed|ing)|document(?:s|ed|ing)?|show(?:s|ed|ing)?|"
@@ -605,9 +630,25 @@ def _has_claim_assertion(text: str, pattern: re.Pattern[str]) -> bool:
                 continue
             full_clause = cl_texts[ci_start].strip()
             raw_clause = sent_body[cl_starts[ci_start] : start]
-            if ADVISORY_SENTENCE_RE.match(full_clause) or ADVISORY_PREFIX_RE.search(raw_clause):
+            matched_str = m.group(0).strip()
+            sp = _split_compound_claim_prefix(raw_clause, matched_str)
+            left_prefix, eff_prefix, was_split = sp
+            if was_split:
+                if ADVISORY_SENTENCE_RE.match(full_clause) and not re.match(r"^\s*before\s+\w+ing\b", full_clause, re.I):
+                    continue
+                if ADVISORY_PREFIX_RE.search(eff_prefix):
+                    continue
+                if re.search(
+                    r"\b(?:make\s+sure|ensure|be\s+sure|remember\s+to|need(?:s)?\s+to|should|must|verify\s+that|"
+                    r"to\s+check\s+(?:that|if|whether)|(?:please|need\s+to|should|must|to)\s+confirm\s+(?:that|if|whether))\b"
+                    r"|(?:请确保|确保|需要(?!的)|应该|务必|确认一下|先确认|合并前|发布前)",
+                    left_prefix,
+                    re.I,
+                ):
+                    continue
+            elif ADVISORY_SENTENCE_RE.match(full_clause) or ADVISORY_PREFIX_RE.search(raw_clause):
                 continue
-            if _clause_negated(raw_clause, m.group(0).strip()):
+            if _clause_negated(raw_clause, matched_str, split_prefix=sp):
                 continue
             after_in_clause = sent_body[end : cl_ends[ci_end]]
             if after_in_clause and (
@@ -2242,6 +2283,10 @@ def _git_code_changed_since(
         )
         if _is_git_ancestor(verif_root, cur_head, ref_head):
             committed_since |= _git_paths_changed_between(verif_root, ref_head, cur_head) or set()
+        elif not _is_git_ancestor(verif_root, ref_head, cur_head):
+            lost_paths = _git_paths_in_rev_range(verif_root, f"{cur_head}..{ref_head}")
+            if lost_paths:
+                committed_since |= lost_paths
     captured_outs = {str(x) for x in (srec.get("captured_output_files") or []) if isinstance(x, str)}
     prefix = _git_toplevel_prefix(verif_root)
     raw_cands = cur_dirty | set(ref_wt_oids.keys()) | committed_since
@@ -2337,6 +2382,32 @@ def _align_exec_snapshots(exec_events: list[dict[str, object]], exec_snaps: list
     return ev_to_snap
 
 
+def _turn_has_wakeup_continuation(turn: list[dict]) -> bool:
+    """True when `turn` contains a system/background wakeup message or a subagent/workflow tool call."""
+    for e in turn:
+        if not isinstance(e, dict):
+            continue
+        et = e.get("type")
+        if et == "USER_INPUT" and str(e.get("source") or "").upper() == "SYSTEM":
+            return True
+        if et in ("user", "USER_INPUT", "event_msg", "response_item"):
+            raw_c = e.get("content")
+            if raw_c is None and isinstance(e.get("message"), dict):
+                raw_c = e["message"].get("content")
+            if isinstance(raw_c, str) and ("<SYSTEM_MESSAGE>" in raw_c or "<task-notification" in raw_c):
+                return True
+            if isinstance(raw_c, list):
+                for blk in raw_c:
+                    if isinstance(blk, dict) and isinstance(blk.get("text"), str) and (
+                        "<SYSTEM_MESSAGE>" in blk["text"] or "<task-notification" in blk["text"]
+                    ):
+                        return True
+    for kind, a, _, _ in _iter_turn_events(turn):
+        if kind == "tool" and str(a) in SUBAGENT_TOOLS:
+            return True
+    return False
+
+
 def _eval_verification_state(
     entries: list[dict],
     final_text: str | None = None,
@@ -2370,6 +2441,7 @@ def _eval_verification_state(
     snaps_compacted = False
     raw_cur_tfp = _latest_user_turn_fingerprint(entries, raw_path=transcript_path)
     cur_tfp = hashlib.sha256(raw_cur_tfp.encode("utf-8")).hexdigest()[:12] if raw_cur_tfp else ""
+    has_wakeup_cont = _turn_has_wakeup_continuation(turn)
     if eff_root is not None and session_id and _find_git_worktree_root(eff_root) is not None:
         cand_srec = _read_guard_session_receipt(eff_root, session_id)
         if isinstance(cand_srec, dict) and cand_srec.get("stop_completed") is not True and "turn_start_head" in cand_srec:
@@ -2384,13 +2456,18 @@ def _eval_verification_state(
         elif (
             isinstance(cand_srec, dict)
             and cand_srec.get("stop_completed") is True
+            and has_wakeup_cont
             and cur_tfp
-            and cur_tfp == str(cand_srec.get("last_stop_turn_fp") or cand_srec.get("turn_transcript_fp") or "")
-            and cand_srec.get("last_stop_head")
+            and cur_tfp == str(cand_srec.get("turn_wakeup_ref_turn_fp") or cand_srec.get("last_stop_turn_fp") or "")
+            and (cand_srec.get("turn_wakeup_ref_head") or cand_srec.get("last_stop_head"))
         ):
             srec_v = cand_srec
-            ls_head = str(cand_srec.get("last_stop_head") or "")
-            ls_wt = cand_srec.get("last_stop_dirty_hashes") if isinstance(cand_srec.get("last_stop_dirty_hashes"), dict) else {}
+            if cand_srec.get("turn_wakeup_ref_head") and cur_tfp == str(cand_srec.get("turn_wakeup_ref_turn_fp") or ""):
+                ls_head = str(cand_srec.get("turn_wakeup_ref_head") or "")
+                ls_wt = cand_srec.get("turn_wakeup_ref_wt_oids") if isinstance(cand_srec.get("turn_wakeup_ref_wt_oids"), dict) else {}
+            else:
+                ls_head = str(cand_srec.get("last_stop_head") or "")
+                ls_wt = cand_srec.get("last_stop_dirty_hashes") if isinstance(cand_srec.get("last_stop_dirty_hashes"), dict) else {}
             resumed_stop_snap = (ls_head, ls_wt)
     # Recorded non-readonly exec & non-exec verifier events for unified `tid` + backward suffix `sig` alignment
     exec_events: list[dict[str, object]] = []
@@ -2691,9 +2768,33 @@ def _eval_verification_state(
         ts_wt = srec_v.get("turn_start_wt_oids") if isinstance(srec_v.get("turn_start_wt_oids"), dict) else {}
         if read_git_head_fast(eff_root) == ts_head and not _git_code_changed_since(eff_root, srec_v, ts_head, ts_wt):
             unverified = False
+    def _check_wakeup_changed(wref_h: str, wref_wt: dict[str, str]) -> set[str]:
+        assert eff_root is not None and isinstance(srec_v, dict)
+        ch_w = _git_code_changed_since(eff_root, srec_v, wref_h, wref_wt)
+        if cur_tfp and cur_tfp == str(srec_v.get("turn_wakeup_dirty_fp") or ""):
+            if srec_v.get("turn_wakeup_ref_clean") is not True:
+                ls_h_d = str(srec_v.get("last_stop_head") or "")
+                ls_w_d = srec_v.get("last_stop_dirty_hashes") if isinstance(srec_v.get("last_stop_dirty_hashes"), dict) else {}
+                if ls_h_d and (ls_h_d != wref_h or ls_w_d != wref_wt):
+                    ch_w |= _git_code_changed_since(eff_root, srec_v, ls_h_d, ls_w_d)
+            if _srec_has_pending_unverified_on_disk(eff_root, srec_v):
+                unver_map = srec_v.get("unverified_prod_hashes")
+                if isinstance(unver_map, dict):
+                    for rel_u, saved_h in unver_map.items():
+                        if not (isinstance(rel_u, str) and isinstance(saved_h, str) and saved_h):
+                            continue
+                        if rel_u == "__TURN_EDITED__":
+                            if not saved_h.startswith("head:") or read_git_head_fast(eff_root) == saved_h[5:]:
+                                ch_w.add(rel_u)
+                        else:
+                            p_u = Path(rel_u) if Path(rel_u).is_absolute() else (eff_root / rel_u)
+                            if (_file_sha256(p_u) or "__DELETED__") == saved_h:
+                                ch_w.add(rel_u)
+        return ch_w
+
     if not unverified and eff_root is not None and isinstance(srec_v, dict):
         if resumed_stop_snap is not None:
-            changed_after = _git_code_changed_since(eff_root, srec_v, resumed_stop_snap[0], resumed_stop_snap[1])
+            changed_after = _check_wakeup_changed(resumed_stop_snap[0], resumed_stop_snap[1])
         elif last_run < 0:
             ref_head = str(srec_v.get("turn_start_head") or "")
             ref_wt = srec_v.get("turn_start_wt_oids") if isinstance(srec_v.get("turn_start_wt_oids"), dict) else {}
@@ -2834,13 +2935,18 @@ def _eval_verification_state(
                             for_passing_verif=True,
                         )
                     elif (
-                        cur_tfp
-                        and cur_tfp == str(srec_v.get("last_stop_turn_fp") or "")
-                        and srec_v.get("last_stop_head")
+                        has_wakeup_cont
+                        and cur_tfp
+                        and cur_tfp == str(srec_v.get("turn_wakeup_ref_turn_fp") or srec_v.get("last_stop_turn_fp") or "")
+                        and (srec_v.get("turn_wakeup_ref_head") or srec_v.get("last_stop_head"))
                     ):
-                        ls_h = str(srec_v.get("last_stop_head") or "")
-                        ls_w = srec_v.get("last_stop_dirty_hashes") if isinstance(srec_v.get("last_stop_dirty_hashes"), dict) else {}
-                        changed_after = _git_code_changed_since(eff_root, srec_v, ls_h, ls_w)
+                        if srec_v.get("turn_wakeup_ref_head") and cur_tfp == str(srec_v.get("turn_wakeup_ref_turn_fp") or ""):
+                            ls_h = str(srec_v.get("turn_wakeup_ref_head") or "")
+                            ls_w = srec_v.get("turn_wakeup_ref_wt_oids") if isinstance(srec_v.get("turn_wakeup_ref_wt_oids"), dict) else {}
+                        else:
+                            ls_h = str(srec_v.get("last_stop_head") or "")
+                            ls_w = srec_v.get("last_stop_dirty_hashes") if isinstance(srec_v.get("last_stop_dirty_hashes"), dict) else {}
+                        changed_after = _check_wakeup_changed(ls_h, ls_w)
         if changed_after:
             unverified = True
             if git_changed_sink is not None:
@@ -2880,6 +2986,7 @@ _TURN_RECEIPT_CLEAR_KEYS = (
     "turn_start_head",
     "turn_start_wt_oids",
     "turn_start_reflog_len",
+    "turn_transcript_fp",
     "turn_exec_snaps",
     "turn_exec_snaps_trimmed",
     "turn_exec_snaps_compacted",
@@ -2889,6 +2996,69 @@ _TURN_RECEIPT_CLEAR_KEYS = (
 def _clear_turn_receipt_fields(srec: dict) -> None:
     for k in _TURN_RECEIPT_CLEAR_KEYS:
         srec.pop(k, None)
+
+
+def _record_stop_boundary(
+    rec: dict,
+    *,
+    stop_head: str,
+    stop_dirty: dict[str, str],
+    eff_tfp: str,
+    is_unverified: bool,
+) -> bool:
+    """Single-source Stop boundary updater separating inter-turn `last_stop_*` from same-turn `turn_wakeup_ref_*`."""
+    ch = False
+    if rec.get("stop_completed") is not True:
+        rec["stop_completed"] = True
+        ch = True
+    if stop_head:
+        if rec.get("last_stop_head") != stop_head:
+            rec["last_stop_head"] = stop_head
+            ch = True
+        if rec.get("last_stop_dirty_hashes") != stop_dirty:
+            rec["last_stop_dirty_hashes"] = stop_dirty
+            ch = True
+        if eff_tfp and rec.get("last_stop_turn_fp") != eff_tfp:
+            rec["last_stop_turn_fp"] = eff_tfp
+            ch = True
+        prev_wfp = str(rec.get("turn_wakeup_ref_turn_fp") or "")
+        same_turn_wref = bool(eff_tfp and prev_wfp and eff_tfp == prev_wfp)
+        if is_unverified:
+            if eff_tfp and rec.get("turn_wakeup_dirty_fp") != eff_tfp:
+                rec["turn_wakeup_dirty_fp"] = eff_tfp
+                ch = True
+            if not same_turn_wref:
+                base_wh = str(rec.get("turn_start_head") or "")
+                base_ww = rec.get("turn_start_wt_oids")
+                if base_wh:
+                    rec["turn_wakeup_ref_head"] = base_wh
+                    rec["turn_wakeup_ref_wt_oids"] = dict(base_ww) if isinstance(base_ww, dict) else {}
+                    if eff_tfp:
+                        rec["turn_wakeup_ref_turn_fp"] = eff_tfp
+                    rec["turn_wakeup_ref_clean"] = False
+                    ch = True
+                else:
+                    for k_w in ("turn_wakeup_ref_head", "turn_wakeup_ref_wt_oids", "turn_wakeup_ref_turn_fp", "turn_wakeup_ref_clean"):
+                        if k_w in rec:
+                            rec.pop(k_w, None)
+                            ch = True
+        else:
+            if rec.get("turn_wakeup_dirty_fp"):
+                rec.pop("turn_wakeup_dirty_fp", None)
+                ch = True
+            if rec.get("turn_wakeup_ref_head") != stop_head:
+                rec["turn_wakeup_ref_head"] = stop_head
+                ch = True
+            if rec.get("turn_wakeup_ref_wt_oids") != stop_dirty:
+                rec["turn_wakeup_ref_wt_oids"] = stop_dirty
+                ch = True
+            if eff_tfp and rec.get("turn_wakeup_ref_turn_fp") != eff_tfp:
+                rec["turn_wakeup_ref_turn_fp"] = eff_tfp
+                ch = True
+            if rec.get("turn_wakeup_ref_clean") is not True:
+                rec["turn_wakeup_ref_clean"] = True
+                ch = True
+    return ch
 
 
 def _update_guard_session_receipt(repo_root: Path, session_id: str, mutator: Callable[[dict], bool]) -> dict:
@@ -3848,6 +4018,8 @@ def _persist_reconciled_git_state(
     clear_unverified_prod: bool = False,
     mark_stop_completed: bool = True,
     reconciled_state: dict[str, object] | None = None,
+    turn_transcript_fp: str = "",
+    is_unverified: bool | None = None,
 ) -> None:
     srec = _read_guard_session_receipt(repo_root, session_id)
     init_git_base = False
@@ -3999,21 +4171,19 @@ def _persist_reconciled_git_state(
                 rec["unverified_prod_hashes"] = u_cur
                 ch = True
         if mark_stop_completed:
-            if (
-                rec.get("last_stop_head") != stop_head
-                or rec.get("last_stop_dirty_hashes") != stop_dirty
-                or rec.get("stop_completed") is not True
-                or rec.get("cur_turn_write_paths")
+            eff_tfp_p = str(turn_transcript_fp or rec.get("turn_transcript_fp") or "")
+            eff_unver_p = bool(unverified_prod_files or not include_prod) if is_unverified is None else is_unverified
+            had_turn_fields = bool(
+                rec.get("cur_turn_write_paths")
                 or rec.get("cur_turn_had_exec")
                 or rec.get("cur_turn_had_write_or_commit")
                 or rec.get("stop_blocked_hashes")
                 or rec.get("stop_blocked_head")
-            ):
-                rec["last_stop_head"] = stop_head
-                rec["last_stop_dirty_hashes"] = stop_dirty
-                if rec.get("turn_transcript_fp"):
-                    rec["last_stop_turn_fp"] = str(rec.get("turn_transcript_fp") or "")
-                rec["stop_completed"] = True
+                or any(k in rec for k in _TURN_RECEIPT_CLEAR_KEYS)
+            )
+            if _record_stop_boundary(
+                rec, stop_head=stop_head, stop_dirty=stop_dirty, eff_tfp=eff_tfp_p, is_unverified=eff_unver_p
+            ) or had_turn_fields:
                 rec["cur_turn_write_paths"] = []
                 rec["cur_turn_had_exec"] = False
                 rec["cur_turn_had_write_or_commit"] = False
@@ -4127,6 +4297,7 @@ def _sync_unverified_edit_receipt(
     clear: bool = False,
     turn_committed: bool = False,
     mark_stop_completed: bool = True,
+    turn_transcript_fp: str = "",
 ) -> None:
     """Persist or clear `unverified_prod_hashes` without requiring a spec-managed baseline (works in unmanaged & warn-mode repos)."""
     if verif_root is None or not session_id:
@@ -4190,20 +4361,15 @@ def _sync_unverified_edit_receipt(
             if unver:
                 unver = {}
                 ch = True
-            if mark_stop_completed and (
-                rec.get("cur_turn_write_paths")
-                or rec.get("stop_completed") is not True
-                or (stop_head_u and (rec.get("last_stop_head") != stop_head_u or rec.get("last_stop_dirty_hashes") != stop_dirty_u))
-            ):
-                rec["cur_turn_write_paths"] = []
-                rec["stop_completed"] = True
-                if stop_head_u:
-                    rec["last_stop_head"] = stop_head_u
-                    rec["last_stop_dirty_hashes"] = stop_dirty_u
-                    if rec.get("turn_transcript_fp"):
-                        rec["last_stop_turn_fp"] = str(rec.get("turn_transcript_fp") or "")
-                _clear_turn_receipt_fields(rec)
-                ch = True
+            if mark_stop_completed:
+                eff_tfp_u = str(turn_transcript_fp or rec.get("turn_transcript_fp") or "")
+                had_tf_u = bool(rec.get("cur_turn_write_paths") or any(k in rec for k in _TURN_RECEIPT_CLEAR_KEYS))
+                if _record_stop_boundary(
+                    rec, stop_head=stop_head_u, stop_dirty=stop_dirty_u, eff_tfp=eff_tfp_u, is_unverified=False
+                ) or had_tf_u:
+                    rec["cur_turn_write_paths"] = []
+                    _clear_turn_receipt_fields(rec)
+                    ch = True
         elif unverified_files:
             for d_rel in unver_drop:
                 if d_rel in unver:
@@ -4213,20 +4379,15 @@ def _sync_unverified_edit_receipt(
                 if unver.get(k_rel) != h_val:
                     unver[k_rel] = h_val
                     ch = True
-            if mark_stop_completed and (
-                rec.get("cur_turn_write_paths")
-                or rec.get("stop_completed") is not True
-                or (stop_head_u and (rec.get("last_stop_head") != stop_head_u or rec.get("last_stop_dirty_hashes") != stop_dirty_u))
-            ):
-                rec["cur_turn_write_paths"] = []
-                rec["stop_completed"] = True
-                if stop_head_u:
-                    rec["last_stop_head"] = stop_head_u
-                    rec["last_stop_dirty_hashes"] = stop_dirty_u
-                    if rec.get("turn_transcript_fp"):
-                        rec["last_stop_turn_fp"] = str(rec.get("turn_transcript_fp") or "")
-                _clear_turn_receipt_fields(rec)
-                ch = True
+            if mark_stop_completed:
+                eff_tfp_u = str(turn_transcript_fp or rec.get("turn_transcript_fp") or "")
+                had_tf_u = bool(rec.get("cur_turn_write_paths") or any(k in rec for k in _TURN_RECEIPT_CLEAR_KEYS))
+                if _record_stop_boundary(
+                    rec, stop_head=stop_head_u, stop_dirty=stop_dirty_u, eff_tfp=eff_tfp_u, is_unverified=True
+                ) or had_tf_u:
+                    rec["cur_turn_write_paths"] = []
+                    _clear_turn_receipt_fields(rec)
+                    ch = True
         if ch:
             rec["unverified_prod_hashes"] = unver
         return ch
@@ -4845,6 +5006,8 @@ def active_harness_block_reason(
                 unverified_prod_files=(edited_prod_files | edited_code_paths) if unverified_edit else None,
                 clear_unverified_prod=ran_verify and not unverified_edit,
                 reconciled_state=recon_state,
+                turn_transcript_fp=cur_turn_fp,
+                is_unverified=unverified_edit,
             )
             _update_unsynced_watermark()
         return None
@@ -4875,6 +5038,8 @@ def active_harness_block_reason(
                 unverified_prod_files=(edited_prod_files | edited_code_paths) if unverified_edit else None,
                 clear_unverified_prod=ran_verify and not unverified_edit,
                 reconciled_state=recon_state,
+                turn_transcript_fp=cur_turn_fp,
+                is_unverified=unverified_edit,
             )
             _update_unsynced_watermark(exempt_reset=exempt_nc_reset)
         return None
@@ -4951,6 +5116,8 @@ def active_harness_block_reason(
             repo_root, session_id, audited_living=audited_living, merged_living=merged_living, include_prod=True,
             verified_archives=verified_archive_digests, clear_unverified_prod=True,
             reconciled_state=recon_state,
+            turn_transcript_fp=cur_turn_fp,
+            is_unverified=False,
         )
     return None
 
@@ -5004,6 +5171,8 @@ def main() -> int:
             return 0
 
         entries = _entries(path)
+        raw_done_fp = _latest_user_turn_fingerprint(entries, raw_path=path)
+        done_tfp = hashlib.sha256(raw_done_fp.encode("utf-8")).hexdigest()[:12] if raw_done_fp else ""
         git_unver_files: set[str] = set()
         post_verif_changed: set[str] = set()
         unverified, sb, ran_verify = _eval_verification_state(
@@ -5036,11 +5205,15 @@ def main() -> int:
                 unverified_edit=unverified, ran_verify=ran_verify, retry_pass=True, transcript_path=path,
             )
             if ran_verify and not unverified:
-                _sync_unverified_edit_receipt(verif_root, sid, clear=True)
+                _sync_unverified_edit_receipt(verif_root, sid, clear=True, turn_transcript_fp=done_tfp)
             elif unverified:
                 c_flag: list[bool] = []
                 ed_f = _collect_turn_edited_files(entries, cwd, commit_flag=c_flag) | git_unver_files
-                _sync_unverified_edit_receipt(verif_root, sid, unverified_files=ed_f or {"__TURN_EDITED__"}, turn_committed=bool(c_flag and c_flag[0]) or _turn_head_changed())
+                _sync_unverified_edit_receipt(
+                    verif_root, sid, unverified_files=ed_f or {"__TURN_EDITED__"},
+                    turn_committed=bool(c_flag and c_flag[0]) or _turn_head_changed(),
+                    turn_transcript_fp=done_tfp,
+                )
             if is_agy:
                 print(json.dumps({"decision": "allow"}))
             return 0
@@ -5056,6 +5229,7 @@ def main() -> int:
             if not sb and not review_block and cwd_root is not None and sid:
                 _persist_reconciled_git_state(
                     cwd_root, sid, audited_living=False, include_prod=False, mark_stop_completed=True,
+                    turn_transcript_fp=done_tfp, is_unverified=unverified,
                 )
 
         if unverified:
@@ -5067,34 +5241,31 @@ def main() -> int:
                 unverified_files=ed_f2 or {"__TURN_EDITED__"},
                 turn_committed=bool(c_flag2 and c_flag2[0]) or _turn_head_changed(),
                 mark_stop_completed=not (sb or ah_reason or review_block),
+                turn_transcript_fp=done_tfp,
             )
         elif ran_verify and not sb and not ah_reason and not review_block:
-            _sync_unverified_edit_receipt(verif_root, sid, clear=True)
+            _sync_unverified_edit_receipt(verif_root, sid, clear=True, turn_transcript_fp=done_tfp)
         elif not sb and not ah_reason and not review_block and verif_root is not None and sid:
             done_h = read_git_head_fast(verif_root) if _find_git_worktree_root(verif_root) is not None else ""
             done_d = _git_dirty_files(verif_root) if done_h else None
             done_wt = _git_dirty_hashes(verif_root, done_d) if isinstance(done_d, set) else {}
-            raw_done_fp = _latest_user_turn_fingerprint(entries, raw_path=path)
-            done_tfp = hashlib.sha256(raw_done_fp.encode("utf-8")).hexdigest()[:12] if raw_done_fp else ""
             def _mut_done(rec: dict) -> bool:
+                eff_tfp = str(done_tfp or rec.get("turn_transcript_fp") or "")
                 if not rec:
-                    return False
-                eff_tfp = str(rec.get("turn_transcript_fp") or done_tfp or "")
-                already_same = (
-                    rec.get("stop_completed") is True
-                    and (not done_h or (rec.get("last_stop_head") == done_h and rec.get("last_stop_dirty_hashes") == done_wt))
-                    and (not eff_tfp or rec.get("last_stop_turn_fp") == eff_tfp)
+                    if not (done_h and eff_tfp and cwd_root is None):
+                        return False
+                    r0_d = _git_all_refs(verif_root)
+                    if r0_d:
+                        rec["baseline_refs"] = r0_d
+                    rec["baseline_ts"] = int(time.time())
+                had_tf_d = any(k in rec for k in _TURN_RECEIPT_CLEAR_KEYS)
+                ch_d = _record_stop_boundary(
+                    rec, stop_head=done_h, stop_dirty=done_wt, eff_tfp=eff_tfp, is_unverified=False
                 )
-                if already_same:
-                    return False
-                rec["stop_completed"] = True
-                if done_h:
-                    rec["last_stop_head"] = done_h
-                    rec["last_stop_dirty_hashes"] = done_wt
-                    if eff_tfp:
-                        rec["last_stop_turn_fp"] = eff_tfp
-                _clear_turn_receipt_fields(rec)
-                return True
+                if ch_d or had_tf_d:
+                    _clear_turn_receipt_fields(rec)
+                    return True
+                return False
             _update_guard_session_receipt(verif_root, sid, _mut_done)
 
         if sb_from_pending:

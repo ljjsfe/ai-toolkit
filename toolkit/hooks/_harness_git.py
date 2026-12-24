@@ -83,15 +83,23 @@ def read_git_head_fast(repo_dir: Path) -> str:
 
 
 def _is_preexisting_commit(repo_root: Path, head_sha: str, srec: dict) -> bool:
-    """True when `head_sha` existed before this turn/session (e.g. `git switch main` after committing on a feature branch)."""
+    """True when `head_sha` existed before this turn/session or came from external human/remote fetch commits."""
     if not head_sha:
         return False
     turn_h = str(srec.get("turn_start_head") or "").strip()
     base_h = str(srec.get("baseline_head") or "").strip()
     base_refs = srec.get("baseline_refs") if isinstance(srec.get("baseline_refs"), dict) else {}
-    known = {h for h in (turn_h, base_h, *(str(v).strip() for v in base_refs.values())) if h}
+    ext_shas = {str(s).strip() for s in (srec.get("external_commit_shas") or ()) if isinstance(s, str) and str(s).strip()}
+    known = {h for h in (turn_h, base_h, *(str(v).strip() for v in base_refs.values()), *ext_shas) if h}
     if head_sha in known:
         return True
+    if base_refs:
+        local_created = _git_local_session_commit_shas(
+            repo_root, base_h or turn_h, base_refs, ext_shas, baseline_ts=int(srec.get("baseline_ts") or 0)
+        )
+        known.update(_git_fetched_remote_shas(repo_root, base_refs, local_session_shas=local_created))
+        if head_sha in known:
+            return True
     valid_refs = _filter_valid_commits(repo_root, known)
     if not valid_refs:
         return False
@@ -894,6 +902,22 @@ def _git_paths_changed_between(repo_root: Path, old_head: str, new_head: str) ->
     try:
         r = subprocess.run(
             ["git", "-c", "core.quotepath=false", "diff", "--name-only", "-z", old_head, new_head],
+            cwd=repo_root, capture_output=True, check=False, timeout=2,
+        )
+        return _parse_git_z_paths(r.stdout, prefix_slash) if r.returncode == 0 else None
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def _git_paths_in_rev_range(repo_root: Path, rev_range: str) -> set[str] | None:
+    """Return repo-relative paths touched by commits in `rev_range` (e.g. `cur_head..ref_head`)."""
+    if not rev_range:
+        return None
+    prefix = _git_toplevel_prefix(repo_root)
+    prefix_slash = f"{prefix}/" if prefix else ""
+    try:
+        r = subprocess.run(
+            ["git", "-c", "core.quotepath=false", "log", "--format=", "--name-only", "-z", "-m", "--max-count=500", rev_range],
             cwd=repo_root, capture_output=True, check=False, timeout=2,
         )
         return _parse_git_z_paths(r.stdout, prefix_slash) if r.returncode == 0 else None

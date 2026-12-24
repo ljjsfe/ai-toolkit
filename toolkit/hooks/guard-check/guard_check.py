@@ -42,6 +42,7 @@ from _harness_common import (  # noqa: E402
     PATCH_FILE_RE,
     REDIRECT_RE,
     RUN_TOOL_PREFIXES,
+    SCRATCH_TARGET_RE,
     SHELL_PROGS,
     SUBAGENT_TOOLS,
     TRANSCRIPT_TAIL_BYTES,
@@ -100,6 +101,7 @@ from _harness_git import (  # noqa: E402
     _absorb_inter_turn_human_edits,
     _emergency_active,
     _git_all_refs,
+    _git_common_dir_path,
     _git_current_branch,
     _git_dirty_files,
     _git_file_exists_in_head,
@@ -1709,13 +1711,13 @@ def _sync_session_receipt(
         was_stop_completed = bool(srec.get("stop_completed"))
         prev_fp = str(srec.get("last_turn_fp") or "")
         eff_wakeup_fp = turn_transcript_fp or cur_turn_fp
-        last_stop_fp = str(srec.get("last_stop_turn_fp") or "")
+        last_stop_fp = str(srec.get("last_stop_turn_fp") or srec.get("turn_wakeup_ref_turn_fp") or "")
         same_turn_wakeup = bool(
             was_stop_completed
             and eff_wakeup_fp
             and last_stop_fp
             and eff_wakeup_fp == last_stop_fp
-            and not (cur_turn_fp and prev_fp and cur_turn_fp != prev_fp)
+            and not (cur_turn_fp and prev_fp and cur_turn_fp != prev_fp and cur_turn_fp != last_stop_fp)
         )
         if not same_turn_wakeup and _absorb_inter_turn_human_edits(
             srec,
@@ -1732,13 +1734,24 @@ def _sync_session_receipt(
             srec["turn_exec_snaps"] = []
             srec["turn_exec_snaps_trimmed"] = False
             srec["turn_exec_snaps_compacted"] = False
-            if srec.get("last_stop_head"):
-                srec["turn_start_head"] = str(srec.get("last_stop_head") or "")
-                ls_wt = srec.get("last_stop_dirty_hashes")
-                srec["turn_start_wt_oids"] = dict(ls_wt) if isinstance(ls_wt, dict) else {}
+            if cur_turn_fp:
+                srec["last_turn_fp"] = cur_turn_fp
+            wref_h = str(srec.get("turn_wakeup_ref_head") or srec.get("last_stop_head") or "")
+            wref_wt = (
+                srec.get("turn_wakeup_ref_wt_oids")
+                if srec.get("turn_wakeup_ref_head")
+                else srec.get("last_stop_dirty_hashes")
+            )
+            if wref_h:
+                srec["turn_start_head"] = wref_h
+                srec["turn_start_wt_oids"] = dict(wref_wt) if isinstance(wref_wt, dict) else {}
             s_changed = True
         is_new_turn = (was_stop_completed and not same_turn_wakeup) or (bool(cur_turn_fp) and cur_turn_fp != prev_fp)
         if is_new_turn:
+            for k_w in ("turn_wakeup_ref_head", "turn_wakeup_ref_wt_oids", "turn_wakeup_ref_turn_fp", "turn_wakeup_ref_clean", "turn_wakeup_dirty_fp"):
+                if k_w in srec:
+                    srec.pop(k_w, None)
+                    s_changed = True
             if _promote_prior_tier0_reservations(repo_root, srec, _git_dirty_files(repo_root) if has_git else None):
                 s_changed = True
         if cur_turn_fp and cur_turn_fp != prev_fp:
@@ -1799,13 +1812,13 @@ def _sync_unmanaged_turn_git_snapshot(
         was_stop = bool(srec.get("stop_completed"))
         prev_fp = str(srec.get("turn_verif_fp") or "")
         eff_wakeup_fp = turn_transcript_fp or cur_turn_fp
-        last_stop_fp = str(srec.get("last_stop_turn_fp") or "")
+        last_stop_fp = str(srec.get("last_stop_turn_fp") or srec.get("turn_wakeup_ref_turn_fp") or "")
         same_turn_wakeup = bool(
             was_stop
             and eff_wakeup_fp
             and last_stop_fp
             and eff_wakeup_fp == last_stop_fp
-            and not (cur_turn_fp and prev_fp and cur_turn_fp != prev_fp)
+            and not (cur_turn_fp and prev_fp and cur_turn_fp != prev_fp and cur_turn_fp != last_stop_fp)
         )
         if same_turn_wakeup:
             srec["stop_completed"] = False
@@ -1813,10 +1826,19 @@ def _sync_unmanaged_turn_git_snapshot(
             srec["turn_exec_snaps"] = []
             srec["turn_exec_snaps_trimmed"] = False
             srec["turn_exec_snaps_compacted"] = False
-            if srec.get("last_stop_head"):
-                srec["turn_start_head"] = str(srec.get("last_stop_head") or "")
-                ls_wt = srec.get("last_stop_dirty_hashes")
-                srec["turn_start_wt_oids"] = dict(ls_wt) if isinstance(ls_wt, dict) else {}
+            if cur_turn_fp:
+                srec["turn_verif_fp"] = cur_turn_fp
+            if turn_transcript_fp:
+                srec["turn_transcript_fp"] = turn_transcript_fp
+            wref_h = str(srec.get("turn_wakeup_ref_head") or srec.get("last_stop_head") or "")
+            wref_wt = (
+                srec.get("turn_wakeup_ref_wt_oids")
+                if srec.get("turn_wakeup_ref_head")
+                else srec.get("last_stop_dirty_hashes")
+            )
+            if wref_h:
+                srec["turn_start_head"] = wref_h
+                srec["turn_start_wt_oids"] = dict(wref_wt) if isinstance(wref_wt, dict) else {}
             return True
         is_new_turn = was_stop or (bool(cur_turn_fp) and cur_turn_fp != prev_fp) or ("turn_start_head" not in srec)
         if not is_new_turn:
@@ -1824,6 +1846,8 @@ def _sync_unmanaged_turn_git_snapshot(
                 srec["turn_transcript_fp"] = turn_transcript_fp
                 return True
             return False
+        for k_w in ("turn_wakeup_ref_head", "turn_wakeup_ref_wt_oids", "turn_wakeup_ref_turn_fp", "turn_wakeup_ref_clean", "turn_wakeup_dirty_fp"):
+            srec.pop(k_w, None)
         srec["turn_verif_fp"] = cur_turn_fp
         if turn_transcript_fp:
             srec["turn_transcript_fp"] = turn_transcript_fp
@@ -2967,7 +2991,43 @@ def evaluate(payload: dict) -> dict:
             target_root = _find_managed_root_for_path(p)
         root_groups.setdefault(target_root if target_root is not None else fallback_root, []).append((mode, raw_t))
 
+    def _is_external_scratch_root_delete(t_root: Path, g_targets: list[tuple[str, str]]) -> bool:
+        rt = _safe_resolve(t_root)
+        if rt is None:
+            return False
+        if not (SCRATCH_TARGET_RE.match(str(t_root)) or SCRATCH_TARGET_RE.match(str(rt)) or str(rt).startswith("/private/var/folders/")):
+            return False
+        t_gdir = _git_common_dir_path(rt)
+        for ar in (cwd_managed, cwd_repo_root, payload_repo_root):
+            if ar is None:
+                continue
+            ra = _safe_resolve(ar)
+            if ra is None:
+                continue
+            if rt == ra:
+                return False
+            try:
+                rt.relative_to(ra)
+                return False
+            except ValueError:
+                pass
+            if t_gdir is not None and t_gdir == _git_common_dir_path(ra):
+                return False
+        for m_d, raw_d in g_targets:
+            if m_d != "delete" or raw_d == "<inline-script-write>":
+                continue
+            pd = Path(_expand_tilde(raw_d))
+            if not pd.is_absolute():
+                pd = eff_cwd / pd
+            if _safe_resolve(pd) == rt:
+                return True
+        return False
+
+    kept_roots: list[Path] = []
     for target_root, group_targets in root_groups.items():
+        if _is_external_scratch_root_delete(target_root, group_targets):
+            continue
+        kept_roots.append(target_root)
         res = _evaluate_for_root(
             repo_root=target_root, targets=group_targets, payload=payload, tool_name=tool_name, tool_input=tool_input,
             cwd=eff_cwd, transcript_path=transcript_path, session_id=session_id, turn_id=resolved_turn_fp or turn_id,
@@ -2977,7 +3037,7 @@ def evaluate(payload: dict) -> dict:
             if not _is_denied_result(res, is_agy) and session_id and _is_managed_repo_dir(target_root):
                 _record_allowed_turn_action(gdir, target_root, session_id, tool_name, tool_input, group_targets, eff_cwd)
             return res
-    return _allow_with_notice(list(root_groups.keys()))
+    return _allow_with_notice(kept_roots)
 
 
 def main() -> int:
