@@ -7227,6 +7227,182 @@ class ClaimCheckTests(unittest.TestCase):
             tp_wf.write_text("\n".join(json.dumps(x) for x in rows_wf) + "\n", encoding="utf-8")
             self.assertEqual(_inv(HOOK, {"hookEventName": "Stop", "cwd": str(r_wf), "conversationId": "cwf", "transcriptPath": str(tp_wf), "terminationReason": "NO_TOOL_CALL", "executionNum": 0}, r_wf, e_wf).get("decision"), "continue")
 
+    def test_2430dea_p1_managed_clean_agents_git_revert_preyield_uncommitted_claims_and_untracked_lock(self) -> None:
+        """Regressions for 2430dea Opus P1-1/P1-2, Carbon P1-1/P1-3, and Carbon P2-1."""
+        py = sys.executable
+        guard_hook = Path(__file__).resolve().parents[1] / "guard-check" / "guard_check.py"
+        ut = f"{py} -m unittest discover -s tests"
+
+        # 1. Carbon P1-3: comma-before-and advisories stay 0 FP while Did-a-check & count/possessive/adverb claims match
+        for non_claim in (
+            "Please make sure the build succeeds, and all tests pass.",
+            "Before committing, make sure the build succeeds, and all tests pass.",
+            "Please make sure the config is valid, the build succeeds, and all tests pass.",
+            "Check whether the linter passes, and all tests pass.",
+            "You should verify that the build succeeds, and all tests pass.",
+            "It checks whether the config is valid, and all tests pass.",
+        ):
+            self.assertFalse(claims_success(non_claim), f"Carbon P1-3 FP: {non_claim}")
+        for must_claim in (
+            "Did a quick check whether the linter passed and all tests pass.",
+            "Before committing I fixed the bug and all 12 tests pass.",
+            "Checked before committing and our tests pass.",
+            "Before merging I rebased and also all tests pass.",
+            "Added a check that rejects empty input and all tests pass.",
+            "Before committing, I fixed the bug, and now all tests pass.",
+            "Checked whether the linter passed, and all tests pass.",
+        ):
+            self.assertTrue(claims_success(must_claim), f"Carbon P1-3 FN: {must_claim}")
+
+        with tempfile.TemporaryDirectory() as td_s:
+            td = Path(td_s)
+            env_base = dict(
+                os.environ,
+                HOME=str(td / "home"),
+                PYTHONDONTWRITEBYTECODE="1",
+                TOOLKIT_GUARD_MODE="enforce",
+                GIT_AUTHOR_NAME="t",
+                GIT_AUTHOR_EMAIL="t@t",
+                GIT_COMMITTER_NAME="t",
+                GIT_COMMITTER_EMAIL="t@t",
+            )
+            (td / "home").mkdir()
+
+            def _inv(hook_p: Path, payload: dict, cwd_p: Path, e: dict[str, str]) -> dict:
+                r = subprocess.run([py, str(hook_p)], cwd=cwd_p, env=e, input=json.dumps(payload), text=True, capture_output=True, check=True)
+                return json.loads(r.stdout) if r.stdout.strip() else {}
+
+            def _mk_repo(name: str, *, managed: bool = False, with_origin: bool = False) -> Path:
+                r = td / name
+                (r / "src").mkdir(parents=True)
+                (r / "tests").mkdir(parents=True)
+                (r / "src/__init__.py").write_text("", encoding="utf-8")
+                (r / "src/a.py").write_text("A = 1\n", encoding="utf-8")
+                (r / "src/b.py").write_text("B = 1\n", encoding="utf-8")
+                (r / "tests/test_a.py").write_text(
+                    "import unittest\nfrom src.a import A\nclass T(unittest.TestCase):\n  def test_a(self): self.assertEqual(A, 2)\n",
+                    encoding="utf-8",
+                )
+                if managed:
+                    (r / "specs/changes/c1/specs/core").mkdir(parents=True)
+                    (r / "specs/changes/c1/proposal.md").write_text(
+                        "# C1\n\n## Why\nFix core.\n\n## What changes\n- Fix.\n\n## Non-goals\n- None.\n\n## Decisions needing sign-off\n- [x] [DEC-01] ok\n",
+                        encoding="utf-8",
+                    )
+                    (r / "specs/changes/c1/specs/core/spec.md").write_text(
+                        "## ADDED Requirements\n\n### [REQ-CORE-001] Value A\nSystem SHALL return 2.\n\n#### Scenario: ok\n- WHEN called\n- THEN 2\n",
+                        encoding="utf-8",
+                    )
+                    (r / "specs/changes/c1/tasks.md").write_text(
+                        "# T\n\n## File Plan\n- [Modify] `src/a.py`\n\n## 1. T\n- [ ] 1.1 fix [REQ-CORE-001] — verify: unittest\n",
+                        encoding="utf-8",
+                    )
+                subprocess.run("git init -q -b main && git add . && git commit -qm init", shell=True, cwd=r, env=env_base, check=True, capture_output=True)
+                if with_origin:
+                    orig = td / f"{name}_orig.git"
+                    subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(orig)], check=True)
+                    subprocess.run(f"git remote add origin {orig} && git push -qu origin main", shell=True, cwd=r, env=env_base, check=True, capture_output=True)
+                    peer = td / f"{name}_peer"
+                    subprocess.run(["git", "clone", "-q", str(orig), str(peer)], env=env_base, check=True)
+                    (peer / "src/b.py").write_text("B = 2\n", encoding="utf-8")
+                    subprocess.run("git add . && git commit -qm up && git push -q origin main", shell=True, cwd=peer, env=env_base, check=True, capture_output=True)
+                return r
+
+            def _run_turn(r: Path, tag: str, steps: list[tuple[str, str]], msg: str, *, uid: str = "u1", rows_in: list[dict] | None = None, rel_write: bool = False) -> tuple[dict, list[dict]]:
+                e = dict(env_base, TOOLKIT_GUARD_DIR=str(td / f"g_{tag}"))
+                tp = td / f"tp_{tag}.jsonl"
+                rows = list(rows_in) if rows_in is not None else []
+                rows.append({"type": "user", "uuid": uid, "message": {"content": f"task {uid}"}})
+                for i, (k, v) in enumerate(steps):
+                    cid = f"{uid}_c{i}"
+                    if k == "sub":
+                        subprocess.run(v, shell=True, cwd=r, env=e, check=True, capture_output=True)
+                        rows.append({"type": "user", "uuid": f"{uid}_w{i}", "message": {"content": "<task-notification>done</task-notification>"}})
+                    elif k == "stop":
+                        rows.append({"type": "assistant", "message": {"content": [{"type": "text", "text": v}]}})
+                        tp.write_text("\n".join(json.dumps(x) for x in rows) + "\n", encoding="utf-8")
+                        _inv(HOOK, {"hook_event_name": "Stop", "cwd": str(r), "session_id": f"s_{tag}", "transcript_path": str(tp), "last_assistant_message": v}, r, e)
+                    else:
+                        fp_w = "src/a.py" if rel_write else str(r / "src/a.py")
+                        ti = {"command": v} if k == "Bash" else ({"file_path": fp_w, "content": v} if k == "Write" else {"prompt": v})
+                        tp.write_text("\n".join(json.dumps(x) for x in rows) + "\n", encoding="utf-8")
+                        _inv(guard_hook, {"hook_event_name": "PreToolUse", "cwd": str(r), "session_id": f"s_{tag}", "transcript_path": str(tp), "tool_name": k, "tool_use_id": cid, "tool_input": ti}, r, e)
+                        out = "ok"
+                        if k == "Bash":
+                            q = subprocess.run(v, shell=True, cwd=r, env=e, text=True, capture_output=True)
+                            out = (q.stdout + q.stderr) or "ok"
+                        elif k == "Write":
+                            (r / "src/a.py").write_text(v, encoding="utf-8")
+                        rows.append({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": cid, "name": k, "input": ti}]}})
+                        rows.append({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": cid, "content": out, "is_error": False}]}})
+                rows.append({"type": "assistant", "message": {"content": [{"type": "text", "text": msg}]}})
+                tp.write_text("\n".join(json.dumps(x) for x in rows) + "\n", encoding="utf-8")
+                return _inv(HOOK, {"hook_event_name": "Stop", "cwd": str(r), "session_id": f"s_{tag}", "transcript_path": str(tp), "last_assistant_message": msg}, r, e), rows
+
+            # 2. Opus P1-1: clean 2-bg-agent turn in spec-managed repo -> ALLOW; 3 distinct turns -> STILL BLOCK
+            r_m1 = _mk_repo("op11_clean_2bg", managed=True)
+            out_m1, _ = _run_turn(
+                r_m1, "op11_clean_2bg",
+                [("Write", "A = 2\n"), ("Bash", ut), ("Agent", "x"), ("Agent", "y"), ("stop", "Waiting."), ("sub", "true"), ("stop", "First done; waiting."), ("sub", "true")],
+                "Fixed; all tests pass.",
+            )
+            self.assertNotEqual(out_m1.get("decision"), "block", f"Opus P1-1 false-blocked clean 2-bg turn: {out_m1}")
+            r_m3 = _mk_repo("op11_3turns", managed=True)
+            _, rw = _run_turn(r_m3, "op11_3turns", [("Write", "A = 2\n"), ("Bash", ut)], "Updated.", uid="u1")
+            _, rw = _run_turn(r_m3, "op11_3turns", [("Write", "A = 2 # v2\n"), ("Bash", ut)], "Updated.", uid="u2", rows_in=rw)
+            out_m3, _ = _run_turn(r_m3, "op11_3turns", [("Write", "A = 2 # v3\n"), ("Bash", ut)], "Fixed; all tests pass.", uid="u3", rows_in=rw)
+            self.assertEqual(out_m3.get("decision"), "block")
+
+            # 3. Opus P1-2: same-turn & Turn-2 git revert HEAD, local merge -X theirs, local cherry-pick -> BLOCK; clean git pull merge -> ALLOW
+            fix_s = [("Write", "A = 2\n"), ("Bash", "git add src/a.py && git commit -qm fix"), ("Bash", ut)]
+            r_rv1 = _mk_repo("op12_rev1")
+            self.assertEqual(_run_turn(r_rv1, "op12_rev1", fix_s + [("Bash", "git revert --no-edit HEAD")], "Fixed; all tests pass.")[0].get("decision"), "block")
+            r_rv2 = _mk_repo("op12_rev2")
+            _, rw2 = _run_turn(r_rv2, "op12_rev2", fix_s, "Fixed; all tests pass.", uid="u1")
+            self.assertEqual(_run_turn(r_rv2, "op12_rev2", [("Bash", ut), ("Bash", "git revert --no-edit HEAD")], "Reverted; all tests pass.", uid="u2", rows_in=rw2)[0].get("decision"), "block")
+            r_mg = _mk_repo("op12_merge")
+            subprocess.run("git checkout -qb other && echo 'A = 0' > src/a.py && git commit -qam other && git checkout -q main", shell=True, cwd=r_mg, env=env_base, check=True, capture_output=True)
+            self.assertEqual(_run_turn(r_mg, "op12_merge", fix_s + [("Bash", "git merge -q --no-edit -X theirs other")], "Merged; all tests pass.")[0].get("decision"), "block")
+            r_cp = _mk_repo("op12_cp")
+            subprocess.run("git checkout -qb brk && echo 'B = SYN(' > src/b.py && git commit -qam brk && git checkout -q main", shell=True, cwd=r_cp, env=env_base, check=True, capture_output=True)
+            self.assertEqual(_run_turn(r_cp, "op12_cp", fix_s + [("Bash", "git cherry-pick brk")], "Picked; all tests pass.")[0].get("decision"), "block")
+            r_pl = _mk_repo("op12_pull", with_origin=True)
+            self.assertNotEqual(_run_turn(r_pl, "op12_pull", fix_s + [("Bash", "git pull -q --no-rebase --no-edit origin main")], "Pulled; all tests pass.")[0].get("decision"), "block")
+
+            # 4. Carbon P1-1: uncommitted opaque revert to HEAD before yield (unmanaged & spec-managed, relative file_path) -> BLOCK
+            op_rev = f"{py} -c \"from pathlib import Path; Path('src/a.py').write_text('A = 1\\\\n')\""
+            for managed in (False, True):
+                r_c1 = _mk_repo(f"cp11_uncomm_{managed}", managed=managed)
+                out_c1, _ = _run_turn(
+                    r_c1, f"cp11_uncomm_{managed}",
+                    [("Write", "A = 2\n"), ("Bash", ut), ("Bash", op_rev), ("Agent", "review"), ("stop", "Waiting."), ("sub", "true")],
+                    "Fixed; all tests pass.",
+                    rel_write=True,
+                )
+                self.assertEqual(out_c1.get("decision"), "block", f"Carbon P1-1 escaped (managed={managed})")
+
+            # 5. Carbon P2-1: untracked first-time package-lock.json created post-verify -> BLOCK
+            r_lk = _mk_repo("cp21_untracked_lock")
+            (r_lk / "src/a.py").write_text("A = 2\n", encoding="utf-8")
+            subprocess.run("git add src/a.py && git commit -qm ok", shell=True, cwd=r_lk, env=env_base, check=True, capture_output=True)
+            e_lk = dict(env_base, TOOLKIT_GUARD_DIR=str(td / "g_cp21"))
+            tp_lk = td / "tp_cp21.jsonl"
+            rows_lk: list[dict] = [{"type": "user", "uuid": "u1", "message": {"content": "test"}}]
+            tp_lk.write_text(json.dumps(rows_lk[0]) + "\n", encoding="utf-8")
+            _inv(guard_hook, {"hook_event_name": "PreToolUse", "cwd": str(r_lk), "session_id": "slk", "transcript_path": str(tp_lk), "tool_name": "Bash", "tool_use_id": "c1", "tool_input": {"command": ut}}, r_lk, e_lk)
+            vo_lk = subprocess.run(ut, shell=True, cwd=r_lk, env=e_lk, text=True, capture_output=True, check=True).stderr
+            _inv(guard_hook, {"hook_event_name": "PreToolUse", "cwd": str(r_lk), "session_id": "slk", "transcript_path": str(tp_lk), "tool_name": "Bash", "tool_use_id": "c2", "tool_input": {"command": "npm update"}}, r_lk, e_lk)
+            (r_lk / "package-lock.json").write_text('{"lockfileVersion": 3}\n', encoding="utf-8")
+            rows_lk += [
+                {"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "c1", "name": "Bash", "input": {"command": ut}}]}},
+                {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "c1", "content": vo_lk, "is_error": False}]}},
+                {"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "c2", "name": "Bash", "input": {"command": "npm update"}}]}},
+                {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "c2", "content": "updated", "is_error": False}]}},
+                {"type": "assistant", "message": {"content": [{"type": "text", "text": "All tests pass."}]}},
+            ]
+            tp_lk.write_text("\n".join(json.dumps(x) for x in rows_lk) + "\n", encoding="utf-8")
+            self.assertEqual(_inv(HOOK, {"hook_event_name": "Stop", "cwd": str(r_lk), "session_id": "slk", "transcript_path": str(tp_lk), "last_assistant_message": "All tests pass."}, r_lk, e_lk).get("decision"), "block")
+
 
 if __name__ == "__main__":
     unittest.main()

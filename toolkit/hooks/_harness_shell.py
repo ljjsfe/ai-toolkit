@@ -42,6 +42,7 @@ from _harness_common import (
     _is_safe_env_template,
     _is_secret_path,
     _norm_repo_rel,
+    _read_git_common_dir_fast,
     _safe_exists,
     _safe_is_dir,
     _safe_is_file,
@@ -2091,6 +2092,12 @@ def _not_scratch_target(target: str, cwd: Path | None = None, repo_root: Path | 
                     pass
         if rp is not None and _find_managed_root_for_path(rp) is not None:
             return True
+        if rp is not None:
+            rp_gdir = _read_git_common_dir_fast(rp)
+            if rp_gdir is not None:
+                for base_p in (repo_root, cwd):
+                    if base_p is not None and _read_git_common_dir_fast(base_p) == rp_gdir:
+                        return True
     return not SCRATCH_TARGET_RE.match(expanded)
 
 

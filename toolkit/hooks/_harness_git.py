@@ -139,7 +139,8 @@ def _git_dir_path(repo_root: Path) -> Path | None:
         if r.returncode != 0 or not r.stdout.strip():
             return None
         gd = Path(r.stdout.strip())
-        return gd if gd.is_absolute() else (repo_root / gd)
+        full = gd if gd.is_absolute() else (repo_root / gd)
+        return _safe_resolve(full) or full
     except (OSError, subprocess.SubprocessError):
         return None
 
@@ -153,7 +154,8 @@ def _git_common_dir_path(repo_root: Path) -> Path | None:
         if r.returncode != 0 or not r.stdout.strip():
             return None
         gd = Path(r.stdout.strip())
-        return gd if gd.is_absolute() else (repo_root / gd)
+        full = gd if gd.is_absolute() else (repo_root / gd)
+        return _safe_resolve(full) or full
     except (OSError, subprocess.SubprocessError):
         return None
 
@@ -1135,6 +1137,7 @@ def _git_committed_files_since(
     external_commit_shas: list[str] | set[str] | None = None,
     exempt_sink: set[str] | None = None,
     baseline_ts: int = 0,
+    only_remote_exempt: bool = False,
 ) -> tuple[set[str], set[str]]:
     """Return `(workspace_paths_changed_by_session_commits, session_created_shas)` using Git commit-graph algebra."""
     if not baseline_head:
@@ -1181,12 +1184,28 @@ def _git_committed_files_since(
                 return set(), session_created_shas
 
             # Subtract files whose HEAD blob state matches any pre-session / fetched / human-committed ref
-            ext_tips = [s for s in pre_shas_list if s != baseline_head and s not in session_created_shas]
+            if only_remote_exempt:
+                ext_tips = [
+                    s for s in _filter_valid_commits(repo_root, fetched_shas | ext_shas)
+                    if s != baseline_head and s not in session_created_shas
+                ]
+                orig_pre = _filter_valid_commits(repo_root, set(baseline_refs.values()) | fetched_shas | ext_shas)
+                ref_local_touched: set[str] = set()
+                if orig_pre and baseline_head not in set(orig_pre):
+                    r_ref = subprocess.run(
+                        ["git", "-c", "core.quotepath=false", "log", "--format=", "--name-only", "-z", "-m", "--first-parent", baseline_head, "--not", *orig_pre],
+                        cwd=repo_root, capture_output=True, check=False, timeout=2,
+                    )
+                    if r_ref.returncode == 0:
+                        ref_local_touched = _parse_git_z_paths(r_ref.stdout, prefix_slash)
+            else:
+                ext_tips = [s for s in pre_shas_list if s != baseline_head and s not in session_created_shas]
+                ref_local_touched = set()
             if ext_tips:
                 head_oids = _ls_blob_oids(repo_root, "HEAD", sorted(out), prefix)
                 base_oids = _ls_blob_oids(repo_root, baseline_head, sorted(out), prefix)
                 matched_ext: set[str] = set()
-                rem = set(out)
+                rem = set(out) - ref_local_touched
                 for tip in ext_tips[:100]:
                     if not rem:
                         break
@@ -1205,7 +1224,7 @@ def _git_committed_files_since(
                 out -= matched_ext
 
             # Also exempt conflict-resolved merge files of pre-session branches & cryptographically verified reverts
-            if out:
+            if out and not only_remote_exempt:
                 mr_exempt = _merge_and_revert_exempt_paths(
                     repo_root, session_created_shas, pre_shas_set, baseline_head, out, prefix, prefix_slash
                 )

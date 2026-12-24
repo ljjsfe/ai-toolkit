@@ -529,28 +529,40 @@ def _iter_sentences(text: str):
         yield text[pos:], ""
 
 
+_GOVERNING_MODAL_PAT = (
+    r"\b(?:make\s+sure|ensure|be\s+sure|remember\s+to|need(?:s)?\s+to|should|must|verify\s+that|"
+    r"to\s+check\s+(?:that|if|whether)|(?:please|need\s+to|should|must|to)\s+confirm\s+(?:that|if|whether))\b"
+    r"|(?:请确保|确保|需要(?!的)|应该|务必|确认一下|先确认|合并前|发布前)"
+)
+_PRESENT_SUBORD_CHECK_PAT = (
+    r"\b(?:checks?|verif(?:y|ies)|tests?|reports?|returns?|confirms?|validates?|ensures?|determines?)\s+(?:whether|if|that)\b"
+)
+_EXEMPT_ADVISORY_SPLIT_START_PAT = (
+    r"^\s*(?:before\s+\w+ing|(?:did|have|has)\s+(?:a\s+|an\s+|the\s+)?(?:\w+\s+){0,2}check)\b"
+)
+
+
+def _is_present_subord_check(text: str) -> bool:
+    return bool(
+        re.search(_PRESENT_SUBORD_CHECK_PAT, text, re.I)
+        and not re.search(
+            r"\b(?:ran|did|made|performed|added|wrote|created|built|have|has)\s+(?:a\s+|an\s+|the\s+)?(?:\w+\s+){0,2}check\s+(?:whether|if|that)\b",
+            text,
+            re.I,
+        )
+    )
+
+
 def _split_compound_claim_prefix(raw_clause: str, matched: str) -> tuple[str, str, bool]:
     """Return `(left_prefix, effective_prefix, was_split)` for coordinate `and`/`but` claim clauses."""
     has_subj = bool(_EXPLICIT_CLAIM_SUBJ_RE.match(matched))
     if (
         has_subj
         and not re.search(r"\b(?:until|unless|if|when|while)\b", raw_clause, re.I)
-        and re.search(r"\b(?:and|but)\s+(?:now\s+)?$|\b(?:and|but)\s*$", raw_clause, re.I)
+        and re.search(r"\b(?:and|but)\s+(?:(?:now|also|both|still|already|our|my|the|these|those|all|\d+)\s+)*$", raw_clause, re.I)
         and not re.search(r"\bno\s+(?!longer\b)(?:\w+\s+){1,2}and\s*$", raw_clause, re.I)
     ):
-        is_present_subord_check = bool(
-            re.search(
-                r"\b(?:checks?|verif(?:y|ies)|tests?|reports?|returns?|confirms?|validates?|ensures?|determines?)\s+(?:whether|if|that)\b",
-                raw_clause,
-                re.I,
-            )
-            and not re.search(
-                r"\b(?:ran|did|made|performed)\s+(?:a\s+|an\s+|the\s+)?(?:\w+\s+){0,2}check\s+(?:whether|if|that)\b",
-                raw_clause,
-                re.I,
-            )
-        )
-        if not is_present_subord_check:
+        if not _is_present_subord_check(raw_clause):
             m_sep = None
             for m_c in re.finditer(r"\b(?:and|but)\b", raw_clause, re.I):
                 m_sep = m_c
@@ -631,20 +643,41 @@ def _has_claim_assertion(text: str, pattern: re.Pattern[str]) -> bool:
             full_clause = cl_texts[ci_start].strip()
             raw_clause = sent_body[cl_starts[ci_start] : start]
             matched_str = m.group(0).strip()
+            if (
+                ci_start > 0
+                and sent_body[cl_ends[ci_start - 1] : cl_starts[ci_start]].strip() == ","
+                and not re.match(r"^\s*(?:but|however|yet|so|now)\b", cl_texts[ci_start], re.I)
+            ):
+                is_and_cl = bool(re.match(r"^\s*and\b", cl_texts[ci_start], re.I))
+                comma_governed = False
+                for j_prev in range(ci_start - 1, max(-1, ci_start - 5), -1):
+                    if j_prev < ci_start - 1 and sent_body[cl_ends[j_prev] : cl_starts[j_prev + 1]].strip() != ",":
+                        break
+                    prev_cl = cl_texts[j_prev].strip()
+                    if is_and_cl:
+                        if (
+                            (ADVISORY_SENTENCE_RE.match(prev_cl) and not re.match(_EXEMPT_ADVISORY_SPLIT_START_PAT, prev_cl, re.I))
+                            or re.search(_GOVERNING_MODAL_PAT, prev_cl, re.I)
+                            or _is_present_subord_check(prev_cl)
+                        ):
+                            comma_governed = True
+                            break
+                    elif (
+                        re.search(r"\b(?:make\s+sure|ensure|be\s+sure|verify\s+that|confirm\s+(?:that|if|whether))\b", prev_cl, re.I)
+                        or _is_present_subord_check(prev_cl)
+                    ):
+                        comma_governed = True
+                        break
+                if comma_governed:
+                    continue
             sp = _split_compound_claim_prefix(raw_clause, matched_str)
             left_prefix, eff_prefix, was_split = sp
             if was_split:
-                if ADVISORY_SENTENCE_RE.match(full_clause) and not re.match(r"^\s*before\s+\w+ing\b", full_clause, re.I):
+                if ADVISORY_SENTENCE_RE.match(full_clause) and not re.match(_EXEMPT_ADVISORY_SPLIT_START_PAT, full_clause, re.I):
                     continue
                 if ADVISORY_PREFIX_RE.search(eff_prefix):
                     continue
-                if re.search(
-                    r"\b(?:make\s+sure|ensure|be\s+sure|remember\s+to|need(?:s)?\s+to|should|must|verify\s+that|"
-                    r"to\s+check\s+(?:that|if|whether)|(?:please|need\s+to|should|must|to)\s+confirm\s+(?:that|if|whether))\b"
-                    r"|(?:请确保|确保|需要(?!的)|应该|务必|确认一下|先确认|合并前|发布前)",
-                    left_prefix,
-                    re.I,
-                ):
+                if re.search(_GOVERNING_MODAL_PAT, left_prefix, re.I):
                     continue
             elif ADVISORY_SENTENCE_RE.match(full_clause) or ADVISORY_PREFIX_RE.search(raw_clause):
                 continue
@@ -2102,6 +2135,8 @@ def _is_lockfile_exempt_by_provenance(
 
 def _is_inv_b_non_code_path(rel: str) -> bool:
     rl = rel.strip().lower()
+    if _is_lockfile_or_snapshot_path(rl):
+        return False
     if rl.endswith(".json") and any(part in _SOURCE_TREE_DIRS for part in Path(rl).parts[:-1]):
         return False
     return (
@@ -2280,6 +2315,7 @@ def _git_code_changed_since(
             baseline_refs=srec.get("baseline_refs") if isinstance(srec.get("baseline_refs"), dict) else None,
             external_commit_shas=srec.get("external_commit_shas") if isinstance(srec.get("external_commit_shas"), list) else None,
             baseline_ts=int(srec.get("baseline_ts") or 0),
+            only_remote_exempt=for_passing_verif,
         )
         if _is_git_ancestor(verif_root, cur_head, ref_head):
             committed_since |= _git_paths_changed_between(verif_root, ref_head, cur_head) or set()
@@ -2417,6 +2453,7 @@ def _eval_verification_state(
     verif_root: Path | None = None,
     git_changed_sink: set[str] | None = None,
     post_verif_changed_sink: set[str] | None = None,
+    verified_ref_sink: list[tuple[str, dict[str, str]]] | None = None,
     transcript_path: Path | None = None,
 ) -> tuple[bool, bool, bool]:
     """Return `(has_unverified_edit, blocks_completion_claim, ran_verified_check)` for the current turn."""
@@ -2927,6 +2964,8 @@ def _eval_verification_state(
                                 ))
                         ref_head = str(ref_snap.get("head") or "")
                         ref_wt = ref_snap.get("wt_oids") if isinstance(ref_snap.get("wt_oids"), dict) else {}
+                        if verified_ref_sink is not None and ref_head:
+                            verified_ref_sink.append((ref_head, dict(ref_wt)))
                         changed_after = _git_code_changed_since(
                             eff_root, srec_v, ref_head, ref_wt,
                             passing_verif_snaps=passing_snaps,
@@ -3005,6 +3044,7 @@ def _record_stop_boundary(
     stop_dirty: dict[str, str],
     eff_tfp: str,
     is_unverified: bool,
+    verified_ref: tuple[str, dict[str, str]] | None = None,
 ) -> bool:
     """Single-source Stop boundary updater separating inter-turn `last_stop_*` from same-turn `turn_wakeup_ref_*`."""
     ch = False
@@ -3028,20 +3068,28 @@ def _record_stop_boundary(
                 rec["turn_wakeup_dirty_fp"] = eff_tfp
                 ch = True
             if not same_turn_wref:
-                base_wh = str(rec.get("turn_start_head") or "")
-                base_ww = rec.get("turn_start_wt_oids")
-                if base_wh:
-                    rec["turn_wakeup_ref_head"] = base_wh
-                    rec["turn_wakeup_ref_wt_oids"] = dict(base_ww) if isinstance(base_ww, dict) else {}
+                if verified_ref is not None and verified_ref[0]:
+                    rec["turn_wakeup_ref_head"] = verified_ref[0]
+                    rec["turn_wakeup_ref_wt_oids"] = dict(verified_ref[1])
                     if eff_tfp:
                         rec["turn_wakeup_ref_turn_fp"] = eff_tfp
-                    rec["turn_wakeup_ref_clean"] = False
+                    rec["turn_wakeup_ref_clean"] = True
                     ch = True
                 else:
-                    for k_w in ("turn_wakeup_ref_head", "turn_wakeup_ref_wt_oids", "turn_wakeup_ref_turn_fp", "turn_wakeup_ref_clean"):
-                        if k_w in rec:
-                            rec.pop(k_w, None)
-                            ch = True
+                    base_wh = str(rec.get("turn_start_head") or "")
+                    base_ww = rec.get("turn_start_wt_oids")
+                    if base_wh:
+                        rec["turn_wakeup_ref_head"] = base_wh
+                        rec["turn_wakeup_ref_wt_oids"] = dict(base_ww) if isinstance(base_ww, dict) else {}
+                        if eff_tfp:
+                            rec["turn_wakeup_ref_turn_fp"] = eff_tfp
+                        rec["turn_wakeup_ref_clean"] = False
+                        ch = True
+                    else:
+                        for k_w in ("turn_wakeup_ref_head", "turn_wakeup_ref_wt_oids", "turn_wakeup_ref_turn_fp", "turn_wakeup_ref_clean"):
+                            if k_w in rec:
+                                rec.pop(k_w, None)
+                                ch = True
         else:
             if rec.get("turn_wakeup_dirty_fp"):
                 rec.pop("turn_wakeup_dirty_fp", None)
@@ -4020,6 +4068,7 @@ def _persist_reconciled_git_state(
     reconciled_state: dict[str, object] | None = None,
     turn_transcript_fp: str = "",
     is_unverified: bool | None = None,
+    verified_ref: tuple[str, dict[str, str]] | None = None,
 ) -> None:
     srec = _read_guard_session_receipt(repo_root, session_id)
     init_git_base = False
@@ -4182,7 +4231,8 @@ def _persist_reconciled_git_state(
                 or any(k in rec for k in _TURN_RECEIPT_CLEAR_KEYS)
             )
             if _record_stop_boundary(
-                rec, stop_head=stop_head, stop_dirty=stop_dirty, eff_tfp=eff_tfp_p, is_unverified=eff_unver_p
+                rec, stop_head=stop_head, stop_dirty=stop_dirty, eff_tfp=eff_tfp_p, is_unverified=eff_unver_p,
+                verified_ref=verified_ref,
             ) or had_turn_fields:
                 rec["cur_turn_write_paths"] = []
                 rec["cur_turn_had_exec"] = False
@@ -4298,6 +4348,8 @@ def _sync_unverified_edit_receipt(
     turn_committed: bool = False,
     mark_stop_completed: bool = True,
     turn_transcript_fp: str = "",
+    verified_ref: tuple[str, dict[str, str]] | None = None,
+    keep_clean_paths: set[str] | None = None,
 ) -> None:
     """Persist or clear `unverified_prod_hashes` without requiring a spec-managed baseline (works in unmanaged & warn-mode repos)."""
     if verif_root is None or not session_id:
@@ -4339,7 +4391,7 @@ def _sync_unverified_edit_receipt(
                     rel_chk = rp_chk.relative_to(rr_ver).as_posix()
                 except ValueError:
                     rel_chk = rel
-                if rel_chk not in cur_dirty:
+                if rel_chk not in cur_dirty and not (keep_clean_paths and (rel in keep_clean_paths or rel_chk in keep_clean_paths)):
                     unver_drop.add(rel)
                     continue
             p = Path(rel) if Path(rel).is_absolute() else (verif_root / rel)
@@ -4383,7 +4435,8 @@ def _sync_unverified_edit_receipt(
                 eff_tfp_u = str(turn_transcript_fp or rec.get("turn_transcript_fp") or "")
                 had_tf_u = bool(rec.get("cur_turn_write_paths") or any(k in rec for k in _TURN_RECEIPT_CLEAR_KEYS))
                 if _record_stop_boundary(
-                    rec, stop_head=stop_head_u, stop_dirty=stop_dirty_u, eff_tfp=eff_tfp_u, is_unverified=True
+                    rec, stop_head=stop_head_u, stop_dirty=stop_dirty_u, eff_tfp=eff_tfp_u, is_unverified=True,
+                    verified_ref=verified_ref,
                 ) or had_tf_u:
                     rec["cur_turn_write_paths"] = []
                     _clear_turn_receipt_fields(rec)
@@ -4878,6 +4931,7 @@ def active_harness_block_reason(
     ran_verify: bool = False,
     retry_pass: bool = False,
     transcript_path: Path | None = None,
+    verified_ref: tuple[str, dict[str, str]] | None = None,
 ) -> str | None:
     """Check Active Harness Stop-hook gates & persist reconciled git state uniformly across turns."""
     st = _scan_turn_harness_events(entries, cwd)
@@ -4984,17 +5038,26 @@ def active_harness_block_reason(
             if not rec:
                 return False
             if synced_this_turn or exempt_reset:
-                if rec.get("unsynced_prod_files") or rec.get("unsynced_code_turns"):
+                if rec.get("unsynced_prod_files") or rec.get("unsynced_code_turns") or rec.get("unsynced_last_turn_fp"):
                     rec["unsynced_prod_files"] = []
                     rec["unsynced_code_turns"] = 0
+                    rec["unsynced_last_turn_fp"] = ""
                     return True
                 return False
             if edited_prod_files or edited_signal_files:
                 prev_p = set(rec.get("unsynced_prod_files", []))
                 prev_t = int(rec.get("unsynced_code_turns", 0))
-                rec["unsynced_prod_files"] = sorted(prev_p | set(edited_prod_files))
-                rec["unsynced_code_turns"] = prev_t + 1
-                return True
+                prev_fp_u = str(rec.get("unsynced_last_turn_fp") or "")
+                same_u_turn = bool(cur_turn_fp and cur_turn_fp == prev_fp_u)
+                new_p = sorted(prev_p | set(edited_prod_files))
+                new_t = prev_t if same_u_turn else (prev_t + 1)
+                new_fp = cur_turn_fp or prev_fp_u
+                if new_p != rec.get("unsynced_prod_files") or new_t != prev_t or new_fp != prev_fp_u:
+                    rec["unsynced_prod_files"] = new_p
+                    rec["unsynced_code_turns"] = new_t
+                    rec["unsynced_last_turn_fp"] = new_fp
+                    return True
+                return False
             return False
         _update_guard_session_receipt(repo_root, session_id, _mut_wm)
 
@@ -5008,6 +5071,7 @@ def active_harness_block_reason(
                 reconciled_state=recon_state,
                 turn_transcript_fp=cur_turn_fp,
                 is_unverified=unverified_edit,
+                verified_ref=verified_ref,
             )
             _update_unsynced_watermark()
         return None
@@ -5021,8 +5085,9 @@ def active_harness_block_reason(
             srec_nc = _read_guard_session_receipt(repo_root, session_id) if session_id else None
             prev_p_nc = set(srec_nc.get("unsynced_prod_files", [])) if isinstance(srec_nc, dict) else set()
             prev_t_nc = int(srec_nc.get("unsynced_code_turns", 0)) if isinstance(srec_nc, dict) else 0
+            prev_fp_nc = str(srec_nc.get("unsynced_last_turn_fp") or "") if isinstance(srec_nc, dict) else ""
             cum_p_nc = prev_p_nc | set(edited_prod_files)
-            cum_t_nc = prev_t_nc + 1
+            cum_t_nc = prev_t_nc if (cur_turn_fp and cur_turn_fp == prev_fp_nc) else (prev_t_nc + 1)
             other_prod_nc = cum_p_nc - set(edited_signal_files)
             hard_nc = bool(edited_signal_files and other_prod_nc)
             exempt_nc = bool(SPEC_SYNC_EXEMPT_RE.search(text))
@@ -5040,6 +5105,7 @@ def active_harness_block_reason(
                 reconciled_state=recon_state,
                 turn_transcript_fp=cur_turn_fp,
                 is_unverified=unverified_edit,
+                verified_ref=verified_ref,
             )
             _update_unsynced_watermark(exempt_reset=exempt_nc_reset)
         return None
@@ -5078,9 +5144,11 @@ def active_harness_block_reason(
     srec_sync = _read_guard_session_receipt(repo_root, session_id) if (repo_root is not None and session_id) else None
     prev_unsynced_prod = set(srec_sync.get("unsynced_prod_files", [])) if isinstance(srec_sync, dict) else set()
     prev_unsynced_turns = int(srec_sync.get("unsynced_code_turns", 0)) if isinstance(srec_sync, dict) else 0
+    prev_unsynced_fp = str(srec_sync.get("unsynced_last_turn_fp") or "") if isinstance(srec_sync, dict) else ""
     if repo_root is not None and not synced_this_turn and (last_sync_edit >= 0 or edited_prod_files or edited_signal_files or prev_unsynced_prod):
         cum_prod = prev_unsynced_prod | set(edited_prod_files)
-        cum_turns = prev_unsynced_turns + (1 if (edited_prod_files or edited_signal_files) else 0)
+        same_u_claim = bool(cur_turn_fp and cur_turn_fp == prev_unsynced_fp)
+        cum_turns = prev_unsynced_turns + (0 if same_u_claim else (1 if (edited_prod_files or edited_signal_files) else 0))
         other_prod = cum_prod - set(edited_signal_files)
         hard_sync = bool(edited_signal_files and other_prod)
         multi_file_sync = len(cum_prod) >= 2 or (cum_turns >= 3 and bool(cum_prod))
@@ -5095,18 +5163,24 @@ def active_harness_block_reason(
                 if exempt_stated:
                     rec["unsynced_prod_files"] = []
                     rec["unsynced_code_turns"] = 0
+                    rec["unsynced_last_turn_fp"] = ""
                 else:
                     p_live = set(rec.get("unsynced_prod_files", []))
                     t_live = int(rec.get("unsynced_code_turns", 0))
+                    fp_live = str(rec.get("unsynced_last_turn_fp") or "")
+                    same_live = bool(cur_turn_fp and cur_turn_fp == fp_live)
                     rec["unsynced_prod_files"] = sorted(p_live | set(edited_prod_files))
-                    rec["unsynced_code_turns"] = t_live + (1 if (edited_prod_files or edited_signal_files) else 0)
+                    rec["unsynced_code_turns"] = t_live + (0 if same_live else (1 if (edited_prod_files or edited_signal_files) else 0))
+                    if edited_prod_files or edited_signal_files:
+                        rec["unsynced_last_turn_fp"] = cur_turn_fp or fp_live
                 return True
             _update_guard_session_receipt(repo_root, session_id, _mut_sync_claim)
     elif persist_on_allow and synced_this_turn and isinstance(srec_sync, dict) and session_id:
         def _mut_sync_clear(rec: dict) -> bool:
-            if rec.get("unsynced_prod_files") or rec.get("unsynced_code_turns"):
+            if rec.get("unsynced_prod_files") or rec.get("unsynced_code_turns") or rec.get("unsynced_last_turn_fp"):
                 rec["unsynced_prod_files"] = []
                 rec["unsynced_code_turns"] = 0
+                rec["unsynced_last_turn_fp"] = ""
                 return True
             return False
         _update_guard_session_receipt(repo_root, session_id, _mut_sync_clear)
@@ -5175,10 +5249,13 @@ def main() -> int:
         done_tfp = hashlib.sha256(raw_done_fp.encode("utf-8")).hexdigest()[:12] if raw_done_fp else ""
         git_unver_files: set[str] = set()
         post_verif_changed: set[str] = set()
+        verified_ref_out: list[tuple[str, dict[str, str]]] = []
         unverified, sb, ran_verify = _eval_verification_state(
             entries, final, cwd=cwd, session_id=sid, verif_root=verif_root,
-            git_changed_sink=git_unver_files, post_verif_changed_sink=post_verif_changed, transcript_path=path,
+            git_changed_sink=git_unver_files, post_verif_changed_sink=post_verif_changed,
+            verified_ref_sink=verified_ref_out, transcript_path=path,
         )
+        verif_ref_snap = verified_ref_out[0] if verified_ref_out else None
         tp_has_bytes = bool(entries) or (path.is_file() and path.stat().st_size > 0)
         if not unverified and not ran_verify and tp_has_bytes and not any(_is_user_prompt(e) for e in entries):
             if _has_overflowed_turn_unverified_edit(verif_root, sid):
@@ -5203,6 +5280,7 @@ def main() -> int:
             active_harness_block_reason(
                 entries, final, cwd=cwd, session_id=sid, persist_on_allow=not unverified,
                 unverified_edit=unverified, ran_verify=ran_verify, retry_pass=True, transcript_path=path,
+                verified_ref=verif_ref_snap,
             )
             if ran_verify and not unverified:
                 _sync_unverified_edit_receipt(verif_root, sid, clear=True, turn_transcript_fp=done_tfp)
@@ -5213,6 +5291,8 @@ def main() -> int:
                     verif_root, sid, unverified_files=ed_f or {"__TURN_EDITED__"},
                     turn_committed=bool(c_flag and c_flag[0]) or _turn_head_changed(),
                     turn_transcript_fp=done_tfp,
+                    verified_ref=verif_ref_snap,
+                    keep_clean_paths=post_verif_changed,
                 )
             if is_agy:
                 print(json.dumps({"decision": "allow"}))
@@ -5222,6 +5302,7 @@ def main() -> int:
         ah_reason = active_harness_block_reason(
             entries, final, cwd=cwd, session_id=sid, persist_on_allow=not sb and not review_block,
             unverified_edit=unverified, ran_verify=ran_verify, transcript_path=path,
+            verified_ref=verif_ref_snap,
         )
         if ah_reason and guard_mode == "warn":
             log_guard_warning("claim-check", ah_reason, mode="warn", hard=False)
@@ -5229,7 +5310,7 @@ def main() -> int:
             if not sb and not review_block and cwd_root is not None and sid:
                 _persist_reconciled_git_state(
                     cwd_root, sid, audited_living=False, include_prod=False, mark_stop_completed=True,
-                    turn_transcript_fp=done_tfp, is_unverified=unverified,
+                    turn_transcript_fp=done_tfp, is_unverified=unverified, verified_ref=verif_ref_snap,
                 )
 
         if unverified:
@@ -5242,6 +5323,8 @@ def main() -> int:
                 turn_committed=bool(c_flag2 and c_flag2[0]) or _turn_head_changed(),
                 mark_stop_completed=not (sb or ah_reason or review_block),
                 turn_transcript_fp=done_tfp,
+                verified_ref=verif_ref_snap,
+                keep_clean_paths=post_verif_changed,
             )
         elif ran_verify and not sb and not ah_reason and not review_block:
             _sync_unverified_edit_receipt(verif_root, sid, clear=True, turn_transcript_fp=done_tfp)

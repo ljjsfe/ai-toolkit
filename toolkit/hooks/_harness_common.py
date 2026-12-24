@@ -541,6 +541,32 @@ def _find_git_worktree_root(path: Path | None) -> Path | None:
     return None
 
 
+def _read_git_common_dir_fast(path: Path | None) -> Path | None:
+    """Return resolved git common-dir path via pure filesystem inspection (zero subprocesses)."""
+    if path is None:
+        return None
+    p = _safe_resolve(path) or path
+    cur = p if _safe_is_dir(p) else p.parent
+    for cand in (cur, *cur.parents):
+        dot_git = cand / ".git"
+        if _safe_is_dir(dot_git):
+            return _safe_resolve(dot_git) or dot_git
+        if _safe_is_file(dot_git):
+            raw = _safe_read_text(dot_git).strip()
+            if raw.lower().startswith("gitdir:"):
+                gd_raw = Path(raw.split(":", 1)[1].strip())
+                gd = gd_raw if gd_raw.is_absolute() else (cand / gd_raw)
+                gd_r = _safe_resolve(gd) or gd
+                comm = gd_r / "commondir"
+                if _safe_is_file(comm):
+                    c_raw = Path(_safe_read_text(comm).strip())
+                    c_p = c_raw if c_raw.is_absolute() else (gd_r / c_raw)
+                    return _safe_resolve(c_p) or c_p
+                return gd_r
+            return None
+    return None
+
+
 def _find_repo_root(start: Path) -> Path:
     managed = _find_managed_root_for_path(start)
     if managed is not None:

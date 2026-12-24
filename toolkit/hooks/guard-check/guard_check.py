@@ -3011,6 +3011,11 @@ def evaluate(payload: dict) -> dict:
                 return False
             except ValueError:
                 pass
+            try:
+                ra.relative_to(rt)
+                return False
+            except ValueError:
+                pass
             if t_gdir is not None and t_gdir == _git_common_dir_path(ra):
                 return False
         for m_d, raw_d in g_targets:

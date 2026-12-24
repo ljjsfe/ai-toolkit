@@ -3932,6 +3932,28 @@ class GuardCheckTests(unittest.TestCase):
                 # 3. Deleting a sibling git worktree of the active repo -> still guarded (DENY)
                 out_wt = self._run_hook({"hook_event_name": "PreToolUse", "session_id": "sfx3", "tool_use_id": "t3", "transcript_path": str(tp_fx), "cwd": str(real_r), "tool_name": "Bash", "tool_input": {"command": f"rm -rf {wt}"}}, td / "g_fx3")
                 self.assertEqual(out_wt.get("hookSpecificOutput", {}).get("permissionDecision"), "deny")
+
+                # 4. Opus P1-3 & Carbon P1-2: monorepo sibling package (`rm -rf ../api`), linked /tmp worktree sub-pkg & root -> ALL DENY
+                mono = td / "mono"
+                wt_m = Path(tempfile.mkdtemp(prefix="wt_mono_ut_", dir="/tmp"))
+                try:
+                    for pkg in ("web", "api"):
+                        (mono / f"packages/{pkg}/src").mkdir(parents=True)
+                        (mono / f"packages/{pkg}/src/app.py").write_text("X = 1\n", encoding="utf-8")
+                        (mono / f"packages/{pkg}/src/unlisted.py").write_text("U = 1\n", encoding="utf-8")
+                        subprocess.run([sys.executable, str(spec_cli), "init", "--dir", "specs", "--root", str(mono / f"packages/{pkg}")], cwd=mono / f"packages/{pkg}", check=True, capture_output=True)
+                        add_change(mono / f"packages/{pkg}/specs/changes", "c1", decisions="- [ ] [DEC-01] open")
+                        (mono / f"packages/{pkg}/specs/changes/c1/tasks.md").write_text("# T\n## File Plan\n- [Modify] `src/app.py`\n- [ ] 1.1 t [DEC-01]\n", encoding="utf-8")
+                    for c in (["git", "init", "-qb", "main"], ["git", "config", "user.email", "t@e.com"], ["git", "config", "user.name", "T"], ["git", "add", "."], ["git", "commit", "-qm", "init"]):
+                        subprocess.run(c, cwd=mono, check=True, capture_output=True)
+                    subprocess.run(["git", "worktree", "add", "-qb", "wt-m", str(wt_m)], cwd=mono, check=True, capture_output=True)
+                    web = mono / "packages/web"
+                    for idx_m, cmd_m in enumerate(("rm -rf ../api", f"rm -rf {wt_m}/packages/api", f"rm -rf {wt_m}", f"rm -rf {mono}")):
+                        out_m = self._run_hook({"hook_event_name": "PreToolUse", "session_id": f"sm{idx_m}", "tool_use_id": f"tm{idx_m}", "transcript_path": str(tp_fx), "cwd": str(web), "tool_name": "Bash", "tool_input": {"command": cmd_m}}, td / f"g_m{idx_m}")
+                        self.assertEqual(out_m.get("hookSpecificOutput", {}).get("permissionDecision"), "deny", f"Monorepo delete escaped: {cmd_m}")
+                finally:
+                    if wt_m.exists():
+                        subprocess.run(["rm", "-rf", str(wt_m)], check=False)
             finally:
                 if fx.exists():
                     subprocess.run(["rm", "-rf", str(fx)], check=False)
