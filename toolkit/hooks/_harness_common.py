@@ -122,6 +122,17 @@ EPHEMERAL_ARTIFACT_BASENAME_RE = re.compile(
     r"^(?:\.coverage(?:\..+)?|coverage\.xml|cobertura\.xml|junit[^/]*\.xml|test-results[^/]*\.xml|report\.xml|\.ds_store|thumbs\.db)$",
     re.I,
 )
+UNTRACKED_ARTIFACT_SUFFIXES = (
+    ".sqlite", ".sqlite3", ".db", ".db-wal", ".db-shm",
+    ".pyc", ".pyo", ".class", ".o", ".obj", ".so", ".dylib", ".dll",
+    ".whl", ".egg", ".lcov", ".gcda", ".gcno", ".profraw", ".profdata",
+    ".tsbuildinfo",
+)
+UNTRACKED_REPORT_BASENAME_RE = re.compile(
+    r"^(?:build[-_]?info|build[-_]?manifest|test[-_]?results[^/]*|coverage[^/]*|"
+    r"report[^/]*|playwright[-_]?report[^/]*|vitest[-_]?results[^/]*|jest[-_]?results[^/]*)\.json$",
+    re.I,
+)
 CAPTURE_TXT_BASENAME_RE = re.compile(
     r"^(?:log|results|test[-_]?results|pytest[-_]?out|test[-_]?out|out|output|stdout|stderr|benchmark|profile)[^/]*\.txt$",
     re.I,
@@ -639,6 +650,24 @@ def _git_index_mtime_ns(rr_str: str) -> int:
         return 0
 
 
+def _is_untracked_runtime_artifact(rel_path: str, repo_root: Path | None = None) -> bool:
+    """True for untracked runtime DB/binary/CI-report artifacts (never structural or git-tracked files)."""
+    norm = _norm_repo_rel(rel_path)
+    if not norm or norm == "." or norm.startswith("..") or _is_structural_boundary(norm):
+        return False
+    low = norm.lower()
+    base = posixpath.basename(low)
+    if not (low.endswith(UNTRACKED_ARTIFACT_SUFFIXES) or UNTRACKED_REPORT_BASENAME_RE.match(base)):
+        return False
+    if repo_root is not None:
+        rr = _safe_resolve(repo_root)
+        if rr is not None:
+            rr_str = str(rr)
+            if _git_is_tracked_cached(rr_str, _git_index_mtime_ns(rr_str), norm):
+                return False
+    return True
+
+
 def _is_ephemeral_or_ignored_path(abs_p: Path, repo_root: Path | None, *, is_delete: bool = False) -> bool:
     """True for cache/root-build/artifact or gitignored paths (NEVER secret, structural, or git-tracked source)."""
     if _is_secret_path(str(abs_p)):
@@ -654,7 +683,13 @@ def _is_ephemeral_or_ignored_path(abs_p: Path, repo_root: Path | None, *, is_del
         if not parts:
             return False
         low_base = parts[-1].lower()
-        if low_base.endswith(CAPTURE_SUFFIXES) or low_base.endswith(EPHEMERAL_GLOB_SUFFIXES) or CAPTURE_TXT_BASENAME_RE.match(low_base):
+        if (
+            low_base.endswith(CAPTURE_SUFFIXES)
+            or low_base.endswith(EPHEMERAL_GLOB_SUFFIXES)
+            or low_base.endswith(UNTRACKED_ARTIFACT_SUFFIXES)
+            or CAPTURE_TXT_BASENAME_RE.match(low_base)
+            or UNTRACKED_REPORT_BASENAME_RE.match(low_base)
+        ):
             return True
         if any(pt.lower() in EPHEMERAL_CLEANUP_DIRS or pt.endswith(".egg-info") for pt in parts):
             return True
@@ -697,6 +732,8 @@ def _is_ephemeral_or_ignored_path(abs_p: Path, repo_root: Path | None, *, is_del
     if low_base in EPHEMERAL_CLEANUP_DIRS or EPHEMERAL_ARTIFACT_BASENAME_RE.match(low_base):
         return True
     if low_base.endswith(EPHEMERAL_GLOB_SUFFIXES) or CAPTURE_TXT_BASENAME_RE.match(low_base):
+        return True
+    if _is_untracked_runtime_artifact(rel, rr):
         return True
     rr_str = str(rr)
     idx_m = _git_index_mtime_ns(rr_str)

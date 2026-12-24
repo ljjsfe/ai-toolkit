@@ -3722,6 +3722,32 @@ class GuardCheckTests(unittest.TestCase):
                     f"env -C Rule 1 escaped: {bad_env_c}",
                 )
 
+        # Carbon P2-2: concurrent parallel Tier-0 Edit calls serialize under flock and deny the 2nd source file
+        import concurrent.futures
+        spec_cli = Path(__file__).resolve().parents[2] / "engineering" / "skills" / "spec" / "scripts" / "spec_check.py"
+        with tempfile.TemporaryDirectory() as tmp:
+            td = Path(tmp)
+            for trial in range(3):
+                root = td / f"t0_race_{trial}"
+                (root / "src").mkdir(parents=True)
+                (root / "src" / "a.py").write_text("a = 1\n", encoding="utf-8")
+                (root / "src" / "b.py").write_text("b = 1\n", encoding="utf-8")
+                subprocess.run([sys.executable, str(spec_cli), "init", "--dir", "specs", "--root", str(root)], cwd=root, check=True, capture_output=True)
+                for c in (["git", "init", "-qb", "main"], ["git", "config", "user.email", "t@e.com"], ["git", "config", "user.name", "T"], ["git", "add", "."], ["git", "commit", "-qm", "init"]):
+                    subprocess.run(c, cwd=root, check=True, capture_output=True)
+                gdir = td / f"g_race_{trial}"
+                tp = td / f"tp_race_{trial}.jsonl"
+                tp.write_text(json.dumps({"type": "user", "uuid": "u1", "message": {"content": "go"}}) + "\n", encoding="utf-8")
+                def _fire_t0(fname: str) -> bool:
+                    out = self._run_hook(
+                        {"hook_event_name": "PreToolUse", "session_id": f"race_{trial}", "tool_use_id": fname, "transcript_path": str(tp), "cwd": str(root), "tool_name": "Edit", "tool_input": {"file_path": str(root / "src" / fname), "old_string": f"{fname[0]} = 1", "new_string": f"{fname[0]} = 2"}},
+                        gdir,
+                    )
+                    return out.get("hookSpecificOutput", {}).get("permissionDecision") == "deny"
+                with concurrent.futures.ThreadPoolExecutor(max_workers=2) as ex:
+                    res_pair = list(ex.map(_fire_t0, ["a.py", "b.py"]))
+                self.assertEqual(sorted(res_pair), [False, True], f"Parallel Tier-0 race bypassed PreToolUse on trial {trial}: {res_pair}")
+
 
 if __name__ == "__main__":
     unittest.main()

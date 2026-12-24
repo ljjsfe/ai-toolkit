@@ -1443,21 +1443,12 @@ def _is_denied_result(res: dict, is_agy: bool) -> bool:
     return isinstance(hso, dict) and hso.get("permissionDecision") == "deny"
 
 
-def _record_exec_pre_snapshot(
-    repo_root: Path,
-    srec: dict,
-    cmds: list[str],
-    *,
-    tool_call_id: str = "",
-    turn_transcript_fp: str = "",
-) -> bool:
-    """Record ground-truth `(HEAD, dirty_wt_oids)` right BEFORE an allowed non-readonly exec command runs (Invariant B)."""
-    non_ro = [c for c in cmds if c and not _is_strictly_readonly_shell_cmd(c)]
-    if not non_ro or _find_git_worktree_root(repo_root) is None:
+def _append_turn_snap(repo_root: Path, srec: dict, sig: str, tool_call_id: str = "") -> bool:
+    """Append a ground-truth `(HEAD, dirty_wt_oids)` snapshot, compacting redundant interior frames past 256."""
+    if _find_git_worktree_root(repo_root) is None:
         return False
     if "turn_start_head" not in srec or srec.get("stop_completed") is True:
         return False
-    sig = hashlib.sha256("\n".join(non_ro).encode("utf-8", errors="replace")).hexdigest()[:12]
     snaps = list(srec.get("turn_exec_snaps") or []) if isinstance(srec.get("turn_exec_snaps"), list) else []
     turn_mutated = bool(srec.get("cur_turn_had_exec")) or bool(srec.get("cur_turn_write_paths"))
     if not turn_mutated and isinstance(srec.get("turn_start_wt_oids"), dict):
@@ -1478,12 +1469,57 @@ def _record_exec_pre_snapshot(
             )
         )
         wt_oids = _git_working_tree_oids(repo_root, d_now, expected_oids=prev_hint)
-    snaps.append({"sig": sig, "tid": tool_call_id, "tfp": turn_transcript_fp, "head": head, "wt_oids": wt_oids})
-    if len(snaps) > 256:
-        snaps = snaps[-256:]
-        srec["turn_exec_snaps_trimmed"] = True
+    snaps.append({"sig": sig, "tid": tool_call_id, "head": head, "wt_oids": wt_oids})
+    while len(snaps) > 256:
+        drop_idx = next(
+            (
+                k for k in range(1, len(snaps) - 1)
+                if snaps[k].get("head") == snaps[k - 1].get("head") == snaps[k + 1].get("head")
+                and snaps[k].get("wt_oids") == snaps[k - 1].get("wt_oids") == snaps[k + 1].get("wt_oids")
+            ),
+            None,
+        )
+        if drop_idx is not None:
+            snaps.pop(drop_idx)
+        else:
+            snaps.pop(0)
+            srec["turn_exec_snaps_trimmed"] = True
     srec["turn_exec_snaps"] = snaps
     return True
+
+
+def _record_exec_pre_snapshot(
+    repo_root: Path,
+    srec: dict,
+    cmds: list[str],
+    *,
+    tool_call_id: str = "",
+) -> bool:
+    """Record ground-truth `(HEAD, dirty_wt_oids)` right BEFORE an allowed non-readonly exec command runs (Invariant B)."""
+    non_ro = [c for c in cmds if c and not _is_strictly_readonly_shell_cmd(c)]
+    if not non_ro:
+        return False
+    sig = hashlib.sha256("\n".join(non_ro).encode("utf-8", errors="replace")).hexdigest()[:12]
+    return _append_turn_snap(repo_root, srec, sig, tool_call_id)
+
+
+def _add_receipt_items(gdir: Path, key: str, field: str, items: set[str]) -> None:
+    """Atomically union `items` into `rec[field]` under `fcntl.flock`."""
+    if not key or not items:
+        return
+    clean = {x for x in items if x}
+    if not clean:
+        return
+
+    def _mut(rec: dict) -> bool:
+        cur = set(rec.get(field, []))
+        merged = sorted(cur | clean)
+        if merged == rec.get(field):
+            return False
+        rec[field] = merged
+        return True
+
+    _update_receipt(gdir, key, _mut)
 
 
 def _persist_proposal_taint(gdir: Path, sess_key: str, srec: dict, tainted_map: dict[str, list[str]]) -> None:
@@ -1554,8 +1590,12 @@ def _sync_session_receipt(
         is_new_turn = was_stop_completed or (bool(cur_turn_fp) and cur_turn_fp != prev_fp)
         if cur_turn_fp and cur_turn_fp != prev_fp:
             srec["cur_turn_write_paths"] = []
+            srec["cur_turn_tier0_files"] = []
             srec["cur_turn_had_exec"] = False
             srec["cur_turn_had_write_or_commit"] = False
+            s_changed = True
+        elif was_stop_completed and srec.get("cur_turn_tier0_files"):
+            srec["cur_turn_tier0_files"] = []
             s_changed = True
         if turn_transcript_fp and (is_new_turn or srec.get("turn_transcript_fp") != turn_transcript_fp):
             srec["turn_transcript_fp"] = turn_transcript_fp
@@ -1644,7 +1684,6 @@ def _record_allowed_turn_action(
     eff_cwd: Path,
     *,
     tool_call_id: str = "",
-    turn_transcript_fp: str = "",
 ) -> None:
     """Persist pre-exec Git snapshots, write paths, exec flags, and capture outputs ONLY after tool execution is allowed."""
     if not session_id:
@@ -1658,10 +1697,13 @@ def _record_allowed_turn_action(
 
     def _mutate(srec: dict) -> bool:
         s_changed = False
-        if exec_cmds and _record_exec_pre_snapshot(
-            repo_root, srec, exec_cmds, tool_call_id=tool_call_id, turn_transcript_fp=turn_transcript_fp
-        ):
-            s_changed = True
+        if exec_cmds:
+            if _record_exec_pre_snapshot(repo_root, srec, exec_cmds, tool_call_id=tool_call_id):
+                s_changed = True
+        elif is_structured_edit and srec.get("turn_exec_snaps"):
+            # Post-exec structured edit (incl. subagent Edit after chained verifier): capture exact post-verifier state
+            if _append_turn_snap(repo_root, srec, "__structured_edit__"):
+                s_changed = True
         if "last_turn_head" not in srec or srec.get("stop_completed") is True:
             h_now = read_git_head_fast(repo_root)
             if h_now and srec.get("last_turn_head") != h_now:
@@ -1809,9 +1851,7 @@ def _check_change_metadata_and_ratchet(
             continue
         if _rx_search(EMERGENCY_FILE_RE, rel, ci):
             for rk in (k for k in (turn_key, sess_key) if k):
-                rec = _read_receipt(gdir, rk)
-                rec["created_emergencies"] = sorted(set(rec.get("created_emergencies", [])) | {rel})
-                _write_receipt(gdir, rk, rec)
+                _add_receipt_items(gdir, rk, "created_emergencies", {rel})
             continue
         if mode != "archive" and _rx_search(ARCHIVE_ANY_PATH_RE, rel, ci):
             return (
@@ -1831,23 +1871,14 @@ def _check_change_metadata_and_ratchet(
                 meta_err = _meta_tamper_violation(tool_name, tool_input, existing_meta, rel, cwd=cwd, repo_root=repo_root)
                 if meta_err:
                     same_turn_meta_written.update(x for x in (slug, ck) if x)
-                    if turn_key:
-                        rec = _read_receipt(gdir, turn_key)
-                        rec["meta_written"] = sorted(set(rec.get("meta_written", [])) | {slug, ck})
-                        _write_receipt(gdir, turn_key, rec)
+                    _add_receipt_items(gdir, turn_key, "meta_written", {slug, ck})
                     return meta_err
             if _sets_parked_phase(tool_name, tool_input):
                 if ch_dir and _proposal_unchecked_decisions(ch_dir / "proposal.md"):
-                    if turn_key:
-                        rec = _read_receipt(gdir, turn_key)
-                        rec["parked_changes"] = sorted(set(rec.get("parked_changes", [])) | {slug, ck})
-                        _write_receipt(gdir, turn_key, rec)
+                    _add_receipt_items(gdir, turn_key, "parked_changes", {slug, ck})
                     return f"Blocked: cannot self-park `changes/{slug}/` while `proposal.md` still has unchecked `[DEC-NN]` items."
                 if ch_dir and _safe_is_dir(ch_dir) and _change_has_unchecked_tasks(ch_dir) and not has_valid_emergency():
-                    if turn_key:
-                        rec = _read_receipt(gdir, turn_key)
-                        rec["parked_changes"] = sorted(set(rec.get("parked_changes", [])) | {slug, ck})
-                        _write_receipt(gdir, turn_key, rec)
+                    _add_receipt_items(gdir, turn_key, "parked_changes", {slug, ck})
                     return (
                         f"Blocked: cannot self-park in-progress `changes/{slug}/` while tasks remain unfinished; "
                         "only a human may set `phase: parked`."
@@ -1912,15 +1943,10 @@ def _check_change_metadata_and_ratchet(
             creating_new = (mode != "delete" and not existed_on_disk) or (mode == "create" and tool_name == "apply_patch")
             if creating_new or _adds_unchecked_dec(tool_name, tool_input, existing_text, rel, cwd=cwd, repo_root=repo_root):
                 same_turn_created.update(x for x in (slug, ck) if x)
-                if turn_key:
-                    rec = _read_receipt(gdir, turn_key)
-                    rec["created_proposals"] = sorted(set(rec.get("created_proposals", [])) | {slug, ck})
-                    _write_receipt(gdir, turn_key, rec)
+                _add_receipt_items(gdir, turn_key, "created_proposals", {slug, ck})
             elif existed_on_disk:
                 for rk in (k for k in (turn_key, sess_key) if k):
-                    rec = _read_receipt(gdir, rk)
-                    rec["preexisting_proposals"] = sorted(set(rec.get("preexisting_proposals", [])) | {slug, ck})
-                    _write_receipt(gdir, rk, rec)
+                    _add_receipt_items(gdir, rk, "preexisting_proposals", {slug, ck})
             if _checks_off_or_deletes_dec(tool_name, tool_input, existing_text, existed_on_disk=existed_on_disk, target_rel=rel, cwd=cwd, repo_root=repo_root):
                 if not existed_on_disk or slug in same_turn_created or ck in same_turn_created:
                     return (
@@ -1933,10 +1959,7 @@ def _check_change_metadata_and_ratchet(
             proposal_already_exists = bool(ch_dir and _safe_is_file(ch_dir / "proposal.md") and slug not in same_turn_created and ck not in same_turn_created)
             if not _safe_exists(repo_root / rel) and not (proposal_already_exists and _rx_search(CHANGE_NON_LOCKING_ARTIFACT_RE, rel, ci)):
                 same_turn_created.update(x for x in (slug, ck) if x)
-                if turn_key:
-                    rec = _read_receipt(gdir, turn_key)
-                    rec["created_proposals"] = sorted(set(rec.get("created_proposals", [])) | {slug, ck})
-                    _write_receipt(gdir, turn_key, rec)
+                _add_receipt_items(gdir, turn_key, "created_proposals", {slug, ck})
     return None
 
 
@@ -2002,26 +2025,56 @@ def _run_tier0_gate(
                 if r and r not in captured_outs and _is_production_source(r, allow_companion_configs=True, repo_root=repo_root):
                     turn_edits.add(r)
 
-    touched: set[str] = set(turn_edits)
-    srec_t0 = _read_receipt(gdir, sess_key) if sess_key else {}
-    t0_captured = set(srec_t0.get("captured_output_files", [])) | captured_outs
-    if dirty is not None and sess_key and "baseline_dirty" not in srec_t0:
-        srec_t0["baseline_dirty"] = sorted(dirty - turn_edits)
-        _write_receipt(gdir, sess_key, srec_t0)
+    t0_state: dict[str, object] = {"projected": set(turn_edits) | set(prod_targets_tier0), "allow_cap_del": False, "is_single_mv": False}
 
-    if targets and all(m == "delete" for m, _ in targets) and all(p in t0_captured for p in prod_targets_tier0):
+    def _check_and_record_t0(srec_t0: dict) -> bool:
+        changed = False
+        t0_captured = set(srec_t0.get("captured_output_files", [])) | captured_outs
+        if dirty is not None and "baseline_dirty" not in srec_t0:
+            srec_t0["baseline_dirty"] = sorted(dirty - turn_edits)
+            changed = True
+        if targets and all(m == "delete" for m, _ in targets) and all(p in t0_captured for p in prod_targets_tier0):
+            t0_state["allow_cap_del"] = True
+            return changed
+        touched_now = set(turn_edits)
+        for r in srec_t0.get("touched_source_files", []):
+            if r not in t0_captured and (dirty is None or r in dirty) and _is_production_source(r, allow_companion_configs=True, repo_root=repo_root):
+                touched_now.add(r)
+        for r in srec_t0.get("cur_turn_tier0_files", []):
+            if r not in t0_captured and _is_production_source(r, allow_companion_configs=True, repo_root=repo_root):
+                touched_now.add(r)
+        if turn_key:
+            for r in _read_receipt(gdir, turn_key).get("touched_source_files", []):
+                if r not in t0_captured and (dirty is None or r in dirty) and _is_production_source(r, allow_companion_configs=True, repo_root=repo_root):
+                    touched_now.add(r)
+        projected_now = touched_now | set(prod_targets_tier0)
+        is_single_mv = (
+            len(targets) == 2 and targets[0][0] == "delete" and targets[1][0] == "update"
+            and len(set(prod_targets_tier0)) == 2 and not (touched_now - set(prod_targets_tier0))
+        )
+        t0_state["projected"] = projected_now
+        t0_state["is_single_mv"] = is_single_mv
+        if len(projected_now) <= 1 or is_single_mv:
+            new_list = sorted(projected_now)
+            if srec_t0.get("touched_source_files") != new_list:
+                srec_t0["touched_source_files"] = new_list
+                changed = True
+            cur_t0 = sorted(set(srec_t0.get("cur_turn_tier0_files", [])) | set(prod_targets_tier0))
+            if srec_t0.get("cur_turn_tier0_files") != cur_t0:
+                srec_t0["cur_turn_tier0_files"] = cur_t0
+                changed = True
+        return changed
+
+    if sess_key:
+        _update_receipt(gdir, sess_key, _check_and_record_t0)
+    else:
+        _check_and_record_t0({})
+
+    if t0_state["allow_cap_del"]:
         return _allow(is_agy)
 
-    for rk in (k for k in (turn_key, sess_key) if k):
-        for r in _read_receipt(gdir, rk).get("touched_source_files", []):
-            if r not in t0_captured and (dirty is None or r in dirty) and _is_production_source(r, allow_companion_configs=True, repo_root=repo_root):
-                touched.add(r)
-
-    projected = touched | set(prod_targets_tier0)
-    is_single_mv_rename = (
-        len(targets) == 2 and targets[0][0] == "delete" and targets[1][0] == "update"
-        and len(set(prod_targets_tier0)) == 2 and not (touched - set(prod_targets_tier0))
-    )
+    projected = t0_state["projected"]
+    is_single_mv_rename = bool(t0_state["is_single_mv"])
     if len(projected) > 1 and not is_single_mv_rename:
         files_list = ", ".join(sorted(projected))
         if approved_fileplan_slugs:
@@ -2051,10 +2104,8 @@ def _run_tier0_gate(
             is_claude=is_claude,
         )
 
-    for rk in (k for k in (turn_key, sess_key) if k):
-        rec = _read_receipt(gdir, rk)
-        rec["touched_source_files"] = sorted(projected)
-        _write_receipt(gdir, rk, rec)
+    if turn_key:
+        _add_receipt_items(gdir, turn_key, "touched_source_files", projected)
     return _allow(is_agy)
 
 
@@ -2205,10 +2256,16 @@ def _evaluate_for_root(
         cur_dirty = _git_dirty_files(repo_root)
         if cur_dirty is not None and all(r in cur_dirty for r in cur_reverted) and not any(_is_structural_boundary(r) for r in cur_reverted):
             for rk in (k for k in (turn_key, sess_key) if k):
-                rec = _read_receipt(gdir, rk)
-                if "touched_source_files" in rec:
-                    rec["touched_source_files"] = sorted(set(rec["touched_source_files"]) - cur_reverted)
-                    _write_receipt(gdir, rk, rec)
+                def _drop_reverted(rec: dict) -> bool:
+                    ch_r = False
+                    for fld in ("touched_source_files", "cur_turn_tier0_files"):
+                        if fld in rec:
+                            updated = sorted(set(rec[fld]) - cur_reverted)
+                            if updated != rec[fld]:
+                                rec[fld] = updated
+                                ch_r = True
+                    return ch_r
+                _update_receipt(gdir, rk, _drop_reverted)
             return _allow(is_agy)
 
     tier0_kwargs = dict(
@@ -2292,12 +2349,17 @@ def _evaluate_for_root(
     for ch in grandfathered_undeclared + [c for c in legacy_stock if not _change_declared_files(c)]:
         if _change_has_unchecked_tasks(ch):
             if sess_key:
-                srec_fp = _read_receipt(gdir, sess_key)
-                warned = set(srec_fp.get("fp_warned", []))
-                if ch.name not in warned:
-                    warned.add(ch.name)
+                should_warn: list[bool] = []
+                def _mark_fp_warned(srec_fp: dict, _name: str = ch.name) -> bool:
+                    warned = set(srec_fp.get("fp_warned", []))
+                    if _name in warned:
+                        return False
+                    warned.add(_name)
                     srec_fp["fp_warned"] = sorted(warned)
-                    _write_receipt(gdir, sess_key, srec_fp)
+                    should_warn.append(True)
+                    return True
+                _update_receipt(gdir, sess_key, _mark_fp_warned)
+                if should_warn:
                     print(f"[guard_check notice] changes/{ch.name}/ has no ## File Plan (historical/drain-only; structural boundaries remain guarded)", file=sys.stderr)
             return _allow(is_agy)
 
@@ -2545,7 +2607,7 @@ def evaluate(payload: dict) -> dict:
             for rr in rec_roots:
                 _record_allowed_turn_action(
                     gdir, rr, session_id, tool_name, tool_input, early_targets, eff_cwd,
-                    tool_call_id=tool_call_id, turn_transcript_fp=turn_transcript_fp,
+                    tool_call_id=tool_call_id,
                 )
         if not is_agy:
             lag_msg = _check_version_lag(gdir, session_id)

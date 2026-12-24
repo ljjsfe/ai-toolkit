@@ -58,6 +58,7 @@ from _harness_common import (  # noqa: E402
     _is_production_source,
     _is_structural_boundary,
     _is_truthy_flag,
+    _is_untracked_runtime_artifact,
     _is_user_prompt,
     _latest_user_turn_fingerprint,
     _load_spec_check,
@@ -86,6 +87,7 @@ from _harness_git import (  # noqa: E402
     _git_dirty_files,
     _git_dirty_hashes,
     _git_head_changed_paths,
+    _git_local_branch_tips,
     _git_ls_tree_ref,
     _git_paths_changed_between,
     _git_show_ref,
@@ -142,7 +144,7 @@ CLAIM = re.compile(
     r"(is|are|now|changes|implementation|work|task|migration|refactor|archive|merge) (now )?complete|"
     r"(everything|it|all|this|that) works|all working|"
     r"(?:implemented|built|updated|resolved)\s+and\s+working)\b"
-    r"|\b(done|deployed)\s*([.!,:;—–-]|$)"
+    r"|\b(?:done|deployed)\b(?=\s*(?:[.!,:;—–-]|$))"
     r"|(完成了|已完成|全部完成|修好了|已修复|修复完成|改好了|改完了|可以用了|写好了|搞定|都通过|部署好了|已部署|"
     r"完毕|已解决|解决了|已经好了|没问题了|已修改|修改好了|已实现|实现好了|已上线(?!.{0,4}(?:年|个月|周|天)))",
     re.IGNORECASE,
@@ -158,8 +160,14 @@ VERIFICATION_CLAIM = re.compile(
     r"验证通过(?!后|之?前|再|才|时)|已验证通过|(?:构建|编译)(?:已经|已)?(?:通过|成功)(?!后|之?前|再|才|时|率)|可以(?:合并|上线|发布)了)",
     re.IGNORECASE,
 )
-HEADING_LABEL_RE = re.compile(
-    r"^\s*(?:acceptance\s+criteria|definition\s+of\s+done|to\s+be\s+done|requirements?|criteria|goal|expected)\s*:|^\s*验收标准\s*[:：]",
+SENTENCE_SPLIT = re.compile(r"[.!?\n。！？]")
+CLAUSE_SPLIT = re.compile(r"[:;,\n—–。！？；：，、]|(?<=\s)-(?=\s)")
+NON_ASSERTION_START_RE = re.compile(
+    r"^\s*(?:"
+    r"(?:acceptance\s+criteria|definition\s+of\s+done|to\s+be\s+done|requirements?|criteria|goal|expected)\s*:|验收标准\s*[:：]|"
+    r"(?:if|once(?!\s+(?:i|we)\s+(?!can\b|will\b|shall\b|should\b|may\b|might\b|have\b|get\b|run\b|verify\b|confirm\b|finish\b|merge\b|ship\b|deploy\b|pass\b)[a-z]+\b)|"
+    r"after\s+(?:you|we|the\s+user|they)\s+(?:confirm|approve|review|sign\s+off|reply|respond|agree|decide|check|verify|test|run|finish)\b|"
+    r"when|unless|assuming|provided|should|whether)\b|如果|若|一旦|只要|等)",
     re.IGNORECASE,
 )
 ADVISORY_SENTENCE_RE = re.compile(
@@ -178,41 +186,14 @@ ADVISORY_PREFIX_RE = re.compile(
     re.IGNORECASE,
 )
 NEGATION_EN = re.compile(
-    r"\b(?:not|never|no|none|neither|nor|cannot|without|if|once|when|until|whether)\b|n't\b|\bafter(?:\s+(?:the|all|our|these))*\s*$",
+    r"\b(?:not|never|no|none|neither|nor|cannot|without|if|once|when|until|unless|whether)\b|n't\b|\bafter(?:\s+(?:the|all|our|these))*\s*$",
     re.IGNORECASE,
 )
 NEGATION_ZH = re.compile(r"[没未不尚若如]")
-CLAUSE_SPLIT = re.compile(r"[.!?;:,\n—–。！？；：，、]")
-SENTENCE_SPLIT = re.compile(r"[.!?;；\n。！？]")
-CONDITIONAL_SENTENCE_RE = re.compile(
-    r"^\s*(?:if|once(?!\s+(?:i|we)\s+(?!can\b|will\b|shall\b|should\b|may\b|might\b|have\b|get\b|run\b|verify\b|confirm\b|finish\b|merge\b|ship\b|deploy\b|pass\b)[a-z]+\b)|"
-    r"after\s+(?:you|we|the\s+user|they)\s+(?:confirm|approve|review|sign\s+off|reply|respond|agree|decide|check|verify|test|run|finish)\b|"
-    r"when|unless|assuming|provided|should|whether)\b|^\s*(?:如果|若|一旦|只要|等)",
-    re.IGNORECASE,
-)
-_PARTIAL_PASS_RE = re.compile(
-    r"(?:\bonly\s+(?:half|some|part|a\s+few)|\b(?:half|some|most|part|a\s+few|partially)\s+(?:of\s+)?|\balmost\s+)(?:the\s+|our\s+|these\s+)?$",
-    re.IGNORECASE,
-)
-_PARTIAL_FRACTION_RE = re.compile(
-    r"\b(\d+)\s*(?:/|\s+(?:of|out\s+of)\s+)\s*(\d+)\s+(?:of\s+)?(?:the\s+|our\s+|these\s+)?$",
-    re.IGNORECASE,
-)
-_ZERO_FAILURE_RE = re.compile(
-    r"\b(?:0|zero|no|without)\s+(?:[a-z]+\s+){0,2}(?:fail(?:s|ed|ing|ures?)?|broken|missing|pending|unimplemented|incomplete)\b",
-    re.IGNORECASE,
-)
-_REMEDIAL_OBJ_RE = re.compile(
-    r"\b(?:fix(?:ed|ing)?|resolv(?:ed|ing)?|repair(?:ed|ing)?|address(?:ed|ing)?|eliminat(?:ed|ing)?)\s+"
-    r"(?:the\s+|a\s+|an\s+|this\s+|that\s+|our\s+)?(?:previously\s+)?(?:failing|failed|broken|missing)\b",
-    re.IGNORECASE,
-)
-_CONTRAST_SPLIT_RE = re.compile(r"\b(?:but|however|though|although|yet|while|whereas|except)\b", re.IGNORECASE)
-_SUFFIX_INCOMPLETE_RE = re.compile(
-    r"\b(?:fail(?:s|ed|ing)?|failing|broken|missing|pending|unimplemented|incomplete|remains?\s+to\s+be|"
-    r"still\s+(?:broken|failing|missing|pending|todo|left|remaining|needs?)|"
-    r"not\s+(?:yet\s+)?(?:done|complete|finished|wired|implemented|fixed|passing))\b"
-    r"|(?:仍然?(?:失败|报错|缺失|未完成)|还有.{0,12}(?:失败|未完成|没修|缺失))",
+_PARTIAL_PREFIX_RE = re.compile(
+    r"(?:\b(\d+)\s*(?:/|\s+(?:of|out\s+of)\s+)\s*(\d+)\s+(?:of\s+)?|"
+    r"(?:\bonly\s+(?:half|some|part|a\s+few)|\b(?:half|some|most|part|a\s+few|partially)|"
+    r"\balmost)(?:\s+of)?\s+)(?:the\s+|our\s+|these\s+)?$",
     re.IGNORECASE,
 )
 _EXPLICIT_CLAIM_SUBJ_RE = re.compile(
@@ -221,10 +202,26 @@ _EXPLICIT_CLAIM_SUBJ_RE = re.compile(
     r"mypy|tsc|pytest|jest|vitest|changes?|fix|code|implementation|work|task|migration|refactor|archive|merge|i|we)\b|it's\b)",
     re.IGNORECASE,
 )
-_CLAUSE_SUBORD_RE = re.compile(r"\b(?:until|unless|before|if|whether|when|while)\b", re.IGNORECASE)
-_NEGATED_THAT_RE = re.compile(r"(?:\b(?:not|never|no|cannot)\b|n't\b)\s+(?:\w+\s+){0,3}that\b", re.IGNORECASE)
-_COORD_NEG_RE = re.compile(r"(?:\b(?:not|never|no|cannot|without)\b|n't\b)\s+(?:\w+\s+){0,4}\b(?:and|or)\b", re.IGNORECASE)
-_BARE_NO_AND_RE = re.compile(r"\bno\s+(?:\w+\s+){1,2}and\s*$", re.IGNORECASE)
+_ZERO_FAILURE_RE = re.compile(
+    r"\b(?:0|zero|no(?:\s+longer)?|without)\s+(?:[a-z]+\s+){0,2}(?:fail(?:s|ed|ing|ures?)?|errors?|broken|missing|pending|unimplemented|incomplete)\b",
+    re.IGNORECASE,
+)
+_ONGOING_FAILURE_RE = re.compile(
+    r"\b(?:(?:is|are|remains?|still)\s+(?:still\s+|currently\s+)?(?:not\s+(?:yet\s+)?(?:done|complete|finished|wired|implemented|fixed|passing|working)|"
+    r"fail(?:ing|s)?|broken|missing|pending|incomplete|unimplemented|unfinished|blocked|left|remaining|todo|wip)|"
+    r"(?:still\s+)?(?:fails|failing\s+on|breaks|errors?\s+out|needs?\s+(?:work|fix(?:es|ing)?|changes?|to\s+be\b))|"
+    r"not\s+(?:yet\s+)?(?:done|complete|finished|wired|implemented|fixed|passing|working)|"
+    r"remains?\s+to\s+be\b|haven't\s+(?:fixed|finished|implemented|wired|verified|passed)\b|hasn't\s+(?:passed|finished|worked)\b|"
+    r"[1-9]\d*\s+(?:[a-z]+\s+){0,2}(?:fail(?:ed|ing|s|ures?)?|errors?|broken|missing|pending))\b"
+    r"|(?:(?:仍然?|还|尚)(?:失败|报错|缺失|未完成|没修|未通过|不通过|有问题)|还有.{0,12}(?:失败|未完成|没修|缺失|报错|不通过))",
+    re.IGNORECASE,
+)
+_CONTRAST_FAILURE_RE = re.compile(
+    r"\b(?:but|however|though|although|yet|while|whereas|except)\b[^.!?\n]*?"
+    r"\b(?<!was\s)(?<!were\s)(?<!previously\s)"
+    r"(?:fail(?:s|ed|ing|ures?)?|broken|missing|pending|incomplete|unimplemented|skipped|errors)\b",
+    re.IGNORECASE,
+)
 UNVERIFIED_DISCLAIMER_RE = re.compile(
     r"\b(?:unverified|not\s+(?:yet\s+)?verified|could\s+not\s+run|couldn't\s+run|"
     r"unable\s+to\s+run|did\s+not\s+run|didn't\s+run|haven't\s+run|have\s+not\s+run|"
@@ -502,81 +499,85 @@ def _strip_code_spans(text: str) -> str:
     return re.sub(r"`[^`\n]+`", " ", no_fences)
 
 
-def _negated(text: str, start: int, end: int) -> bool:
-    prefix = text[:start]
-    raw_clause = CLAUSE_SPLIT.split(prefix)[-1]
-    matched = text[start:end].strip()
-    m_frac = _PARTIAL_FRACTION_RE.search(raw_clause)
+def _iter_sentences(text: str):
+    """Yield `(sentence_body, end_punct)` excluding sentence-final delimiters from `sentence_body`."""
+    pos = 0
+    for m in SENTENCE_SPLIT.finditer(text):
+        yield text[pos : m.start()], m.group(0)
+        pos = m.end()
+    if pos < len(text):
+        yield text[pos:], ""
+
+
+def _clause_negated(raw_clause: str, matched: str) -> bool:
+    m_part = _PARTIAL_PREFIX_RE.search(raw_clause)
     if (
-        _NEGATED_THAT_RE.search(raw_clause)
-        or _PARTIAL_PASS_RE.search(raw_clause)
-        or (m_frac is not None and int(m_frac.group(1)) < int(m_frac.group(2)))
-        or re.search(r"\b(?:until|unless)\b", raw_clause, re.IGNORECASE)
+        (m_part is not None and (m_part.group(1) is None or int(m_part.group(1)) < int(m_part.group(2))))
+        or re.search(r"\b(?:until|unless)\b|(?:\b(?:not|never|no|cannot)\b|n't\b)\s+(?:\w+\s+){0,3}that\b", raw_clause, re.I)
     ):
         return True
     has_subj = bool(_EXPLICIT_CLAIM_SUBJ_RE.match(matched))
     if (
         has_subj
-        and not _CLAUSE_SUBORD_RE.search(raw_clause)
-        and re.search(r"\b(?:and|but)\s*$", raw_clause, re.IGNORECASE)
-        and not _BARE_NO_AND_RE.search(raw_clause)
+        and not re.search(r"\b(?:until|unless|before|if|whether|when|while)\b", raw_clause, re.I)
+        and re.search(r"\b(?:and|but)\s*$", raw_clause, re.I)
+        and not re.search(r"\bno\s+(?!longer\b)(?:\w+\s+){1,2}and\s*$", raw_clause, re.I)
     ):
-        clause = re.split(r"\b(?:and|but)\b", raw_clause, flags=re.IGNORECASE)[-1]
+        clause = re.split(r"\b(?:and|but)\b", raw_clause, flags=re.I)[-1]
     else:
         clause = raw_clause
-        if not has_subj and _COORD_NEG_RE.search(raw_clause):
+        if not has_subj and re.search(r"(?:\b(?:not|never|no|cannot|without)\b|n't\b)\s+(?:\w+\s+){0,4}\b(?:and|or)\b", raw_clause, re.I):
             return True
-    if NEGATION_EN.search(" ".join(clause.split()[-3:])) or NEGATION_ZH.search(clause[-3:]):
-        return True
-    sent = SENTENCE_SPLIT.split(prefix)[-1]
-    return bool(CONDITIONAL_SENTENCE_RE.match(sent))
+    return bool(NEGATION_EN.search(" ".join(clause.split()[-3:])) or NEGATION_ZH.search(clause[-3:]))
 
 
-def _non_assertion_sentence(text: str, start: int, end: int) -> bool:
-    """True when match at `[start, end)` sits inside a question, heading label, quoted speech, advisory, or trailing failure report."""
-    sent_cut = max((m.end() for m in SENTENCE_SPLIT.finditer(text, 0, start)), default=0)
-    next_s = SENTENCE_SPLIT.search(text, end)
-    sent_end = next_s.end() if next_s else len(text)
-    sent = text[sent_cut:sent_end].strip()
-    if sent.endswith(("?", "？")) or HEADING_LABEL_RE.match(sent):
+def _has_trailing_failure(after: str) -> bool:
+    """True when text after a claim in the same sentence reports an ongoing/contrast failure."""
+    if not after or not after.strip():
+        return False
+    after_nz = _ZERO_FAILURE_RE.sub(" ", after)
+    if _CONTRAST_FAILURE_RE.search(after_nz):
         return True
-    if text[sent_cut:start].count('"') % 2 == 1:
-        return True
-    next_c = CLAUSE_SPLIT.search(text, end)
-    trailing_tail = text[next_c.start() : sent_end] if (next_c is not None and next_c.start() < sent_end) else ""
-    if not trailing_tail:
-        m_con = _CONTRAST_SPLIT_RE.search(text[end:sent_end])
-        if m_con:
-            trailing_tail = text[end + m_con.start() : sent_end]
-    if trailing_tail and _SUFFIX_INCOMPLETE_RE.search(_REMEDIAL_OBJ_RE.sub(" ", _ZERO_FAILURE_RE.sub(" ", trailing_tail))):
-        return True
-    clause_cut = max((m.end() for m in CLAUSE_SPLIT.finditer(text, 0, start)), default=0)
-    clause = text[clause_cut : (next_c.start() if next_c else len(text))].strip()
-    prefix_in_clause = text[clause_cut:start]
-    return bool(ADVISORY_SENTENCE_RE.match(clause) or ADVISORY_PREFIX_RE.search(prefix_in_clause))
+    m_cs = CLAUSE_SPLIT.search(after)
+    if m_cs is None:
+        return False
+    tail_nz = _ZERO_FAILURE_RE.sub(" ", after[m_cs.end() :])
+    return bool(_ONGOING_FAILURE_RE.search(tail_nz))
+
+
+def _has_claim_assertion(text: str, pattern: re.Pattern[str]) -> bool:
+    """Compact clause-scoped lexical gate (skipping disclaimers, questions, headings, conditionals, advisories, negations, trailing failures)."""
+    if not text or UNVERIFIED_DISCLAIMER_RE.search(text):
+        return False
+    clean = _strip_code_spans(text)
+    for sent_body, end_punct in _iter_sentences(clean):
+        if not sent_body.strip() or end_punct in ("?", "？") or NON_ASSERTION_START_RE.match(sent_body):
+            continue
+        for m in pattern.finditer(sent_body):
+            start, end = m.start(), m.end()
+            if sent_body[:start].count('"') % 2 == 1:
+                continue
+            clause_cut = max((mc.end() for mc in CLAUSE_SPLIT.finditer(sent_body, 0, start)), default=0)
+            next_c = CLAUSE_SPLIT.search(sent_body, end)
+            full_clause = sent_body[clause_cut : (next_c.start() if next_c else len(sent_body))].strip()
+            raw_clause = sent_body[clause_cut:start]
+            if ADVISORY_SENTENCE_RE.match(full_clause) or ADVISORY_PREFIX_RE.search(raw_clause):
+                continue
+            if _clause_negated(raw_clause, m.group(0).strip()):
+                continue
+            if _has_trailing_failure(sent_body[end:]):
+                continue
+            return True
+    return False
 
 
 def claims_success(text: str) -> bool:
-    if not text or UNVERIFIED_DISCLAIMER_RE.search(text):
-        return False
-    if claims_verification(text):
-        return True
-    clean = _strip_code_spans(text)
-    return any(
-        not _negated(clean, m.start(), m.end()) and not _non_assertion_sentence(clean, m.start(), m.end())
-        for m in CLAIM.finditer(clean)
-    )
+    return claims_verification(text) or _has_claim_assertion(text, CLAIM)
 
 
 def claims_verification(text: str) -> bool:
     """True only for explicit first-person/result test or readiness assertions (used for prior-turn pending edits)."""
-    if not text or UNVERIFIED_DISCLAIMER_RE.search(text):
-        return False
-    clean = _strip_code_spans(text)
-    return any(
-        not _negated(clean, m.start(), m.end()) and not _non_assertion_sentence(clean, m.start(), m.end())
-        for m in VERIFICATION_CLAIM.finditer(clean)
-    )
+    return _has_claim_assertion(text, VERIFICATION_CLAIM)
 
 
 def _is_edit_tool(name: str, args: object = None) -> bool:
@@ -1779,7 +1780,7 @@ _POST_VERIF_NON_MUTATING_PROGS = frozenset({
 })
 _POST_VERIF_NON_MUTATING_GIT_SUBS = frozenset({
     "status", "diff", "log", "show", "branch", "tag", "rev-parse", "rev-list",
-    "ls-files", "ls-tree", "merge-base", "describe", "add", "commit", "push", "fetch", "stash",
+    "ls-files", "ls-tree", "merge-base", "describe", "add", "commit", "push", "fetch",
 })
 
 
@@ -1808,18 +1809,20 @@ def _is_custom_or_inline_script_toks(toks: list[str]) -> bool:
     )
 
 
-def _cmd_ends_with_strong_verifier(cmd: str, cwd: Path | None, repo_root: Path | None, _depth: int = 0) -> bool:
-    """True iff `cmd`'s last non-trivial action is a dedicated verifier (not a custom/inline script or post-test mutator)."""
+_PURE_PREFIX_SHELL_BUILTINS = frozenset({"set", "shopt", "export", "unset", "umask", "ulimit"})
+
+
+def _cmd_verifier_kind(cmd: str, cwd: Path | None, repo_root: Path | None, _depth: int = 0) -> str:
+    """Single-pass classifier: `'pure_strong'` (dedicated verifier with only readonly/meta prefix), `'chained_strong'` (mutator/script before dedicated verifier), or `'weak'`."""
     if _depth > 3:
-        return False
+        return "weak"
     trace, hd_by_idx = _analyze_cmd_trace(cmd, cwd=cwd, repo_root=repo_root)
-    last_w = max((i for i, ent in enumerate(trace) if _entry_writes(ent)), default=-1)
-    after = trace[last_w + 1 :] if last_w >= 0 else trace
-    unreach = _basic_unreachable_mask(after)
+    unreach = _basic_unreachable_mask(trace)
     cwd_s = str(cwd) if cwd is not None else ""
     repo_s = str(repo_root) if repo_root is not None else ""
     strong_tail = False
-    for idx_e, ent in enumerate(after):
+    saw_pre_mut = False
+    for idx_e, ent in enumerate(trace):
         if unreach[idx_e] or ent.get("is_meta"):
             continue
         seg_s = str(ent.get("seg") or "")
@@ -1829,41 +1832,53 @@ def _cmd_ends_with_strong_verifier(cmd: str, cwd: Path | None, repo_root: Path |
         toks = [str(t) for t in (ent.get("tokens") or [])]
         if not toks:
             continue
+        if _entry_writes(ent):
+            strong_tail = False
+            saw_pre_mut = True
+            continue
         hd_body = _seg_heredoc_body(seg_s, hd_by_idx)
         u = _unwrap_transparent_runners(toks)
         prog = Path(u[0]).name if u else ""
         if prog in SHELL_PROGS or prog == "eval":
             nested = _extract_nested_shell_scripts(u)
             if nested:
-                strong_tail = all(_cmd_ends_with_strong_verifier(ns, cwd, repo_root, _depth + 1) for ns in nested)
+                nk = [_cmd_verifier_kind(ns, cwd, repo_root, _depth + 1) for ns in nested]
+                if all(k in ("pure_strong", "chained_strong") for k in nk):
+                    strong_tail = True
+                    if any(k == "chained_strong" for k in nk):
+                        saw_pre_mut = True
+                else:
+                    strong_tail = False
+                    saw_pre_mut = True
             else:
                 strong_tail = False
+                saw_pre_mut = True
             continue
         if _is_custom_or_inline_script_toks(toks):
             if not _is_pure_print_script(prog, u[1:] if u else [], stdin_code=hd_body):
                 strong_tail = False
+                saw_pre_mut = True
             continue
         if _is_verification_segment(seg_s, ent.get("writes"), tokens=toks, heredoc_body=hd_body, cwd_s=cwd_s, repo_s=repo_s):
             strong_tail = True
             continue
         if _archive_segment_kind(seg_c) or _match_spec_tool_segment(seg_c) is not None:
             continue
-        if prog in _POST_VERIF_NON_MUTATING_PROGS and not _entry_writes(ent):
+        if prog in _PURE_PREFIX_SHELL_BUILTINS or _is_strictly_readonly_shell_cmd(seg_s):
+            continue
+        if prog in _POST_VERIF_NON_MUTATING_PROGS:
             continue
         if prog == "git":
             sub = _git_subcommand_with_cwd(u, None)
             if sub and sub[0] in _POST_VERIF_NON_MUTATING_GIT_SUBS:
                 continue
         strong_tail = False
-    return strong_tail
+        saw_pre_mut = True
+    if not strong_tail:
+        return "weak"
+    return "chained_strong" if saw_pre_mut else "pure_strong"
 
 
-_ALWAYS_NON_CODE_ARTIFACT_SUFFIXES = (
-    ".sqlite", ".sqlite3", ".db", ".db-wal", ".db-shm",
-    ".pyc", ".pyo", ".class", ".o", ".obj", ".so", ".dylib", ".dll",
-    ".png", ".jpg", ".jpeg", ".gif", ".webp", ".ico", ".pdf",
-    ".zip", ".tar", ".gz", ".tgz", ".whl", ".egg",
-)
 _UNTRACKED_CODE_SUFFIXES = (
     ".py", ".pyi", ".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs",
     ".go", ".rs", ".java", ".kt", ".kts", ".scala", ".groovy",
@@ -1876,6 +1891,67 @@ _UNTRACKED_CODE_SUFFIXES = (
     ".yml", ".yaml", ".toml", ".ini", ".cfg", ".conf", ".mk",
 )
 _EXTENSIONLESS_CODE_NAMES = frozenset({"makefile", "dockerfile", "justfile", "rakefile", "gemfile", "procfile"})
+
+
+def _is_inv_b_candidate(rel: str, verif_root: Path, captured_outs: set[str]) -> bool:
+    if rel in captured_outs or _is_reconcile_noise(rel, repo_root=verif_root):
+        return False
+    rl = rel.strip().lower()
+    return not (rl.endswith(DOC_SUFFIXES) or rl.endswith(BACKUP_SUFFIXES) or Path(rl).name == ".openspec.yaml")
+
+
+def _is_inv_b_non_code_path(rel: str) -> bool:
+    rl = rel.strip().lower()
+    return (
+        not rl.endswith(_UNTRACKED_CODE_SUFFIXES)
+        and Path(rl).name not in _EXTENSIONLESS_CODE_NAMES
+        and not _is_structural_boundary(rel)
+    )
+
+
+def _verified_tree_preserved_on_new_branch(
+    verif_root: Path,
+    srec: dict,
+    cur_head: str,
+    ref_head: str,
+    ref_wt_oids: dict[str, str],
+    cur_dirty: set[str],
+    cur_oids: dict[str, str],
+    captured_outs: set[str],
+    prefix: str,
+) -> bool:
+    """True iff a local branch tip created/advanced this session exactly preserves the verified `(ref_head, ref_wt_oids)` code tree."""
+    base_refs = srec.get("baseline_refs") if isinstance(srec.get("baseline_refs"), dict) else {}
+    old_shas = {
+        h for h in (cur_head, str(srec.get("turn_start_head") or ""), str(srec.get("baseline_head") or ""), *(str(v) for v in base_refs.values()))
+        if h
+    }
+    new_tips = [sha for sha in sorted(_git_local_branch_tips(verif_root)) if sha not in old_shas]
+    if not new_tips:
+        return False
+    for tip_sha in new_tips:
+        diff_ps = (_git_paths_changed_between(verif_root, ref_head, tip_sha) or set()) if (ref_head and tip_sha != ref_head) else set()
+        raw_tip = set(ref_wt_oids.keys()) | diff_ps
+        _prime_git_ignored_cache(verif_root, raw_tip)
+        tip_cands = [r for r in sorted(raw_tip) if _is_inv_b_candidate(r, verif_root, captured_outs)]
+        if not tip_cands:
+            return True
+        tip_oids = _ls_blob_oids(verif_root, tip_sha, tip_cands, prefix)
+        ref_h_need = [r for r in tip_cands if r not in ref_wt_oids or _is_inv_b_non_code_path(r)]
+        ref_h_oids = _ls_blob_oids(verif_root, ref_head, ref_h_need, prefix) if (ref_h_need and ref_head) else {}
+        matched = True
+        for rel in tip_cands:
+            if _is_inv_b_non_code_path(rel) and rel not in tip_oids and rel not in ref_h_oids:
+                continue
+            oid_ref = ref_wt_oids[rel] if rel in ref_wt_oids else ref_h_oids.get(rel, "__ABSENT__")
+            if rel in cur_dirty and cur_oids.get(rel) == oid_ref:
+                continue
+            if tip_oids.get(rel, "__ABSENT__") != oid_ref:
+                matched = False
+                break
+        if matched:
+            return True
+    return False
 
 
 def _git_code_changed_since(
@@ -1900,49 +1976,65 @@ def _git_code_changed_since(
         return set()
     captured_outs = {str(x) for x in (srec.get("captured_output_files") or []) if isinstance(x, str)}
     _prime_git_ignored_cache(verif_root, raw_cands)
-    cands: list[str] = []
-    for rel in sorted(raw_cands):
-        if rel in captured_outs or _is_reconcile_noise(rel, repo_root=verif_root):
-            continue
-        rl = rel.strip().lower()
-        if (
-            rl.endswith(DOC_SUFFIXES)
-            or rl.endswith(BACKUP_SUFFIXES)
-            or rl.endswith(_ALWAYS_NON_CODE_ARTIFACT_SUFFIXES)
-            or Path(rl).name == ".openspec.yaml"
-        ):
-            continue
-        cands.append(rel)
+    cands = [rel for rel in sorted(raw_cands) if _is_inv_b_candidate(rel, verif_root, captured_outs)]
     if not cands:
         return set()
     prefix = _git_toplevel_prefix(verif_root)
     dirty_cands = [r for r in cands if r in cur_dirty]
     cur_oids = _git_working_tree_oids(verif_root, dirty_cands, expected_oids=ref_wt_oids) if dirty_cands else {}
-    non_code_cands = [
-        r for r in cands
-        if not r.strip().lower().endswith(_UNTRACKED_CODE_SUFFIXES)
-        and Path(r.strip().lower()).name not in _EXTENSIONLESS_CODE_NAMES
-        and not _is_structural_boundary(r)
-    ]
+    non_code_cands = [r for r in cands if _is_inv_b_non_code_path(r)]
     head_lookup_stop = sorted({r for r in cands if r not in cur_dirty} | set(non_code_cands))
     stop_head_oids = _ls_blob_oids(verif_root, "HEAD", head_lookup_stop, prefix) if (head_lookup_stop and cur_head) else {}
     head_lookup_ref = sorted({r for r in cands if r not in ref_wt_oids} | set(non_code_cands))
     ref_head_oids = _ls_blob_oids(verif_root, ref_head, head_lookup_ref, prefix) if (head_lookup_ref and ref_head) else {}
     non_code_set = set(non_code_cands)
-    stop_head_is_preexisting = bool(cur_head and _is_preexisting_commit(verif_root, cur_head, srec))
     changed: set[str] = set()
     for rel in cands:
-        # Ignore untracked non-code runtime/CI artifacts (e.g., build-info.json, results.json) while still catching tracked configs & untracked source files
         if rel in non_code_set and rel not in stop_head_oids and rel not in ref_head_oids:
-            continue
-        # Switching back to a pre-existing commit/branch (`git switch main`) leaves clean pre-existing blobs, not new edits
-        if rel not in cur_dirty and stop_head_is_preexisting:
             continue
         oid_ref = ref_wt_oids[rel] if rel in ref_wt_oids else ref_head_oids.get(rel, "__ABSENT__")
         oid_stop = cur_oids.get(rel, "__DELETED__") if rel in cur_dirty else stop_head_oids.get(rel, "__ABSENT__")
         if oid_stop != oid_ref:
             changed.add(rel)
+    # Only exempt clean diverged files on `git switch main` if a new local branch tip preserves the verified tree verbatim
+    if (
+        changed
+        and all(rel not in cur_dirty for rel in changed)
+        and cur_head
+        and _is_preexisting_commit(verif_root, cur_head, srec)
+        and _verified_tree_preserved_on_new_branch(
+            verif_root, srec, cur_head, ref_head, ref_wt_oids, cur_dirty, cur_oids, captured_outs, prefix
+        )
+    ):
+        return set()
     return changed
+
+
+def _align_exec_snapshots(exec_events: list[dict[str, object]], exec_snaps: list[dict]) -> list[int | None]:
+    """Two-pass alignment: exact `tid` first, then backward suffix `sig` alignment (handles subagents & >4MB tails)."""
+    ev_to_snap: list[int | None] = [None] * len(exec_events)
+    tid_to_snap: dict[str, int] = {}
+    for idx_s, sn in enumerate(exec_snaps):
+        st_id = str(sn.get("tid") or "")
+        if st_id:
+            tid_to_snap[st_id] = idx_s
+    for idx_e, ev in enumerate(exec_events):
+        et_id = str(ev.get("tid") or "")
+        if et_id and et_id in tid_to_snap:
+            ev_to_snap[idx_e] = tid_to_snap[et_id]
+    hi = len(exec_snaps) - 1
+    for idx_e in range(len(exec_events) - 1, -1, -1):
+        matched = ev_to_snap[idx_e]
+        if matched is not None:
+            hi = min(hi, matched - 1)
+            continue
+        sig_e = str(exec_events[idx_e].get("sig") or "")
+        for idx_s in range(hi, -1, -1):
+            if exec_snaps[idx_s].get("sig") == sig_e:
+                ev_to_snap[idx_e] = idx_s
+                hi = idx_s - 1
+                break
+    return ev_to_snap
 
 
 def _eval_verification_state(
@@ -2065,29 +2157,37 @@ def _eval_verification_state(
                         ex_cmds.append(sc)
             ex_ev: dict[str, object] | None = None
             if ex_cmds and not hook_denied_ex:
-                ex_ev = {"tid": str(call_id or ""), "sig": _exec_cmd_sig(ex_cmds), "is_verif": False, "is_strong": False}
+                ex_ev = {"tid": str(call_id or ""), "sig": _exec_cmd_sig(ex_cmds), "is_verif": False, "verif_kind": "weak"}
                 exec_events.append(ex_ev)
             prev_last_run = last_run
-            last_sub_strong = False
+            prev_last_edit = last_edit
+            last_sub_kind = "weak"
+            saw_pre_non_ro = False
             for sn, sa in sub_calls:
                 step += 1
                 before_r = last_run
+                before_e = last_edit
                 record(sn, sa, call_id, inside_exec=True)
                 if last_run > before_r:
                     if sn in RUN_TOOLS:
                         sp_p = _parse_args(sa)
                         sc_s, sr_s = _ctx_strs(sp_p)
                         sc_cmd = _command_of(sp_p) or ""
-                        last_sub_strong = _cmd_ends_with_strong_verifier(sc_cmd, Path(sc_s) if sc_s else None, Path(sr_s) if sr_s else None)
+                        k_sub = _cmd_verifier_kind(sc_cmd, Path(sc_s) if sc_s else None, Path(sr_s) if sr_s else None)
+                        last_sub_kind = "chained_strong" if (k_sub == "pure_strong" and (saw_pre_non_ro or last_edit > prev_last_edit)) else k_sub
                     else:
-                        last_sub_strong = True
+                        last_sub_kind = "chained_strong" if (saw_pre_non_ro or last_edit > prev_last_edit) else "pure_strong"
+                elif last_edit > before_e:
+                    saw_pre_non_ro = True
+                    last_sub_kind = "weak"
                 elif sn in RUN_TOOLS:
                     sc_cmd = _command_of(_parse_args(sa)) or ""
                     if sc_cmd and not _is_strictly_readonly_shell_cmd(sc_cmd):
-                        last_sub_strong = False
+                        saw_pre_non_ro = True
+                        last_sub_kind = "weak"
             if ex_ev is not None and last_run > prev_last_run and last_run >= last_edit:
                 ex_ev["is_verif"] = True
-                ex_ev["is_strong"] = last_sub_strong
+                ex_ev["verif_kind"] = last_sub_kind
                 last_verif_was_exec = True
             return
         failed = bool(call_id and call_id in failed_ids)
@@ -2115,7 +2215,7 @@ def _eval_verification_state(
                 if (
                     runs
                     and _verification_run_accepted(verify_cmd, out_s, has_out, cwd_s=cwd_s, repo_s=repo_s)
-                    and _cmd_ends_with_strong_verifier(verify_cmd, t_cwd_p, t_repo_p)
+                    and _cmd_verifier_kind(verify_cmd, t_cwd_p, t_repo_p) in ("pure_strong", "chained_strong")
                 ):
                     last_run = step + 0.5
                     last_non_exec_verif_ev_pos = len(exec_events)
@@ -2144,17 +2244,21 @@ def _eval_verification_state(
                 non_ro_mc = [c for c in cstrs if not _is_strictly_readonly_shell_cmd(c)]
                 ev_mc: dict[str, object] | None = None
                 if not inside_exec and not hook_denied and non_ro_mc:
-                    ev_mc = {"tid": str(call_id or ""), "sig": _exec_cmd_sig(non_ro_mc), "is_verif": False, "is_strong": False}
+                    ev_mc = {"tid": str(call_id or ""), "sig": _exec_cmd_sig(non_ro_mc), "is_verif": False, "verif_kind": "weak"}
                     exec_events.append(ev_mc)
                 if any_writes and not failed:
                     opaque_edit_step = float(step)
                     _recompute_last_edit()
                 if any_runs and not failed:
                     last_run = step + 0.5 if any_writes else step
-                    all_strong = bool(ctxs) and all(_cmd_ends_with_strong_verifier(c, cp, rp) for c, cp, rp in ctxs)
+                    kinds = [_cmd_verifier_kind(c, cp, rp) for c, cp, rp in ctxs]
+                    mc_kind = (
+                        "pure_strong" if (kinds and all(k == "pure_strong" for k in kinds))
+                        else ("chained_strong" if (kinds and all(k in ("pure_strong", "chained_strong") for k in kinds)) else "weak")
+                    )
                     if ev_mc is not None:
                         ev_mc["is_verif"] = True
-                        ev_mc["is_strong"] = all_strong
+                        ev_mc["verif_kind"] = mc_kind
                         last_verif_was_exec = True
             elif not failed:
                 last_run = step
@@ -2180,7 +2284,7 @@ def _eval_verification_state(
                 return
             ev_run: dict[str, object] | None = None
             if not inside_exec and not hook_denied and not _is_strictly_readonly_shell_cmd(cmd):
-                ev_run = {"tid": str(call_id or ""), "sig": _exec_cmd_sig([cmd]), "is_verif": False, "is_strong": False}
+                ev_run = {"tid": str(call_id or ""), "sig": _exec_cmd_sig([cmd]), "is_verif": False, "verif_kind": "weak"}
                 exec_events.append(ev_run)
             writes, runs = _shell_effect(cmd, cwd_s, repo_s)
             is_pure_revert = False
@@ -2227,7 +2331,7 @@ def _eval_verification_state(
                 last_run = step + 0.5 if writes else step
                 if ev_run is not None:
                     ev_run["is_verif"] = True
-                    ev_run["is_strong"] = _cmd_ends_with_strong_verifier(cmd, t_cwd_p, t_repo_p)
+                    ev_run["verif_kind"] = _cmd_verifier_kind(cmd, t_cwd_p, t_repo_p)
                     last_verif_was_exec = True
 
     for kind, a, b, cid in _iter_turn_events(turn):
@@ -2250,44 +2354,23 @@ def _eval_verification_state(
             ref_wt = srec_v.get("turn_start_wt_oids") if isinstance(srec_v.get("turn_start_wt_oids"), dict) else {}
             changed_after = _git_code_changed_since(eff_root, srec_v, ref_head, ref_wt)
         else:
-            # Two-pass alignment: (1) exact `tid` match, (2) backward suffix `sig` alignment (handles subagents & >4MB tails)
-            ev_to_snap: list[int | None] = [None] * len(exec_events)
-            tid_to_snap: dict[str, int] = {}
-            for idx_s, sn in enumerate(exec_snaps):
-                st_id = str(sn.get("tid") or "")
-                if st_id:
-                    tid_to_snap[st_id] = idx_s
-            for idx_e, ev in enumerate(exec_events):
-                et_id = str(ev.get("tid") or "")
-                if et_id and et_id in tid_to_snap:
-                    ev_to_snap[idx_e] = tid_to_snap[et_id]
-            hi = len(exec_snaps) - 1
-            for idx_e in range(len(exec_events) - 1, -1, -1):
-                matched = ev_to_snap[idx_e]
-                if matched is not None:
-                    hi = min(hi, matched - 1)
-                    continue
-                sig_e = str(exec_events[idx_e].get("sig") or "")
-                for idx_s in range(hi, -1, -1):
-                    if exec_snaps[idx_s].get("sig") == sig_e:
-                        ev_to_snap[idx_e] = idx_s
-                        hi = idx_s - 1
-                        break
+            ev_to_snap = _align_exec_snapshots(exec_events, exec_snaps)
             ref_snap_idx: int | None = None
             if last_verif_was_exec:
                 last_v_ev = max((i for i, ev in enumerate(exec_events) if ev.get("is_verif")), default=-1)
                 if last_v_ev >= 0:
                     s_idx = ev_to_snap[last_v_ev]
                     if s_idx is not None:
-                        ref_snap_idx = (s_idx + 1) if exec_events[last_v_ev].get("is_strong") else s_idx
-                    elif snaps_trimmed and exec_snaps:
-                        ref_snap_idx = 0
+                        ref_snap_idx = (s_idx + 1) if exec_events[last_v_ev].get("verif_kind") == "chained_strong" else s_idx
+                    elif snaps_trimmed:
+                        # >256 distinct state transitions evicted the verifier's snapshot -> fail closed
+                        unverified = True
             elif last_non_exec_verif_ev_pos is not None:
                 for i_after in range(last_non_exec_verif_ev_pos, len(exec_events)):
                     if ev_to_snap[i_after] is not None:
                         ref_snap_idx = ev_to_snap[i_after]
                         break
-            if ref_snap_idx is not None and ref_snap_idx < len(exec_snaps):
+            if not unverified and ref_snap_idx is not None and ref_snap_idx < len(exec_snaps):
                 ref_snap = exec_snaps[ref_snap_idx]
                 ref_head = str(ref_snap.get("head") or "")
                 ref_wt = ref_snap.get("wt_oids") if isinstance(ref_snap.get("wt_oids"), dict) else {}
@@ -2563,6 +2646,8 @@ def _is_reconcile_noise(rel: str, repo_root: Path | None = None) -> bool:
     if any(p in EPHEMERAL_CLEANUP_DIRS or p.endswith(".egg-info") for p in parts):
         return True
     if EPHEMERAL_ARTIFACT_BASENAME_RE.match(posixpath.basename(rel)):
+        return True
+    if _is_untracked_runtime_artifact(rel, repo_root=repo_root):
         return True
     return rel.lower().endswith((".pyc", ".pyo"))
 

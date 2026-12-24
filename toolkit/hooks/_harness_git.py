@@ -405,6 +405,20 @@ def _git_all_refs(repo_root: Path) -> dict[str, str]:
         return {}
 
 
+def _git_local_branch_tips(repo_root: Path) -> set[str]:
+    """Return commit SHAs at the tips of all local branches (`refs/heads/*`)."""
+    try:
+        r = subprocess.run(
+            ["git", "for-each-ref", "--format=%(objectname)", "refs/heads"],
+            cwd=repo_root, capture_output=True, text=True, check=False, timeout=2,
+        )
+        if r.returncode != 0:
+            return set()
+        return {ln.strip() for ln in r.stdout.splitlines() if ln.strip()}
+    except (OSError, subprocess.SubprocessError):
+        return set()
+
+
 def _git_local_session_commit_shas(
     repo_root: Path,
     baseline_head: str,

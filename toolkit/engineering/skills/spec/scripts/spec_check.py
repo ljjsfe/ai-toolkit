@@ -104,6 +104,17 @@ EPHEMERAL_ARTIFACT_BASENAME_RE = re.compile(
     r"^(?:\.coverage(?:\..+)?|coverage\.xml|cobertura\.xml|junit[^/]*\.xml|test-results[^/]*\.xml|report\.xml|\.ds_store|thumbs\.db)$",
     re.I,
 )
+UNTRACKED_ARTIFACT_SUFFIXES = (
+    ".sqlite", ".sqlite3", ".db", ".db-wal", ".db-shm",
+    ".pyc", ".pyo", ".class", ".o", ".obj", ".so", ".dylib", ".dll",
+    ".whl", ".egg", ".lcov", ".gcda", ".gcno", ".profraw", ".profdata",
+    ".tsbuildinfo",
+)
+UNTRACKED_REPORT_BASENAME_RE = re.compile(
+    r"^(?:build[-_]?info|build[-_]?manifest|test[-_]?results[^/]*|coverage[^/]*|"
+    r"report[^/]*|playwright[-_]?report[^/]*|vitest[-_]?results[^/]*|jest[-_]?results[^/]*)\.json$",
+    re.I,
+)
 CAPTURE_TXT_BASENAME_RE = re.compile(
     r"^(?:results|test[-_]?results|pytest[-_]?out|test[-_]?out|out|output|stdout|stderr|benchmark|profile)[^/]*\.txt$",
     re.I,
@@ -550,7 +561,12 @@ def is_ephemeral_artifact(rel_path: str, repo_root: Path | None = None) -> bool:
     base = posixpath.basename(norm_p)
     if EPHEMERAL_ARTIFACT_BASENAME_RE.match(base):
         return True
-    return norm_p.lower().endswith((".pyc", ".pyo"))
+    low = norm_p.lower()
+    if low.endswith((".pyc", ".pyo")):
+        return True
+    if (low.endswith(UNTRACKED_ARTIFACT_SUFFIXES) or UNTRACKED_REPORT_BASENAME_RE.match(base)) and not _is_git_tracked_rel(repo_root, norm_p):
+        return True
+    return False
 
 
 def is_production_source(rel_path: str, allow_companion_configs: bool = True, repo_root: Path | None = None) -> bool:

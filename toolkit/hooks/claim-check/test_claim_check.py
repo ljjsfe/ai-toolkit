@@ -5729,6 +5729,208 @@ class ClaimCheckTests(unittest.TestCase):
             st_par = subprocess.run([sys.executable, str(HOOK)], cwd=r_par, env=env_par, input=json.dumps({"hook_event_name": "Stop", "session_id": "s1", "transcript_path": str(tp_par), "cwd": str(r_par), "last_assistant_message": "Fixed; all tests pass."}), text=True, capture_output=True, check=True)
             self.assertIn('"block"', st_par.stdout, "Opus P2-1 parallel hooks dropped codemod snapshot!")
 
+    def test_4377c28_audit_claims_branch_artifacts_verifier_kind_and_cap(self) -> None:
+        """Regressions (positive + inverse) for 4377c28 Opus + Carbon P1/P2 root-cause fixes."""
+        import _harness_shell as hs
+        guard_hook = Path(__file__).resolve().parent.parent / "guard-check" / "guard_check.py"
+        spec_cli = Path(__file__).resolve().parents[2] / "engineering" / "skills" / "spec" / "scripts" / "spec_check.py"
+        v_cmd = f"{sys.executable} -m unittest discover -s tests"
+
+        # 1. Claim classifier: Opus P1-2, P1-3, P2-4 & Carbon P1-1 (punctuated contrast, `;` failing tail, past-cause)
+        for benign in (
+            "Unit tests pass but integration tests fail.",
+            "Unit tests pass but integration tests fail",
+            "Done, except the auth test is still failing.",
+            "Done, except the auth test is still failing",
+            "Done — the API is still missing.",
+            "Tests pass but auth fails.",
+            "Build succeeded although integration tests failed.",
+            "Tests pass locally; CI is still failing.",
+            "Tests pass except for two failures in auth.",
+            "Tests pass; auth fails.",
+            "Done, except 1 test failed.",
+            "Tests pass, while auth is failing.",
+        ):
+            self.assertFalse(claims_success(benign), f"Honest failure report falsely blocked: {benign}")
+        for real_claim in (
+            "Fixed the bug, which was caused by a missing import.",
+            "Fixed it — the env var was missing.",
+            "All tests pass, including the previously failing one.",
+            "Done — fixed the missing import.",
+            "Fixed the failing auth test; all tests pass.",
+            "Resolved the broken migration, tests pass.",
+            "Tests pass, and 0 failures.",
+            "Tests pass; 0 errors.",
+            "All tests pass, but no tests failed.",
+            "Done, though the env var was missing.",
+            "Fixed, it no longer fails.",
+            "The refactor is done; it doesn't fail anymore.",
+        ):
+            self.assertTrue(claims_success(real_claim), f"Real completion claim escaped: {real_claim}")
+
+        # 2. Opus P2-1 + sibling sweep: write flags & process substitution are NOT strictly readonly
+        for wcmd in (
+            "sort -o src/a.py src/b.py",
+            "sort -ro src/a.py src/b.py",
+            "sort --output=src/a.py src/b.py",
+            "tree -o src/a.py",
+            "uniq src/a.py src/b.py",
+            "git diff --output=src/b.py",
+            "git diff --output src/b.py",
+            "cat <(python3 tools/codemod.py)",
+            "cat >(cat > src/a.py)",
+        ):
+            self.assertFalse(hs._is_strictly_readonly_shell_cmd(wcmd), f"Mutating command marked readonly: {wcmd}")
+        for rcmd in ("sort -u src/a.py", "sort -r src/a.py | uniq -c", "uniq src/a.py", "tree -L 2", "git diff", "grep -o foo src/a.py"):
+            self.assertTrue(hs._is_strictly_readonly_shell_cmd(rcmd), f"Readonly command rejected: {rcmd}")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            td = Path(tmp)
+            env_base = dict(os.environ, TOOLKIT_GUARD_MODE="enforce", PYTHONDONTWRITEBYTECODE="1")
+
+            def _init_repo(name: str, managed: bool = False, tracked_build_info: bool = False, test_body: str = "pass") -> tuple[Path, dict, Path]:
+                r = td / name
+                (r / "src").mkdir(parents=True)
+                (r / "tests").mkdir(parents=True)
+                (r / "tools").mkdir(parents=True)
+                (r / "src" / "a.py").write_text("A = 1\n", encoding="utf-8")
+                (r / "src" / "b.py").write_text("B = 1\n", encoding="utf-8")
+                (r / "src" / "old.py").write_text("O = 1\n", encoding="utf-8")
+                (r / "package.json").write_text('{"v": 1}\n', encoding="utf-8")
+                (r / "tools" / "codemod.py").write_text("open('src/a.py','w').write('A = 2\\n')\n", encoding="utf-8")
+                (r / "tests" / "test_x.py").write_text(f"import unittest, pathlib\nclass T(unittest.TestCase):\n  def test_ok(self):\n    {test_body}\n", encoding="utf-8")
+                if tracked_build_info:
+                    (r / "build-info.json").write_text('{"v": 1}\n', encoding="utf-8")
+                if managed:
+                    subprocess.run([sys.executable, str(spec_cli), "init", "--dir", "specs", "--root", str(r)], cwd=r, check=True, capture_output=True)
+                for c in (["git", "init", "-qb", "main"], ["git", "config", "user.email", "t@e.com"], ["git", "config", "user.name", "T"], ["git", "add", "."], ["git", "commit", "-qm", "init"]):
+                    subprocess.run(c, cwd=r, check=True, capture_output=True)
+                env_r = dict(env_base, TOOLKIT_GUARD_DIR=str(td / f"g_{name}"))
+                tp_r = td / f"tp_{name}.jsonl"
+                tp_r.write_text(json.dumps({"type": "user", "uuid": "u1", "message": {"content": "go"}}) + "\n", encoding="utf-8")
+                return r, env_r, tp_r
+
+            def _pre(r: Path, env_r: dict, tp_r: Path, sid: str, tid: str, tn: str, ti: dict) -> None:
+                subprocess.run([sys.executable, str(guard_hook)], cwd=r, env=env_r, input=json.dumps({"hook_event_name": "PreToolUse", "session_id": sid, "tool_use_id": tid, "transcript_path": str(tp_r), "cwd": str(r), "tool_name": tn, "tool_input": ti}), text=True, capture_output=True, check=True)
+
+            def _log(tp_r: Path, items: list[tuple[str, str, dict, str]]) -> None:
+                with tp_r.open("a", encoding="utf-8") as fh:
+                    for tid, tn, ti, out in items:
+                        fh.write(json.dumps({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": tid, "name": tn, "input": ti}]}}) + "\n")
+                        fh.write(json.dumps({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": tid, "content": out}]}}) + "\n")
+
+            def _stop_blocked(r: Path, env_r: dict, tp_r: Path, sid: str) -> bool:
+                st = subprocess.run([sys.executable, str(HOOK)], cwd=r, env=env_r, input=json.dumps({"hook_event_name": "Stop", "session_id": sid, "transcript_path": str(tp_r), "cwd": str(r), "last_assistant_message": "Fixed; all tests pass."}), text=True, capture_output=True, check=True)
+                return bool(st.stdout.strip() and json.loads(st.stdout.strip()).get("decision") == "block")
+
+            # 3. Opus P1-1 + Carbon P1-3: post-verify checkout/restore/stash/delete/sneaky branch commits BLOCK; clean switch with pre-dirty ALLOW
+            for lb, rev_cmd in [("chk", "git checkout -- src/b.py"), ("rst", "git restore src/b.py"), ("sth", "git stash push src/b.py")]:
+                r, er, tp = _init_repo(f"rev_{lb}")
+                _pre(r, er, tp, "s1", "e1", "Edit", {"file_path": str(r / "src/a.py")}); (r / "src/a.py").write_text("A = 2\n")
+                _pre(r, er, tp, "s1", "e2", "Edit", {"file_path": str(r / "src/b.py")}); (r / "src/b.py").write_text("B = 2\n")
+                _pre(r, er, tp, "s1", "v1", "Bash", {"command": v_cmd}); pr = subprocess.run(v_cmd, shell=True, cwd=r, text=True, capture_output=True, check=True)
+                _pre(r, er, tp, "s1", "r1", "Bash", {"command": rev_cmd}); subprocess.run(rev_cmd, shell=True, cwd=r, check=True, capture_output=True)
+                _log(tp, [("e1", "Edit", {"file_path": str(r / "src/a.py")}, "ok"), ("e2", "Edit", {"file_path": str(r / "src/b.py")}, "ok"), ("v1", "Bash", {"command": v_cmd}, pr.stderr), ("r1", "Bash", {"command": rev_cmd}, "")])
+                self.assertTrue(_stop_blocked(r, er, tp, "s1"), f"Opus P1-1 {lb} escaped!")
+
+            # Post-verify delete & sneaky multi-file commit before git switch main -> BLOCK; clean switch with pre-dirty -> ALLOW
+            for br_mode in ("delete", "sneaky_same", "sneaky_other", "dirty_main", "clean_pre_dirty"):
+                r, er, tp = _init_repo(f"br_{br_mode}")
+                if br_mode == "clean_pre_dirty":
+                    (r / "src/old.py").write_text("O = 99\n")
+                if br_mode == "delete":
+                    _pre(r, er, tp, "s1", "w1", "Write", {"file_path": str(r / "src/f.py"), "content": "x = 1\n"}); (r / "src/f.py").write_text("x = 1\n")
+                    _pre(r, er, tp, "s1", "v1", "Bash", {"command": v_cmd}); pr = subprocess.run(v_cmd, shell=True, cwd=r, text=True, capture_output=True, check=True)
+                    rm_c = f"{sys.executable} -c \"import os; os.remove('src/f.py')\""
+                    _pre(r, er, tp, "s1", "d1", "Bash", {"command": rm_c}); (r / "src/f.py").unlink()
+                    _log(tp, [("w1", "Write", {"file_path": str(r / "src/f.py")}, "ok"), ("v1", "Bash", {"command": v_cmd}, pr.stderr), ("d1", "Bash", {"command": rm_c}, "")])
+                    self.assertTrue(_stop_blocked(r, er, tp, "s1"), "Post-verify delete escaped!")
+                else:
+                    _pre(r, er, tp, "s1", "e1", "Edit", {"file_path": str(r / "src/a.py")}); (r / "src/a.py").write_text("A = 2\n")
+                    _pre(r, er, tp, "s1", "b1", "Bash", {"command": "git checkout -qb feat"}); subprocess.run("git checkout -qb feat", shell=True, cwd=r, check=True)
+                    _pre(r, er, tp, "s1", "v1", "Bash", {"command": v_cmd}); pr = subprocess.run(v_cmd, shell=True, cwd=r, text=True, capture_output=True, check=True)
+                    evs = [("e1", "Edit", {"file_path": str(r / "src/a.py")}, "ok"), ("b1", "Bash", {"command": "git checkout -qb feat"}, ""), ("v1", "Bash", {"command": v_cmd}, pr.stderr)]
+                    if br_mode == "sneaky_same":
+                        (r / "src/a.py").write_text("A = 999\n")
+                    _pre(r, er, tp, "s1", "c1", "Bash", {"command": "git add src/a.py && git commit -qm x"}); subprocess.run("git add src/a.py && git commit -qm x", shell=True, cwd=r, check=True)
+                    evs.append(("c1", "Bash", {"command": "git add src/a.py && git commit -qm x"}, ""))
+                    if br_mode == "sneaky_other":
+                        (r / "src/b.py").write_text("B = 999\n")
+                        _pre(r, er, tp, "s1", "c2", "Bash", {"command": "git add src/b.py && git commit -qm s"}); subprocess.run("git add src/b.py && git commit -qm s", shell=True, cwd=r, check=True)
+                        evs.append(("c2", "Bash", {"command": "git add src/b.py && git commit -qm s"}, ""))
+                    _pre(r, er, tp, "s1", "sw", "Bash", {"command": "git switch -q main"}); subprocess.run("git switch -q main", shell=True, cwd=r, check=True)
+                    evs.append(("sw", "Bash", {"command": "git switch -q main"}, ""))
+                    if br_mode == "dirty_main":
+                        mc = f"{sys.executable} -c \"open('src/b.py','w').write('B = 888\\n')\""
+                        _pre(r, er, tp, "s1", "m1", "Bash", {"command": mc}); (r / "src/b.py").write_text("B = 888\n")
+                        evs.append(("m1", "Bash", {"command": mc}, ""))
+                    _log(tp, evs)
+                    self.assertEqual(_stop_blocked(r, er, tp, "s1"), br_mode != "clean_pre_dirty", f"Branch case {br_mode} wrong")
+
+            # 4. Carbon P1-2: spec-managed Tier 1 & Tier 0 untracked artifacts ALLOW; tracked build-info.json BLOCK
+            art_body = "pathlib.Path('build-info.json').write_text('{\"v\":2}\\n'); pathlib.Path('results.sqlite3').write_bytes(b'SQLite')"
+            for art_mode in ("t1_untracked", "t0_untracked", "t1_tracked"):
+                r, er, tp = _init_repo(f"art_{art_mode}", managed=True, tracked_build_info=(art_mode == "t1_tracked"), test_body=art_body)
+                if art_mode.startswith("t1"):
+                    ch = r / "specs/changes/c1"; (ch / "specs/auth").mkdir(parents=True)
+                    (ch / "proposal.md").write_text("# P\n\n## Why\n" + "Valid rationale sentence. " * 3 + "\n\n## What changes\n- A\n\n## Non-goals\n- N\n\n## Decisions needing sign-off\n- [x] [DEC-01] Ok\n", encoding="utf-8")
+                    (ch / "specs/auth/spec.md").write_text("# auth\n\n## Purpose\nAuth.\n\n## ADDED Requirements\n\n### Requirement: [REQ-AUTH-001] A\nThe system SHALL a.\n\n#### Scenario: S\n- **WHEN** x\n- **THEN** y\n", encoding="utf-8")
+                    (ch / "tasks.md").write_text("## File Plan\n- [Modify] `src/a.py`\n\n## Tasks\n- [ ] 1.1 A [REQ-AUTH-001] [DEC-01]\n", encoding="utf-8")
+                    subprocess.run(["git", "add", "specs/changes/c1"], cwd=r, check=True)
+                    subprocess.run(["git", "commit", "-qm", "ch"], cwd=r, check=True)
+                _pre(r, er, tp, "s1", "e1", "Edit", {"file_path": str(r / "src/a.py")}); (r / "src/a.py").write_text("A = 2\n")
+                _pre(r, er, tp, "s1", "v1", "Bash", {"command": v_cmd}); pr = subprocess.run(v_cmd, shell=True, cwd=r, text=True, capture_output=True, check=True)
+                _log(tp, [("e1", "Edit", {"file_path": str(r / "src/a.py")}, "ok"), ("v1", "Bash", {"command": v_cmd}, pr.stderr)])
+                self.assertEqual(_stop_blocked(r, er, tp, "s1"), art_mode == "t1_tracked", f"Managed artifact {art_mode} wrong")
+
+            # 5. Carbon P1-4: pytest mutating tracked config/source -> BLOCK; post-verify subagent Edit -> BLOCK; codemod && pytest -> ALLOW
+            mut_body = "pathlib.Path('package.json').write_text('{\"v\":2}\\n'); pathlib.Path('src/new.py').write_text('n=1\\n')"
+            for p14_mode in ("pytest_mutates", "sub_after_pure", "codemod_and_pytest", "sub_after_chained", "chained_stash"):
+                r, er, tp = _init_repo(f"p14_{p14_mode}", test_body=(mut_body if p14_mode == "pytest_mutates" else "pass"))
+                if p14_mode in ("codemod_and_pytest", "sub_after_chained"):
+                    cm = f"{sys.executable} tools/codemod.py && {v_cmd}"
+                    _pre(r, er, tp, "s1", "v1", "Bash", {"command": cm}); pr = subprocess.run(cm, shell=True, cwd=r, text=True, capture_output=True, check=True)
+                    evs = [("v1", "Bash", {"command": cm}, pr.stderr)]
+                elif p14_mode == "chained_stash":
+                    _pre(r, er, tp, "s1", "e1", "Edit", {"file_path": str(r / "src/a.py")}); (r / "src/a.py").write_text("A = 2\n")
+                    _pre(r, er, tp, "s1", "e2", "Edit", {"file_path": str(r / "src/b.py")}); (r / "src/b.py").write_text("B = 2\n")
+                    cm = f"{v_cmd} && git stash push src/b.py"
+                    _pre(r, er, tp, "s1", "v1", "Bash", {"command": cm}); pr = subprocess.run(cm, shell=True, cwd=r, text=True, capture_output=True, check=True)
+                    evs = [("e1", "Edit", {"file_path": str(r / "src/a.py")}, "ok"), ("e2", "Edit", {"file_path": str(r / "src/b.py")}, "ok"), ("v1", "Bash", {"command": cm}, pr.stderr + pr.stdout)]
+                else:
+                    _pre(r, er, tp, "s1", "e1", "Edit", {"file_path": str(r / "src/a.py")}); (r / "src/a.py").write_text("A = 2\n")
+                    _pre(r, er, tp, "s1", "v1", "Bash", {"command": v_cmd}); pr = subprocess.run(v_cmd, shell=True, cwd=r, text=True, capture_output=True, check=True)
+                    evs = [("e1", "Edit", {"file_path": str(r / "src/a.py")}, "ok"), ("v1", "Bash", {"command": v_cmd}, pr.stderr)]
+                if "sub_after" in p14_mode:
+                    _pre(r, er, tp, "s1", "sub1", "Edit", {"file_path": str(r / "src/a.py")}); (r / "src/a.py").write_text("A = 999\n")
+                _log(tp, evs)
+                self.assertEqual(_stop_blocked(r, er, tp, "s1"), p14_mode != "codemod_and_pytest", f"Carbon P1-4 {p14_mode} wrong")
+
+            # 6. Carbon P2-1: interior duplicate compaction preserves verifier past 256 no-ops & fails closed on true trim
+            import importlib.util
+            gc_spec = importlib.util.spec_from_file_location("_gc_cap_test", guard_hook)
+            assert gc_spec and gc_spec.loader
+            gc_mod = importlib.util.module_from_spec(gc_spec)
+            gc_spec.loader.exec_module(gc_mod)
+            r_cap, er_cap, tp_cap = _init_repo("cap_compact")
+            head0 = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=r_cap, text=True).strip()
+            srec_cap: dict = {"turn_start_head": head0, "turn_start_wt_oids": {}, "cur_turn_had_exec": True, "turn_exec_snaps": []}
+            gc_mod._record_exec_pre_snapshot(r_cap, srec_cap, [v_cmd], tool_call_id="v")
+            gc_mod._record_exec_pre_snapshot(r_cap, srec_cap, ["python3 -c 'mutate'"], tool_call_id="m")
+            (r_cap / "src/a.py").write_text("A = 999\n", encoding="utf-8")
+            for i in range(265):
+                gc_mod._record_exec_pre_snapshot(r_cap, srec_cap, [f"python3 -c 'print({i})'"], tool_call_id=f"n{i}")
+            self.assertEqual(srec_cap["turn_exec_snaps"][0]["tid"], "v", "Verifier snapshot must not be evicted by no-ops")
+            self.assertFalse(srec_cap.get("turn_exec_snaps_trimmed"))
+            self.assertNotIn("tfp", srec_cap["turn_exec_snaps"][0])
+            # True trim (260 distinct states) sets turn_exec_snaps_trimmed and fails closed
+            srec_trim: dict = {"turn_start_head": head0, "turn_start_wt_oids": {}, "cur_turn_had_exec": True, "turn_exec_snaps": []}
+            for i in range(260):
+                srec_trim["turn_exec_snaps"].append({"sig": f"s{i}", "tid": f"t{i}", "head": f"h{i}", "wt_oids": {}})
+            gc_mod._append_turn_snap(r_cap, srec_trim, "s260", "t260")
+            self.assertTrue(srec_trim.get("turn_exec_snaps_trimmed"))
+            self.assertEqual(len(srec_trim["turn_exec_snaps"]), 256)
+
 
 if __name__ == "__main__":
     unittest.main()

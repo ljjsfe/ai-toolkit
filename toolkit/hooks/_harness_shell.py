@@ -3123,7 +3123,7 @@ def _is_strictly_readonly_shell_cmd(cmd: str) -> bool:
     """Single-source predicate shared by Guard & Stop: True only when every segment is guaranteed read-only."""
     if not cmd or not cmd.strip():
         return True
-    if "<<" in cmd or "$(" in cmd or "`" in cmd:
+    if "<<" in cmd or "$(" in cmd or "`" in cmd or "<(" in cmd or ">(" in cmd:
         return False
     for raw_seg, _, _, _ in _split_segments_with_scopes(cmd):
         seg = _strip_subshell_parens(raw_seg)
@@ -3137,10 +3137,19 @@ def _is_strictly_readonly_shell_cmd(cmd: str) -> bool:
         prog = Path(toks[0]).name
         rest = toks[1:]
         if prog in _STRICT_READONLY_PROGS:
+            if prog in ("sort", "tree") and any(
+                t in ("-o", "--output") or t.startswith("--output=") or (t.startswith("-") and not t.startswith("--") and "o" in t[1:])
+                for t in rest
+            ):
+                return False
+            if prog == "uniq" and len(_non_flag_args(rest)) >= 2:
+                return False
             continue
         if prog == "git":
             sub = _git_subcommand(toks)
             if not sub or sub[0] not in _STRICT_READONLY_GIT_SUBS:
+                return False
+            if any(t == "--output" or t.startswith("--output=") for t in sub[1]):
                 return False
             if sub[0] in ("branch", "tag") and any(
                 t in ("-d", "-D", "-m", "-M", "-c", "-C", "-f", "--delete", "--move", "--copy", "--force")
