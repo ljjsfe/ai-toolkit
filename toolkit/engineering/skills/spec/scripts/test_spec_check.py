@@ -2046,7 +2046,12 @@ class ActiveHarnessKernelTests(unittest.TestCase):
 
     def test_round7_carbon_p0_modified_resync_preserves_human_edits_and_env_example(self) -> None:
         # Carbon P2-2 & 83675be P1-2/P2-2: .env.example, lockfiles, snapshots, and non-source fixtures are non-prod; src/fixtures/*.py IS prod
-        for fn in (".env.example", ".env.sample", ".env.template", "composer.lock", "flake.lock", "Package.resolved", "src/snapshots/app__a.snap", "fixtures/seed.py", "tests/fixtures/seed.py"):
+        for fn in (
+            ".env.example", ".env.sample", ".env.template", "composer.lock", "flake.lock",
+            "Package.resolved", "packages.lock.json", "gradle.lockfile", "npm-shrinkwrap.json",
+            "go.work.sum", ".terraform.lock.hcl", "src/snapshots/app__a.snap",
+            "fixtures/seed.py", "tests/fixtures/seed.py",
+        ):
             self.assertFalse(spec_check.is_production_source(fn, allow_companion_configs=True), fn)
         self.assertTrue(spec_check.is_production_source("src/fixtures/helper.py"))
         self.assertTrue(spec_check.is_production_source("packages/api/src/fixtures/helper.py"))

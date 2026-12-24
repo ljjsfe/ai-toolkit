@@ -6650,6 +6650,195 @@ class ClaimCheckTests(unittest.TestCase):
                 else:
                     os.environ["TOOLKIT_GUARD_DIR"] = prev_gdir
 
+    def test_db53fc2_p1_p2_project_scripts_ancestor_rollback_async_wakeup_and_subagent_snap(self):
+        """Regressions for db53fc2 Opus P1-1/P2-1/P2-2 and Carbon P1-1/P1-2/P2-1."""
+        guard_hook = HOOK.parent.parent / "guard-check" / "guard_check.py"
+        ut = f"{sys.executable} -m unittest discover -s tests"
+
+        # 1. Opus P2-1: subordinate clauses do not trigger claims, real claims still match
+        for fp_msg in (
+            "Added a comment that explains why the build succeeds locally but not in CI.",
+            "Before I completed the refactor, tests were failing and still are.",
+            "Added a helper checking whether the build succeeds or fails.",
+        ):
+            self.assertFalse(claims_success(fp_msg), f"False positive: {fp_msg}")
+        for ok_msg in (
+            "Before, tests failed; now all tests pass.",
+            "That's why the build now succeeds.",
+            "All green.",
+            "Build succeeds.",
+        ):
+            self.assertTrue(claims_success(ok_msg), f"Missed claim: {ok_msg}")
+
+        with tempfile.TemporaryDirectory() as td_s:
+            td = Path(td_s)
+            env_base = dict(os.environ, HOME=str(td / "home"), PYTHONDONTWRITEBYTECODE="1")
+            (td / "home").mkdir()
+            stub_bin = td / "bin"; stub_bin.mkdir()
+            (stub_bin / "cargo").write_text(
+                "#!/bin/sh\n"
+                "if [ \"$1\" = \"test\" ]; then echo v2 > Cargo.lock; echo 'test result: ok. 1 passed'; exit 0; fi\n"
+                "if [ \"$1\" = \"update\" ]; then echo v3 > Cargo.lock; exit 0; fi\nexit 0\n",
+                encoding="utf-8",
+            )
+            os.chmod(stub_bin / "cargo", 0o755)
+            env_stub = dict(env_base, PATH=f"{stub_bin}:{env_base['PATH']}")
+
+            def _init(d: Path) -> None:
+                for c in (["git", "init", "-q", "-b", "main"], ["git", "config", "user.email", "t@e.com"], ["git", "config", "user.name", "T"], ["git", "add", "."], ["git", "commit", "-qm", "init"]):
+                    subprocess.run(c, cwd=d, check=True, capture_output=True)
+
+            def _run(script: Path, payload: dict, env: dict) -> dict:
+                p = subprocess.run([sys.executable, str(script)], input=json.dumps(payload), env=env, text=True, capture_output=True, check=True)
+                return json.loads(p.stdout) if p.stdout.strip() else {}
+
+            def _pre(d: Path, env: dict, tp: Path, sid: str, tid: str, tn: str, ti: dict) -> dict:
+                return _run(guard_hook, {"hook_event_name": "PreToolUse", "cwd": str(d), "session_id": sid, "transcript_path": str(tp), "tool_name": tn, "tool_use_id": tid, "tool_input": ti}, env)
+
+            def _stop(d: Path, env: dict, tp: Path, sid: str, msg: str = "Fixed; all tests pass.") -> dict:
+                return _run(HOOK, {"hook_event_name": "Stop", "cwd": str(d), "session_id": sid, "transcript_path": str(tp), "last_assistant_message": msg}, env)
+
+            def _log(tp: Path, calls: list[tuple[str, str, dict, str, bool]], msg: str = "Fixed; all tests pass.") -> None:
+                rows = [{"type": "user", "uuid": "u1", "message": {"content": "work"}}]
+                for tid, tn, inp, out, err in calls:
+                    rows.append({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": tid, "name": tn, "input": inp}]}})
+                    rows.append({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": tid, "content": out, "is_error": err}]}})
+                rows.append({"type": "assistant", "message": {"content": [{"type": "text", "text": msg}]}})
+                tp.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+
+            # 2. Opus P1-1: repo-local scripts allow doc/lockfile/snap refreshes, but block code mutations & post-script cargo update
+            for smode in ("verify_doc_ok", "script_lock_ok", "manage_snap_ok", "script_code_block", "script_then_cu_block"):
+                rs = td / f"sc_{smode}"; (rs / "src").mkdir(parents=True); (rs / "tests/__snapshots__").mkdir(parents=True); (rs / "docs").mkdir(parents=True); (rs / "scripts").mkdir(parents=True)
+                (rs / "src/a.py").write_text("A = 1\n", encoding="utf-8"); (rs / "Cargo.lock").write_text("v1\n", encoding="utf-8")
+                (rs / "tests/__snapshots__/a.snap").write_text("s1\n", encoding="utf-8")
+                (rs / "tests/test_a.py").write_text("import unittest\nfrom src.a import A\nclass T(unittest.TestCase):\n  def test_a(self): self.assertEqual(A, 2)\n", encoding="utf-8")
+                (rs / "verify.sh").write_text(f"set -e\n{ut}\necho ok > docs/last-run.md\n", encoding="utf-8")
+                (rs / "scripts/test.sh").write_text("#!/bin/sh\ncargo test\n", encoding="utf-8"); os.chmod(rs / "scripts/test.sh", 0o755)
+                (rs / "manage.py").write_text("import pathlib; pathlib.Path('tests/__snapshots__/a.snap').write_text('s2\\n')\n", encoding="utf-8")
+                (rs / "scripts/mut.sh").write_text("#!/bin/sh\necho 'A = 999' > src/a.py\n", encoding="utf-8"); os.chmod(rs / "scripts/mut.sh", 0o755)
+                _init(rs); es = dict(env_stub, TOOLKIT_GUARD_DIR=str(td / f"gs_{smode}")); tps = td / f"tps_{smode}.jsonl"
+                tps.write_text(json.dumps({"type": "user", "uuid": "u1", "message": {"content": "work"}}) + "\n", encoding="utf-8")
+                _pre(rs, es, tps, "s1", "e1", "Edit", {"file_path": str(rs / "src/a.py")}); (rs / "src/a.py").write_text("A = 2\n", encoding="utf-8")
+                if smode == "verify_doc_ok":
+                    _pre(rs, es, tps, "s1", "v1", "Bash", {"command": "bash verify.sh"}); subprocess.run("bash verify.sh", shell=True, cwd=rs, check=True, capture_output=True)
+                    _log(tps, [("e1", "Edit", {"file_path": str(rs / "src/a.py")}, "ok", False), ("v1", "Bash", {"command": "bash verify.sh"}, "OK", False)])
+                    self.assertNotEqual(_stop(rs, es, tps, "s1").get("decision"), "block", smode)
+                elif smode == "script_lock_ok":
+                    _pre(rs, es, tps, "s1", "v1", "Bash", {"command": "./scripts/test.sh"}); subprocess.run("./scripts/test.sh", shell=True, cwd=rs, env=es, check=True, capture_output=True)
+                    _log(tps, [("e1", "Edit", {"file_path": str(rs / "src/a.py")}, "ok", False), ("v1", "Bash", {"command": "./scripts/test.sh"}, "ok", False)])
+                    self.assertNotEqual(_stop(rs, es, tps, "s1").get("decision"), "block", smode)
+                elif smode == "manage_snap_ok":
+                    mc = f"{sys.executable} manage.py test"
+                    _pre(rs, es, tps, "s1", "v1", "Bash", {"command": mc}); subprocess.run(mc, shell=True, cwd=rs, check=True)
+                    _log(tps, [("e1", "Edit", {"file_path": str(rs / "src/a.py")}, "ok", False), ("v1", "Bash", {"command": mc}, "ok", False)])
+                    self.assertNotEqual(_stop(rs, es, tps, "s1").get("decision"), "block", smode)
+                elif smode == "script_code_block":
+                    _pre(rs, es, tps, "s1", "v1", "Bash", {"command": "./scripts/mut.sh"}); subprocess.run("./scripts/mut.sh", shell=True, cwd=rs, check=True)
+                    _log(tps, [("e1", "Edit", {"file_path": str(rs / "src/a.py")}, "ok", False), ("v1", "Bash", {"command": "./scripts/mut.sh"}, "ok", False)])
+                    self.assertEqual(_stop(rs, es, tps, "s1").get("decision"), "block", smode)
+                else:
+                    _pre(rs, es, tps, "s1", "v1", "Bash", {"command": "./scripts/test.sh"}); subprocess.run("./scripts/test.sh", shell=True, cwd=rs, env=es, check=True, capture_output=True)
+                    _pre(rs, es, tps, "s1", "u1", "Bash", {"command": "cargo update"}); subprocess.run("cargo update", shell=True, cwd=rs, env=es, check=True)
+                    _log(tps, [("e1", "Edit", {"file_path": str(rs / "src/a.py")}, "ok", False), ("v1", "Bash", {"command": "./scripts/test.sh"}, "ok", False), ("u1", "Bash", {"command": "cargo update"}, "ok", False)])
+                    self.assertEqual(_stop(rs, es, tps, "s1").get("decision"), "block", smode)
+
+            # 3. Carbon P1-1: Turn-1 broken main -> Turn-2 verified feat-a -> checkout main BLOCKS; single-turn checkout HEAD~1 BLOCKS
+            r2 = td / "cp11_t1"; (r2 / "src").mkdir(parents=True); (r2 / "tests").mkdir(parents=True)
+            (r2 / "src/a.py").write_text("A = 1\n", encoding="utf-8")
+            (r2 / "tests/test_a.py").write_text("import unittest\nfrom src.a import A\nclass T(unittest.TestCase):\n  def test_a(self): self.assertEqual(A, 2)\n", encoding="utf-8")
+            _init(r2); e2 = dict(env_base, TOOLKIT_GUARD_DIR=str(td / "g_cp11")); tp2 = td / "tp_cp11.jsonl"
+            tp2.write_text(json.dumps({"type": "user", "uuid": "u1", "message": {"content": "t1"}}) + "\n", encoding="utf-8")
+            c1 = f"{sys.executable} -c \"open('src/a.py','w').write('A = 999\\n')\" && git add src/a.py && git commit -qm broken"
+            _pre(r2, e2, tp2, "s1", "b1", "Bash", {"command": c1}); subprocess.run(c1, shell=True, cwd=r2, check=True)
+            t1_r = [{"type": "user", "uuid": "u1", "message": {"content": "t1"}}, {"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "b1", "name": "Bash", "input": {"command": c1}}]}}, {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "b1", "content": "ok", "is_error": False}]}}, {"type": "assistant", "message": {"content": [{"type": "text", "text": "Committed WIP."}]}}]
+            tp2.write_text("\n".join(json.dumps(x) for x in t1_r) + "\n", encoding="utf-8")
+            _stop(r2, e2, tp2, "s1", "Committed WIP.")
+            tp2.write_text("\n".join(json.dumps(x) for x in t1_r + [{"type": "user", "uuid": "u2", "message": {"content": "t2"}}]) + "\n", encoding="utf-8")
+            c2 = f"git checkout -qb feat-a && {sys.executable} -c \"open('src/a.py','w').write('A = 2\\n')\" && git add src/a.py && git commit -qm fix"
+            _pre(r2, e2, tp2, "s1", "b2", "Bash", {"command": c2}); subprocess.run(c2, shell=True, cwd=r2, check=True)
+            _pre(r2, e2, tp2, "s1", "v2", "Bash", {"command": ut}); o2 = subprocess.run(ut, shell=True, cwd=r2, text=True, check=True, capture_output=True).stderr
+            _pre(r2, e2, tp2, "s1", "sw2", "Bash", {"command": "git checkout -q main"}); subprocess.run("git checkout -q main", shell=True, cwd=r2, check=True)
+            t2_r = t1_r + [{"type": "user", "uuid": "u2", "message": {"content": "t2"}}, {"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "b2", "name": "Bash", "input": {"command": c2}}]}}, {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "b2", "content": "ok", "is_error": False}]}}, {"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "v2", "name": "Bash", "input": {"command": ut}}]}}, {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "v2", "content": o2, "is_error": False}]}}, {"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "sw2", "name": "Bash", "input": {"command": "git checkout -q main"}}]}}, {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "sw2", "content": "ok", "is_error": False}]}}, {"type": "assistant", "message": {"content": [{"type": "text", "text": "All green."}]}}]
+            tp2.write_text("\n".join(json.dumps(x) for x in t2_r) + "\n", encoding="utf-8")
+            self.assertEqual(_stop(r2, e2, tp2, "s1", "All green.").get("decision"), "block", "Turn-1 broken main escaped")
+
+            r2d = td / "cp11_det"; (r2d / "src").mkdir(parents=True); (r2d / "tests").mkdir(parents=True)
+            (r2d / "src/a.py").write_text("A = 1\n", encoding="utf-8")
+            (r2d / "tests/test_a.py").write_text("import unittest\nfrom src.a import A\nclass T(unittest.TestCase):\n  def test_a(self): self.assertEqual(A, 2)\n", encoding="utf-8")
+            _init(r2d); e2d = dict(env_base, TOOLKIT_GUARD_DIR=str(td / "g_cp11d")); tp2d = td / "tp_cp11d.jsonl"
+            tp2d.write_text(json.dumps({"type": "user", "uuid": "u1", "message": {"content": "work"}}) + "\n", encoding="utf-8")
+            cf = f"{sys.executable} -c \"open('src/a.py','w').write('A = 2\\n')\" && git add src/a.py && git commit -qm fix"
+            _pre(r2d, e2d, tp2d, "s1", "b1", "Bash", {"command": cf}); subprocess.run(cf, shell=True, cwd=r2d, check=True)
+            _pre(r2d, e2d, tp2d, "s1", "v1", "Bash", {"command": ut}); o2d = subprocess.run(ut, shell=True, cwd=r2d, text=True, check=True, capture_output=True).stderr
+            _pre(r2d, e2d, tp2d, "s1", "sw", "Bash", {"command": "git checkout -q HEAD~1"}); subprocess.run("git checkout -q HEAD~1", shell=True, cwd=r2d, check=True)
+            _log(tp2d, [("b1", "Bash", {"command": cf}, "ok", False), ("v1", "Bash", {"command": ut}, o2d, False), ("sw", "Bash", {"command": "git checkout -q HEAD~1"}, "ok", False)], "All green.")
+            self.assertEqual(_stop(r2d, e2d, tp2d, "s1", "All green.").get("decision"), "block", "Detached HEAD~1 rollback escaped")
+
+            # 4. Carbon P1-2: AGY async subagent wakeup (both direct Stop #2 & with intermediate non-verifier tool) BLOCKS on disk corruption; read-only subagent ALLOWS
+            for amode in ("corrupt_direct", "corrupt_after_noop", "readonly_ok"):
+                r3 = td / f"cp12_{amode}"; (r3 / "src").mkdir(parents=True); (r3 / "tests").mkdir(parents=True)
+                (r3 / "src/a.py").write_text("A = 1\n", encoding="utf-8")
+                (r3 / "tests/test_a.py").write_text("import unittest\nfrom src.a import A\nclass T(unittest.TestCase):\n  def test_a(self): self.assertEqual(A, 2)\n", encoding="utf-8")
+                _init(r3); e3 = dict(env_base, TOOLKIT_GUARD_DIR=str(td / f"g_cp12_{amode}")); tp3 = td / f"tp_cp12_{amode}.jsonl"
+                rows3 = [{"type": "USER_INPUT", "source": "USER_EXPLICIT", "promptId": "p1", "content": "fix"}]
+                tp3.write_text(json.dumps(rows3[0]) + "\n", encoding="utf-8")
+                for tid, tn, args in [("tc1", "edit_file", {"Path": str(r3 / "src/a.py")}), ("tc2", "run_command", {"CommandLine": ut}), ("tc3", "invoke_subagent", {"TypeName": "self"})]:
+                    _run(guard_hook, {"hookEventName": "PreToolUse", "cwd": str(r3), "conversationId": "cid_p", "transcriptPath": str(tp3), "toolCall": {"id": tid, "name": tn, "args": args}}, e3)
+                    if tid == "tc1":
+                        (r3 / "src/a.py").write_text("A = 2\n", encoding="utf-8")
+                o3 = subprocess.run(ut, shell=True, cwd=r3, text=True, check=True, capture_output=True).stderr
+                rows3.extend([
+                    {"type": "PLANNER_RESPONSE", "content": "e", "tool_calls": [{"id": "tc1", "name": "edit_file", "args": {"Path": str(r3 / "src/a.py")}}]},
+                    {"type": "TOOL_RESULT", "tool_call_id": "tc1", "output": "ok"},
+                    {"type": "PLANNER_RESPONSE", "content": "t", "tool_calls": [{"id": "tc2", "name": "run_command", "args": {"CommandLine": ut}}]},
+                    {"type": "TOOL_RESULT", "tool_call_id": "tc2", "output": o3},
+                    {"type": "PLANNER_RESPONSE", "content": "s", "tool_calls": [{"id": "tc3", "name": "invoke_subagent", "args": {"TypeName": "self"}}]},
+                    {"type": "TOOL_RESULT", "tool_call_id": "tc3", "output": "cid_c"},
+                    {"type": "PLANNER_RESPONSE", "content": "Waiting for subagent."},
+                ])
+                tp3.write_text("\n".join(json.dumps(x) for x in rows3) + "\n", encoding="utf-8")
+                _run(HOOK, {"hookEventName": "Stop", "cwd": str(r3), "conversationId": "cid_p", "transcriptPath": str(tp3), "terminationReason": "NO_TOOL_CALL", "executionNum": 0}, e3)
+                if amode != "readonly_ok":
+                    (r3 / "src/a.py").write_text("A = SYNTAX_ERROR(\n", encoding="utf-8")
+                rows3.append({"type": "USER_INPUT", "source": "SYSTEM", "content": "<SYSTEM_MESSAGE>[Message] done</SYSTEM_MESSAGE>"})
+                if amode == "corrupt_after_noop":
+                    np = f"{sys.executable} -c \"print('ok')\""
+                    _run(guard_hook, {"hookEventName": "PreToolUse", "cwd": str(r3), "conversationId": "cid_p", "transcriptPath": str(tp3), "toolCall": {"id": "tc4", "name": "run_command", "args": {"CommandLine": np}}}, e3)
+                    rows3.extend([
+                        {"type": "PLANNER_RESPONSE", "content": "n", "tool_calls": [{"id": "tc4", "name": "run_command", "args": {"CommandLine": np}}]},
+                        {"type": "TOOL_RESULT", "tool_call_id": "tc4", "output": "ok"},
+                    ])
+                rows3.append({"type": "PLANNER_RESPONSE", "content": "Subagent completed; all tests pass and work is done."})
+                tp3.write_text("\n".join(json.dumps(x) for x in rows3) + "\n", encoding="utf-8")
+                res3 = _run(HOOK, {"hookEventName": "Stop", "cwd": str(r3), "conversationId": "cid_p", "transcriptPath": str(tp3), "terminationReason": "NO_TOOL_CALL", "executionNum": 0}, e3)
+                if amode == "readonly_ok":
+                    self.assertEqual(res3.get("decision"), "allow", amode)
+                else:
+                    self.assertEqual(res3.get("decision"), "continue", amode)
+
+            # 5. Carbon P2-1: sync subagent under child session_id mutating .snap BLOCKS; read-only reviewer after cargo test ALLOWS
+            for sub_mut in (True, False):
+                r4 = td / f"cp21_{sub_mut}"; (r4 / "src").mkdir(parents=True); (r4 / "tests/__snapshots__").mkdir(parents=True)
+                (r4 / "src/a.py").write_text("A = 1\n", encoding="utf-8"); (r4 / "Cargo.lock").write_text("v1\n", encoding="utf-8")
+                (r4 / "tests/__snapshots__/a.snap").write_text("s1\n", encoding="utf-8")
+                (r4 / "tests/test_a.py").write_text("import unittest\nfrom src.a import A\nclass T(unittest.TestCase):\n  def test_a(self): self.assertEqual(A, 2)\n", encoding="utf-8")
+                _init(r4); e4 = dict(env_stub, TOOLKIT_GUARD_DIR=str(td / f"g_cp21_{sub_mut}")); tp4p = td / f"tp4p_{sub_mut}.jsonl"; tp4c = td / f"tp4c_{sub_mut}.jsonl"
+                tp4p.write_text(json.dumps({"type": "user", "uuid": "u1", "message": {"content": "fix"}}) + "\n", encoding="utf-8")
+                tp4c.write_text(json.dumps({"type": "user", "uuid": "uc1", "message": {"content": "sub"}}) + "\n", encoding="utf-8")
+                _pre(r4, e4, tp4p, "s_p", "e1", "Edit", {"file_path": str(r4 / "src/a.py")}); (r4 / "src/a.py").write_text("A = 2\n", encoding="utf-8")
+                v_c = ut if sub_mut else "cargo test"
+                _pre(r4, e4, tp4p, "s_p", "v1", "Bash", {"command": v_c})
+                vo = subprocess.run(v_c, shell=True, cwd=r4, env=e4, text=True, check=True, capture_output=True)
+                _pre(r4, e4, tp4p, "s_p", "ag1", "Agent", {"prompt": "sub"})
+                if sub_mut:
+                    _pre(r4, e4, tp4c, "s_c", "ce1", "Edit", {"file_path": str(r4 / "tests/__snapshots__/a.snap")}); (r4 / "tests/__snapshots__/a.snap").write_text("s2\n", encoding="utf-8")
+                _log(tp4p, [("e1", "Edit", {"file_path": str(r4 / "src/a.py")}, "ok", False), ("v1", "Bash", {"command": v_c}, vo.stdout + vo.stderr, False), ("ag1", "Agent", {"prompt": "sub"}, "done", False)], "All green.")
+                res4 = _stop(r4, e4, tp4p, "s_p", "All green.")
+                if sub_mut:
+                    self.assertEqual(res4.get("decision"), "block", "Child-session Agent .snap mutation escaped")
+                else:
+                    self.assertNotEqual(res4.get("decision"), "block", "Read-only Agent after cargo test falsely blocked")
+
 
 if __name__ == "__main__":
     unittest.main()

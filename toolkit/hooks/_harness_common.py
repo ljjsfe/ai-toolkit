@@ -45,6 +45,11 @@ RUN_TOOL_PREFIXES = (
     "mcp__playwright__", "mcp__chrome", "mcp__claude-in-chrome__",
     "mcp__claude_browser__", "browser_",
 )
+SUBAGENT_TOOLS = frozenset({
+    "Agent", "Task", "SendMessage",
+    "invoke_subagent", "send_message", "swarm",
+    "spawn_agent", "subagent", "dispatch_agent",
+})
 MCP_APPLY_EDITS_RE = re.compile(r"(?:^|[_-])(?:fast_)?apply_edits$")
 MCP_RUN_CHECKS_RE = re.compile(r"(?:^|[_-])(?:fast_)?run_checks$")
 PATCH_FILE_RE = re.compile(r"^\*\*\*\s+(?:(Add|Update|Delete)\s+File|(Move)\s+to):\s+(.+?)\s*$", re.M)
@@ -94,8 +99,9 @@ TEST_DIR_SEG_RE = re.compile(
 LOCKFILE_BASENAMES = frozenset({
     "cargo.lock", "package-lock.json", "pnpm-lock.yaml", "yarn.lock",
     "bun.lock", "bun.lockb", "uv.lock", "poetry.lock", "pipfile.lock",
-    "gemfile.lock", "go.sum", "composer.lock", "flake.lock", "mix.lock",
-    "pubspec.lock", "podfile.lock", "package.resolved",
+    "gemfile.lock", "go.sum", "go.work.sum", "composer.lock", "flake.lock",
+    "mix.lock", "pubspec.lock", "podfile.lock", "package.resolved",
+    "packages.lock.json", "gradle.lockfile", "npm-shrinkwrap.json", ".terraform.lock.hcl",
 })
 SNAPSHOT_SUFFIXES = (".snap", ".snapshot")
 COMPANION_CONFIG_BASENAMES = LOCKFILE_BASENAMES | frozenset({

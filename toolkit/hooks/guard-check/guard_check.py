@@ -43,6 +43,7 @@ from _harness_common import (  # noqa: E402
     REDIRECT_RE,
     RUN_TOOL_PREFIXES,
     SHELL_PROGS,
+    SUBAGENT_TOOLS,
     TRANSCRIPT_TAIL_BYTES,
     UNCHECKED_BOX_RE,
     UNCHECKED_DEC_RE,
@@ -1861,6 +1862,10 @@ def _record_allowed_turn_action(
             # Post-chained-exec structured edit (incl. subagent Edit after `codemod && pytest`)
             if _append_turn_snap(repo_root, srec, "__structured_edit__"):
                 s_changed = True
+        elif tool_name in SUBAGENT_TOOLS and srec.get("turn_exec_snaps"):
+            # Pre-subagent snapshot so child-session `.snap`/lockfile edits cannot hide behind prior verifier provenance
+            if _append_turn_snap(repo_root, srec, "__subagent__", tool_call_id):
+                s_changed = True
         if "last_turn_head" not in srec or srec.get("stop_completed") is True:
             h_now = read_git_head_fast(repo_root)
             if h_now and srec.get("last_turn_head") != h_now:
@@ -2873,6 +2878,7 @@ def evaluate(payload: dict) -> dict:
             is_trackable_call = bool(
                 early_targets
                 or tool_name in EXEC_TOOLS
+                or tool_name in SUBAGENT_TOOLS
                 or _is_mcp_run_checks(tool_name)
                 or _is_mcp_apply_edits(tool_name)
                 or tool_name == "exec"

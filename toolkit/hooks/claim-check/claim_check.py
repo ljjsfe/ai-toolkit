@@ -44,6 +44,7 @@ from _harness_common import (  # noqa: E402
     RUN_TOOL_PREFIXES,
     SHELL_PROGS,
     SNAPSHOT_SUFFIXES,
+    SUBAGENT_TOOLS,
     _SHELL_WORD_ATOM_PAT,
     _SOURCE_TREE_DIRS,
     _change_declared_files,
@@ -91,6 +92,7 @@ from _harness_git import (  # noqa: E402
     _filter_external_working_tree_files,
     _git_committed_files_since,
     _git_common_dir_path,
+    _git_current_branch,
     _git_dirty_files,
     _git_dirty_hashes,
     _git_head_changed_paths,
@@ -247,12 +249,6 @@ UNVERIFIED_DISCLAIMER_RE = re.compile(
     r"|未验证|尚未验证|未能运行|无法运行|没跑测试|未运行测试",
     re.IGNORECASE,
 )
-
-SUBAGENT_TOOLS = frozenset({
-    "Agent", "Task", "SendMessage",
-    "invoke_subagent", "send_message", "swarm",
-    "spawn_agent", "subagent", "dispatch_agent",
-})
 
 CHANGE_SPEC_PATH_RE = re.compile(r"(?:^|/)(?:openspec/|specs/)?changes/(?!archive(?:/|$))([^/\s'\"]+)(?:/|$)")
 CHANGE_SPEC_REL_RE = re.compile(r"^(?:openspec/|specs/)?changes/(?!archive(?:/|$))([^/\s'\"]+)(?:/|$)")
@@ -534,7 +530,14 @@ def _clause_negated(raw_clause: str, matched: str) -> bool:
     m_part = _PARTIAL_PREFIX_RE.search(raw_clause)
     if (
         (m_part is not None and (m_part.group(1) is None or int(m_part.group(1)) < int(m_part.group(2))))
-        or re.search(r"\b(?:until|unless)\b|(?:\b(?:not|never|no|cannot)\b|n't\b)\s+(?:\w+\s+){0,3}that\b", raw_clause, re.I)
+        or re.search(
+            r"\b(?:until|unless|whether)\b|^\s*before\b|"
+            r"\b(?:explains?|explained|explaining|describ(?:e|es|ed|ing)|document(?:s|ed|ing)?|show(?:s|ed|ing)?|"
+            r"reason|understand(?:ing)?|investigat(?:e|es|ed|ing)|check(?:s|ed|ing)?|note(?:s|d)?|comment(?:s|ed|ing)?|about)\s+why\b|"
+            r"(?:\b(?:not|never|no|cannot)\b|n't\b)\s+(?:\w+\s+){0,3}that\b",
+            raw_clause,
+            re.I,
+        )
     ):
         return True
     has_subj = bool(_EXPLICIT_CLAIM_SUBJ_RE.match(matched))
@@ -606,7 +609,10 @@ def _has_claim_assertion(text: str, pattern: re.Pattern[str]) -> bool:
             if _clause_negated(raw_clause, m.group(0).strip()):
                 continue
             after_in_clause = sent_body[end : cl_ends[ci_end]]
-            if after_in_clause and _CONTRAST_FAILURE_RE.search(_ZERO_FAILURE_RE.sub(" ", after_in_clause)):
+            if after_in_clause and (
+                re.match(r"^\s+or\s+fail(?:s|ed|ing)?\b", after_in_clause, re.I)
+                or _CONTRAST_FAILURE_RE.search(_ZERO_FAILURE_RE.sub(" ", after_in_clause))
+            ):
                 continue
             return True
     return False
@@ -1829,32 +1835,60 @@ def _exec_cmd_sig(cmds: list[str]) -> str:
     return hashlib.sha256("\n".join(cmds).encode("utf-8", errors="replace")).hexdigest()[:12]
 
 
-def _is_custom_or_inline_script_toks(toks: list[str]) -> bool:
-    """True for arbitrary interpreter/shell/local script invocations whose own disk side effects must be checked via Git OIDs."""
+def _script_verifier_kind(toks: list[str], heredoc_body: str | None = None) -> str:
+    """Classify custom/inline script invocations: `''` (dedicated verifier), `'script_verif'` (repo-local script), or `'inline_weak'` (inline/scratch code)."""
     u = _unwrap_transparent_runners(toks)
     if not u:
-        return False
+        return ""
     raw_head = u[0]
     prog = Path(raw_head).name
     rest = u[1:]
-    if prog in SHELL_PROGS or prog == "eval":
-        return True
+    if prog in SHELL_PROGS:
+        pos_sh = [t for t in rest if not t.startswith("-")]
+        if pos_sh:
+            return "inline_weak" if _hc.SCRATCH_TARGET_RE.match(pos_sh[0]) else "script_verif"
+        return "inline_weak"
+    if prog == "eval":
+        return "inline_weak"
     if re.match(r"^python(?:\d+(?:\.\d+)*)?$", prog):
-        return not any(t == "-m" for t in rest)
+        if any(t == "-m" for t in rest):
+            return ""
+        if _inline_code_arg(prog, rest) is not None or ("-" in rest and heredoc_body):
+            return "inline_weak"
+        idx = 0
+        while idx < len(rest):
+            t = rest[idx]
+            if t in ("-W", "-X"):
+                idx += 2
+                continue
+            if t.startswith("-"):
+                idx += 1
+                continue
+            return "inline_weak" if _hc.SCRATCH_TARGET_RE.match(t) else "script_verif"
+        return "inline_weak"
     if prog in ("node", "ruby", "perl", "php"):
-        return not (prog == "node" and ("--test" in rest or any(t.startswith("--test-") for t in rest)))
-    return (
+        if prog == "node" and ("--test" in rest or any(t.startswith("--test-") for t in rest)):
+            return ""
+        if _inline_code_arg(prog, rest) is not None or ("-" in rest and heredoc_body):
+            return "inline_weak"
+        pos_i = [t for t in rest if not t.startswith("-")]
+        if pos_i:
+            return "inline_weak" if _hc.SCRATCH_TARGET_RE.match(pos_i[0]) else "script_verif"
+        return "inline_weak"
+    if (
         (raw_head.startswith(("./", "../")) or ("/" in raw_head and not raw_head.startswith(_SYSTEM_BIN_PREFIXES)))
         and prog not in _DEDICATED_VERIFY_PROGS
         and prog not in _SUBCMD_VERIFY_PROGS
-    )
+    ):
+        return "inline_weak" if _hc.SCRATCH_TARGET_RE.match(raw_head) else "script_verif"
+    return ""
 
 
 _PURE_PREFIX_SHELL_BUILTINS = frozenset({"set", "shopt", "export", "unset", "umask", "ulimit"})
 
 
 def _cmd_verifier_kind(cmd: str, cwd: Path | None, repo_root: Path | None, _depth: int = 0) -> str:
-    """Single-pass classifier: `'pure_strong'` (dedicated verifier with only readonly/meta prefix), `'chained_strong'` (mutator/script before dedicated verifier), or `'weak'`."""
+    """Single-pass classifier: `'pure_strong'`, `'chained_strong'`, `'script_verif'` (project test script), or `'weak'` (inline/mutating)."""
     if _depth > 3:
         return "weak"
     trace, hd_by_idx = _analyze_cmd_trace(cmd, cwd=cwd, repo_root=repo_root)
@@ -1862,6 +1896,7 @@ def _cmd_verifier_kind(cmd: str, cwd: Path | None, repo_root: Path | None, _dept
     cwd_s = str(cwd) if cwd is not None else ""
     repo_s = str(repo_root) if repo_root is not None else ""
     strong_tail = False
+    script_tail = False
     saw_pre_mut = False
     for idx_e, ent in enumerate(trace):
         if unreach[idx_e] or ent.get("is_meta"):
@@ -1875,6 +1910,7 @@ def _cmd_verifier_kind(cmd: str, cwd: Path | None, repo_root: Path | None, _dept
             continue
         if _entry_writes(ent):
             strong_tail = False
+            script_tail = False
             saw_pre_mut = True
             continue
         hd_body = _seg_heredoc_body(seg_s, hd_by_idx)
@@ -1886,22 +1922,42 @@ def _cmd_verifier_kind(cmd: str, cwd: Path | None, repo_root: Path | None, _dept
                 nk = [_cmd_verifier_kind(ns, cwd, repo_root, _depth + 1) for ns in nested]
                 if all(k in ("pure_strong", "chained_strong") for k in nk):
                     strong_tail = True
+                    script_tail = False
                     if any(k == "chained_strong" for k in nk):
                         saw_pre_mut = True
+                elif all(k in ("pure_strong", "chained_strong", "script_verif") for k in nk):
+                    strong_tail = False
+                    script_tail = (not saw_pre_mut) and not any(k == "chained_strong" for k in nk)
+                    saw_pre_mut = True
                 else:
                     strong_tail = False
+                    script_tail = False
                     saw_pre_mut = True
             else:
-                strong_tail = False
-                saw_pre_mut = True
+                sk_sh = _script_verifier_kind(toks, hd_body)
+                if sk_sh == "script_verif":
+                    strong_tail = False
+                    script_tail = not saw_pre_mut
+                    saw_pre_mut = True
+                else:
+                    strong_tail = False
+                    script_tail = False
+                    saw_pre_mut = True
             continue
-        if _is_custom_or_inline_script_toks(toks):
+        sk = _script_verifier_kind(toks, hd_body)
+        if sk:
             if not _is_pure_print_script(prog, u[1:] if u else [], stdin_code=hd_body):
                 strong_tail = False
-                saw_pre_mut = True
+                if sk == "script_verif":
+                    script_tail = not saw_pre_mut
+                    saw_pre_mut = True
+                else:
+                    script_tail = False
+                    saw_pre_mut = True
             continue
         if _is_verification_segment(seg_s, ent.get("writes"), tokens=toks, heredoc_body=hd_body, cwd_s=cwd_s, repo_s=repo_s):
             strong_tail = True
+            script_tail = False
             continue
         if _archive_segment_kind(seg_c) or _match_spec_tool_segment(seg_c) is not None:
             continue
@@ -1917,10 +1973,13 @@ def _cmd_verifier_kind(cmd: str, cwd: Path | None, repo_root: Path | None, _dept
                 ):
                     continue
         strong_tail = False
+        script_tail = False
         saw_pre_mut = True
-    if not strong_tail:
-        return "weak"
-    return "chained_strong" if saw_pre_mut else "pure_strong"
+    if strong_tail:
+        return "chained_strong" if saw_pre_mut else "pure_strong"
+    if script_tail:
+        return "script_verif"
+    return "weak"
 
 
 _UNTRACKED_CODE_SUFFIXES = (
@@ -2180,6 +2239,8 @@ def _git_code_changed_since(
             external_commit_shas=srec.get("external_commit_shas") if isinstance(srec.get("external_commit_shas"), list) else None,
             baseline_ts=int(srec.get("baseline_ts") or 0),
         )
+        if not _is_git_ancestor(verif_root, ref_head, cur_head):
+            committed_since |= _git_paths_changed_between(verif_root, ref_head, cur_head) or set()
     captured_outs = {str(x) for x in (srec.get("captured_output_files") or []) if isinstance(x, str)}
     prefix = _git_toplevel_prefix(verif_root)
     raw_cands = cur_dirty | set(ref_wt_oids.keys()) | committed_since
@@ -2223,8 +2284,11 @@ def _git_code_changed_since(
             allow_unbounded_lock_exempt=allow_unbounded_lock_exempt,
             for_passing_verif=for_passing_verif,
         )
+        cur_br = _git_current_branch(verif_root)
+        on_named_branch = bool(cur_br and cur_br != "HEAD")
         if (
-            _is_preexisting_commit(verif_root, cur_head, srec)
+            on_named_branch
+            and _is_preexisting_commit(verif_root, cur_head, srec)
             and has_new_tips
             and last_ref_on_new_tip
             and all(rel not in cur_dirty for rel in changed)
@@ -2299,6 +2363,7 @@ def _eval_verification_state(
     committed_paths_cache: dict[str, set[str] | None] = {}
     eff_root = verif_root or base_repo
     srec_v: dict | None = None
+    resumed_stop_snap: tuple[str, dict[str, str]] | None = None
     exec_snaps: list[dict] = []
     snaps_trimmed = False
     snaps_compacted = False
@@ -2315,6 +2380,17 @@ def _eval_verification_state(
                     exec_snaps = [s for s in raw_snaps if isinstance(s, dict)]
                 snaps_trimmed = bool(cand_srec.get("turn_exec_snaps_trimmed"))
                 snaps_compacted = bool(cand_srec.get("turn_exec_snaps_compacted"))
+        elif (
+            isinstance(cand_srec, dict)
+            and cand_srec.get("stop_completed") is True
+            and cur_tfp
+            and cur_tfp == str(cand_srec.get("last_stop_turn_fp") or cand_srec.get("turn_transcript_fp") or "")
+            and cand_srec.get("last_stop_head")
+        ):
+            srec_v = cand_srec
+            ls_head = str(cand_srec.get("last_stop_head") or "")
+            ls_wt = cand_srec.get("last_stop_dirty_hashes") if isinstance(cand_srec.get("last_stop_dirty_hashes"), dict) else {}
+            resumed_stop_snap = (ls_head, ls_wt)
     # Recorded non-readonly exec & non-exec verifier events for unified `tid` + backward suffix `sig` alignment
     exec_events: list[dict[str, object]] = []
 
@@ -2495,7 +2571,8 @@ def _eval_verification_state(
                     kinds = [_cmd_verifier_kind(c, cp, rp) for c, cp, rp in ctxs]
                     mc_kind = (
                         "pure_strong" if (kinds and all(k == "pure_strong" for k in kinds))
-                        else ("chained_strong" if (kinds and all(k in ("pure_strong", "chained_strong") for k in kinds)) else "weak")
+                        else ("script_verif" if (kinds and all(k in ("pure_strong", "script_verif") for k in kinds))
+                        else ("chained_strong" if (kinds and all(k in ("pure_strong", "chained_strong") for k in kinds)) else "weak"))
                     )
                     if ev_mc is not None:
                         ev_mc["is_verif"] = True
@@ -2614,18 +2691,21 @@ def _eval_verification_state(
         if read_git_head_fast(eff_root) == ts_head and not _git_code_changed_since(eff_root, srec_v, ts_head, ts_wt):
             unverified = False
     if not unverified and eff_root is not None and isinstance(srec_v, dict):
-        if last_run < 0:
+        if resumed_stop_snap is not None:
+            changed_after = _git_code_changed_since(eff_root, srec_v, resumed_stop_snap[0], resumed_stop_snap[1])
+        elif last_run < 0:
             ref_head = str(srec_v.get("turn_start_head") or "")
             ref_wt = srec_v.get("turn_start_wt_oids") if isinstance(srec_v.get("turn_start_wt_oids"), dict) else {}
             changed_after = _git_code_changed_since(eff_root, srec_v, ref_head, ref_wt)
         else:
             ev_to_snap = _align_exec_snapshots(exec_events, exec_snaps)
 
-            # Weak inline/local scripts that mutate HEAD or any non-noise repo file (incl. docs/lockfiles) are mutators, not verifiers
+            # Inline weak scripts lose verifier status on ANY non-noise file/HEAD change; project scripts (`script_verif`) only on code/HEAD change
             revoked_any_weak = False
             captured_outs_v = {str(x) for x in (srec_v.get("captured_output_files") or []) if isinstance(x, str)}
             for idx_w, ev_w in enumerate(exec_events):
-                if not ev_w.get("is_verif") or ev_w.get("verif_kind") != "weak":
+                vk_w = str(ev_w.get("verif_kind") or "weak")
+                if not ev_w.get("is_verif") or vk_w not in ("weak", "script_verif"):
                     continue
                 sw_idx = ev_to_snap[idx_w]
                 if sw_idx is None:
@@ -2634,6 +2714,7 @@ def _eval_verification_state(
                 b_head = str(bsn.get("head") or "")
                 b_wt = bsn.get("wt_oids") if isinstance(bsn.get("wt_oids"), dict) else {}
                 mutated = False
+                is_strict_inline = vk_w == "weak"
                 if sw_idx + 1 < len(exec_snaps):
                     asn = exec_snaps[sw_idx + 1]
                     a_head = str(asn.get("head") or "")
@@ -2644,14 +2725,33 @@ def _eval_verification_state(
                         diff_keys = [k for k in (set(b_wt) | set(a_wt)) if b_wt.get(k) != a_wt.get(k)]
                         if diff_keys:
                             _prime_git_ignored_cache(eff_root, diff_keys)
-                            if any(k not in captured_outs_v and not _is_reconcile_noise(k, repo_root=eff_root) for k in diff_keys):
-                                mutated = True
+                            if is_strict_inline:
+                                if any(k not in captured_outs_v and not _is_reconcile_noise(k, repo_root=eff_root) for k in diff_keys):
+                                    mutated = True
+                            else:
+                                cand_sd = [
+                                    k for k in diff_keys
+                                    if _is_inv_b_candidate(k, eff_root, captured_outs_v)
+                                    and not _is_lockfile_or_snapshot_path(k)
+                                ]
+                                if cand_sd:
+                                    nc_sd = [k for k in cand_sd if _is_inv_b_non_code_path(k)]
+                                    if len(nc_sd) < len(cand_sd):
+                                        mutated = True
+                                    elif nc_sd and b_head:
+                                        tracked_nc = _ls_blob_oids(eff_root, b_head, nc_sd, _git_toplevel_prefix(eff_root))
+                                        if any(k in tracked_nc for k in nc_sd):
+                                            mutated = True
                 else:
                     cur_h_w = read_git_head_fast(eff_root)
                     if cur_h_w and b_head and cur_h_w != b_head:
                         mutated = True
-                    elif _git_code_changed_since(eff_root, srec_v, b_head, b_wt, include_all_non_noise=True):
-                        mutated = True
+                    elif is_strict_inline:
+                        if _git_code_changed_since(eff_root, srec_v, b_head, b_wt, include_all_non_noise=True):
+                            mutated = True
+                    else:
+                        if _git_code_changed_since(eff_root, srec_v, b_head, b_wt, allow_unbounded_lock_exempt=True):
+                            mutated = True
                 if mutated:
                     ev_w["is_verif"] = False
                     revoked_any_weak = True
@@ -2672,7 +2772,7 @@ def _eval_verification_state(
                     is_chained = v_kind == "chained_strong" or bool(snap_obj.get("chained"))
                     idx_ref = (s_idx + 1) if is_chained else s_idx
                     ref_s = exec_snaps[idx_ref] if idx_ref < len(exec_snaps) else None
-                    if v_kind == "pure_strong" and not is_chained:
+                    if v_kind in ("pure_strong", "script_verif") and not is_chained:
                         after_s = exec_snaps[s_idx + 1] if (s_idx + 1) < len(exec_snaps) else None
                         allow_unb = after_s is None and ev_idx == len(exec_events) - 1
                     else:
@@ -2724,11 +2824,23 @@ def _eval_verification_state(
                             allow_unbounded_lock_exempt=last_allow_unb,
                             for_passing_verif=True,
                         )
+                    elif (
+                        cur_tfp
+                        and cur_tfp == str(srec_v.get("last_stop_turn_fp") or "")
+                        and srec_v.get("last_stop_head")
+                    ):
+                        ls_h = str(srec_v.get("last_stop_head") or "")
+                        ls_w = srec_v.get("last_stop_dirty_hashes") if isinstance(srec_v.get("last_stop_dirty_hashes"), dict) else {}
+                        changed_after = _git_code_changed_since(eff_root, srec_v, ls_h, ls_w)
         if changed_after:
             unverified = True
             if git_changed_sink is not None:
                 git_changed_sink.update(changed_after)
-            if (last_run >= 0 or (last_run < 0 and eff_root is not None and any(ev.get("verif_kind") == "weak" for ev in exec_events))) and post_verif_changed_sink is not None:
+            if (
+                last_run >= 0
+                or resumed_stop_snap is not None
+                or (last_run < 0 and eff_root is not None and any(ev.get("verif_kind") in ("weak", "script_verif") for ev in exec_events))
+            ) and post_verif_changed_sink is not None:
                 post_verif_changed_sink.update(changed_after)
     return unverified, unverified and claims_success(text), (False if unverified else last_run >= 0)
 
@@ -3890,6 +4002,8 @@ def _persist_reconciled_git_state(
             ):
                 rec["last_stop_head"] = stop_head
                 rec["last_stop_dirty_hashes"] = stop_dirty
+                if rec.get("turn_transcript_fp"):
+                    rec["last_stop_turn_fp"] = str(rec.get("turn_transcript_fp") or "")
                 rec["stop_completed"] = True
                 rec["cur_turn_write_paths"] = []
                 rec["cur_turn_had_exec"] = False
@@ -4051,6 +4165,15 @@ def _sync_unverified_edit_receipt(
             p = Path(rel) if Path(rel).is_absolute() else (verif_root / rel)
             unver_set[rel] = _file_sha256(p) or "__DELETED__"
 
+    stop_head_u = ""
+    stop_dirty_u: dict[str, str] = {}
+    if mark_stop_completed and _find_git_worktree_root(verif_root) is not None:
+        stop_head_u = read_git_head_fast(verif_root)
+        cur_d_u = _git_dirty_files(verif_root)
+        if isinstance(cur_d_u, set):
+            hint_u = srec_hint.get("turn_start_wt_oids") if isinstance(srec_hint.get("turn_start_wt_oids"), dict) else None
+            stop_dirty_u = _git_dirty_hashes(verif_root, cur_d_u, expected_oids=hint_u)
+
     def _mut_unver(rec: dict) -> bool:
         ch = False
         unver = dict(rec.get("unverified_prod_hashes") or {}) if isinstance(rec.get("unverified_prod_hashes"), dict) else {}
@@ -4058,9 +4181,18 @@ def _sync_unverified_edit_receipt(
             if unver:
                 unver = {}
                 ch = True
-            if mark_stop_completed and (rec.get("cur_turn_write_paths") or rec.get("stop_completed") is not True):
+            if mark_stop_completed and (
+                rec.get("cur_turn_write_paths")
+                or rec.get("stop_completed") is not True
+                or (stop_head_u and (rec.get("last_stop_head") != stop_head_u or rec.get("last_stop_dirty_hashes") != stop_dirty_u))
+            ):
                 rec["cur_turn_write_paths"] = []
                 rec["stop_completed"] = True
+                if stop_head_u:
+                    rec["last_stop_head"] = stop_head_u
+                    rec["last_stop_dirty_hashes"] = stop_dirty_u
+                    if rec.get("turn_transcript_fp"):
+                        rec["last_stop_turn_fp"] = str(rec.get("turn_transcript_fp") or "")
                 _clear_turn_receipt_fields(rec)
                 ch = True
         elif unverified_files:
@@ -4072,9 +4204,18 @@ def _sync_unverified_edit_receipt(
                 if unver.get(k_rel) != h_val:
                     unver[k_rel] = h_val
                     ch = True
-            if mark_stop_completed and (rec.get("cur_turn_write_paths") or rec.get("stop_completed") is not True):
+            if mark_stop_completed and (
+                rec.get("cur_turn_write_paths")
+                or rec.get("stop_completed") is not True
+                or (stop_head_u and (rec.get("last_stop_head") != stop_head_u or rec.get("last_stop_dirty_hashes") != stop_dirty_u))
+            ):
                 rec["cur_turn_write_paths"] = []
                 rec["stop_completed"] = True
+                if stop_head_u:
+                    rec["last_stop_head"] = stop_head_u
+                    rec["last_stop_dirty_hashes"] = stop_dirty_u
+                    if rec.get("turn_transcript_fp"):
+                        rec["last_stop_turn_fp"] = str(rec.get("turn_transcript_fp") or "")
                 _clear_turn_receipt_fields(rec)
                 ch = True
         if ch:
@@ -4921,10 +5062,18 @@ def main() -> int:
         elif ran_verify and not sb and not ah_reason and not review_block:
             _sync_unverified_edit_receipt(verif_root, sid, clear=True)
         elif not sb and not ah_reason and not review_block and verif_root is not None and sid:
+            done_h = read_git_head_fast(verif_root) if _find_git_worktree_root(verif_root) is not None else ""
+            done_d = _git_dirty_files(verif_root) if done_h else None
+            done_wt = _git_dirty_hashes(verif_root, done_d) if isinstance(done_d, set) else {}
             def _mut_done(rec: dict) -> bool:
                 if not rec or rec.get("stop_completed") is True:
                     return False
                 rec["stop_completed"] = True
+                if done_h:
+                    rec["last_stop_head"] = done_h
+                    rec["last_stop_dirty_hashes"] = done_wt
+                    if rec.get("turn_transcript_fp"):
+                        rec["last_stop_turn_fp"] = str(rec.get("turn_transcript_fp") or "")
                 _clear_turn_receipt_fields(rec)
                 return True
             _update_guard_session_receipt(verif_root, sid, _mut_done)

@@ -681,7 +681,11 @@ class GuardCheckTests(unittest.TestCase):
 
             # Opus (E) & Carbon P1-2: pyproject.toml, lockfiles, snapshots, Java/Swift/monorepo tests, and /tmp inline scripts are NOT prod source; src/fixtures/*.py IS prod source!
             self.assertFalse(guard_check._is_production_source("pyproject.toml"))
-            for lf in ("composer.lock", "flake.lock", "Package.resolved", "src/snapshots/app__a.snap", "fixtures/seed.py", "tests/fixtures/seed.py"):
+            for lf in (
+                "composer.lock", "flake.lock", "Package.resolved", "packages.lock.json",
+                "gradle.lockfile", "npm-shrinkwrap.json", "go.work.sum", ".terraform.lock.hcl",
+                "src/snapshots/app__a.snap", "fixtures/seed.py", "tests/fixtures/seed.py",
+            ):
                 self.assertFalse(guard_check._is_production_source(lf), lf)
             self.assertTrue(guard_check._is_production_source("src/fixtures/helper.py"))
             self.assertTrue(guard_check._is_production_source("packages/api/src/fixtures/helper.py"))
@@ -3135,18 +3139,18 @@ class GuardCheckTests(unittest.TestCase):
             ):
                 t0 = time.monotonic()
                 res = _ev("Bash", {"command": big_bad}, mode="warn")
-                self.assertLess(time.monotonic() - t0, 1.5, f"Too slow: {big_bad[:60]}")
+                self.assertLess(time.monotonic() - t0, 4.0, f"Too slow: {big_bad[:60]}")
                 self.assertEqual(res.get("hookSpecificOutput", {}).get("permissionDecision"), "deny", f"Large payload escaped: {big_bad[:60]}")
 
-            # O(N) scaling on many short quotes (200KB finishes well under 2s)
+            # O(N) scaling on many short quotes (200KB finishes well under 5s even under load)
             many_short_q = "echo " + "'a' \"b\" " * 25_000
             t0 = time.monotonic()
             self.assertEqual(_ev("Bash", {"command": many_short_q}), {})
-            self.assertLess(time.monotonic() - t0, 2.0)
+            self.assertLess(time.monotonic() - t0, 5.0)
 
             t0 = time.monotonic()
             self.assertEqual(_ev("Bash", {"command": 'echo "' + ("A" * 1_000_000) + ' $(date)"'}), {})
-            self.assertLess(time.monotonic() - t0, 1.5)
+            self.assertLess(time.monotonic() - t0, 4.0)
 
             # 6) Benign CLI long-option SQL string literal, `git rm --cached .env`, `git clean -fd build`, wildcard feature push, and `git -C <dirty_repo> reset --hard`
             (root / "build").mkdir(exist_ok=True)

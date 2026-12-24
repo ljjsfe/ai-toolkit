@@ -85,8 +85,9 @@ TEST_DIR_SEG_RE = re.compile(
 LOCKFILE_BASENAMES = frozenset({
     "cargo.lock", "package-lock.json", "pnpm-lock.yaml", "yarn.lock",
     "bun.lock", "bun.lockb", "uv.lock", "poetry.lock", "pipfile.lock",
-    "gemfile.lock", "go.sum", "composer.lock", "flake.lock", "mix.lock",
-    "pubspec.lock", "podfile.lock", "package.resolved",
+    "gemfile.lock", "go.sum", "go.work.sum", "composer.lock", "flake.lock",
+    "mix.lock", "pubspec.lock", "podfile.lock", "package.resolved",
+    "packages.lock.json", "gradle.lockfile", "npm-shrinkwrap.json", ".terraform.lock.hcl",
 })
 SNAPSHOT_SUFFIXES = (".snap", ".snapshot")
 COMPANION_CONFIG_BASENAMES = LOCKFILE_BASENAMES | frozenset({
