@@ -646,14 +646,14 @@ def is_production_source(rel_path: str, allow_companion_configs: bool = True, re
     norm_p = _norm_repo_rel(rel_path)
     if norm_p.startswith(("/tmp/", "/private/tmp/")):
         return False
-    if norm_p.startswith(NON_PROD_PREFIXES):
-        parts0 = norm_p.split("/", 1)[0]
+    low = norm_p.lower()
+    if low.startswith(NON_PROD_PREFIXES) or f"{low}/".startswith(NON_PROD_PREFIXES):
+        parts0 = low.split("/", 1)[0]
         if parts0 not in ROOT_BUILD_ARTIFACT_DIRS or not _is_git_tracked_rel(repo_root, norm_p):
             return False
     if is_ephemeral_artifact(norm_p, repo_root=repo_root):
         return False
-    low = norm_p.lower()
-    if _is_test_dir_path(low) or low.endswith(SNAPSHOT_SUFFIXES):
+    if _is_test_dir_path(low) or _is_test_dir_path(f"{low}/") or low.endswith(SNAPSHOT_SUFFIXES):
         return False
     if low.endswith(DOC_SUFFIXES) or low.endswith(BACKUP_SUFFIXES):
         return False
@@ -1675,7 +1675,10 @@ def validate_change(change: Path, require_signoff: bool = False,
         else:
             n = len(" ".join(x.strip() for x in why if x.strip()))
             if n < MIN_WHY:
-                errors.append(f"proposal.md: ## Why is {n} chars; state the problem and trigger in at least {MIN_WHY}")
+                if cap_status.get("drain_only"):
+                    warnings.append(f"proposal.md: ## Why is {n} chars (warning only in [DRAIN-ONLY] mode)")
+                else:
+                    errors.append(f"proposal.md: ## Why is {n} chars; state the problem and trigger in at least {MIN_WHY}")
             elif n > MAX_WHY:
                 warnings.append(f"proposal.md: ## Why is {n} chars; keep it under {MAX_WHY}")
         what = doc.section("What changes")

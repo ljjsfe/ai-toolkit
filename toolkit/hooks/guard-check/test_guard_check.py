@@ -4009,6 +4009,54 @@ class GuardCheckTests(unittest.TestCase):
                     t0_png = time.monotonic()
                     self.assertEqual(self._run_hook({"hook_event_name": "PreToolUse", "session_id": "spng", "tool_use_id": "tpng", "transcript_path": str(tp_fx), "cwd": str(web), "tool_name": "Bash", "tool_input": {"command": "rm -rf screenshots"}}, td / "g_png"), {})
                     self.assertLess(time.monotonic() - t0_png, 2.0, "Opus P1-1 rm -rf screenshots (300 PNGs) too slow!")
+
+                    # 7. b22e560 regressions: Carbon P1-1 (cp/mv into prod dirs), Consensus cp -r w/ __tests__, Opus P2-1 (worktree remove & stale wt), Opus P2-2 ([DRAIN-ONLY] short Why)
+                    stg = td / "stg_b22"; stg.mkdir()
+                    (stg / "a.py").write_text("A = 1\n", encoding="utf-8"); (stg / "b.py").write_text("B = 1\n", encoding="utf-8"); (stg / "README.md").write_text("# Doc\n", encoding="utf-8")
+                    r_cp1 = td / "b22_cp_t1"; (r_cp1 / "specs/changes/c1/specs/ord").mkdir(parents=True); (r_cp1 / "src/orders").mkdir(parents=True)
+                    (r_cp1 / "specs/index.md").write_text("# Specs\n", encoding="utf-8")
+                    (r_cp1 / "specs/changes/c1/proposal.md").write_text("# C1\n\n## Why\nProduction checkout requests drop idempotency headers under retry storms causing duplicate entries.\n\n## What changes\n- x\n\n## Non-goals\n- y\n\n## Decisions needing sign-off\n- [x] [DEC-01] ok\n", encoding="utf-8")
+                    (r_cp1 / "specs/changes/c1/specs/ord/spec.md").write_text("## Purpose\nOrders.\n\n## ADDED Requirements\n\n### Requirement: [REQ-ORD-001] R\nThe system SHALL work.\n\n#### Scenario: S\n- **WHEN** x\n- **THEN** y\n", encoding="utf-8")
+                    (r_cp1 / "specs/changes/c1/tasks.md").write_text("## 1. S\n- [ ] 1.1 T [REQ-ORD-001] [DEC-01] — verify: pytest\n\n## File Plan\n- [Create] `src/orders/a.py`\n", encoding="utf-8")
+                    self.assertEqual(self._run_hook({"hook_event_name": "PreToolUse", "session_id": "bcp1", "tool_use_id": "tb1", "transcript_path": str(tp_fx), "cwd": str(r_cp1), "tool_name": "Bash", "tool_input": {"command": f"cp {stg}/a.py src/orders/"}}, td / "g_bcp1"), {})
+                    self.assertEqual(self._run_hook({"hook_event_name": "PreToolUse", "session_id": "bcp2", "tool_use_id": "tb2", "transcript_path": str(tp_fx), "cwd": str(r_cp1), "tool_name": "Bash", "tool_input": {"command": f"cp {stg}/README.md src/orders/"}}, td / "g_bcp2"), {})
+                    self.assertEqual(self._run_hook({"hook_event_name": "PreToolUse", "session_id": "bcp3", "tool_use_id": "tb3", "transcript_path": str(tp_fx), "cwd": str(r_cp1), "tool_name": "Bash", "tool_input": {"command": f"cp {stg}/b.py src/orders/"}}, td / "g_bcp3").get("hookSpecificOutput", {}).get("permissionDecision"), "deny")
+                    self.assertEqual(self._run_hook({"hook_event_name": "PreToolUse", "session_id": "bcp4", "tool_use_id": "tb4", "transcript_path": str(tp_fx), "cwd": str(r_cp1), "tool_name": "Bash", "tool_input": {"command": f"cp {stg}/README.md specs/ord/"}}, td / "g_bcp4").get("hookSpecificOutput", {}).get("permissionDecision"), "deny")
+
+                    r_cp0 = td / "b22_cp_t0"; (r_cp0 / "specs").mkdir(parents=True); (r_cp0 / "specs/index.md").write_text("# Specs\n", encoding="utf-8"); (r_cp0 / "src/sub").mkdir(parents=True)
+                    (r_cp0 / "src/old.py").write_text("X = 1\n", encoding="utf-8")
+                    self.assertEqual(self._run_hook({"hook_event_name": "PreToolUse", "session_id": "bcp5", "tool_use_id": "tb5", "transcript_path": str(tp_fx), "cwd": str(r_cp0), "tool_name": "Bash", "tool_input": {"command": f"cp {stg}/a.py src/"}}, td / "g_bcp5"), {})
+                    self.assertEqual(self._run_hook({"hook_event_name": "PreToolUse", "session_id": "bcp6", "tool_use_id": "tb6", "transcript_path": str(tp_fx), "cwd": str(r_cp0), "tool_name": "Bash", "tool_input": {"command": f"cp {stg}/a.py {stg}/b.py src/"}}, td / "g_bcp6").get("hookSpecificOutput", {}).get("permissionDecision"), "deny")
+                    self.assertEqual(self._run_hook({"hook_event_name": "PreToolUse", "session_id": "bcp7", "tool_use_id": "tb7", "transcript_path": str(tp_fx), "cwd": str(r_cp0), "tool_name": "Bash", "tool_input": {"command": "mv src/old.py src/sub/"}}, td / "g_bcp7"), {})
+
+                    r_cbt = td / "b22_cp_tests"; (r_cbt / "specs").mkdir(parents=True); (r_cbt / "specs/index.md").write_text("# Specs\n", encoding="utf-8")
+                    (r_cbt / "src/__tests__").mkdir(parents=True); (r_cbt / "src/components").mkdir(parents=True)
+                    for i_t in range(25):
+                        (r_cbt / f"src/__tests__/t{i_t:02d}.test.ts").write_text("test();\n", encoding="utf-8")
+                    for i_c in range(200):
+                        (r_cbt / f"src/components/Comp{i_c:03d}.tsx").write_text("export const C = 1;\n", encoding="utf-8")
+                    self.assertEqual(self._run_hook({"hook_event_name": "PreToolUse", "session_id": "bcbt", "tool_use_id": "tcbt", "transcript_path": str(tp_fx), "cwd": str(r_cbt), "tool_name": "Bash", "tool_input": {"command": "cp -r src src_copy"}}, td / "g_bcbt").get("hookSpecificOutput", {}).get("permissionDecision"), "deny")
+
+                    wt_p21 = Path(tempfile.mkdtemp(prefix="wt_p21_", dir="/tmp"))
+                    wt_c21 = wt_p21 / "wt"
+                    try:
+                        subprocess.run(["git", "worktree", "add", "-qb", "wt-p21-test", str(wt_c21)], cwd=mono, check=True, capture_output=True)
+                        self.assertEqual(self._run_hook({"hook_event_name": "PreToolUse", "session_id": "bw1", "tool_use_id": "tw1", "transcript_path": str(tp_fx), "cwd": str(web), "tool_name": "Bash", "tool_input": {"command": f"git worktree remove {wt_c21} && rm -rf {wt_p21}"}}, td / "g_bw1"), {})
+                        self.assertEqual(self._run_hook({"hook_event_name": "PreToolUse", "session_id": "bw2", "tool_use_id": "tw2", "transcript_path": str(tp_fx), "cwd": str(web), "tool_name": "Bash", "tool_input": {"command": f"git worktree remove {wt_c21} && rm -rf {wt_c21}"}}, td / "g_bw2"), {})
+                        subprocess.run(["rm", "-rf", str(wt_c21)], check=True)
+                        self.assertEqual(self._run_hook({"hook_event_name": "PreToolUse", "session_id": "bw3", "tool_use_id": "tw3", "transcript_path": str(tp_fx), "cwd": str(web), "tool_name": "Bash", "tool_input": {"command": f"rm -rf {wt_p21}"}}, td / "g_bw3"), {})
+                    finally:
+                        subprocess.run(["rm", "-rf", str(wt_p21)], check=False)
+
+                    r_dr = td / "b22_drain_why"; (r_dr / "specs/changes/c1/specs/core").mkdir(parents=True); (r_dr / "src").mkdir()
+                    (r_dr / "specs/index.md").write_text("# Specs\n", encoding="utf-8"); (r_dr / "src/a.py").write_text("A = 1\n", encoding="utf-8")
+                    (r_dr / "specs/changes/c1/proposal.md").write_text("# C1\n\n## Why\nLegacy\n\n## What changes\n- old\n\n## Non-goals\n- none\n\n## Decisions needing sign-off\nNone\n", encoding="utf-8")
+                    reqs_dr = "\n\n".join(f"### Requirement: [REQ-C-{i:03d}] R{i}\nThe system SHALL do {i}.\n\n#### Scenario: S{i}\n- **WHEN** x\n- **THEN** y" for i in range(105))
+                    (r_dr / "specs/changes/c1/specs/core/spec.md").write_text(f"## Purpose\nLegacy.\n\n## ADDED Requirements\n\n{reqs_dr}\n", encoding="utf-8")
+                    (r_dr / "specs/changes/c1/tasks.md").write_text("## 1. Drain\n- [ ] 1.1 Drain " + " ".join(f"[REQ-C-{i:03d}]" for i in range(105)) + " — verify: pytest\n", encoding="utf-8")
+                    for c in (["git", "init", "-qb", "main"], ["git", "config", "user.email", "t@e.com"], ["git", "config", "user.name", "T"], ["git", "add", "."], ["git", "commit", "-qm", "legacy"]):
+                        subprocess.run(c, cwd=r_dr, check=True, capture_output=True)
+                    self.assertEqual(self._run_hook({"hook_event_name": "PreToolUse", "session_id": "bdr", "tool_use_id": "tdr", "transcript_path": str(tp_fx), "cwd": str(r_dr), "tool_name": "Edit", "tool_input": {"file_path": str(r_dr / "src/a.py")}}, td / "g_bdr"), {})
                 finally:
                     if wt_m.exists():
                         subprocess.run(["rm", "-rf", str(wt_m)], check=False)

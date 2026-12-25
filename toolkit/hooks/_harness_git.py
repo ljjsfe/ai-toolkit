@@ -591,10 +591,37 @@ def _extract_fetch_source_from_reflog(gs_raw: str) -> str:
     return ""
 
 
+def _is_integration_branch(branch: str) -> bool:
+    return branch in ("main", "master", "develop", "trunk") or branch.startswith("release/")
+
+
+def _read_reflog_latest_subject_fast(gdir: Path | None, common_dir: Path | None, refname: str) -> str:
+    """Read the latest reflog subject directly from `<git_common_dir>/logs/<refname>` with zero subprocesses."""
+    for base_d in (common_dir, gdir):
+        if base_d is None:
+            continue
+        log_p = base_d / "logs" / refname
+        try:
+            st = log_p.stat()
+            if st.st_size <= 0:
+                continue
+            with log_p.open("rb") as fh:
+                if st.st_size > 4096:
+                    fh.seek(st.st_size - 4096)
+                chunk = fh.read().decode("utf-8", errors="replace")
+            for ln in reversed(chunk.splitlines()):
+                if ln.strip():
+                    parts = ln.split("\t", 1)
+                    return parts[1].strip() if len(parts) == 2 else ""
+        except OSError:
+            continue
+    return ""
+
+
 def _git_upstream_and_default_remote_refs(repo_root: Path) -> tuple[set[str], set[str]]:
-    """Return `(allowed_remote_refnames, allowed_branch_names)` for current branch upstream and remote default branches."""
+    """Return `(allowed_remote_refnames, allowed_branch_names)` for current branch upstream and remote default/integration branches."""
     allowed_refs: set[str] = set()
-    allowed_branches: set[str] = {"main", "master"}
+    allowed_branches: set[str] = {"main", "master", "develop", "trunk"}
     try:
         r_up = subprocess.run(
             ["git", "rev-parse", "--symbolic-full-name", "@{upstream}"],
@@ -637,6 +664,8 @@ def _git_fetched_remote_shas(
     """Return remote-tracking & FETCH_HEAD commit SHAs genuinely fetched from external remotes (never self-fetches, linked worktrees, or local session commits)."""
     cur_refs = _git_all_refs(repo_root)
     self_dirs = _git_self_repo_dirs(repo_root)
+    gdir = _git_dir_path(repo_root)
+    common_dir = _git_common_dir_path(repo_root)
     allowed_refs, allowed_branches = (
         _git_upstream_and_default_remote_refs(repo_root) if only_upstream_or_default else (set(), set())
     )
@@ -646,28 +675,20 @@ def _git_fetched_remote_shas(
             continue
         if only_upstream_or_default:
             rparts = refname.split("/", 3)
-            if refname not in allowed_refs and not (len(rparts) == 4 and rparts[3] in ("main", "master")):
+            if refname not in allowed_refs and not (len(rparts) == 4 and _is_integration_branch(rparts[3])):
                 continue
         if baseline_refs.get(refname) == sha:
             fetched.add(sha)
             continue
-        try:
-            rf = subprocess.run(
-                ["git", "log", "-g", "-n", "1", "--format=%gs", refname],
-                cwd=repo_root, capture_output=True, text=True, check=False, timeout=1,
-            )
-            gs_raw = rf.stdout.strip() if rf.returncode == 0 else ""
-            gs = gs_raw.lower()
-            if not gs or gs.startswith("update by push") or "push" in gs.split(":", 1)[0]:
-                continue
-            fetch_src = _extract_fetch_source_from_reflog(gs_raw)
-            if fetch_src and _is_self_fetch_source(fetch_src, repo_root, self_dirs):
-                continue
-            fetched.add(sha)
-        except (OSError, subprocess.SubprocessError):
-            pass
+        gs_raw = _read_reflog_latest_subject_fast(gdir, common_dir, refname)
+        gs = gs_raw.lower()
+        if not gs or gs.startswith("update by push") or "push" in gs.split(":", 1)[0]:
+            continue
+        fetch_src = _extract_fetch_source_from_reflog(gs_raw)
+        if fetch_src and _is_self_fetch_source(fetch_src, repo_root, self_dirs):
+            continue
+        fetched.add(sha)
     # Capture direct-URL `git pull /path/to/remote.git branch` via FETCH_HEAD (excluding self-repo & linked worktrees)
-    gdir = _git_dir_path(repo_root)
     if gdir is not None and (gdir / "FETCH_HEAD").is_file():
         try:
             for ln in (gdir / "FETCH_HEAD").read_text(encoding="utf-8", errors="replace").splitlines():
@@ -680,7 +701,7 @@ def _git_fetched_remote_shas(
                     continue
                 if only_upstream_or_default:
                     m_br = re.search(r"\bbranch\s+'([^']+)'\s+of\b", desc)
-                    if m_br is not None and m_br.group(1) not in allowed_branches:
+                    if m_br is None or (m_br.group(1) not in allowed_branches and not _is_integration_branch(m_br.group(1))):
                         continue
                 m_src = re.search(r"\bof\s+(.+)$", desc)
                 if m_src and _is_self_fetch_source(m_src.group(1), repo_root, self_dirs):

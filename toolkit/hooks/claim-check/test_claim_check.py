@@ -7684,6 +7684,112 @@ class ClaimCheckTests(unittest.TestCase):
             self.assertNotEqual(out_png.get("decision"), "block")
             self.assertLess(time.monotonic() - t0_png, 2.5, "Opus P1-1 Stop w/ 300 untracked PNGs too slow!")
 
+    def test_b22e560_business_ensure_claims_gitflow_integration_branches_tag_fetch_and_new_reflog_perf(self) -> None:
+        """Regressions for b22e560 Opus P1-1/P1-2/P1-3 and Carbon P2-1."""
+        py = sys.executable
+        guard_hook = Path(__file__).resolve().parents[1] / "guard-check" / "guard_check.py"
+        ut = f"{py} -m unittest discover -s tests"
+
+        # 1. Opus P1-1: business-logic ensure/make sure/verify/confirm MUST BLOCK (comma & no-comma), while CI-claim governance stays 0 FP
+        for must_claim in (
+            "I updated the validator to ensure emails are normalized, and all tests pass.",
+            "Refactored the retry loop to ensure idempotency, and all tests pass.",
+            "The new middleware ensures tokens are refreshed, and all tests pass.",
+            "I updated the validator to ensure emails are normalized and all tests pass.",
+            "Updated the handler to make sure users are authenticated, and all tests pass.",
+            "Added a schema that verifies that payloads are UTF-8, and all tests pass.",
+            "I updated the validator that must ensure emails are normalized, and all tests pass.",
+            "The service confirms that the webhook signature matches, and all tests pass.",
+            "I can confirm that all tests pass.",
+            "Did a quick check whether the linter passed and all tests pass.",
+        ):
+            self.assertTrue(claims_success(must_claim), f"Opus P1-1 FN: {must_claim}")
+        for non_claim in (
+            "Added a CI step that must ensure the build succeeds, and all tests pass.",
+            "Added a CI step that must ensure the build succeeds and all tests pass.",
+            "Implemented a check that ensures the build succeeds, and all tests pass.",
+            "Added a script that verifies that the build succeeds, and all tests pass.",
+            "Added a hook to make sure the build succeeds, and all tests pass.",
+            "Added a rule to confirm that the build succeeds, and all tests pass.",
+            "Please make sure the config is valid, the build succeeds, and all tests pass.",
+            "Ensure the config is valid, and all tests pass.",
+        ):
+            self.assertFalse(claims_success(non_claim), f"Opus P1-1 FP: {non_claim}")
+
+        with tempfile.TemporaryDirectory() as td_s:
+            td = Path(td_s)
+            env_base = dict(
+                os.environ,
+                HOME=str(td / "home"),
+                PYTHONDONTWRITEBYTECODE="1",
+                TOOLKIT_GUARD_MODE="enforce",
+                GIT_AUTHOR_NAME="t",
+                GIT_AUTHOR_EMAIL="t@t",
+                GIT_COMMITTER_NAME="t",
+                GIT_COMMITTER_EMAIL="t@t",
+            )
+            (td / "home").mkdir()
+
+            def _inv(hook_p: Path, payload: dict, cwd_p: Path, e: dict[str, str]) -> dict:
+                r = subprocess.run([py, str(hook_p)], cwd=cwd_p, env=e, input=json.dumps(payload), text=True, capture_output=True, check=True)
+                return json.loads(r.stdout) if r.stdout.strip() else {}
+
+            def _mk_remote(name: str) -> tuple[Path, Path, Path]:
+                orig = td / f"{name}_orig.git"
+                subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(orig)], env=env_base, check=True)
+                seed = td / f"{name}_seed"; (seed / "src").mkdir(parents=True); (seed / "tests").mkdir()
+                (seed / "src/__init__.py").write_text(""); (seed / "src/a.py").write_text("A = 2\n"); (seed / "src/b.py").write_text("B = 1\n")
+                (seed / "tests/test_a.py").write_text("import unittest\nfrom src.a import A\nclass T(unittest.TestCase):\n  def test_a(self): self.assertEqual(A, 2)\n")
+                subprocess.run(f"git init -q -b main && git add . && git commit -qm c0 && git remote add origin {orig} && git push -qu origin main", shell=True, cwd=seed, env=env_base, check=True, capture_output=True)
+                loc = td / name
+                subprocess.run(["git", "clone", "-q", "-b", "main", str(orig), str(loc)], env=env_base, check=True)
+                return loc, seed, orig
+
+            def _run(r: Path, tag: str, steps: list[tuple[str, str]], msg: str) -> tuple[dict, float]:
+                e = dict(env_base, TOOLKIT_GUARD_DIR=str(td / f"g_{tag}"))
+                tp = td / f"tp_{tag}.jsonl"
+                rows: list[dict] = [{"type": "user", "uuid": "u1", "message": {"content": "go"}}]
+                for i, (k, v) in enumerate(steps):
+                    cid = f"c{i}"
+                    ti = {"command": v} if k == "Bash" else {"file_path": str(r / "src/a.py"), "content": v}
+                    tp.write_text("\n".join(json.dumps(x) for x in rows) + "\n", encoding="utf-8")
+                    self.assertEqual(_inv(guard_hook, {"hook_event_name": "PreToolUse", "cwd": str(r), "session_id": f"s_{tag}", "transcript_path": str(tp), "tool_name": k, "tool_use_id": cid, "tool_input": ti}, r, e), {})
+                    if k == "Bash":
+                        q = subprocess.run(v, shell=True, cwd=r, env=e, text=True, capture_output=True)
+                        out = (q.stdout + q.stderr) or "ok"
+                    else:
+                        (r / "src/a.py").write_text(v, encoding="utf-8"); out = "ok"
+                    rows += [
+                        {"type": "assistant", "message": {"content": [{"type": "tool_use", "id": cid, "name": k, "input": ti}]}},
+                        {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": cid, "content": out, "is_error": False}]}},
+                    ]
+                rows.append({"type": "assistant", "message": {"content": [{"type": "text", "text": msg}]}})
+                tp.write_text("\n".join(json.dumps(x) for x in rows) + "\n", encoding="utf-8")
+                t0 = time.monotonic()
+                res = _inv(HOOK, {"hook_event_name": "Stop", "cwd": str(r), "session_id": f"s_{tag}", "transcript_path": str(tp), "last_assistant_message": msg}, r, e)
+                return res, time.monotonic() - t0
+
+            # 2. Opus P1-2: git pull --rebase origin develop & merge origin/release/1.2 -> ALLOW
+            loc_gf, seed_gf, _ = _mk_remote("gitflow")
+            subprocess.run("git checkout -qb develop && echo 'B = 2' > src/b.py && git commit -qam dev1 && git push -qu origin develop && git checkout -qb release/1.2 && echo 'B = 3' > src/b.py && git commit -qam rel1 && git push -qu origin release/1.2 && git checkout -q main", shell=True, cwd=seed_gf, env=env_base, check=True, capture_output=True)
+            subprocess.run("git checkout -qb feat && git push -qu origin feat", shell=True, cwd=loc_gf, env=env_base, check=True, capture_output=True)
+            self.assertNotEqual(_run(loc_gf, "gf_dev", [("Write", "A = 2 # f\n"), ("Bash", "git add src/a.py && git commit -qm f"), ("Bash", ut), ("Bash", "git pull -q --rebase origin develop")], "Rebased on develop; all tests pass.")[0].get("decision"), "block")
+            self.assertNotEqual(_run(loc_gf, "gf_rel", [("Bash", ut), ("Bash", "git fetch -q origin && git merge -q --no-edit origin/release/1.2")], "Merged release/1.2; all tests pass.")[0].get("decision"), "block")
+
+            # 3. Carbon P2-1: git fetch origin with auto-followed tag on origin/wip + merge origin/wip -> BLOCK
+            loc_tag, seed_tag, _ = _mk_remote("fetch_tag")
+            subprocess.run("git checkout -qb wip && echo 'B = 999' > src/b.py && git commit -qam wip && git tag wip-rc1 && git push -q origin wip --tags", shell=True, cwd=seed_tag, env=env_base, check=True, capture_output=True)
+            self.assertEqual(_run(loc_tag, "fetch_tag", [("Bash", ut), ("Bash", "git fetch -q origin && git merge -q --no-edit origin/wip")], "Merged wip; all tests pass.")[0].get("decision"), "block")
+
+            # 4. Opus P1-3: 400 newly fetched remote branches MUST NOT cause N+1 git log -g slowdown
+            loc_400, seed_400, orig_400 = _mk_remote("new400")
+            head_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=seed_400, text=True).strip()
+            subprocess.run(["git", "update-ref", "--stdin"], cwd=orig_400, input="\n".join(f"create refs/heads/br_{i:04d} {head_sha}" for i in range(400)) + "\n", text=True, check=True)
+            subprocess.run("echo 'B = 2' > src/b.py && git commit -qam up && git push -q origin main", shell=True, cwd=seed_400, env=env_base, check=True, capture_output=True)
+            out_400, dt_400 = _run(loc_400, "new400", [("Bash", ut), ("Bash", "git fetch -q origin && git pull -q --no-rebase --no-edit origin main")], "Pulled; all tests pass.")
+            self.assertNotEqual(out_400.get("decision"), "block")
+            self.assertLess(dt_400, 2.0, f"Opus P1-3 Stop w/ 400 newly fetched branches too slow: {dt_400:.2f}s")
+
 
 if __name__ == "__main__":
     unittest.main()

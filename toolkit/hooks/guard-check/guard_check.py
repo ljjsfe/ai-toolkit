@@ -1097,6 +1097,54 @@ def _check_git_rule1(exp_tokens: list[str], cur_cwd: Path, repo_root: Path, has_
     return None
 
 
+def _extract_git_worktree_remove_paths(
+    rest: list[str], seg_cwd: Path, seg_vars: dict[str, str]
+) -> list[Path]:
+    """Return resolved worktree paths targeted by `git ... worktree remove <path>`."""
+    g_cwd = seg_cwd
+    gi = 0
+    while gi < len(rest):
+        gt = rest[gi]
+        if gt == "-C" and gi + 1 < len(rest):
+            g_p = Path(_expand_tilde(rest[gi + 1]))
+            g_cwd = g_p if g_p.is_absolute() else (g_cwd / g_p)
+            gi += 2
+            continue
+        if gt in ("-c", "--git-dir", "--work-tree") and gi + 1 < len(rest):
+            gi += 2
+            continue
+        if gt.startswith("-"):
+            gi += 1
+            continue
+        break
+    out: list[Path] = []
+    if gi + 1 < len(rest) and rest[gi] == "worktree" and rest[gi + 1] == "remove":
+        for wt_arg in _non_flag_args(rest[gi + 2 :]):
+            for cand_wt in _expand_shell_vars(wt_arg, seg_vars):
+                wt_p = Path(_expand_tilde(cand_wt))
+                if not wt_p.is_absolute():
+                    wt_p = g_cwd / wt_p
+                r_wt_p = _safe_resolve(wt_p)
+                if r_wt_p is not None:
+                    out.append(r_wt_p)
+    return out
+
+
+def _path_within_any(path: Path | None, roots: set[Path]) -> bool:
+    if path is None or not roots:
+        return False
+    rp = _safe_resolve(path)
+    if rp is None:
+        return False
+    for r in roots:
+        try:
+            rp.relative_to(r)
+            return True
+        except ValueError:
+            pass
+    return False
+
+
 def _check_global_cmd(
     cmd: str,
     repo_root: Path,
@@ -1120,7 +1168,9 @@ def _check_global_cmd(
             dirty_cache.append(bool(_git_dirty_files(repo_root)))
         return dirty_cache[0]
 
-    def _is_catastrophic_dir_target(raw_t: str, seg_cwd: Path, seg_vars: dict[str, str]) -> bool:
+    def _is_catastrophic_dir_target(
+        raw_t: str, seg_cwd: Path, seg_vars: dict[str, str], *, removed_wts: set[Path] | None = None
+    ) -> bool:
         for cand in _expand_shell_vars(raw_t, seg_vars):
             exp_t = _expand_tilde(cand)
             if exp_t in ("*", "**", "./*", "./**"):
@@ -1166,7 +1216,7 @@ def _check_global_cmd(
                 except ValueError:
                     pass
             if sess_common is not None:
-                if _safe_exists(rp_t / ".git") and _read_git_common_dir_fast(rp_t) == sess_common:
+                if rp_t not in (removed_wts or ()) and _safe_exists(rp_t / ".git") and _read_git_common_dir_fast(rp_t) == sess_common:
                     return True
                 main_wt = _safe_resolve(sess_common.parent)
                 if main_wt is not None:
@@ -1186,7 +1236,7 @@ def _check_global_cmd(
                             if not gd_p.is_absolute():
                                 gd_p = Path(ent.path) / gd_p
                             lwt = _safe_resolve(gd_p.parent)
-                            if lwt is not None:
+                            if lwt is not None and _safe_is_dir(lwt) and lwt not in (removed_wts or ()):
                                 try:
                                     lwt.relative_to(rp_t)
                                     return True
@@ -1215,6 +1265,7 @@ def _check_global_cmd(
     prev_find_roots: list[str] = []
     prev_find_secrets: list[str] = []
     prev_sep = ""
+    removed_wts: set[Path] = set()
     seg_iter = parsed_segments if parsed_segments is not None else iter_parsed_shell_segments(
         cmd, cwd=cwd or repo_root, repo_root=repo_root, folded_map=_folded_map
     )
@@ -1249,7 +1300,7 @@ def _check_global_cmd(
             for sn in prev_find_secrets:
                 return f"Blocked: deleting secret/key target `{sn}` via `find | xargs rm` is forbidden."
             for fr in prev_find_roots:
-                if _is_catastrophic_dir_target(fr, seg_cwd, seg_vars):
+                if _is_catastrophic_dir_target(fr, seg_cwd, seg_vars, removed_wts=removed_wts):
                     return f"Blocked: catastrophic `find {fr} | xargs rm` requires explicit human confirmation."
 
         in_file_texts = [_read_local_text_file(_expand_shell_vars(in_raw, seg_vars)[0], seg_cwd) for in_raw in input_redirs if in_raw]
@@ -1297,6 +1348,9 @@ def _check_global_cmd(
             if err:
                 return err
 
+        if prog == "git" and sep_after in ("&&", ";"):
+            removed_wts.update(_extract_git_worktree_remove_paths(rest, seg_cwd, seg_vars))
+
         if prog == "rm":
             is_rec_rm = any(
                 t == "--recursive" or (t.startswith("-") and not t.startswith("--") and ("r" in t[1:] or "R" in t[1:]))
@@ -1304,11 +1358,11 @@ def _check_global_cmd(
             )
             if is_rec_rm:
                 for raw_t in _non_flag_args(rest):
-                    if _is_catastrophic_dir_target(raw_t, seg_cwd, seg_vars):
+                    if _is_catastrophic_dir_target(raw_t, seg_cwd, seg_vars, removed_wts=removed_wts):
                         return f"Blocked: catastrophic recursive delete `{raw_t}` requires explicit human confirmation."
         if prog == "shred":
             for raw_t in _non_flag_args(rest):
-                if _is_secret_path(raw_t) or _is_catastrophic_dir_target(raw_t, seg_cwd, seg_vars):
+                if _is_secret_path(raw_t) or _is_catastrophic_dir_target(raw_t, seg_cwd, seg_vars, removed_wts=removed_wts):
                     return f"Blocked: `shred` on protected target `{raw_t}` is forbidden."
         if prog == "find":
             has_find_del = "-delete" in rest or any(_find_exec_is_pure_rm_placeholder(cl) for cl in _find_extract_exec_clauses(rest))
@@ -1316,7 +1370,7 @@ def _check_global_cmd(
                 for sec_n in _find_secret_names(rest):
                     return f"Blocked: `find` deleting secret/key target `{sec_n}` is forbidden."
                 for fr in _find_roots_before_predicates(rest):
-                    if _is_catastrophic_dir_target(fr, seg_cwd, seg_vars):
+                    if _is_catastrophic_dir_target(fr, seg_cwd, seg_vars, removed_wts=removed_wts):
                         return f"Blocked: catastrophic `find {fr} -delete` requires explicit human confirmation."
 
         if prog == "dropdb" or (prog == "mysqladmin" and "drop" in _non_flag_args(rest)):
@@ -2295,7 +2349,9 @@ def _run_tier0_gate(
             if is_rev:
                 continue
             is_ed_tr = t_name in EDIT_TOOLS or _is_mcp_apply_edits(t_name)
-            for _, raw_p in _extract_edit_targets(t_name, t_args, cwd=cwd, repo_root=repo_root):
+            for _, raw_p in _filter_container_dir_updates(
+                _extract_edit_targets(t_name, t_args, cwd=cwd, repo_root=repo_root), cwd, repo_root, ci=ci
+            ):
                 r = _resolve_rel(raw_p, cwd, repo_root, case_insensitive=ci)
                 if (
                     r
@@ -2453,6 +2509,23 @@ def _run_tier0_gate(
     return _allow(is_agy)
 
 
+def _filter_container_dir_updates(
+    targets: list[tuple[str, str]], cwd: Path, repo_root: Path, *, ci: bool
+) -> list[tuple[str, str]]:
+    """Drop container-directory `update` targets (e.g. `cp a.py src/orders/` -> `src/orders`) after H1/meta checks."""
+    resolved = [(m, rt, _resolve_rel(rt, cwd, repo_root, case_insensitive=ci)) for m, rt in targets]
+    update_rels = {r for m, _, r in resolved if m == "update" and r}
+    out: list[tuple[str, str]] = []
+    for m, rt, rel in resolved:
+        if m == "update" and rel:
+            p_t = repo_root if rel == "." else (repo_root / rel)
+            prefix = "" if rel == "." else (rel.rstrip("/") + "/")
+            if _safe_is_dir(p_t) or any(ur != rel and (rel == "." or ur.startswith(prefix)) for ur in update_rels):
+                continue
+        out.append((m, rt))
+    return out
+
+
 def _evaluate_for_root(
     *,
     repo_root: Path,
@@ -2576,6 +2649,7 @@ def _evaluate_for_root(
                     is_claude=is_claude,
                 )
 
+    targets = _filter_container_dir_updates(targets, cwd, repo_root, ci=ci)
     captured_outs = set((_read_receipt(gdir, sess_key) if sess_key else {}).get("captured_output_files", []))
     is_structured_edit_ev = tool_name in EDIT_TOOLS or _is_mcp_apply_edits(tool_name)
     prod_targets_tier0: list[str] = []
@@ -3149,6 +3223,17 @@ def evaluate(payload: dict) -> dict:
             pass
         return found
 
+    removed_wts_ev: set[Path] = set()
+    for seg_list in early_segs.values():
+        for s_info in seg_list:
+            if s_info.get("empty") or str(s_info.get("prog") or "") != "git":
+                continue
+            if str(s_info.get("sep_after") or "") not in ("&&", ";"):
+                continue
+            s_cwd = s_info["cwd"] if isinstance(s_info.get("cwd"), Path) else eff_cwd
+            s_vars: dict[str, str] = dict(s_info["env_vars"])  # type: ignore[arg-type]
+            removed_wts_ev.update(_extract_git_worktree_remove_paths(list(s_info["rest"]), s_cwd, s_vars))  # type: ignore[arg-type]
+
     root_groups: dict[Path, list[tuple[str, str]]] = {}
     fallback_root = cwd_managed if cwd_managed is not None else cwd_repo_root
     for mode, raw_t in targets:
@@ -3157,13 +3242,17 @@ def evaluate(payload: dict) -> dict:
             p = Path(_expand_tilde(raw_t))
             if not p.is_absolute():
                 p = eff_cwd / p
+            if mode == "delete" and _path_within_any(p, removed_wts_ev):
+                continue
             target_root = _find_managed_root_for_path(p)
             if target_root is None and mode == "delete" and _safe_is_dir(p):
                 if not _is_external_scratch_root_delete(p, [(mode, raw_t)]):
-                    nested_roots = _discover_nested_managed_roots(p)
+                    nested_roots = [nr for nr in _discover_nested_managed_roots(p) if not _path_within_any(nr, removed_wts_ev)]
                     if nested_roots:
                         for nr in nested_roots:
                             root_groups.setdefault(nr, []).append((mode, str(nr)))
+                        continue
+                    if removed_wts_ev and _discover_nested_managed_roots(p):
                         continue
         root_groups.setdefault(target_root if target_root is not None else fallback_root, []).append((mode, raw_t))
 

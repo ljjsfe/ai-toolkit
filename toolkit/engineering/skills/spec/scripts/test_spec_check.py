@@ -2557,6 +2557,24 @@ class ActiveHarnessKernelTests(unittest.TestCase):
             self.assertEqual(resolved_liv.resolve(), living.resolve())
             self.assertEqual(spec_check.change_deltas_merged(arch_dir, repo_root=None), [])
 
+    def test_b22e560_is_production_source_case_parity_and_drain_only_short_why(self) -> None:
+        """Regressions for b22e560 Carbon P2-2 and Opus P2-2."""
+        for p in ("Docs/architecture.svg", "docs", "tests", "Tests/helper.py", "E2E"):
+            self.assertFalse(spec_check.is_production_source(p), f"Carbon P2-2 FP: {p}")
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            ch = repo / "specs/changes/c1"; (ch / "specs/core").mkdir(parents=True)
+            (repo / "specs/index.md").write_text("# Specs\n", encoding="utf-8")
+            (ch / "proposal.md").write_text("# C1\n\n## Why\nLegacy\n\n## What changes\n- x\n\n## Non-goals\n- y\n\n## Decisions needing sign-off\nNone\n", encoding="utf-8")
+            reqs = "\n\n".join(f"### Requirement: [REQ-C-{i:03d}] R{i}\nThe system SHALL do {i}.\n\n#### Scenario: S{i}\n- **WHEN** x\n- **THEN** y" for i in range(105))
+            (ch / "specs/core/spec.md").write_text(f"## Purpose\nLegacy.\n\n## ADDED Requirements\n\n{reqs}\n", encoding="utf-8")
+            (ch / "tasks.md").write_text("## 1. Drain\n- [ ] 1.1 Drain " + " ".join(f"[REQ-C-{i:03d}]" for i in range(105)) + " — verify: pytest\n", encoding="utf-8")
+            for c in (["git", "init", "-qb", "main"], ["git", "config", "user.email", "t@e.com"], ["git", "config", "user.name", "T"], ["git", "add", "."], ["git", "commit", "-qm", "legacy"]):
+                subprocess.run(c, cwd=repo, check=True, capture_output=True)
+            errs, warns = spec_check.validate_change(ch, require_signoff=True, baseline_ref="HEAD")
+            self.assertEqual(errs, [], f"Opus P2-2 [DRAIN-ONLY] short Why errored: {errs}")
+            self.assertTrue(any("## Why is 6 chars" in w for w in warns), warns)
+
 
 if __name__ == "__main__":
     unittest.main()

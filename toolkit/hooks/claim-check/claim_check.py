@@ -530,9 +530,8 @@ def _iter_sentences(text: str):
         yield text[pos:], ""
 
 
-_GOVERNING_MODAL_PAT = (
-    r"\b(?:make\s+sure|ensure|be\s+sure|remember\s+to|need(?:s)?\s+to|should|must|verify\s+that|"
-    r"to\s+check\s+(?:that|if|whether)|(?:please|need\s+to|should|must|to)\s+confirm\s+(?:that|if|whether))\b"
+_PURE_MODAL_PAT = (
+    r"\b(?:remember\s+to|need(?:s)?\s+to|should|must)\b"
     r"|(?:请确保|确保|需要(?!的)|应该|务必|确认一下|先确认|合并前|发布前)"
 )
 _PRESENT_SUBORD_CHECK_PAT = (
@@ -542,9 +541,21 @@ _EXEMPT_ADVISORY_SPLIT_START_PAT = (
     r"^\s*(?:before\s+\w+ing|(?:did|have|has)\s+(?:a\s+|an\s+|the\s+)?(?:\w+\s+){0,2}check)\b"
 )
 _CLAUSE_GOV_VERB_PAT = (
-    r"\b(?:make(?:s)?\s+sure|ensures?|be\s+sure|verif(?:y|ies)\s+that|"
+    r"\b(?:make(?:s)?\s+sure|ensures?|be\s+sure|verif(?:y|ies)\s+(?:that|if|whether)|"
+    r"checks?\s+(?:that|if|whether)|"
     r"(?:please|need(?:s)?\s+to|should|must|to)\s+confirm\s+(?:that|if|whether)|confirms\s+(?:that|if|whether))\b"
 )
+
+
+def _governs_claim_object(text: str) -> bool:
+    """True when a clause-taking governance verb (`ensure`, `make sure`, `verifies that`) governs a build/test/CI claim."""
+    if re.search(r"\b(?:ran|did|made|performed)\s+(?:a\s+|an\s+|the\s+)?(?:\w+\s+){0,2}check\s+(?:whether|if|that)\b", text, re.I):
+        return False
+    m_g = re.search(_CLAUSE_GOV_VERB_PAT, text, re.I)
+    if m_g is None:
+        return False
+    tail = text[m_g.end() :]
+    return bool(CLAIM.search(tail) or VERIFICATION_CLAIM.search(tail))
 
 
 def _is_present_subord_check(text: str) -> bool:
@@ -659,9 +670,14 @@ def _has_claim_assertion(text: str, pattern: re.Pattern[str]) -> bool:
                     if j_prev < ci_start - 1 and sent_body[cl_ends[j_prev] : cl_starts[j_prev + 1]].strip() != ",":
                         break
                     prev_cl = cl_texts[j_prev].strip()
+                    is_adv_start = bool(
+                        ADVISORY_SENTENCE_RE.match(prev_cl)
+                        and not re.match(_EXEMPT_ADVISORY_SPLIT_START_PAT, prev_cl, re.I)
+                    )
                     if (
-                        (is_and_cl and ADVISORY_SENTENCE_RE.match(prev_cl) and not re.match(_EXEMPT_ADVISORY_SPLIT_START_PAT, prev_cl, re.I))
-                        or re.search(_CLAUSE_GOV_VERB_PAT, prev_cl, re.I)
+                        (is_and_cl and is_adv_start)
+                        or (is_adv_start and bool(re.search(_CLAUSE_GOV_VERB_PAT, prev_cl, re.I)))
+                        or _governs_claim_object(prev_cl)
                         or (re.match(r"^\s*(?:it|this|that)\s+", prev_cl, re.I) and _is_present_subord_check(prev_cl))
                     ):
                         comma_governed = True
@@ -675,9 +691,10 @@ def _has_claim_assertion(text: str, pattern: re.Pattern[str]) -> bool:
                     continue
                 if ADVISORY_PREFIX_RE.search(eff_prefix):
                     continue
-                if re.search(_GOVERNING_MODAL_PAT, left_prefix, re.I) and not (
-                    re.search(r"\b(?:that|which|who|when)\s+(?:\w+\s+){0,2}(?:must|should|need(?:s)?\s+to)\b", left_prefix, re.I)
-                    and not re.search(_CLAUSE_GOV_VERB_PAT, left_prefix, re.I)
+                if _governs_claim_object(left_prefix):
+                    continue
+                if re.search(_PURE_MODAL_PAT, left_prefix, re.I) and not re.search(
+                    r"\b(?:that|which|who|when)\s+(?:\w+\s+){0,2}(?:must|should|need(?:s)?\s+to)\b", left_prefix, re.I
                 ):
                     continue
             elif ADVISORY_SENTENCE_RE.match(full_clause) or ADVISORY_PREFIX_RE.search(raw_clause):

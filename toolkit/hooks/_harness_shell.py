@@ -32,6 +32,7 @@ from _harness_common import (
     HEREDOC_INTERPRETER_RE,
     INPUT_REDIRECT_RE,
     MAX_SHELL_PARSE_BYTES,
+    NON_PROD_PREFIXES,
     REDIRECT_RE,
     SCRATCH_TARGET_RE,
     SHELL_PROGS,
@@ -40,8 +41,10 @@ from _harness_common import (
     _expand_tilde,
     _find_managed_root_for_path,
     _is_ephemeral_or_ignored_path,
+    _is_production_source,
     _is_safe_env_template,
     _is_secret_path,
+    _is_test_dir_path,
     _norm_repo_rel,
     _read_git_common_dir_fast,
     _safe_exists,
@@ -2652,29 +2655,40 @@ def _extract_command_write_ops(
 
 
 def _sample_dir_copy_files(dir_path: Path, limit: int = 16, max_walk: int = 5000) -> list[Path]:
-    """Bounded file sample for large (>200-file) directory copies, prioritizing non-doc files."""
-    non_docs: list[Path] = []
+    """Bounded file sample for large (>200-file) directory copies, prioritizing production source files over tests/docs."""
+    prod: list[Path] = []
+    other: list[Path] = []
     docs: list[Path] = []
     walked = 0
     try:
         for root_s, dirs, fnames in os.walk(dir_path):
-            dirs[:] = sorted(d for d in dirs if d != ".git" and d not in EPHEMERAL_CLEANUP_DIRS)
+            dirs[:] = sorted(
+                (d for d in dirs if d != ".git" and d not in EPHEMERAL_CLEANUP_DIRS),
+                key=lambda d: (1 if _is_test_dir_path(f"{d.lower()}/") or f"{d.lower()}/".startswith(NON_PROD_PREFIXES) else 0, d),
+            )
             root_p = Path(root_s)
             for fn in sorted(fnames):
                 walked += 1
                 fp = root_p / fn
-                if fn.lower().endswith(DOC_SUFFIXES):
+                try:
+                    rel_sub = fp.relative_to(dir_path).as_posix()
+                except ValueError:
+                    rel_sub = fn
+                if _is_production_source(rel_sub, allow_companion_configs=True, repo_root=None):
+                    prod.append(fp)
+                    if len(prod) >= limit:
+                        return prod
+                elif fn.lower().endswith(DOC_SUFFIXES):
                     if len(docs) < limit:
                         docs.append(fp)
                 else:
-                    non_docs.append(fp)
-                    if len(non_docs) >= limit:
-                        return non_docs
+                    if len(other) < limit:
+                        other.append(fp)
                 if walked >= max_walk:
-                    return non_docs if non_docs else docs
+                    return prod if prod else (other if other else docs)
     except OSError:
         pass
-    return non_docs if non_docs else docs
+    return prod if prod else (other if other else docs)
 
 
 def _emit_copy_or_move_target(
