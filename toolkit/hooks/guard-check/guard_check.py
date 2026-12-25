@@ -125,8 +125,10 @@ from _harness_shell import (  # noqa: E402
     _DOCKER_GLOBAL_VALUE_FLAGS,
     _expand_shell_vars_rich as _expand_shell_vars,
     _extract_codex_exec_calls,
+    _expand_shell_glob,
     _extract_git_head_revert_paths_from_tokens,
     _unwrap_exec_runners,
+    _unwrap_python_module_tool,
     _extract_nested_shell_scripts,
     _extract_quoted_bracket_vals,
     _extract_redir_matches,
@@ -1369,7 +1371,7 @@ def _check_global_cmd(
             if err:
                 return err
 
-        if prog == "git" and sep_after == "&&" and not str(info.get("seg") or "").lstrip(" \t({").startswith("!"):
+        if prog == "git" and sep_after == "&&" and not info.get("is_negated") and not str(info.get("seg") or "").lstrip(" \t({").startswith("!"):
             removed_wts.update(_extract_git_worktree_remove_paths(rest, seg_cwd, seg_vars, allowed_worktrees=cmd_reg_wts))
 
         if prog == "rm":
@@ -1557,11 +1559,21 @@ def _extract_git_head_revert_paths(
             rev_paths, g_cwd = _extract_git_head_revert_paths_from_tokens(tokens, cur_cwd)
             if rev_paths:
                 seg_qv = _extract_quoted_bracket_vals(seg)
+                eff_rcwd = g_cwd or cur_cwd or Path.cwd()
                 for raw_p in rev_paths:
-                    if raw_p and "$" not in raw_p and (not _has_glob_meta(raw_p) or _is_literal_bracket_route(raw_p, quoted=(raw_p in seg_qv))):
-                        r = _resolve_rel(raw_p, g_cwd or cur_cwd or Path.cwd(), repo_root, case_insensitive=ci) if repo_root else _norm_repo_rel(raw_p)
-                        if r and r != "<inline-script-write>":
-                            reverted.add(r)
+                    if not raw_p or "$" in raw_p:
+                        continue
+                    if _has_glob_meta(raw_p) and not _is_literal_bracket_route(raw_p, quoted=(raw_p in seg_qv)):
+                        matches = _expand_shell_glob(raw_p, eff_rcwd)
+                        if matches:
+                            for mp in matches:
+                                r = _resolve_rel(mp, eff_rcwd, repo_root, case_insensitive=ci) if repo_root else _norm_repo_rel(mp)
+                                if r and r != "<inline-script-write>":
+                                    reverted.add(r)
+                        continue
+                    r = _resolve_rel(raw_p, eff_rcwd, repo_root, case_insensitive=ci) if repo_root else _norm_repo_rel(raw_p)
+                    if r and r != "<inline-script-write>":
+                        reverted.add(r)
                 continue
             if _extract_shell_write_targets(seg, cwd=cur_cwd, repo_root=repo_root):
                 only_reverts = False
@@ -2684,7 +2696,12 @@ def _evaluate_for_root(
                     continue
                 s_cwd = s_ent["cwd"] if isinstance(s_ent.get("cwd"), Path) else cmd_c
                 u_toks = _unwrap_exec_runners([str(t) for t in (s_ent.get("tokens") or [])])
+                py_m = _unwrap_python_module_tool(u_toks)
+                if py_m != u_toks and py_m and py_m[0] in ("ruff", "black", "isort"):
+                    u_toks = py_m
                 u_prog = Path(u_toks[0]).name if u_toks else ""
+                if "@" in u_prog and not u_prog.startswith("@"):
+                    u_prog = u_prog.split("@", 1)[0]
                 f_exts = _fmt_exts_map.get(u_prog)
                 for wm, wt in s_writes:
                     if wm != "update":
@@ -2698,11 +2715,28 @@ def _evaluate_for_root(
                         dir_fmt_exts[w_rel] = set(f_exts)
                     elif dir_fmt_exts[w_rel] is not None:
                         dir_fmt_exts[w_rel].update(f_exts)
+    def _ch_key(ch: Path) -> str:
+        rr, cr = _safe_resolve(repo_root), _safe_resolve(ch)
+        if rr is not None and cr is not None:
+            try:
+                return cr.relative_to(rr).as_posix()
+            except ValueError:
+                pass
+        return ch.name
+
+    validated_cache: dict[Path, list[str]] = {}
     declared_skip_hint: set[str] = set()
-    if dir_update_rels or any(m_d == "delete" for m_d, _ in targets):
+    if active and (dir_update_rels or any(m_d == "delete" for m_d, _ in targets)):
         for ch_h in active:
-            if ch_h.name not in same_turn_created:
+            if ch_h.name in same_turn_created or _ch_key(ch_h) in same_turn_created:
+                continue
+            if _is_legacy_stock_openspec(ch_h, repo_root):
                 declared_skip_hint.update(_change_declared_files(ch_h))
+            else:
+                errs_h = _validate_active_change(ch_h, baseline_ref=sess_base_head)
+                validated_cache[ch_h] = errs_h
+                if not errs_h:
+                    declared_skip_hint.update(_change_declared_files(ch_h))
     prod_targets_tier0: list[str] = []
     prod_targets_strict: list[str] = []
     def _sample_dir_prod_files(
@@ -2824,6 +2858,7 @@ def _evaluate_for_root(
         cur_dirty = _git_dirty_files(repo_root)
         if cur_dirty is not None:
             expanded_rev: set[str] = set()
+            has_dir_rev = False
             all_valid_rev = True
             for r in cur_reverted:
                 if r in cur_dirty:
@@ -2833,11 +2868,14 @@ def _evaluate_for_root(
                 dir_dirty = {f for f in cur_dirty if r == "." or f.startswith(prefix_r)}
                 p_rev = repo_root if r == "." else (repo_root / r)
                 if dir_dirty or _safe_is_dir(p_rev):
+                    has_dir_rev = True
                     expanded_rev.update(dir_dirty)
+                elif _git_file_exists_in_head(repo_root, r):
+                    continue
                 else:
                     all_valid_rev = False
                     break
-            if all_valid_rev and not any(_is_structural_boundary(f) for f in (expanded_rev | cur_reverted)):
+            if all_valid_rev and (expanded_rev or has_dir_rev) and not any(_is_structural_boundary(f) for f in (expanded_rev | cur_reverted)):
                 def _is_rev_match(p_val: str) -> bool:
                     return p_val in expanded_rev or any(
                         p_val == rv or rv == "." or p_val.startswith(rv.rstrip("/") + "/") for rv in cur_reverted
@@ -2870,15 +2908,6 @@ def _evaluate_for_root(
     if not active:
         return _run_tier0_gate(**tier0_kwargs)
 
-    def _ch_key(ch: Path) -> str:
-        rr, cr = _safe_resolve(repo_root), _safe_resolve(ch)
-        if rr is not None and cr is not None:
-            try:
-                return cr.relative_to(rr).as_posix()
-            except ValueError:
-                pass
-        return ch.name
-
     legacy_stock = [ch for ch in active if ch.name not in same_turn_created and _ch_key(ch) not in same_turn_created and _is_legacy_stock_openspec(ch, repo_root)]
     gated = [ch for ch in active if ch not in legacy_stock]
     if not gated:
@@ -2899,7 +2928,7 @@ def _evaluate_for_root(
         if ch.name in same_turn_created or ck in same_turn_created:
             blocking_errors.append((ch, f"Blocked: `changes/{ch.name}/` was created or given new open decisions in this same turn. Halt and present the proposal/decisions for explicit human sign-off before editing product code."))
             continue
-        errs = _validate_active_change(ch, baseline_ref=sess_base_head)
+        errs = validated_cache[ch] if ch in validated_cache else _validate_active_change(ch, baseline_ref=sess_base_head)
         if errs:
             blocking_errors.append((ch, f"Blocked: active `changes/{ch.name}/` is not approved/valid ({errs[0]})."))
         else:
@@ -3341,7 +3370,7 @@ def evaluate(payload: dict) -> dict:
             s_prog = str(s_info.get("prog") or "")
             s_cwd = s_info["cwd"] if isinstance(s_info.get("cwd"), Path) else eff_cwd
             s_vars: dict[str, str] = dict(s_info["env_vars"])  # type: ignore[arg-type]
-            if s_prog == "git" and sep_a == "&&" and not str(s_info.get("seg") or "").lstrip(" \t({").startswith("!"):
+            if s_prog == "git" and sep_a == "&&" and not s_info.get("is_negated") and not str(s_info.get("seg") or "").lstrip(" \t({").startswith("!"):
                 cur_rem.update(
                     _extract_git_worktree_remove_paths(list(s_info["rest"]), s_cwd, s_vars, allowed_worktrees=ev_reg_wts)  # type: ignore[arg-type]
                 )

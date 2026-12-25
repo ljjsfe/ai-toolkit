@@ -117,7 +117,10 @@ from _harness_shell import (  # noqa: E402
     _expand_shell_vars_rich,
     _extract_codex_exec_calls,
     _extract_docker_exec_inner,
+    _expand_shell_glob,
     _extract_git_head_revert_paths_from_tokens,
+    _has_glob_meta,
+    _unwrap_exec_runners,
     _extract_nested_shell_scripts,
     _extract_redir_matches,
     _git_subcommand_with_cwd,
@@ -457,10 +460,6 @@ _HOST_FLAG_PROGS = frozenset({
 _PKG_MGR_VALUE_FLAGS = frozenset({
     "-C", "--dir", "--prefix", "--filter", "-F", "--workspace", "-w", "--cwd",
 })
-_RUNNER_VALUE_FLAGS = frozenset({
-    "-p", "--package", "--extra", "--with", "--python", "--directory", "--project",
-    "--group", "--env-file", "-C", "--cwd", "--from", "-n", "--name", "-e", "--env",
-})
 _TASK_VALUE_FLAGS = frozenset({
     "-f", "--file", "--makefile", "--justfile", "--taskfile", "-C", "--directory", "-d", "--dir",
     "--working-dir", "-p", "--project", "--projects", "-P", "--filter", "-F", "--cwd", "-t", "--target", "--targets",
@@ -541,6 +540,12 @@ _CLAUSE_GOV_VERB_PAT = (
     r"\b(?:make(?:s)?\s+sure|ensures?|be\s+sure|verif(?:y|ies)\s+(?:that|if|whether)|"
     r"checks?\s+(?:that|if|whether)|"
     r"(?:please|need(?:s)?\s+to|should|must|to)\s+confirm\s+(?:that|if|whether)|confirms\s+(?:that|if|whether))\b"
+)
+
+
+_GATE_MODAL_CLAUSE_PAT = (
+    r"\b(?:branch(?:es)?|pr|prs|pull\s+requests?|merge\s+requests?|ci|pipeline)\s+"
+    r"(?:must|should|need(?:s)?\s+to|has\s+to|have\s+to)\b"
 )
 
 
@@ -676,13 +681,7 @@ def _has_claim_assertion(text: str, pattern: re.Pattern[str]) -> bool:
                         or (is_adv_start and bool(re.search(_CLAUSE_GOV_VERB_PAT, prev_cl, re.I)))
                         or _governs_claim_object(prev_cl)
                         or (re.match(r"^\s*(?:it|this|that)\s+", prev_cl, re.I) and _is_present_subord_check(prev_cl))
-                        or (
-                            is_and_cl
-                            and j_prev > 0
-                            and sent_body[cl_ends[j_prev - 1] : cl_starts[j_prev]].strip() == ","
-                            and bool(re.match(r"^\s*to\s+[a-z]+(?:\s+[a-z]+){0,3}\s*$", cl_texts[j_prev - 1], re.I))
-                            and bool(re.search(r"\b(?:must|should|need(?:s)?\s+to|has\s+to|have\s+to)\b", prev_cl, re.I))
-                        )
+                        or (is_and_cl and bool(re.search(_GATE_MODAL_CLAUSE_PAT, prev_cl, re.I)))
                     ):
                         comma_governed = True
                         break
@@ -697,12 +696,7 @@ def _has_claim_assertion(text: str, pattern: re.Pattern[str]) -> bool:
                     continue
                 if _governs_claim_object(left_prefix):
                     continue
-                if (
-                    ci_start > 0
-                    and sent_body[cl_ends[ci_start - 1] : cl_starts[ci_start]].strip() == ","
-                    and re.match(r"^\s*to\s+[a-z]+(?:\s+[a-z]+){0,3}\s*$", cl_texts[ci_start - 1], re.I)
-                    and re.search(r"\b(?:must|should|need(?:s)?\s+to|has\s+to|have\s+to)\b", left_prefix, re.I)
-                ):
+                if re.search(_GATE_MODAL_CLAUSE_PAT, left_prefix, re.I):
                     continue
             elif ADVISORY_SENTENCE_RE.match(full_clause) or ADVISORY_PREFIX_RE.search(raw_clause):
                 continue
@@ -779,37 +773,16 @@ def _archive_segment_kind(seg: str) -> str:
 
 
 def _unwrap_transparent_runners(toks: list[str]) -> list[str]:
-    """Strip common transparent command runners (`uv run`, `poetry run`, `npx`, `bundle exec`, `docker exec`)."""
+    """Strip common transparent command runners via shared `_harness_shell._unwrap_exec_runners` plus `nix`/`docker exec`."""
     u = list(toks)
-    sub_runners = {
-        "run": frozenset({"uv", "poetry", "pipenv", "rye", "conda", "pipx"}),
-        "exec": frozenset({"bundle", "npm", "pnpm", "yarn"}),
-        "dlx": frozenset({"yarn", "pnpm"}),
-    }
     for _ in range(4):
+        u2 = _unwrap_exec_runners(u)
+        if u2 != u:
+            u = u2
+            continue
         if len(u) < 2:
             break
         p0 = Path(u[0]).name
-        if u[1] in sub_runners and p0 in sub_runners[u[1]]:
-            idx = 2
-            while idx < len(u) and (u[idx].startswith("-") or (u[1] == "exec" and u[idx] == "--")):
-                if u[idx] == "--":
-                    idx += 1
-                    break
-                idx += 2 if u[idx] in _RUNNER_VALUE_FLAGS else 1
-            if idx < len(u):
-                u = u[idx:]
-                continue
-        if p0 in ("npx", "pnpx", "bunx", "uvx", "dotenv", "cross-env"):
-            idx = 1
-            while idx < len(u) and (u[idx].startswith("-") or (p0 == "dotenv" and u[idx] == "--") or (p0 == "cross-env" and "=" in u[idx])):
-                if u[idx] == "--":
-                    idx += 1
-                    break
-                idx += 2 if u[idx] in _RUNNER_VALUE_FLAGS else 1
-            if idx < len(u):
-                u = u[idx:]
-                continue
         if p0 == "nix" and u[1] in ("develop", "shell", "run"):
             idx_c = next((k for k in range(2, len(u) - 1) if u[k] in ("-c", "--command")), -1)
             if idx_c >= 0:
@@ -1359,6 +1332,13 @@ def _entry_filtered_writes(entry: dict[str, object]) -> list[tuple[str, str]]:
 
 
 def _is_doc_only_write_entry(entry: dict[str, object]) -> bool:
+    seg_s = str(entry.get("seg") or "")
+    if any(x in seg_s for x in ("$(", "`", "<(", ">(")):
+        return False
+    toks = _unwrap_transparent_runners([str(t) for t in (entry.get("tokens") or [])])
+    prog = Path(toks[0]).name if toks else ""
+    if prog == "mkdir" and not _entry_writes(entry):
+        return True
     fw = _entry_filtered_writes(entry)
     if not fw:
         return False
@@ -1368,12 +1348,11 @@ def _is_doc_only_write_entry(entry: dict[str, object]) -> bool:
         for _, t in fw
     ):
         return False
-    seg_s = str(entry.get("seg") or "")
-    if any(x in seg_s for x in ("$(", "`", "<(", ">(")):
+    if toks and ("/" in toks[0] and not toks[0].startswith(_SYSTEM_BIN_PREFIXES)):
         return False
-    toks = _unwrap_transparent_runners([str(t) for t in (entry.get("tokens") or [])])
-    prog = Path(toks[0]).name if toks else ""
-    return prog in ("", "cp", "mv", "tee", "cat", "echo", "printf", "touch")
+    if prog in SHELL_PROGS or prog.startswith("python") or prog in ("node", "ruby", "perl", "php", "eval"):
+        return False
+    return True
 
 
 def _entry_writes(entry: dict[str, object]) -> bool:
@@ -2608,8 +2587,15 @@ def _eval_verification_state(
                 continue
             r_paths, g_cwd = _extract_git_head_revert_paths_from_tokens(toks_r, ent.get("cwd") if isinstance(ent.get("cwd"), Path) else t_cwd)
             if r_paths:
+                eff_rc = g_cwd or t_cwd
                 for rp_raw in r_paths:
-                    reverted.add(_norm_turn_path(rp_raw, g_cwd or t_cwd, t_repo))
+                    if _has_glob_meta(rp_raw):
+                        gms = _expand_shell_glob(rp_raw, eff_rc)
+                        if gms:
+                            for gm in gms:
+                                reverted.add(_norm_turn_path(gm, eff_rc, t_repo))
+                            continue
+                    reverted.add(_norm_turn_path(rp_raw, eff_rc, t_repo))
                 continue
             if Path(toks_r[0]).name == "git":
                 sub_g = _git_subcommand_with_cwd(toks_r, None)

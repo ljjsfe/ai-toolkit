@@ -279,10 +279,28 @@ def _git_has_stash(repo_root: Path) -> bool:
         return False
 
 
-def _git_stash_oids(repo_root: Path, limit: int = 5) -> list[str]:
-    """Return top `limit` pre-existing stash commit OIDs (0 subprocesses when no stash exists)."""
+def _git_has_stash_ref(repo_root: Path) -> bool:
+    """True when `refs/stash` may exist (handles loose files, `packed-refs`, linked worktrees, and `reftable`)."""
     gdir = _git_dir_path(repo_root)
-    if gdir is None or not (gdir / "refs" / "stash").is_file():
+    if gdir is None:
+        return False
+    if _is_reftable_git_dir(gdir):
+        return True
+    cdir = _git_common_dir_path(repo_root)
+    for base_d in (gdir, cdir):
+        if base_d is None:
+            continue
+        if (base_d / "refs" / "stash").is_file():
+            return True
+        packed = base_d / "packed-refs"
+        if packed.is_file() and " refs/stash" in _safe_read_text(packed):
+            return True
+    return False
+
+
+def _git_stash_oids(repo_root: Path, limit: int = 5) -> list[str]:
+    """Return top `limit` pre-existing stash commit OIDs (0 subprocesses when no stash exists on files backend)."""
+    if not _git_has_stash_ref(repo_root):
         return []
     try:
         r = subprocess.run(
@@ -684,7 +702,7 @@ def _read_reflog_latest_subject_fast(
                     return parts[1].strip() if len(parts) == 2 else ""
         except OSError:
             continue
-    if has_logs_dir:
+    if has_logs_dir and not _is_reftable_git_dir(gdir):
         return ""
     try:
         rf = subprocess.run(
@@ -755,7 +773,7 @@ def _git_fetched_remote_shas(
             rparts = refname.split("/", 3)
             if refname not in allowed_refs and not (len(rparts) == 4 and _is_integration_branch(rparts[3])):
                 continue
-        if baseline_refs.get(refname) == sha:
+        if baseline_refs.get(refname) == sha or sha in fetched:
             fetched.add(sha)
             continue
         gs_raw = _read_reflog_latest_subject_fast(repo_root, gdir, common_dir, refname)
@@ -781,7 +799,23 @@ def _git_fetched_remote_shas(
                 m_src = re.search(r"\bof\s+(.+)$", desc)
                 src_raw = m_src.group(1) if m_src else desc
                 if src_raw and _is_self_fetch_source(src_raw, repo_root, self_dirs):
-                    continue
+                    # Git strips `.git` from bare sibling URLs in FETCH_HEAD (`of /tmp/x/repo` for `/tmp/x/repo.git`):
+                    # allow ONLY when a distinct sibling `<src>.git` dir actually owns `sha`.
+                    s_clean = src_raw[7:] if src_raw.startswith("file://") else src_raw
+                    sib_bare = Path(s_clean + ".git") if os.path.isabs(s_clean) else (repo_root / (s_clean + ".git"))
+                    sib_res = _safe_resolve(sib_bare)
+                    is_sibling_bare_hit = False
+                    if sib_res is not None and sib_res.is_dir() and sib_res not in self_dirs:
+                        try:
+                            chk_s = subprocess.run(
+                                ["git", "--git-dir", str(sib_res), "cat-file", "-e", f"{sha}^{{commit}}"],
+                                capture_output=True, check=False, timeout=1,
+                            )
+                            is_sibling_bare_hit = chk_s.returncode == 0
+                        except (OSError, subprocess.SubprocessError):
+                            is_sibling_bare_hit = False
+                    if not is_sibling_bare_hit:
+                        continue
                 if only_upstream_or_default:
                     m_br = re.search(r"\bbranch\s+'([^']+)'\s+of\b", desc)
                     if m_br is not None:

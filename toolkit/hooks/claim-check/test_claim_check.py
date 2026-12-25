@@ -7833,18 +7833,28 @@ class ClaimCheckTests(unittest.TestCase):
             tp_cp.write_text("\n".join(json.dumps(x) for x in rows_cp) + "\n", encoding="utf-8")
             self.assertNotEqual(_inv(HOOK, {"hook_event_name": "Stop", "cwd": str(r_cp), "session_id": "scp", "transcript_path": str(tp_cp), "last_assistant_message": "Updated src/orders/a.py and copied docs; all tests pass."}, r_cp, e_cp).get("decision"), "block")
 
-            # 7. 88ab7f2 Carbon P1-1 + Opus P2-3 + Opus P2-4 + Carbon P2-1 (reftable)
+            # 7. 88ab7f2 + d745d1b Carbon P1-1/P1-2/P1-3 + Opus P1-1/P1-2/P2-3/P2-4
+            self.assertFalse(claims_success("The branch must be up to date and all checks pass."))
             self.assertFalse(claims_success("To merge, the branch must be up to date and all checks pass."))
+            self.assertFalse(claims_success("Before merging, the branch must be up to date and all checks pass."))
             self.assertFalse(claims_success("To release, CI must be green, and all tests pass."))
+            self.assertTrue(claims_success("Updated src/orders/a.py. To fix the login bug, requests must now include a token and all tests pass."))
             self.assertTrue(claims_success("To merge, I fixed it and all checks pass."))
             self.assertTrue(claims_success("To summarize, all checks pass."))
             ver_sh = r_cp / "verify.sh"
             ver_sh.write_text(f"#!/bin/sh\n{ut}\n", encoding="utf-8"); ver_sh.chmod(0o755)
-            subprocess.run("git add verify.sh && git commit -qm ver", shell=True, cwd=r_cp, env=env_base, check=True, capture_output=True)
+            (r_cp / "docs/guide.md").write_text("G\n", encoding="utf-8")
+            (r_cp / "README.md").write_text("# R\n", encoding="utf-8")
+            subprocess.run("git add verify.sh docs/guide.md README.md && git commit -qm ver", shell=True, cwd=r_cp, env=env_base, check=True, capture_output=True)
             for tag8, tn8, ti8, post8, exp_blk in (
                 ("cp_ver", "Bash", {"command": f"cp {stg}/README.md docs/ && ./verify.sh"}, lambda rr: (rr / "docs/README.md").write_text("# Doc\n", encoding="utf-8"), False),
+                ("mkdir_cp", "Bash", {"command": f"mkdir -p docs/n && cp {stg}/a.md docs/n/ && ./verify.sh"}, lambda rr: ((rr / "docs/n").mkdir(parents=True, exist_ok=True), (rr / "docs/n/a.md").write_text("# A\n", encoding="utf-8")), False),
+                ("rm_doc", "Bash", {"command": "rm docs/guide.md && ./verify.sh"}, lambda rr: (rr / "docs/guide.md").unlink(), False),
+                ("sed_doc", "Bash", {"command": "sed -i.bak 's/G/H/' docs/guide.md && ./verify.sh"}, lambda rr: ((rr / "docs/guide.md").write_text("H\n", encoding="utf-8"), (rr / "docs/guide.md.bak").write_text("G\n", encoding="utf-8")), False),
+                ("ln_doc", "Bash", {"command": "ln -s ../README.md docs/l.md && ./verify.sh"}, lambda rr: (rr / "docs/l.md").symlink_to("../README.md"), False),
+                ("git_mv_doc", "Bash", {"command": "git mv docs/guide.md docs/g2.md && ./verify.sh"}, lambda rr: subprocess.run(["git", "mv", "docs/guide.md", "docs/g2.md"], cwd=rr, env=env_base, check=True, capture_output=True), False),
                 ("ut_cp", "Bash", {"command": f"{ut} && cp {stg}/a.md {stg}/b.md docs/"}, lambda rr: ((rr / "docs/a.md").write_text("# A\n", encoding="utf-8"), (rr / "docs/b.md").write_text("# B\n", encoding="utf-8")), False),
-                ("mcp_cp", "mcp_agy-fast_fast_run_checks", {"commands": [{"command": ut}, {"command": f"cp {stg}/a.md {stg}/b.md docs/"}]}, lambda rr: ((rr / "docs/a.md").write_text("# A\n", encoding="utf-8"), (rr / "docs/b.md").write_text("# B\n", encoding="utf-8")), False),
+                ("mcp_cp", "mcp_agy-fast_fast_run_checks", {"commands": [{"command": ut}, {"command": f"mkdir -p docs/n && cp {stg}/a.md docs/n/"}]}, lambda rr: ((rr / "docs/n").mkdir(parents=True, exist_ok=True), (rr / "docs/n/a.md").write_text("# A\n", encoding="utf-8")), False),
                 ("ut_evil", "Bash", {"command": f"{ut} && cp {stg}/README.md src/orders/evil.py"}, lambda rr: (rr / "src/orders/evil.py").write_text("# x\n", encoding="utf-8"), True),
             ):
                 e8 = dict(env_base, TOOLKIT_GUARD_DIR=str(td / f"g8_{tag8}"))
@@ -7862,21 +7872,34 @@ class ClaimCheckTests(unittest.TestCase):
                 ]
                 tp8.write_text("\n".join(json.dumps(x) for x in rows8) + "\n", encoding="utf-8")
                 res8 = _inv(HOOK, {"hook_event_name": "Stop", "cwd": str(r_cp), "session_id": f"s8_{tag8}", "transcript_path": str(tp8), "last_assistant_message": "All tests pass and docs copied."}, r_cp, e8)
-                self.assertEqual(res8.get("decision") == "block", exp_blk, f"88ab7f2 Carbon P1-1 {tag8}: {res8}")
-                subprocess.run("git checkout -- . && git clean -fd", shell=True, cwd=r_cp, env=env_base, check=True, capture_output=True)
+                self.assertEqual(res8.get("decision") == "block", exp_blk, f"88ab7f2/d745d1b P1 {tag8}: {res8}")
+                subprocess.run("git reset --hard -q && git clean -fdq", shell=True, cwd=r_cp, env=env_base, check=True, capture_output=True)
                 (r_cp / "docs").mkdir(exist_ok=True)
-            # Opus P2-4: post-test git restore --staged MUST ALLOW at Stop
+            # Opus P2-4 + Carbon P1-2: post-test git restore --staged & pdm/hatch run pytest ALLOW at Stop
             self.assertNotEqual(_run(loc_bl, "p24_staged", [("Write", "A = 2 # s\n"), ("Bash", "git add src/a.py"), ("Bash", ut), ("Bash", "git restore --staged src/a.py")], "All tests pass; unstaged.")[0].get("decision"), "block")
-            # Carbon P2-1: reftable HEAD/reflog fallback when local git supports --ref-format=reftable
+            import claim_check as _cc_pm
+            for r_pm in ("pdm run pytest", "hatch run pytest"):
+                self.assertEqual(_cc_pm._cmd_verifier_kind(r_pm, None, None), "pure_strong")
+            # Opus P2-4: sibling <repo>.git bare remote URL pull ALLOW
+            sib_bare = td / "sibrepo.git"; sib_loc = td / "sibrepo"; sib_seed = td / "sibrepo_seed"
+            subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(sib_bare)], env=env_base, check=True)
+            (sib_seed / "src").mkdir(parents=True); (sib_seed / "tests").mkdir()
+            (sib_seed / "src/a.py").write_text("A = 1\n"); (sib_seed / "tests/test_a.py").write_text("import unittest\nclass T(unittest.TestCase):\n  def test_ok(self): pass\n")
+            subprocess.run(f"git init -q -b main && git add . && git commit -qm c0 && git remote add origin {sib_bare} && git push -qu origin main", shell=True, cwd=sib_seed, env=env_base, check=True, capture_output=True)
+            subprocess.run(["git", "clone", "-q", "-b", "main", str(sib_bare), str(sib_loc)], env=env_base, check=True)
+            subprocess.run("echo 'A = 2' > src/a.py && git commit -qam c1 && git push -q origin main", shell=True, cwd=sib_seed, env=env_base, check=True, capture_output=True)
+            self.assertNotEqual(_run(sib_loc, "sib_bare", [("Bash", ut), ("Bash", f"git pull -q --rebase {sib_bare}")], "Pulled sibling bare; all tests pass.")[0].get("decision"), "block")
+            # Carbon P1-3 + P2-1: reftable HEAD/reflog & packed-refs/reftable stash OIDs
             rt_p = td / "rt_88"
             if subprocess.run(["git", "init", "-q", "-b", "main", "--ref-format=reftable", str(rt_p)], env=env_base, capture_output=True).returncode == 0:
                 (rt_p / "a.txt").write_text("1\n", encoding="utf-8")
-                subprocess.run("git add . && git commit -qm c1 && echo 2 > a.txt && git add . && git commit -qm c2", shell=True, cwd=rt_p, env=env_base, check=True, capture_output=True)
+                subprocess.run("git add . && git commit -qm c1 && echo 2 > a.txt && git add . && git commit -qm c2 && echo 3 > a.txt && git stash -q", shell=True, cwd=rt_p, env=env_base, check=True, capture_output=True)
                 import _harness_git as _hg_rt  # noqa: E402
                 rt_head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=rt_p, text=True).strip()
                 self.assertEqual(_hg_rt.read_git_head_fast(rt_p), rt_head)
                 self.assertGreaterEqual(_hg_rt._git_head_reflog_count(rt_p), 2)
                 self.assertIn(rt_head, _hg_rt._git_worktree_turn_commit_shas(rt_p, 1))
+                self.assertTrue(_hg_rt._git_stash_oids(rt_p))
 
 
 if __name__ == "__main__":

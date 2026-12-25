@@ -1297,73 +1297,143 @@ def _split_segments(cmd: str) -> list[str]:
     return [seg for seg, _, _, _ in _split_segments_with_scopes(cmd) if seg]
 
 
+_SHELL_RUNNER_VALUE_FLAGS = frozenset({
+    "-p", "--package", "--extra", "--with", "--python", "--directory", "--project",
+    "--group", "--env-file", "-C", "--cwd", "--from", "-n", "--name", "-e", "--env",
+})
+
+
+def _unwrap_exec_runners(tokens: list[str]) -> list[str]:
+    """Single-source transparent runner unwrapper (`uv run`, `poetry run`, `pdm/hatch run`, `npx`, `dotenv`, `cross-env`, `bundle/pnpm/yarn/npm exec`)."""
+    u = list(tokens)
+    sub_runners = {
+        "run": frozenset({"uv", "poetry", "pipenv", "rye", "pdm", "hatch", "conda", "pipx"}),
+        "exec": frozenset({"bundle", "npm", "pnpm", "yarn"}),
+        "dlx": frozenset({"yarn", "pnpm"}),
+    }
+    for _ in range(4):
+        if len(u) < 2:
+            break
+        p0 = Path(u[0]).name
+        if u[1] in sub_runners and p0 in sub_runners[u[1]]:
+            idx = 2
+            while idx < len(u) and (u[idx].startswith("-") or (u[1] == "exec" and u[idx] == "--")):
+                if u[idx] == "--":
+                    idx += 1
+                    break
+                idx += 2 if u[idx] in _SHELL_RUNNER_VALUE_FLAGS else 1
+            if idx < len(u):
+                # Preserve named project scripts like `hatch run test` / `pdm run lint` (otherwise `test` looks like POSIX `/bin/test`)
+                if u[1] == "run" and u[idx] in ("test", "tests", "lint", "check", "checks", "typecheck", "build", "ci", "verify"):
+                    break
+                u = u[idx:]
+                continue
+        if p0 in ("npx", "pnpx", "bunx", "uvx", "dotenv", "cross-env"):
+            idx = 1
+            while idx < len(u) and (
+                u[idx].startswith("-")
+                or (p0 == "dotenv" and u[idx] == "--")
+                or (p0 == "cross-env" and "=" in u[idx])
+            ):
+                if u[idx] == "--":
+                    idx += 1
+                    break
+                idx += 2 if u[idx] in _SHELL_RUNNER_VALUE_FLAGS else 1
+            if idx < len(u):
+                u = u[idx:]
+                continue
+        break
+    return u
+
+
+def _unwrap_python_module_tool(tokens: list[str]) -> list[str]:
+    """Unwrap `python[3[.x]] [flags] -m <mod> ...` to `[<mod>, ...]` for tool/formatter recognition."""
+    if not tokens:
+        return tokens
+    p0 = Path(tokens[0]).name
+    if not (p0.startswith("python") and (p0 == "python" or p0[6:7].isdigit())):
+        return tokens
+    i = 1
+    while i < len(tokens) and tokens[i].startswith("-"):
+        if tokens[i] == "-m" and i + 1 < len(tokens):
+            return tokens[i + 1 :]
+        i += 2 if tokens[i] in ("-W", "-X") else 1
+    return tokens
+
+
 def _strip_shell_wrappers(tokens: list[str]) -> list[str]:
-    """Strip shell keywords, `VAR=val` prefixes, and command wrappers using the declarative `_WRAPPER_SPEC` table."""
+    """Strip shell keywords, `VAR=val` prefixes, command wrappers (`_WRAPPER_SPEC`), and transparent runners."""
     toks = list(tokens)
-    i = 0
-    while i < len(toks):
-        tok = toks[i]
-        if tok in _SHELL_KEYWORDS:
-            i += 1
-            continue
-        if re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", tok):
-            i += 1
-            continue
-        base = Path(tok).name
-        if base == "env":
-            i += 1
-            while i < len(toks) and toks[i].startswith("-"):
-                opt = toks[i]
+    for _round in range(4):
+        i = 0
+        while i < len(toks):
+            tok = toks[i]
+            if tok in _SHELL_KEYWORDS:
                 i += 1
-                if opt == "-S" and i < len(toks):
-                    spliced = _shlex_tokens(toks[i])
-                    toks = toks[: i - 1] + spliced + toks[i + 1 :]
-                    i -= 1
-                    break
-                if opt.startswith("-S") and len(opt) > 2:
-                    spliced = _shlex_tokens(opt[2:])
-                    toks = toks[: i - 1] + spliced + toks[i:]
-                    i -= 1
-                    break
-                if opt.startswith("--split-string="):
-                    spliced = _shlex_tokens(opt.split("=", 1)[1])
-                    toks = toks[: i - 1] + spliced + toks[i:]
-                    i -= 1
-                    break
-                if opt in ("-u", "-C", "--chdir") and i < len(toks):
-                    i += 1
-            continue
-        if base == "command":
-            # `command -v`/`-V` is a read-only PATH lookup, NOT a command wrapper
-            j_c = i + 1
-            is_lookup = False
-            while j_c < len(toks) and toks[j_c].startswith("-"):
-                if toks[j_c] == "--":
-                    break
-                if any(c in ("v", "V") for c in toks[j_c][1:]):
-                    is_lookup = True
-                    break
-                j_c += 1
-            if is_lookup:
-                break
-        spec = _WRAPPER_SPEC.get(base)
-        if spec is not None:
-            has_opts, val_flags, has_dur = spec
-            i += 1
-            if has_opts:
+                continue
+            if re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", tok):
+                i += 1
+                continue
+            base = Path(tok).name
+            if base == "env":
+                i += 1
                 while i < len(toks) and toks[i].startswith("-"):
                     opt = toks[i]
-                    if opt == "--":
-                        i += 1
-                        break
                     i += 1
-                    if opt in val_flags and i < len(toks):
+                    if opt == "-S" and i < len(toks):
+                        spliced = _shlex_tokens(toks[i])
+                        toks = toks[: i - 1] + spliced + toks[i + 1 :]
+                        i -= 1
+                        break
+                    if opt.startswith("-S") and len(opt) > 2:
+                        spliced = _shlex_tokens(opt[2:])
+                        toks = toks[: i - 1] + spliced + toks[i:]
+                        i -= 1
+                        break
+                    if opt.startswith("--split-string="):
+                        spliced = _shlex_tokens(opt.split("=", 1)[1])
+                        toks = toks[: i - 1] + spliced + toks[i:]
+                        i -= 1
+                        break
+                    if opt in ("-u", "-C", "--chdir") and i < len(toks):
                         i += 1
-            if has_dur and i < len(toks) and re.match(r"^\d+(?:\.\d+)?[smhd]?$", toks[i]):
+                continue
+            if base == "command":
+                # `command -v`/`-V` is a read-only PATH lookup, NOT a command wrapper
+                j_c = i + 1
+                is_lookup = False
+                while j_c < len(toks) and toks[j_c].startswith("-"):
+                    if toks[j_c] == "--":
+                        break
+                    if any(c in ("v", "V") for c in toks[j_c][1:]):
+                        is_lookup = True
+                        break
+                    j_c += 1
+                if is_lookup:
+                    break
+            spec = _WRAPPER_SPEC.get(base)
+            if spec is not None:
+                has_opts, val_flags, has_dur = spec
                 i += 1
-            continue
-        break
-    return toks[i:]
+                if has_opts:
+                    while i < len(toks) and toks[i].startswith("-"):
+                        opt = toks[i]
+                        if opt == "--":
+                            i += 1
+                            break
+                        i += 1
+                        if opt in val_flags and i < len(toks):
+                            i += 1
+                if has_dur and i < len(toks) and re.match(r"^\d+(?:\.\d+)?[smhd]?$", toks[i]):
+                    i += 1
+                continue
+            break
+        rem = toks[i:]
+        unwrapped = _unwrap_exec_runners(rem)
+        if unwrapped == rem:
+            return rem
+        toks = unwrapped
+    return toks
 
 
 def _non_flag_args(tokens: list[str]) -> list[str]:
@@ -1871,15 +1941,36 @@ def _extract_git_head_revert_paths_from_tokens(
                     has_non_head_src = True
                 idx += 1
                 continue
-            if not after_dd and tok.startswith("-s") and len(tok) > 2 and not tok.startswith("--"):
-                if tok[2:] != "HEAD":
-                    has_non_head_src = True
+            if not after_dd and tok.startswith("-") and not tok.startswith("--"):
+                s_pos = tok.find("s", 1)
+                if s_pos != -1:
+                    pf = tok[1:s_pos]
+                    if "S" in pf:
+                        has_staged = True
+                    if "W" in pf:
+                        has_worktree = True
+                    src_v = tok[s_pos + 1 :]
+                    if src_v:
+                        if src_v != "HEAD":
+                            has_non_head_src = True
+                        idx += 1
+                    elif idx + 1 < len(sub_args):
+                        if sub_args[idx + 1] != "HEAD":
+                            has_non_head_src = True
+                        idx += 2
+                    else:
+                        idx += 1
+                    continue
+                if "S" in tok[1:]:
+                    has_staged = True
+                if "W" in tok[1:]:
+                    has_worktree = True
                 idx += 1
                 continue
-            if not after_dd and tok.startswith("-"):
-                if tok in ("-S", "--staged") or (not tok.startswith("--") and "S" in tok[1:]):
+            if not after_dd and tok.startswith("--"):
+                if tok == "--staged":
                     has_staged = True
-                if tok in ("-W", "--worktree") or (not tok.startswith("--") and "W" in tok[1:]):
+                elif tok == "--worktree":
                     has_worktree = True
                 idx += 1
                 continue
@@ -2464,13 +2555,26 @@ def _extract_git_write_ops(
             if not after_dd and tok in ("-s", "--source") and idx_rs + 1 < len(sub_args):
                 idx_rs += 2
                 continue
-            if not after_dd and tok.startswith("-s") and len(tok) > 2 and not tok.startswith("--"):
+            if not after_dd and tok.startswith("-") and not tok.startswith("--"):
+                s_pos = tok.find("s", 1)
+                if s_pos != -1:
+                    pf = tok[1:s_pos]
+                    if "S" in pf:
+                        has_staged = True
+                    if "W" in pf:
+                        has_worktree = True
+                    idx_rs += 1 if tok[s_pos + 1 :] else (2 if idx_rs + 1 < len(sub_args) else 1)
+                    continue
+                if "S" in tok[1:]:
+                    has_staged = True
+                if "W" in tok[1:]:
+                    has_worktree = True
                 idx_rs += 1
                 continue
-            if not after_dd and tok.startswith("-"):
-                if tok in ("-S", "--staged") or (not tok.startswith("--") and "S" in tok[1:]):
+            if not after_dd and tok.startswith("--"):
+                if tok == "--staged":
                     has_staged = True
-                if tok in ("-W", "--worktree") or (not tok.startswith("--") and "W" in tok[1:]):
+                elif tok == "--worktree":
                     has_worktree = True
                 idx_rs += 1
                 continue
@@ -2479,52 +2583,6 @@ def _extract_git_write_ops(
         if not (has_staged and not has_worktree):
             for t in pos_rs:
                 emit_fn("update", t, git_cwd)
-
-
-_SHELL_RUNNER_VALUE_FLAGS = frozenset({
-    "-p", "--package", "--extra", "--with", "--python", "--directory", "--project",
-    "--group", "--env-file", "-C", "--cwd", "--from", "-n", "--name", "-e", "--env",
-})
-
-
-def _unwrap_exec_runners(tokens: list[str]) -> list[str]:
-    """Unwrap transparent task/env runners (`uv run`, `poetry run`, `npx`, `bundle exec`, etc.) for command inspection."""
-    u = list(tokens)
-    sub_runners = {
-        "run": frozenset({"uv", "poetry", "pipenv", "rye", "pdm", "hatch", "conda", "pipx"}),
-        "exec": frozenset({"bundle", "npm", "pnpm", "yarn"}),
-        "dlx": frozenset({"yarn", "pnpm"}),
-    }
-    for _ in range(4):
-        if len(u) < 2:
-            break
-        p0 = Path(u[0]).name
-        if u[1] in sub_runners and p0 in sub_runners[u[1]]:
-            idx = 2
-            while idx < len(u) and (u[idx].startswith("-") or (u[1] == "exec" and u[idx] == "--")):
-                if u[idx] == "--":
-                    idx += 1
-                    break
-                idx += 2 if u[idx] in _SHELL_RUNNER_VALUE_FLAGS else 1
-            if idx < len(u):
-                u = u[idx:]
-                continue
-        if p0 in ("npx", "pnpx", "bunx", "uvx", "dotenv", "cross-env"):
-            idx = 1
-            while idx < len(u) and (
-                u[idx].startswith("-")
-                or (p0 == "dotenv" and u[idx] == "--")
-                or (p0 == "cross-env" and "=" in u[idx])
-            ):
-                if u[idx] == "--":
-                    idx += 1
-                    break
-                idx += 2 if u[idx] in _SHELL_RUNNER_VALUE_FLAGS else 1
-            if idx < len(u):
-                u = u[idx:]
-                continue
-        break
-    return u
 
 
 def _extract_command_write_ops(
@@ -2548,6 +2606,13 @@ def _extract_command_write_ops(
         prog = Path(u_toks[0]).name
         tokens = u_toks
         rest = u_toks[1:]
+    py_mod = _unwrap_python_module_tool(tokens)
+    if py_mod != tokens and py_mod and py_mod[0] in ("ruff", "black", "isort"):
+        prog = py_mod[0]
+        tokens = py_mod
+        rest = py_mod[1:]
+    if "@" in prog and not prog.startswith("@"):
+        prog = prog.split("@", 1)[0]
     if prog == "tee":
         for t in _non_flag_args(rest):
             if t == "-" or t.lower().endswith(CAPTURE_SUFFIXES):
@@ -2853,7 +2918,11 @@ def _emit_copy_or_move_target(
                     emit_concrete_fn("update", str(base_dst / ch.relative_to(src_abs)), base_cwd)
                     emitted_child = True
             elif is_recursive and not _safe_is_file(src_abs):
-                if _not_scratch_target(str(dest_abs), cwd=base_cwd, repo_root=repo_root):
+                src_name = Path(src).name
+                if prog_name == "mv" and src_name and src_name not in (".", "..") and _safe_is_file(dest_abs / src_name):
+                    emit_concrete_fn("update", str(dest_abs / src_name), base_cwd, allow_secret_outside=True)
+                    emitted_child = True
+                elif _not_scratch_target(str(dest_abs), cwd=base_cwd, repo_root=repo_root):
                     out.append(("update", "<inline-script-write>"))
             else:
                 src_name = Path(src).name
@@ -2876,7 +2945,7 @@ def _emit_copy_or_move_target(
             return
         if is_recursive and not _safe_is_file(src_abs):
             emit_concrete_fn("update", str(dest_abs), base_cwd, allow_secret_outside=True)
-            if _not_scratch_target(str(dest_abs), cwd=base_cwd, repo_root=repo_root):
+            if not (prog_name == "mv" and _safe_is_file(dest_abs)) and _not_scratch_target(str(dest_abs), cwd=base_cwd, repo_root=repo_root):
                 out.append(("update", "<inline-script-write>"))
             return
     emit_concrete_fn("update", str(dest_abs), base_cwd, allow_secret_outside=True)
@@ -2993,6 +3062,14 @@ def iter_parsed_shell_segments(
                     seg_env_vars.pop(m_kv.group(1), None)
 
             quoted_vals = _extract_quoted_bracket_vals(seg_no_redir, seg_env_vars, fmap)
+            is_negated = False
+            for _rt in raw_seg_toks:
+                if _rt == "!":
+                    is_negated = True
+                    break
+                if _rt in _SHELL_KEYWORDS:
+                    continue
+                break
             pre_tokens = _strip_shell_wrappers(raw_seg_toks)
             if fmap:
                 pre_tokens = [_unfold_small_literals(t, fmap) for t in pre_tokens]
@@ -3027,7 +3104,7 @@ def iter_parsed_shell_segments(
                     cwd_unknown = True
 
             yield {
-                "empty": False, "is_assign_only": False, "is_cd_op": is_cd_op,
+                "empty": False, "is_assign_only": False, "is_cd_op": is_cd_op, "is_negated": is_negated,
                 "seg": seg, "seg_clean": seg_clean_hd, "sep_after": sep_after,
                 "cwd": cur_cwd if is_cd_op else seg_cwd, "cwd_unknown": cwd_unknown,
                 "tokens": tokens, "prog": prog, "rest": rest, "env_vars": seg_env_vars,

@@ -4112,6 +4112,44 @@ class GuardCheckTests(unittest.TestCase):
                     # Declare all .py files -> `ruff format .` ALLOW despite undeclared app/page.ts
                     (r_88 / "specs/changes/c1/tasks.md").write_text("## File Plan\n- [Modify] src/bil/c.py\n- [Modify] src/auth/a.py\n- [Modify] src/auth/b.py\n- [Modify] src/ord/a.py\n- [Modify] src/ord/b.py\n- [Modify] src/ord/c.py\n- [Modify] src/ord/d.py\n\n## 1. Impl\n- [ ] 1.1 Do [REQ-BIL-001] — verify: pytest\n", encoding="utf-8")
                     self.assertEqual(self._run_hook({"hook_event_name": "PreToolUse", "session_id": "ok88_ruff_all", "tool_use_id": "t1", "transcript_path": str(tp_fx), "cwd": str(r_88), "tool_name": "Bash", "tool_input": {"command": "ruff format ."}}, td / "g_ok88_ruff_all"), {})
+
+                    # d745d1b Opus P1-3, P2-1/P2-3 & Carbon P1-1/P1-2/P2-1
+                    (r_88 / "src/auth/__init__.py").write_text("", encoding="utf-8")
+                    subprocess.run(["git", "add", "src/auth/__init__.py"], cwd=r_88, check=True, capture_output=True)
+                    subprocess.run(["git", "commit", "-qm", "initpy"], cwd=r_88, check=True, capture_output=True)
+                    (r_88 / "specs/changes/c1/tasks.md").write_text("## File Plan\n- [Modify] src/bil/c.py\n\n## 1. Impl\n- [ ] 1.1 Do [REQ-BIL-001] — verify: pytest\n", encoding="utf-8")
+                    (r_88 / "src/auth/a.py").write_text("A=3\n", encoding="utf-8")
+                    for cmd_okd in ("git restore src/auth/*.py", "git checkout -- src/auth/*.py", "git restore src/auth/a.py src/auth/__init__.py"):
+                        self.assertEqual(self._run_hook({"hook_event_name": "PreToolUse", "session_id": f"okd_{abs(hash(cmd_okd))}", "tool_use_id": "t1", "transcript_path": str(tp_fx), "cwd": str(r_88), "tool_name": "Bash", "tool_input": {"command": cmd_okd}}, td / f"g_okd_{abs(hash(cmd_okd))}"), {}, f"d745d1b glob revert denied: {cmd_okd}")
+                    for cmd_dnd in (
+                        "git restore -SWsHEAD~1 src/auth/",
+                        "python3 -m black src/auth/",
+                        "python3 -m ruff format src/auth/",
+                        "uvx ruff@latest format src/auth/",
+                        "uv run bash -c 'ruff format src/auth/'",
+                        "uv run python3 -c 'open(\".env\", \"w\").write(\"X=1\")'",
+                        "dotenv -e .env -- psql -c 'DROP TABLE users;'",
+                        "cross-env PGPASSWORD=s dropdb prod",
+                        "uv run bash -c 'rm -rf ~'",
+                        "pnpm exec docker compose down -v",
+                    ):
+                        self.assertEqual(self._run_hook({"hook_event_name": "PreToolUse", "session_id": f"dnd_{abs(hash(cmd_dnd))}", "tool_use_id": "t1", "transcript_path": str(tp_fx), "cwd": str(r_88), "tool_name": "Bash", "tool_input": {"command": cmd_dnd}}, td / f"g_dnd_{abs(hash(cmd_dnd))}").get("hookSpecificOutput", {}).get("permissionDecision"), "deny", f"d745d1b missed deny: {cmd_dnd}")
+                    # Unapproved sibling change c2 MUST NOT enter declared_skip_hint
+                    (r_88 / "specs/changes/c2/specs/pay").mkdir(parents=True)
+                    (r_88 / "specs/changes/c2/proposal.md").write_text("# Pay\n\n## Why\nMigrate payment settlement currency handling across regional gateways cleanly.\n\n## What changes\n- pay\n\n## Non-goals\n- bil\n\n## Decisions needing sign-off\n- [ ] [DEC-01] Pick gateway\n", encoding="utf-8")
+                    (r_88 / "specs/changes/c2/specs/pay/spec.md").write_text("## Purpose\nPay.\n\n## ADDED Requirements\n\n### Requirement: [REQ-PAY-001] R\nThe system SHALL settle.\n\n#### Scenario: S\n- **WHEN** x\n- **THEN** y\n", encoding="utf-8")
+                    (r_88 / "specs/changes/c2/tasks.md").write_text("## File Plan\n- [Modify] src/auth/*.py\n\n## 1. Impl\n- [ ] 1.1 Pay [REQ-PAY-001] — verify: pytest\n", encoding="utf-8")
+                    subprocess.run(["git", "add", "specs/changes/c2"], cwd=r_88, check=True, capture_output=True)
+                    subprocess.run(["git", "commit", "-qm", "c2"], cwd=r_88, check=True, capture_output=True)
+                    self.assertEqual(self._run_hook({"hook_event_name": "PreToolUse", "session_id": "c2_skip", "tool_use_id": "t1", "transcript_path": str(tp_fx), "cwd": str(r_88), "tool_name": "Bash", "tool_input": {"command": "ruff format src/"}}, td / "g_c2_skip").get("hookSpecificOutput", {}).get("permissionDecision"), "deny")
+                    # Carbon P2-1: `if ! git worktree remove`
+                    wt_p9 = td / "wt_p9"; wt_d9 = wt_p9 / "wt"; wt_p9.mkdir()
+                    subprocess.run(["git", "worktree", "add", "-q", "-b", "wb9", str(wt_d9)], cwd=web, check=True, capture_output=True)
+                    (wt_d9 / "d.txt").write_text("keep\n", encoding="utf-8")
+                    try:
+                        self.assertEqual(self._run_hook({"hook_event_name": "PreToolUse", "session_id": "ifneg9", "tool_use_id": "t1", "transcript_path": str(tp_fx), "cwd": str(web), "tool_name": "Bash", "tool_input": {"command": f"if ! git worktree remove {wt_d9} && rm -rf {wt_p9}; then :; fi"}}, td / "g_ifneg9").get("hookSpecificOutput", {}).get("permissionDecision"), "deny")
+                    finally:
+                        subprocess.run(["git", "worktree", "remove", "--force", str(wt_d9)], cwd=web, capture_output=True)
                 finally:
                     if wt_m.exists():
                         subprocess.run(["rm", "-rf", str(wt_m)], check=False)
