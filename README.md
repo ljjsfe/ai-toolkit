@@ -48,6 +48,7 @@ git clone https://github.com/ljjsfe/ai-toolkit && cd ai-toolkit
 ./install.sh claude|codex|agy|both|all         # dry run: prints what would change (`both` = claude+codex)
 ./install.sh claude --apply                    # install for Claude Code (toolkit, vendored and external skills)
 ./install.sh agy --apply                       # install for Google Antigravity
+python3 scripts/export_chat_bundles.py         # export 5 merged .md bundles + INSTRUCTIONS.md + .zip skills for Claude.ai & Gemini Gems
 ./install.sh claude --apply --replace-legacy   # also move your existing skills/rules to ~/.toolkit-backup/
 ./install.sh all --apply                       # new machine: all three harnesses
 ./install.sh claude --apply --no-external      # offline or toolkit-only: skip external installers
