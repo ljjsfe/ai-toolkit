@@ -118,8 +118,11 @@ from _harness_shell import (  # noqa: E402
     _extract_codex_exec_calls,
     _extract_docker_exec_inner,
     _expand_shell_glob,
+    _expand_simple_braces,
     _extract_git_head_revert_paths_from_tokens,
     _has_glob_meta,
+    _normalize_git_pathspec,
+    _normalize_tool_name,
     _unwrap_exec_runners,
     _extract_nested_shell_scripts,
     _extract_redir_matches,
@@ -543,10 +546,16 @@ _CLAUSE_GOV_VERB_PAT = (
 )
 
 
-_GATE_MODAL_CLAUSE_PAT = (
-    r"\b(?:branch(?:es)?|pr|prs|pull\s+requests?|merge\s+requests?|ci|pipeline)\s+"
-    r"(?:must|should|need(?:s)?\s+to|has\s+to|have\s+to)\b"
+_GATE_POLICY_CLAUSE_PAT = (
+    r"\b(?:branch(?:es)?|pr|prs|pull\s+requests?|merge\s+requests?|ci|commits?)\s+"
+    r"(?:must|need(?:s)?\s+to|has\s+to|have\s+to)\s+"
+    r"(?:be\s+(?:up\s+to\s+date|green|clean|approved|signed|rebased|synced|passing)|pass\b)"
 )
+
+
+def _is_gate_policy_clause(text: str) -> bool:
+    """True only for strict CI/merge-gate requirement prose (never `should` or `now`/`already` confidence claims)."""
+    return bool(re.search(_GATE_POLICY_CLAUSE_PAT, text, re.I) and not re.search(r"\b(?:now|already|finally)\b", text, re.I))
 
 
 def _governs_claim_object(text: str) -> bool:
@@ -681,7 +690,7 @@ def _has_claim_assertion(text: str, pattern: re.Pattern[str]) -> bool:
                         or (is_adv_start and bool(re.search(_CLAUSE_GOV_VERB_PAT, prev_cl, re.I)))
                         or _governs_claim_object(prev_cl)
                         or (re.match(r"^\s*(?:it|this|that)\s+", prev_cl, re.I) and _is_present_subord_check(prev_cl))
-                        or (is_and_cl and bool(re.search(_GATE_MODAL_CLAUSE_PAT, prev_cl, re.I)))
+                        or (is_and_cl and _is_gate_policy_clause(prev_cl))
                     ):
                         comma_governed = True
                         break
@@ -696,7 +705,7 @@ def _has_claim_assertion(text: str, pattern: re.Pattern[str]) -> bool:
                     continue
                 if _governs_claim_object(left_prefix):
                     continue
-                if re.search(_GATE_MODAL_CLAUSE_PAT, left_prefix, re.I):
+                if _is_gate_policy_clause(left_prefix):
                     continue
             elif ADVISORY_SENTENCE_RE.match(full_clause) or ADVISORY_PREFIX_RE.search(raw_clause):
                 continue
@@ -989,7 +998,7 @@ def _is_verification_segment(
     if not toks:
         return False
     raw_head = toks[0]
-    prog = Path(raw_head).name
+    prog = _normalize_tool_name(raw_head)
     rest = toks[1:]
 
     # Reject pure metadata, discovery, dry-run, and always-zero flags
@@ -1140,11 +1149,11 @@ def _is_verification_segment(
     if raw_head.startswith(("./", "../")) or ("/" in raw_head and not raw_head.startswith(_SYSTEM_BIN_PREFIXES)):
         return Path(raw_head).name not in ("spec_check.py", "check_indexes.py", "wsgi.py", "asgi.py")
 
-    # Category 6: Generic ecosystem CLIs invoked with an explicit verification subcommand (`ng test`, `dbt test`, `astro check`, `pixi run test`)
+    # Category 6: Generic ecosystem CLIs invoked with an explicit verification subcommand (`ng test`, `dbt test`, `astro check`, `pixi run test`, `hatch run dev:test`, `pdm run test:unit`)
     if prog not in _NON_VERIFY_SHELL_UTILS and prog not in _GENERIC_NON_VERIFY_PROGS:
         pos_u = [p.lower() for p in _non_flag_args(rest)]
-        if pos_u and not _is_non_verify_task_name(prog, pos_u[0]):
-            if any(p.split(":")[-1] in _GENERIC_VERIFY_SUBCMDS for p in pos_u[:2]):
+        if pos_u and not any(_is_non_verify_task_name(prog, p) for p in pos_u[:2]):
+            if any(part in _GENERIC_VERIFY_SUBCMDS for p in pos_u[:2] for part in p.split(":")):
                 return True
 
     return False
@@ -1161,7 +1170,7 @@ def _is_silent_verify_segment(seg: str) -> bool:
     u = _unwrap_transparent_runners(toks)
     if not u:
         return False
-    p = Path(u[0]).name
+    p = _normalize_tool_name(u[0])
     if p in ("go", "cargo"):
         args = _pos_args_skipping_flags(p, u[1:])
     else:
@@ -1331,13 +1340,19 @@ def _entry_filtered_writes(entry: dict[str, object]) -> list[tuple[str, str]]:
     return _filter_container_dir_updates(non_arch, cwd_e if isinstance(cwd_e, Path) else None)
 
 
+_DOC_COMPANION_PROGS = frozenset({
+    "", "cp", "mv", "rm", "unlink", "ln", "sed", "gsed", "tee", "cat",
+    "echo", "printf", "touch", "mkdir", "rmdir", "chmod", "sleep",
+})
+
+
 def _is_doc_only_write_entry(entry: dict[str, object]) -> bool:
     seg_s = str(entry.get("seg") or "")
     if any(x in seg_s for x in ("$(", "`", "<(", ">(")):
         return False
     toks = _unwrap_transparent_runners([str(t) for t in (entry.get("tokens") or [])])
     prog = Path(toks[0]).name if toks else ""
-    if prog == "mkdir" and not _entry_writes(entry):
+    if prog in ("mkdir", "rmdir", "chmod", "sleep") and not _entry_writes(entry):
         return True
     fw = _entry_filtered_writes(entry)
     if not fw:
@@ -1350,9 +1365,12 @@ def _is_doc_only_write_entry(entry: dict[str, object]) -> bool:
         return False
     if toks and ("/" in toks[0] and not toks[0].startswith(_SYSTEM_BIN_PREFIXES)):
         return False
-    if prog in SHELL_PROGS or prog.startswith("python") or prog in ("node", "ruby", "perl", "php", "eval"):
-        return False
-    return True
+    if prog in _DOC_COMPANION_PROGS:
+        return True
+    if prog == "git":
+        sub_d = _git_subcommand_with_cwd(toks, None)
+        return bool(sub_d and sub_d[0] in ("mv", "rm"))
+    return False
 
 
 def _entry_writes(entry: dict[str, object]) -> bool:
@@ -2032,7 +2050,7 @@ def _cmd_verifier_kind(cmd: str, cwd: Path | None, repo_root: Path | None, _dept
                         saw_pre_mut = True
                 elif all(k in ("pure_strong", "chained_strong", "script_verif") for k in nk):
                     strong_tail = False
-                    script_tail = (not saw_pre_mut) and not any(k == "chained_strong" for k in nk)
+                    script_tail = True
                     saw_pre_mut = True
                 else:
                     strong_tail = False
@@ -2042,7 +2060,7 @@ def _cmd_verifier_kind(cmd: str, cwd: Path | None, repo_root: Path | None, _dept
                 sk_sh = _script_verifier_kind(toks, hd_body)
                 if sk_sh == "script_verif":
                     strong_tail = False
-                    script_tail = not saw_pre_mut
+                    script_tail = True
                     saw_pre_mut = True
                 else:
                     strong_tail = False
@@ -2054,7 +2072,7 @@ def _cmd_verifier_kind(cmd: str, cwd: Path | None, repo_root: Path | None, _dept
             if not _is_pure_print_script(prog, u[1:] if u else [], stdin_code=hd_body):
                 strong_tail = False
                 if sk == "script_verif":
-                    script_tail = not saw_pre_mut
+                    script_tail = True
                     saw_pre_mut = True
                 else:
                     script_tail = False
@@ -2589,13 +2607,16 @@ def _eval_verification_state(
             if r_paths:
                 eff_rc = g_cwd or t_cwd
                 for rp_raw in r_paths:
-                    if _has_glob_meta(rp_raw):
-                        gms = _expand_shell_glob(rp_raw, eff_rc)
-                        if gms:
-                            for gm in gms:
-                                reverted.add(_norm_turn_path(gm, eff_rc, t_repo))
-                            continue
-                    reverted.add(_norm_turn_path(rp_raw, eff_rc, t_repo))
+                    for bp in _expand_simple_braces(rp_raw):
+                        norm_p, norm_cwd = _normalize_git_pathspec(bp, eff_rc, t_repo)
+                        eff_p_c = norm_cwd or eff_rc
+                        if _has_glob_meta(norm_p):
+                            gms = _expand_shell_glob(norm_p, eff_p_c)
+                            if gms:
+                                for gm in gms:
+                                    reverted.add(_norm_turn_path(gm, eff_p_c, t_repo))
+                                continue
+                        reverted.add(_norm_turn_path(norm_p, eff_p_c, t_repo))
                 continue
             if Path(toks_r[0]).name == "git":
                 sub_g = _git_subcommand_with_cwd(toks_r, None)
@@ -3452,10 +3473,21 @@ def _extract_git_head_revert_paths_from_seg(seg: str, cur_cwd: Path | None) -> l
         return []
     toks = _strip_shell_wrappers_and_keywords(_shlex_tokens(seg))
     raw_paths, g_cwd = _extract_git_head_revert_paths_from_tokens(toks, cur_cwd)
+    eff_rc = g_cwd or cur_cwd
     out: list[str] = []
     for p_raw in raw_paths:
-        p_obj = Path(_expand_tilde(p_raw))
-        out.append(str(g_cwd / p_obj) if (g_cwd is not None and not p_obj.is_absolute()) else p_raw)
+        for bp in _expand_simple_braces(p_raw):
+            norm_p, norm_cwd = _normalize_git_pathspec(bp, eff_rc, _find_managed_root(eff_rc) if eff_rc else None)
+            base_c = norm_cwd or eff_rc
+            if _has_glob_meta(norm_p):
+                gms = _expand_shell_glob(norm_p, base_c)
+                if gms:
+                    for gm in gms:
+                        p_obj = Path(_expand_tilde(gm))
+                        out.append(str(base_c / p_obj) if (base_c is not None and not p_obj.is_absolute()) else gm)
+                    continue
+            p_obj = Path(_expand_tilde(norm_p))
+            out.append(str(base_c / p_obj) if (base_c is not None and not p_obj.is_absolute()) else norm_p)
     return out
 
 
@@ -3707,6 +3739,7 @@ def _check_reconciled_file_plan_and_tier0(
     has_unbounded_legacy = False
     degraded_undeclared_slugs: list[str] = []
     open_dec_slugs: list[str] = []
+    open_dec_fp_by_slug: list[tuple[str, set[str]]] = []
     same_turn_set = same_turn_created_proposals or set()
     rr_fp = _safe_resolve(repo_root) or repo_root
 
@@ -3721,6 +3754,9 @@ def _check_reconciled_file_plan_and_tier0(
             ch_rel = ch.name
         if ch.name in same_turn_set or ch_rel in same_turn_set or _proposal_has_open_decisions(prop):
             open_dec_slugs.append(ch.name)
+            dec_unapp = _change_declared_files(ch)
+            if dec_unapp:
+                open_dec_fp_by_slug.append((ch.name, dec_unapp))
             continue
         declared = _change_declared_files(ch)
         has_open_tasks = False
@@ -3752,6 +3788,20 @@ def _check_reconciled_file_plan_and_tier0(
     def _is_already_reconciled(rel: str) -> bool:
         h = _file_sha256(repo_root / rel)
         return bool(reconciled_prod.get(rel) and h == reconciled_prod.get(rel))
+
+    if open_dec_fp_by_slug:
+        for slug_u, dec_u in open_dec_fp_by_slug:
+            hit_u = sorted(
+                rel for rel in newly_dirty
+                if not _is_already_reconciled(rel)
+                and (_is_prod_source_path(rel, repo_root=repo_root) or _is_structural_boundary(rel))
+                and _file_plan_matches(rel, dec_u)
+            )
+            if hit_u:
+                return (
+                    f"Ground-truth git check blocked: {', '.join(hit_u)} changed under unapproved "
+                    f"`changes/{slug_u}/` (awaiting human `[DEC-NN]` sign-off). Revert or obtain sign-off first."
+                )
 
     if in_progress_fp_slugs:
         unlisted: list[str] = []

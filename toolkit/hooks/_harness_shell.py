@@ -1300,48 +1300,114 @@ def _split_segments(cmd: str) -> list[str]:
 _SHELL_RUNNER_VALUE_FLAGS = frozenset({
     "-p", "--package", "--extra", "--with", "--python", "--directory", "--project",
     "--group", "--env-file", "-C", "--cwd", "--from", "-n", "--name", "-e", "--env",
+    "--filter", "-F", "--dir", "--prefix", "--workspace", "-w", "-f", "--file", "-v", "--var",
+})
+_VERIFY_SCRIPT_NAMES = frozenset({
+    "test", "tests", "check", "checks", "lint", "typecheck", "verify",
+    "validate", "ci", "e2e", "audit", "vet", "build", "compile",
 })
 
 
+def _normalize_tool_name(raw: str) -> str:
+    """Normalize scoped/version-pinned tool tokens (`ruff@latest`, `black==24.1`, `@biomejs/biome@1.9.0`, `vitest@2`)."""
+    name = raw
+    if name.startswith("@") and "/" in name:
+        name = name.split("/", 1)[1]
+    else:
+        name = Path(name).name
+    for sep in ("@", "==", ">=", "<=", "~=", "!="):
+        if sep in name and not name.startswith(sep):
+            name = name.split(sep, 1)[0]
+    return name
+
+
+def _expand_simple_braces(word: str, limit: int = 32) -> list[str]:
+    """Expand a single non-nested shell brace list (`src/auth/{a,b}.py` -> `['src/auth/a.py', 'src/auth/b.py']`)."""
+    lb = word.find("{")
+    if lb == -1:
+        return [word]
+    rb = word.find("}", lb + 1)
+    if rb == -1 or "{" in word[lb + 1 : rb]:
+        return [word]
+    inner = word[lb + 1 : rb]
+    if "," not in inner:
+        return [word]
+    parts = inner.split(",")
+    if len(parts) > limit:
+        return [word]
+    pre, suf = word[:lb], word[rb + 1 :]
+    return [f"{pre}{p}{suf}" for p in parts]
+
+
+def _normalize_git_pathspec(raw_p: str, git_cwd: Path | None, repo_root: Path | None) -> tuple[str, Path | None]:
+    """Strip Git `:/` or `:(top)` root pathspec prefix and resolve relative to `repo_root`."""
+    if raw_p.startswith(":/"):
+        return (raw_p[2:] or "."), (repo_root or git_cwd)
+    if raw_p.startswith(":(top)"):
+        return (raw_p[6:] or "."), (repo_root or git_cwd)
+    return raw_p, git_cwd
+
+
 def _unwrap_exec_runners(tokens: list[str]) -> list[str]:
-    """Single-source transparent runner unwrapper (`uv run`, `poetry run`, `pdm/hatch run`, `npx`, `dotenv`, `cross-env`, `bundle/pnpm/yarn/npm exec`)."""
+    """Single-source transparent runner unwrapper supporting leading flags, `uv tool run`, `bun x`, `dotenv run`, and colon-scoped `hatch`/`pdm` scripts."""
     u = list(tokens)
     sub_runners = {
         "run": frozenset({"uv", "poetry", "pipenv", "rye", "pdm", "hatch", "conda", "pipx"}),
         "exec": frozenset({"bundle", "npm", "pnpm", "yarn"}),
         "dlx": frozenset({"yarn", "pnpm"}),
     }
+    sub_progs = frozenset({"uv", "poetry", "pipenv", "rye", "pdm", "hatch", "conda", "pipx", "bundle", "npm", "pnpm", "yarn", "bun"})
     for _ in range(4):
         if len(u) < 2:
             break
         p0 = Path(u[0]).name
-        if u[1] in sub_runners and p0 in sub_runners[u[1]]:
-            idx = 2
-            while idx < len(u) and (u[idx].startswith("-") or (u[1] == "exec" and u[idx] == "--")):
-                if u[idx] == "--":
-                    idx += 1
-                    break
-                idx += 2 if u[idx] in _SHELL_RUNNER_VALUE_FLAGS else 1
-            if idx < len(u):
-                # Preserve named project scripts like `hatch run test` / `pdm run lint` (otherwise `test` looks like POSIX `/bin/test`)
-                if u[1] == "run" and u[idx] in ("test", "tests", "lint", "check", "checks", "typecheck", "build", "ci", "verify"):
-                    break
-                u = u[idx:]
-                continue
         if p0 in ("npx", "pnpx", "bunx", "uvx", "dotenv", "cross-env"):
             idx = 1
             while idx < len(u) and (
                 u[idx].startswith("-")
-                or (p0 == "dotenv" and u[idx] == "--")
+                or (p0 == "dotenv" and u[idx] in ("--", "run"))
                 or (p0 == "cross-env" and "=" in u[idx])
             ):
                 if u[idx] == "--":
                     idx += 1
                     break
+                if p0 == "dotenv" and u[idx] == "run":
+                    idx += 1
+                    continue
                 idx += 2 if u[idx] in _SHELL_RUNNER_VALUE_FLAGS else 1
             if idx < len(u):
                 u = u[idx:]
                 continue
+        if p0 in sub_progs:
+            j = 1
+            while j < len(u) and u[j].startswith("-"):
+                if u[j] == "--":
+                    j = len(u)
+                    break
+                j += 2 if u[j] in _SHELL_RUNNER_VALUE_FLAGS else 1
+            if j < len(u):
+                sub_w = u[j]
+                idx = -1
+                is_run_sub = False
+                if p0 == "uv" and sub_w == "tool" and j + 1 < len(u) and u[j + 1] == "run":
+                    idx = j + 2
+                elif p0 == "bun" and sub_w == "x":
+                    idx = j + 1
+                elif sub_w in sub_runners and p0 in sub_runners[sub_w]:
+                    idx = j + 1
+                    is_run_sub = (sub_w == "run")
+                if idx >= 0:
+                    while idx < len(u) and (u[idx].startswith("-") or (sub_w == "exec" and u[idx] == "--")):
+                        if u[idx] == "--":
+                            idx += 1
+                            break
+                        idx += 2 if u[idx] in _SHELL_RUNNER_VALUE_FLAGS else 1
+                    if idx < len(u):
+                        # Preserve named project scripts like `hatch run dev:test`, `hatch run py312:test`, `pdm run e2e`, `pdm run test:unit`
+                        if is_run_sub and any(part in _VERIFY_SCRIPT_NAMES for part in u[idx].lower().split(":")):
+                            break
+                        u = u[idx:]
+                        continue
         break
     return u
 
@@ -1371,7 +1437,7 @@ def _strip_shell_wrappers(tokens: list[str]) -> list[str]:
             if tok in _SHELL_KEYWORDS:
                 i += 1
                 continue
-            if re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", tok):
+            if re.match(r"^[A-Za-z_][A-Za-z0-9_]*=(?!=)", tok):
                 i += 1
                 continue
             base = Path(tok).name
@@ -1999,7 +2065,10 @@ def _effective_capture_prog(tokens: list[str]) -> str:
         break
     if not toks:
         return ""
-    prog = Path(toks[0]).name
+    toks = _unwrap_exec_runners(toks)
+    if not toks:
+        return ""
+    prog = _normalize_tool_name(toks[0])
     if re.match(r"^python(?:\d+(?:\.\d+)*)?$", prog):
         idx = 1
         while idx < len(toks):
@@ -2505,16 +2574,21 @@ def _extract_git_write_ops(
     emit_fn: Callable[..., None],
     emit_copy_fn: Callable[..., None],
     out: list[tuple[str, str]],
+    repo_root: Path | None = None,
 ) -> None:
     sub = _git_subcommand_with_cwd(tokens, seg_cwd)
     if not sub:
         return
     sub_name, sub_args, git_cwd = sub
+    def _emit_git_paths(mode_g: str, raw_list: list[str], *, recurse_delete: bool = False) -> None:
+        for raw_t in raw_list:
+            for bt in _expand_simple_braces(raw_t):
+                nt, ncwd = _normalize_git_pathspec(bt, git_cwd, repo_root)
+                emit_fn(mode_g, nt, ncwd, recurse_delete=recurse_delete)
     if sub_name == "rm":
         if "--cached" in sub_args:
             return
-        for t in _non_flag_args(sub_args):
-            emit_fn("delete", t, git_cwd, recurse_delete=True)
+        _emit_git_paths("delete", _non_flag_args(sub_args), recurse_delete=True)
     elif sub_name == "mv":
         pos = _non_flag_args(sub_args)
         if len(pos) >= 2:
@@ -2531,13 +2605,11 @@ def _extract_git_write_ops(
             out.append(("update", "<inline-script-write>"))
     elif sub_name == "checkout":
         if "--" in sub_args:
-            for t in sub_args[sub_args.index("--") + 1 :]:
-                emit_fn("update", t, git_cwd)
+            _emit_git_paths("update", sub_args[sub_args.index("--") + 1 :])
         elif not any(t in ("-b", "-B", "--orphan") for t in sub_args):
             pos_co = _non_flag_args(sub_args)
             if len(pos_co) >= 2:
-                for t in pos_co[1:]:
-                    emit_fn("update", t, git_cwd)
+                _emit_git_paths("update", pos_co[1:])
     elif sub_name in ("update-index", "read-tree", "update-ref", "commit-tree"):
         out.append(("update", "<inline-script-write>"))
     elif sub_name == "reset" and any(t in ("--hard", "--merge", "--keep") for t in sub_args):
@@ -2581,8 +2653,7 @@ def _extract_git_write_ops(
             pos_rs.append(tok)
             idx_rs += 1
         if not (has_staged and not has_worktree):
-            for t in pos_rs:
-                emit_fn("update", t, git_cwd)
+            _emit_git_paths("update", pos_rs)
 
 
 def _extract_command_write_ops(
@@ -2611,8 +2682,7 @@ def _extract_command_write_ops(
         prog = py_mod[0]
         tokens = py_mod
         rest = py_mod[1:]
-    if "@" in prog and not prog.startswith("@"):
-        prog = prog.split("@", 1)[0]
+    prog = _normalize_tool_name(tokens[0]) if tokens else prog
     if prog == "tee":
         for t in _non_flag_args(rest):
             if t == "-" or t.lower().endswith(CAPTURE_SUFFIXES):
@@ -2720,6 +2790,13 @@ def _extract_command_write_ops(
             else:
                 out.append(("update", "<inline-script-write>"))
     elif (
+        (prog == "uv" and _non_flag_args(rest)[:1] == ["format"] and not any(t in ("--check", "--diff", "--help", "-h") for t in rest))
+        or (prog == "hatch" and _non_flag_args(rest)[:1] == ["fmt"] and not any(t in ("--check", "--diff", "--help", "-h") for t in rest))
+    ):
+        pos_uf = _non_flag_args(rest)[1:]
+        for t in (pos_uf if pos_uf else ["."]):
+            emit_fn("update", t, seg_cwd)
+    elif (
         (prog == "cargo" and _non_flag_args(rest)[:1] == ["fmt"] and not any(t in ("--check", "--help", "-h") for t in rest))
         or (prog == "go" and _non_flag_args(rest)[:1] == ["fmt"] and not any(t in ("--help", "-h") for t in rest))
         or (prog == "dart" and _non_flag_args(rest)[:1] == ["format"] and not any(t in ("--output=none", "-o", "--help", "-h") for t in rest))
@@ -2787,7 +2864,7 @@ def _extract_command_write_ops(
                     emit_fn("update", t[2:], seg_cwd, allow_secret_outside=True)
             i_w += 1
     elif prog == "git":
-        _extract_git_write_ops(tokens, seg_cwd, input_redirs, seg_hd_ids, hd_by_idx, emit_fn, emit_copy_fn, out)
+        _extract_git_write_ops(tokens, seg_cwd, input_redirs, seg_hd_ids, hd_by_idx, emit_fn, emit_copy_fn, out, repo_root=repo_root)
 
 
 def _sample_dir_copy_files(dir_path: Path, limit: int = 16, max_walk: int = 5000) -> list[Path]:

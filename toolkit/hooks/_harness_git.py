@@ -307,9 +307,15 @@ def _git_stash_oids(repo_root: Path, limit: int = 5) -> list[str]:
             ["git", "rev-list", "-g", f"-n{limit}", "refs/stash"],
             cwd=repo_root, capture_output=True, text=True, check=False, timeout=2,
         )
-        if r.returncode != 0:
-            return []
-        return [ln.strip() for ln in r.stdout.splitlines() if ln.strip()]
+        oids = [ln.strip() for ln in r.stdout.splitlines() if ln.strip()] if r.returncode == 0 else []
+        if oids:
+            return oids
+        r_tip = subprocess.run(
+            ["git", "rev-parse", "--verify", "refs/stash^{commit}"],
+            cwd=repo_root, capture_output=True, text=True, check=False, timeout=1,
+        )
+        tip = r_tip.stdout.strip() if r_tip.returncode == 0 else ""
+        return [tip] if tip else []
     except (OSError, subprocess.SubprocessError):
         return []
 
@@ -470,18 +476,19 @@ def _git_head_reflog_count(repo_root: Path) -> int:
     gdir = _git_dir_path(repo_root)
     if gdir is None:
         return 0
+    if _is_reftable_git_dir(gdir):
+        try:
+            r = subprocess.run(
+                ["git", "rev-list", "-g", "--count", "HEAD"],
+                cwd=repo_root, capture_output=True, text=True, check=False, timeout=2,
+            )
+            if r.returncode == 0 and r.stdout.strip().isdigit():
+                return int(r.stdout.strip())
+        except (OSError, subprocess.SubprocessError):
+            pass
+        return 0
     rf = gdir / "logs" / "HEAD"
     if not rf.is_file():
-        if _is_reftable_git_dir(gdir):
-            try:
-                r = subprocess.run(
-                    ["git", "rev-list", "-g", "--count", "HEAD"],
-                    cwd=repo_root, capture_output=True, text=True, check=False, timeout=2,
-                )
-                if r.returncode == 0 and r.stdout.strip().isdigit():
-                    return int(r.stdout.strip())
-            except (OSError, subprocess.SubprocessError):
-                pass
         return 0
     try:
         with rf.open("rb") as fh:
@@ -495,10 +502,7 @@ def _git_worktree_turn_commit_shas(repo_root: Path, start_len: int) -> set[str]:
     gdir = _git_dir_path(repo_root)
     if gdir is None:
         return set()
-    rf = gdir / "logs" / "HEAD"
-    if not rf.is_file():
-        if not _is_reftable_git_dir(gdir):
-            return set()
+    if _is_reftable_git_dir(gdir):
         try:
             r = subprocess.run(
                 ["git", "log", "-g", "--format=%H%x09%gs", "HEAD"],
@@ -520,6 +524,9 @@ def _git_worktree_turn_commit_shas(repo_root: Path, start_len: int) -> set[str]:
             if action.startswith(("commit", "merge", "cherry-pick", "rebase", "revert", "am")) or action == "":
                 out_rt.add(new_sha)
         return out_rt
+    rf = gdir / "logs" / "HEAD"
+    if not rf.is_file():
+        return set()
     try:
         lines = rf.read_text(encoding="utf-8", errors="replace").splitlines()
     except OSError:
@@ -766,6 +773,23 @@ def _git_fetched_remote_shas(
         _git_upstream_and_default_remote_refs(repo_root) if only_upstream_or_default else (set(), set())
     )
     fetched: set[str] = set()
+    reftable_remote_latest: dict[str, str] | None = None
+    if _is_reftable_git_dir(gdir):
+        reftable_remote_latest = {}
+        try:
+            r_rl = subprocess.run(
+                ["git", "log", "-g", "--remotes", "--format=%gD%x09%gs"],
+                cwd=repo_root, capture_output=True, text=True, check=False, timeout=3,
+            )
+            if r_rl.returncode == 0:
+                for ln_rl in r_rl.stdout.splitlines():
+                    gd_r, sep_r, gs_r = ln_rl.partition("\t")
+                    if sep_r and gd_r.endswith("@{0}"):
+                        ref_k = gd_r[:-4].strip()
+                        if ref_k:
+                            reftable_remote_latest[ref_k] = gs_r.strip()
+        except (OSError, subprocess.SubprocessError):
+            reftable_remote_latest = {}
     for refname, sha in cur_refs.items():
         if not refname.startswith("refs/remotes/"):
             continue
@@ -776,7 +800,11 @@ def _git_fetched_remote_shas(
         if baseline_refs.get(refname) == sha or sha in fetched:
             fetched.add(sha)
             continue
-        gs_raw = _read_reflog_latest_subject_fast(repo_root, gdir, common_dir, refname)
+        gs_raw = (
+            reftable_remote_latest.get(refname, "")
+            if reftable_remote_latest is not None
+            else _read_reflog_latest_subject_fast(repo_root, gdir, common_dir, refname)
+        )
         gs = gs_raw.lower()
         if not gs or gs.startswith("update by push") or "push" in gs.split(":", 1)[0]:
             continue

@@ -126,7 +126,10 @@ from _harness_shell import (  # noqa: E402
     _expand_shell_vars_rich as _expand_shell_vars,
     _extract_codex_exec_calls,
     _expand_shell_glob,
+    _expand_simple_braces,
     _extract_git_head_revert_paths_from_tokens,
+    _normalize_git_pathspec,
+    _normalize_tool_name,
     _unwrap_exec_runners,
     _unwrap_python_module_tool,
     _extract_nested_shell_scripts,
@@ -1563,17 +1566,20 @@ def _extract_git_head_revert_paths(
                 for raw_p in rev_paths:
                     if not raw_p or "$" in raw_p:
                         continue
-                    if _has_glob_meta(raw_p) and not _is_literal_bracket_route(raw_p, quoted=(raw_p in seg_qv)):
-                        matches = _expand_shell_glob(raw_p, eff_rcwd)
-                        if matches:
-                            for mp in matches:
-                                r = _resolve_rel(mp, eff_rcwd, repo_root, case_insensitive=ci) if repo_root else _norm_repo_rel(mp)
-                                if r and r != "<inline-script-write>":
-                                    reverted.add(r)
-                        continue
-                    r = _resolve_rel(raw_p, eff_rcwd, repo_root, case_insensitive=ci) if repo_root else _norm_repo_rel(raw_p)
-                    if r and r != "<inline-script-write>":
-                        reverted.add(r)
+                    for bp in _expand_simple_braces(raw_p):
+                        norm_p, norm_cwd = _normalize_git_pathspec(bp, eff_rcwd, repo_root)
+                        eff_p_cwd = norm_cwd or eff_rcwd
+                        if _has_glob_meta(norm_p) and not _is_literal_bracket_route(norm_p, quoted=(raw_p in seg_qv)):
+                            matches = _expand_shell_glob(norm_p, eff_p_cwd)
+                            if matches:
+                                for mp in matches:
+                                    r = _resolve_rel(mp, eff_p_cwd, repo_root, case_insensitive=ci) if repo_root else _norm_repo_rel(mp)
+                                    if r and r != "<inline-script-write>":
+                                        reverted.add(r)
+                            continue
+                        r = _resolve_rel(norm_p, eff_p_cwd, repo_root, case_insensitive=ci) if repo_root else _norm_repo_rel(norm_p)
+                        if r and r != "<inline-script-write>":
+                            reverted.add(r)
                 continue
             if _extract_shell_write_targets(seg, cwd=cur_cwd, repo_root=repo_root):
                 only_reverts = False
@@ -2674,6 +2680,8 @@ def _evaluate_for_root(
         "ruff": (".py", ".pyi", ".ipynb"),
         "black": (".py", ".pyi", ".ipynb"),
         "isort": (".py", ".pyi", ".ipynb"),
+        "uv": (".py", ".pyi", ".ipynb"),
+        "hatch": (".py", ".pyi", ".ipynb"),
         "gofmt": (".go",),
         "rubocop": (".rb", ".rake", ".gemspec"),
         "eslint": (".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs", ".mts", ".cts", ".vue", ".svelte"),
@@ -2699,9 +2707,7 @@ def _evaluate_for_root(
                 py_m = _unwrap_python_module_tool(u_toks)
                 if py_m != u_toks and py_m and py_m[0] in ("ruff", "black", "isort"):
                     u_toks = py_m
-                u_prog = Path(u_toks[0]).name if u_toks else ""
-                if "@" in u_prog and not u_prog.startswith("@"):
-                    u_prog = u_prog.split("@", 1)[0]
+                u_prog = _normalize_tool_name(u_toks[0]) if u_toks else ""
                 f_exts = _fmt_exts_map.get(u_prog)
                 for wm, wt in s_writes:
                     if wm != "update":
@@ -2726,9 +2732,11 @@ def _evaluate_for_root(
 
     validated_cache: dict[Path, list[str]] = {}
     declared_skip_hint: set[str] = set()
+    locked_unapproved_hint: set[str] = set()
     if active and (dir_update_rels or any(m_d == "delete" for m_d, _ in targets)):
         for ch_h in active:
             if ch_h.name in same_turn_created or _ch_key(ch_h) in same_turn_created:
+                locked_unapproved_hint.update(_change_declared_files(ch_h))
                 continue
             if _is_legacy_stock_openspec(ch_h, repo_root):
                 declared_skip_hint.update(_change_declared_files(ch_h))
@@ -2737,6 +2745,8 @@ def _evaluate_for_root(
                 validated_cache[ch_h] = errs_h
                 if not errs_h:
                     declared_skip_hint.update(_change_declared_files(ch_h))
+                else:
+                    locked_unapproved_hint.update(_change_declared_files(ch_h))
     prod_targets_tier0: list[str] = []
     prod_targets_strict: list[str] = []
     def _sample_dir_prod_files(
@@ -2747,6 +2757,7 @@ def _evaluate_for_root(
         max_walk: int = 5000,
         allowed_exts: tuple[str, ...] | None = None,
         skip_declared: set[str] | None = None,
+        locked_unapproved: set[str] | None = None,
     ) -> tuple[list[str], list[str]]:
         s_t0: list[str] = []
         s_st: list[str] = []
@@ -2766,7 +2777,11 @@ def _evaluate_for_root(
                 if not _is_production_source(rel_c, allow_companion_configs=False, repo_root=repo_root, allow_untracked_runtime_artifacts=allow_untracked_runtime_artifacts):
                     continue
                 is_t0 = _is_production_source(rel_c, allow_companion_configs=True, repo_root=None)
-                if skip_declared and _file_plan_matches(rel_c, skip_declared, case_insensitive=ci):
+                if (
+                    skip_declared
+                    and _file_plan_matches(rel_c, skip_declared, case_insensitive=ci)
+                    and not (locked_unapproved and _file_plan_matches(rel_c, locked_unapproved, case_insensitive=ci))
+                ):
                     if not decl_st:
                         decl_st.append(rel_c)
                     if is_t0 and not decl_t0:
@@ -2836,6 +2851,7 @@ def _evaluate_for_root(
                     allow_untracked_runtime_artifacts=not is_structured_edit_ev,
                     allowed_exts=a_exts,
                     skip_declared=declared_skip_hint or None,
+                    locked_unapproved=locked_unapproved_hint or None,
                 )
                 prod_targets_tier0.extend(s_t0)
                 prod_targets_strict.extend(s_st)

@@ -7833,14 +7833,22 @@ class ClaimCheckTests(unittest.TestCase):
             tp_cp.write_text("\n".join(json.dumps(x) for x in rows_cp) + "\n", encoding="utf-8")
             self.assertNotEqual(_inv(HOOK, {"hook_event_name": "Stop", "cwd": str(r_cp), "session_id": "scp", "transcript_path": str(tp_cp), "last_assistant_message": "Updated src/orders/a.py and copied docs; all tests pass."}, r_cp, e_cp).get("decision"), "block")
 
-            # 7. 88ab7f2 + d745d1b Carbon P1-1/P1-2/P1-3 + Opus P1-1/P1-2/P2-3/P2-4
+            # 7. 88ab7f2 + d745d1b + 2adcd96 Opus & Carbon P1/P2 regressions
             self.assertFalse(claims_success("The branch must be up to date and all checks pass."))
             self.assertFalse(claims_success("To merge, the branch must be up to date and all checks pass."))
             self.assertFalse(claims_success("Before merging, the branch must be up to date and all checks pass."))
             self.assertFalse(claims_success("To release, CI must be green, and all tests pass."))
-            self.assertTrue(claims_success("Updated src/orders/a.py. To fix the login bug, requests must now include a token and all tests pass."))
-            self.assertTrue(claims_success("To merge, I fixed it and all checks pass."))
-            self.assertTrue(claims_success("To summarize, all checks pass."))
+            self.assertFalse(claims_success("To merge, commits must be signed and all checks pass."))
+            for bad_c in (
+                "The PR should now be ready to merge and all tests pass.",
+                "CI should be green now and all tests pass.",
+                "This PR should resolve the issue, and all tests pass.",
+                "The CSV pipeline should now skip blank rows, and all tests pass.",
+                "Updated src/orders/a.py. To fix the login bug, requests must now include a token and all tests pass.",
+                "To merge, I fixed it and all checks pass.",
+                "To summarize, all checks pass.",
+            ):
+                self.assertTrue(claims_success(bad_c), f"Claim escaped: {bad_c}")
             ver_sh = r_cp / "verify.sh"
             ver_sh.write_text(f"#!/bin/sh\n{ut}\n", encoding="utf-8"); ver_sh.chmod(0o755)
             (r_cp / "docs/guide.md").write_text("G\n", encoding="utf-8")
@@ -7878,8 +7886,18 @@ class ClaimCheckTests(unittest.TestCase):
             # Opus P2-4 + Carbon P1-2: post-test git restore --staged & pdm/hatch run pytest ALLOW at Stop
             self.assertNotEqual(_run(loc_bl, "p24_staged", [("Write", "A = 2 # s\n"), ("Bash", "git add src/a.py"), ("Bash", ut), ("Bash", "git restore --staged src/a.py")], "All tests pass; unstaged.")[0].get("decision"), "block")
             import claim_check as _cc_pm
-            for r_pm in ("pdm run pytest", "hatch run pytest"):
-                self.assertEqual(_cc_pm._cmd_verifier_kind(r_pm, None, None), "pure_strong")
+            for r_pm in (
+                "pdm run pytest", "hatch run pytest", "hatch run dev:test", "hatch run py312:test",
+                "hatch run test:unit", "hatch run types:check", "pdm run e2e", "pdm run audit",
+                "uvx pytest@latest -q", "uvx mypy@1.14.0 src/", "npx eslint@9 src/",
+                "npx tsc@latest --noEmit", "npx prettier@latest --check .",
+                "pnpm --filter web exec vitest run", "npx vitest@2 run", "dotenv run -- pytest",
+            ):
+                self.assertEqual(_cc_pm._cmd_verifier_kind(r_pm, None, None), "pure_strong", f"Verifier weak: {r_pm}")
+            self.assertEqual(_cc_pm._cmd_verifier_kind("hatch run test:clean", None, None), "weak")
+            self.assertEqual(_cc_pm._cmd_verifier_kind("npm install && ./verify.sh", None, None), "script_verif")
+            self.assertEqual(_cc_pm._cmd_verifier_kind(f"{ut} && uv lock --upgrade > docs/lock.md", None, None), "weak")
+            self.assertEqual(_cc_pm._cmd_verifier_kind(f"git stash pop > docs/stash.md && {ut}", None, None), "chained_strong")
             # Opus P2-4: sibling <repo>.git bare remote URL pull ALLOW
             sib_bare = td / "sibrepo.git"; sib_loc = td / "sibrepo"; sib_seed = td / "sibrepo_seed"
             subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(sib_bare)], env=env_base, check=True)
