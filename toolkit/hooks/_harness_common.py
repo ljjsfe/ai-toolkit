@@ -344,6 +344,42 @@ def _strip_dot_slash(p: str) -> str:
     return p
 
 
+def _filter_container_dir_updates(
+    targets: list[tuple[str, str]],
+    cwd: Path | None,
+    *,
+    case_insensitive: bool = False,
+) -> list[tuple[str, str]]:
+    """Drop container-directory `update` targets ONLY when concrete child `update` targets beneath them exist."""
+    if len(targets) < 2:
+        return list(targets)
+    norms: list[str] = []
+    update_norms: set[str] = set()
+    for m, rt in targets:
+        s = str(rt).strip()
+        if not s or s == "<inline-script-write>":
+            norms.append("")
+            continue
+        p = Path(_expand_tilde(s))
+        if not p.is_absolute() and cwd is not None:
+            p = cwd / p
+        rp = _safe_resolve(p)
+        n = (rp or p).as_posix().rstrip("/") or "/"
+        if case_insensitive:
+            n = n.lower()
+        norms.append(n)
+        if m == "update":
+            update_norms.add(n)
+    out: list[tuple[str, str]] = []
+    for (m, rt), n in zip(targets, norms):
+        if m == "update" and n:
+            prefix = "/" if n == "/" else (n + "/")
+            if any(un != n and un.startswith(prefix) for un in update_norms):
+                continue
+        out.append((m, rt))
+    return out
+
+
 def _is_secret_path(path_str: str) -> bool:
     base = Path(path_str).name
     return not SAFE_ENV_BASENAME_RE.match(base) and bool(SECRET_BASENAME_RE.match(base))

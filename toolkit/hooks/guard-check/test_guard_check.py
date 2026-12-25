@@ -4043,10 +4043,26 @@ class GuardCheckTests(unittest.TestCase):
                         subprocess.run(["git", "worktree", "add", "-qb", "wt-p21-test", str(wt_c21)], cwd=mono, check=True, capture_output=True)
                         self.assertEqual(self._run_hook({"hook_event_name": "PreToolUse", "session_id": "bw1", "tool_use_id": "tw1", "transcript_path": str(tp_fx), "cwd": str(web), "tool_name": "Bash", "tool_input": {"command": f"git worktree remove {wt_c21} && rm -rf {wt_p21}"}}, td / "g_bw1"), {})
                         self.assertEqual(self._run_hook({"hook_event_name": "PreToolUse", "session_id": "bw2", "tool_use_id": "tw2", "transcript_path": str(tp_fx), "cwd": str(web), "tool_name": "Bash", "tool_input": {"command": f"git worktree remove {wt_c21} && rm -rf {wt_c21}"}}, td / "g_bw2"), {})
+                        # f5050c5 Opus P1-1 + Carbon P2-1: `;`, `-f`, and fake non-worktree `git worktree remove` MUST DENY
+                        for m_w in ("enforce", "warn"):
+                            self.assertEqual(self._run_hook({"hook_event_name": "PreToolUse", "session_id": f"bws_{m_w}", "tool_use_id": f"tws_{m_w}", "transcript_path": str(tp_fx), "cwd": str(web), "tool_name": "Bash", "tool_input": {"command": f"git worktree remove {wt_c21}; rm -rf {wt_p21}"}}, td / f"g_bws_{m_w}", mode=m_w).get("hookSpecificOutput", {}).get("permissionDecision"), "deny")
+                            self.assertEqual(self._run_hook({"hook_event_name": "PreToolUse", "session_id": f"bwf_{m_w}", "tool_use_id": f"twf_{m_w}", "transcript_path": str(tp_fx), "cwd": str(web), "tool_name": "Bash", "tool_input": {"command": f"git worktree remove -f {wt_c21} && rm -rf {wt_p21}"}}, td / f"g_bwf_{m_w}", mode=m_w).get("hookSpecificOutput", {}).get("permissionDecision"), "deny")
+                        self.assertEqual(self._run_hook({"hook_event_name": "PreToolUse", "session_id": "bwfake", "tool_use_id": "twfake", "transcript_path": str(tp_fx), "cwd": str(web), "tool_name": "Bash", "tool_input": {"command": "git worktree remove src && rm -rf src"}}, td / "g_bwfake").get("hookSpecificOutput", {}).get("permissionDecision"), "deny")
                         subprocess.run(["rm", "-rf", str(wt_c21)], check=True)
                         self.assertEqual(self._run_hook({"hook_event_name": "PreToolUse", "session_id": "bw3", "tool_use_id": "tw3", "transcript_path": str(tp_fx), "cwd": str(web), "tool_name": "Bash", "tool_input": {"command": f"rm -rf {wt_p21}"}}, td / "g_bw3"), {})
                     finally:
                         subprocess.run(["rm", "-rf", str(wt_p21)], check=False)
+
+                    # f5050c5 Carbon P1-2 + Opus P2-1: standalone dir updates (ruff/prettier/black/git restore/ln -s) MUST DENY when outside File Plan
+                    (r_cp1 / "src/other").mkdir(parents=True, exist_ok=True)
+                    (r_cp1 / "src/empty_other").mkdir(parents=True, exist_ok=True)
+                    (r_cp1 / "src/other/item.py").write_text("Y = 1\n", encoding="utf-8")
+                    for idx_f, cmd_f in enumerate((
+                        "ruff format src/other/", "ruff check --fix src/other/", "prettier --write src/other/",
+                        "black src/other/", "git restore --source=HEAD~1 src/other/", "git checkout HEAD~1 -- src/other/",
+                        f"ln -s {stg}/a.py src/other/", f"ln -s {stg}/a.py src/empty_other/",
+                    )):
+                        self.assertEqual(self._run_hook({"hook_event_name": "PreToolUse", "session_id": f"bfmt{idx_f}", "tool_use_id": f"tfmt{idx_f}", "transcript_path": str(tp_fx), "cwd": str(r_cp1), "tool_name": "Bash", "tool_input": {"command": cmd_f}}, td / f"g_bfmt{idx_f}").get("hookSpecificOutput", {}).get("permissionDecision"), "deny", f"Dir update escaped: {cmd_f}")
 
                     r_dr = td / "b22_drain_why"; (r_dr / "specs/changes/c1/specs/core").mkdir(parents=True); (r_dr / "src").mkdir()
                     (r_dr / "specs/index.md").write_text("# Specs\n", encoding="utf-8"); (r_dr / "src/a.py").write_text("A = 1\n", encoding="utf-8")

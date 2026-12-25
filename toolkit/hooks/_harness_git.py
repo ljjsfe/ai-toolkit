@@ -595,11 +595,16 @@ def _is_integration_branch(branch: str) -> bool:
     return branch in ("main", "master", "develop", "trunk") or branch.startswith("release/")
 
 
-def _read_reflog_latest_subject_fast(gdir: Path | None, common_dir: Path | None, refname: str) -> str:
-    """Read the latest reflog subject directly from `<git_common_dir>/logs/<refname>` with zero subprocesses."""
+def _read_reflog_latest_subject_fast(
+    repo_root: Path, gdir: Path | None, common_dir: Path | None, refname: str
+) -> str:
+    """Read the latest reflog subject directly from `<git_common_dir>/logs/<refname>` with zero subprocesses (falling back on reftable repos)."""
+    has_logs_dir = False
     for base_d in (common_dir, gdir):
         if base_d is None:
             continue
+        if (base_d / "logs").is_dir():
+            has_logs_dir = True
         log_p = base_d / "logs" / refname
         try:
             st = log_p.stat()
@@ -615,7 +620,16 @@ def _read_reflog_latest_subject_fast(gdir: Path | None, common_dir: Path | None,
                     return parts[1].strip() if len(parts) == 2 else ""
         except OSError:
             continue
-    return ""
+    if has_logs_dir:
+        return ""
+    try:
+        rf = subprocess.run(
+            ["git", "log", "-g", "-n", "1", "--format=%gs", refname],
+            cwd=repo_root, capture_output=True, text=True, check=False, timeout=1,
+        )
+        return rf.stdout.strip() if rf.returncode == 0 else ""
+    except (OSError, subprocess.SubprocessError):
+        return ""
 
 
 def _git_upstream_and_default_remote_refs(repo_root: Path) -> tuple[set[str], set[str]]:
@@ -680,7 +694,7 @@ def _git_fetched_remote_shas(
         if baseline_refs.get(refname) == sha:
             fetched.add(sha)
             continue
-        gs_raw = _read_reflog_latest_subject_fast(gdir, common_dir, refname)
+        gs_raw = _read_reflog_latest_subject_fast(repo_root, gdir, common_dir, refname)
         gs = gs_raw.lower()
         if not gs or gs.startswith("update by push") or "push" in gs.split(":", 1)[0]:
             continue
@@ -696,16 +710,21 @@ def _git_fetched_remote_shas(
                 if len(parts) < 3:
                     continue
                 sha = parts[0].strip()
+                status_col = parts[1].strip()
                 desc = parts[2].strip()
                 if not re.fullmatch(r"[0-9a-f]{40}", sha):
                     continue
+                m_src = re.search(r"\bof\s+(.+)$", desc)
+                src_raw = m_src.group(1) if m_src else desc
+                if src_raw and _is_self_fetch_source(src_raw, repo_root, self_dirs):
+                    continue
                 if only_upstream_or_default:
                     m_br = re.search(r"\bbranch\s+'([^']+)'\s+of\b", desc)
-                    if m_br is None or (m_br.group(1) not in allowed_branches and not _is_integration_branch(m_br.group(1))):
+                    if m_br is not None:
+                        if m_br.group(1) not in allowed_branches and not _is_integration_branch(m_br.group(1)):
+                            continue
+                    elif status_col != "" or m_src is not None:
                         continue
-                m_src = re.search(r"\bof\s+(.+)$", desc)
-                if m_src and _is_self_fetch_source(m_src.group(1), repo_root, self_dirs):
-                    continue
                 fetched.add(sha)
         except OSError:
             pass

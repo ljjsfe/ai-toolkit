@@ -2759,6 +2759,8 @@ def _emit_copy_or_move_target(
             res_t = sym_target if sym_target.is_absolute() else (link_path.parent / sym_target)
             if _is_secret_path(str(res_t)):
                 out.append(("update", str(res_t)))
+            if dest_is_dir_hint and Path(src).name not in ("", ".", ".."):
+                emit_concrete_fn("update", str(link_path), base_cwd, allow_secret_outside=True)
         emit_fn("update", dest_exp, base_cwd)
         return
     if dest_is_dir_hint:

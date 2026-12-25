@@ -59,6 +59,7 @@ from _harness_common import (  # noqa: E402
     _expand_tilde,
     _file_plan_matches,
     _file_sha256,
+    _filter_container_dir_updates,
     _find_git_worktree_root,
     _find_managed_root_for_path,
     _find_repo_root,
@@ -1097,10 +1098,34 @@ def _check_git_rule1(exp_tokens: list[str], cur_cwd: Path, repo_root: Path, has_
     return None
 
 
+def _registered_linked_worktrees(sess_common: Path | None) -> set[Path]:
+    """Return resolved paths of live linked worktrees registered under `<git_common_dir>/worktrees/*/gitdir`."""
+    out: set[Path] = set()
+    if sess_common is None:
+        return out
+    wt_meta_dir = sess_common / "worktrees"
+    if not _safe_is_dir(wt_meta_dir):
+        return out
+    try:
+        for ent in os.scandir(wt_meta_dir):
+            gd_txt = _safe_read_text(Path(ent.path) / "gitdir").strip()
+            if not gd_txt:
+                continue
+            gd_p = Path(gd_txt)
+            if not gd_p.is_absolute():
+                gd_p = Path(ent.path) / gd_p
+            lwt = _safe_resolve(gd_p.parent)
+            if lwt is not None and _safe_is_dir(lwt):
+                out.add(lwt)
+    except OSError:
+        pass
+    return out
+
+
 def _extract_git_worktree_remove_paths(
-    rest: list[str], seg_cwd: Path, seg_vars: dict[str, str]
+    rest: list[str], seg_cwd: Path, seg_vars: dict[str, str], *, allowed_worktrees: set[Path] | None = None
 ) -> list[Path]:
-    """Return resolved worktree paths targeted by `git ... worktree remove <path>`."""
+    """Return resolved registered linked worktree paths targeted by non-forced `git ... worktree remove <path>`."""
     g_cwd = seg_cwd
     gi = 0
     while gi < len(rest):
@@ -1119,13 +1144,16 @@ def _extract_git_worktree_remove_paths(
         break
     out: list[Path] = []
     if gi + 1 < len(rest) and rest[gi] == "worktree" and rest[gi + 1] == "remove":
-        for wt_arg in _non_flag_args(rest[gi + 2 :]):
+        rem_args = rest[gi + 2 :]
+        if any(t == "--force" or (t.startswith("-") and not t.startswith("--") and "f" in t[1:]) for t in rem_args):
+            return out
+        for wt_arg in _non_flag_args(rem_args):
             for cand_wt in _expand_shell_vars(wt_arg, seg_vars):
                 wt_p = Path(_expand_tilde(cand_wt))
                 if not wt_p.is_absolute():
                     wt_p = g_cwd / wt_p
                 r_wt_p = _safe_resolve(wt_p)
-                if r_wt_p is not None:
+                if r_wt_p is not None and (allowed_worktrees is None or r_wt_p in allowed_worktrees):
                     out.append(r_wt_p)
     return out
 
@@ -1225,25 +1253,13 @@ def _check_global_cmd(
                         return True
                     except ValueError:
                         pass
-                wt_meta_dir = sess_common / "worktrees"
-                if _safe_is_dir(wt_meta_dir):
-                    try:
-                        for ent in os.scandir(wt_meta_dir):
-                            gd_txt = _safe_read_text(Path(ent.path) / "gitdir").strip()
-                            if not gd_txt:
-                                continue
-                            gd_p = Path(gd_txt)
-                            if not gd_p.is_absolute():
-                                gd_p = Path(ent.path) / gd_p
-                            lwt = _safe_resolve(gd_p.parent)
-                            if lwt is not None and _safe_is_dir(lwt) and lwt not in (removed_wts or ()):
-                                try:
-                                    lwt.relative_to(rp_t)
-                                    return True
-                                except ValueError:
-                                    pass
-                    except OSError:
-                        pass
+                for lwt in _registered_linked_worktrees(sess_common):
+                    if lwt not in (removed_wts or ()):
+                        try:
+                            lwt.relative_to(rp_t)
+                            return True
+                        except ValueError:
+                            pass
         return False
 
     def _inspect_inline_rule1(lang: str, code: str, seg_cwd: Path, seg_vars: dict[str, str]) -> str | None:
@@ -1266,6 +1282,8 @@ def _check_global_cmd(
     prev_find_secrets: list[str] = []
     prev_sep = ""
     removed_wts: set[Path] = set()
+    cmd_sess_wt = _find_git_worktree_root(cwd) or _find_git_worktree_root(repo_root)
+    cmd_reg_wts = _registered_linked_worktrees(_read_git_common_dir_fast(cmd_sess_wt) if cmd_sess_wt is not None else None)
     seg_iter = parsed_segments if parsed_segments is not None else iter_parsed_shell_segments(
         cmd, cwd=cwd or repo_root, repo_root=repo_root, folded_map=_folded_map
     )
@@ -1348,8 +1366,8 @@ def _check_global_cmd(
             if err:
                 return err
 
-        if prog == "git" and sep_after in ("&&", ";"):
-            removed_wts.update(_extract_git_worktree_remove_paths(rest, seg_cwd, seg_vars))
+        if prog == "git" and sep_after == "&&":
+            removed_wts.update(_extract_git_worktree_remove_paths(rest, seg_cwd, seg_vars, allowed_worktrees=cmd_reg_wts))
 
         if prog == "rm":
             is_rec_rm = any(
@@ -2350,7 +2368,7 @@ def _run_tier0_gate(
                 continue
             is_ed_tr = t_name in EDIT_TOOLS or _is_mcp_apply_edits(t_name)
             for _, raw_p in _filter_container_dir_updates(
-                _extract_edit_targets(t_name, t_args, cwd=cwd, repo_root=repo_root), cwd, repo_root, ci=ci
+                _extract_edit_targets(t_name, t_args, cwd=cwd, repo_root=repo_root), cwd, case_insensitive=ci
             ):
                 r = _resolve_rel(raw_p, cwd, repo_root, case_insensitive=ci)
                 if (
@@ -2509,23 +2527,6 @@ def _run_tier0_gate(
     return _allow(is_agy)
 
 
-def _filter_container_dir_updates(
-    targets: list[tuple[str, str]], cwd: Path, repo_root: Path, *, ci: bool
-) -> list[tuple[str, str]]:
-    """Drop container-directory `update` targets (e.g. `cp a.py src/orders/` -> `src/orders`) after H1/meta checks."""
-    resolved = [(m, rt, _resolve_rel(rt, cwd, repo_root, case_insensitive=ci)) for m, rt in targets]
-    update_rels = {r for m, _, r in resolved if m == "update" and r}
-    out: list[tuple[str, str]] = []
-    for m, rt, rel in resolved:
-        if m == "update" and rel:
-            p_t = repo_root if rel == "." else (repo_root / rel)
-            prefix = "" if rel == "." else (rel.rstrip("/") + "/")
-            if _safe_is_dir(p_t) or any(ur != rel and (rel == "." or ur.startswith(prefix)) for ur in update_rels):
-                continue
-        out.append((m, rt))
-    return out
-
-
 def _evaluate_for_root(
     *,
     repo_root: Path,
@@ -2649,7 +2650,7 @@ def _evaluate_for_root(
                     is_claude=is_claude,
                 )
 
-    targets = _filter_container_dir_updates(targets, cwd, repo_root, ci=ci)
+    targets = _filter_container_dir_updates(targets, cwd, case_insensitive=ci)
     captured_outs = set((_read_receipt(gdir, sess_key) if sess_key else {}).get("captured_output_files", []))
     is_structured_edit_ev = tool_name in EDIT_TOOLS or _is_mcp_apply_edits(tool_name)
     prod_targets_tier0: list[str] = []
@@ -2714,13 +2715,13 @@ def _evaluate_for_root(
         if not rel or (t_mode == "delete" and rel in captured_outs):
             continue
         p_t = repo_root if rel == "." else (repo_root / rel)
-        if t_mode == "delete" and _safe_is_dir(p_t):
+        if t_mode in ("delete", "update") and _safe_is_dir(p_t):
             has_child_t = any(
                 (r_c := _resolve_rel(rt_c, cwd, repo_root, case_insensitive=ci))
                 and r_c != rel
                 and (rel == "." or r_c.startswith(rel.rstrip("/") + "/"))
                 for m_c, rt_c in targets
-                if m_c == "delete"
+                if m_c == t_mode
             )
             if not has_child_t:
                 s_t0, s_st = _sample_dir_prod_files(p_t, allow_untracked_runtime_artifacts=not is_structured_edit_ev)
@@ -3223,16 +3224,20 @@ def evaluate(payload: dict) -> dict:
             pass
         return found
 
+    ev_sess_wt = _find_git_worktree_root(cwd) or _find_git_worktree_root(cwd_repo_root)
+    ev_reg_wts = _registered_linked_worktrees(_read_git_common_dir_fast(ev_sess_wt) if ev_sess_wt is not None else None)
     removed_wts_ev: set[Path] = set()
     for seg_list in early_segs.values():
         for s_info in seg_list:
             if s_info.get("empty") or str(s_info.get("prog") or "") != "git":
                 continue
-            if str(s_info.get("sep_after") or "") not in ("&&", ";"):
+            if str(s_info.get("sep_after") or "") != "&&":
                 continue
             s_cwd = s_info["cwd"] if isinstance(s_info.get("cwd"), Path) else eff_cwd
             s_vars: dict[str, str] = dict(s_info["env_vars"])  # type: ignore[arg-type]
-            removed_wts_ev.update(_extract_git_worktree_remove_paths(list(s_info["rest"]), s_cwd, s_vars))  # type: ignore[arg-type]
+            removed_wts_ev.update(
+                _extract_git_worktree_remove_paths(list(s_info["rest"]), s_cwd, s_vars, allowed_worktrees=ev_reg_wts)  # type: ignore[arg-type]
+            )
 
     root_groups: dict[Path, list[tuple[str, str]]] = {}
     fallback_root = cwd_managed if cwd_managed is not None else cwd_repo_root

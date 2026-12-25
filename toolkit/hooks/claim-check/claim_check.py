@@ -56,6 +56,7 @@ from _harness_common import (  # noqa: E402
     _expand_tilde,
     _file_plan_matches,
     _file_sha256,
+    _filter_container_dir_updates,
     _find_git_worktree_root,
     _find_managed_root_for_path as _find_managed_root,
     _find_repo_root,
@@ -530,12 +531,8 @@ def _iter_sentences(text: str):
         yield text[pos:], ""
 
 
-_PURE_MODAL_PAT = (
-    r"\b(?:remember\s+to|need(?:s)?\s+to|should|must)\b"
-    r"|(?:请确保|确保|需要(?!的)|应该|务必|确认一下|先确认|合并前|发布前)"
-)
 _PRESENT_SUBORD_CHECK_PAT = (
-    r"\b(?:checks?|verif(?:y|ies)|tests?|reports?|returns?|confirms?|validates?|ensures?|determines?)\s+(?:whether|if|that)\b"
+    r"\b(?:checks?|verif(?:y|ies)|tests?|reports?|returns?|confirms?|validates?|ensures?|determines?)\s+(?:whether|if)\b"
 )
 _EXEMPT_ADVISORY_SPLIT_START_PAT = (
     r"^\s*(?:before\s+\w+ing|(?:did|have|has)\s+(?:a\s+|an\s+|the\s+)?(?:\w+\s+){0,2}check)\b"
@@ -548,14 +545,14 @@ _CLAUSE_GOV_VERB_PAT = (
 
 
 def _governs_claim_object(text: str) -> bool:
-    """True when a clause-taking governance verb (`ensure`, `make sure`, `verifies that`) governs a build/test/CI claim."""
+    """True when a clause-taking governance verb (`ensure`, `make sure`, `verifies that`) governs a build/test/CI verification claim."""
     if re.search(r"\b(?:ran|did|made|performed)\s+(?:a\s+|an\s+|the\s+)?(?:\w+\s+){0,2}check\s+(?:whether|if|that)\b", text, re.I):
         return False
     m_g = re.search(_CLAUSE_GOV_VERB_PAT, text, re.I)
     if m_g is None:
         return False
     tail = text[m_g.end() :]
-    return bool(CLAIM.search(tail) or VERIFICATION_CLAIM.search(tail))
+    return bool(VERIFICATION_CLAIM.search(tail))
 
 
 def _is_present_subord_check(text: str) -> bool:
@@ -692,10 +689,6 @@ def _has_claim_assertion(text: str, pattern: re.Pattern[str]) -> bool:
                 if ADVISORY_PREFIX_RE.search(eff_prefix):
                     continue
                 if _governs_claim_object(left_prefix):
-                    continue
-                if re.search(_PURE_MODAL_PAT, left_prefix, re.I) and not re.search(
-                    r"\b(?:that|which|who|when)\s+(?:\w+\s+){0,2}(?:must|should|need(?:s)?\s+to)\b", left_prefix, re.I
-                ):
                     continue
             elif ADVISORY_SENTENCE_RE.match(full_clause) or ADVISORY_PREFIX_RE.search(raw_clause):
                 continue
@@ -2766,7 +2759,11 @@ def _eval_verification_state(
                             _recompute_last_edit()
                             writes = False
                 if writes:
-                    sh_tgts = [t for m, t in extract_shell_write_targets(cmd, cwd=t_cwd_p, repo_root=t_repo_p) if m != "archive"]
+                    sh_pairs = _filter_container_dir_updates(
+                        [(m, t) for m, t in extract_shell_write_targets(cmd, cwd=t_cwd_p, repo_root=t_repo_p) if m != "archive"],
+                        t_cwd_p,
+                    )
+                    sh_tgts = [t for _, t in sh_pairs]
                     rr_ev = (_safe_resolve(t_repo_p) or t_repo_p) if t_repo_p is not None else None
 
                     def _is_external_scratch_tgt(raw_t: str) -> bool:
@@ -4353,9 +4350,11 @@ def _collect_turn_edited_files(
                 nonlocal ran_commit
                 if re.search(r"\bgit\b(?:\s+-[A-Za-z]+(?:\s+\S+)?)*\s+(?:commit|merge|rebase|cherry-pick|revert|am)\b", cmd):
                     ran_commit = True
-                for m_op, tgt in extract_shell_write_targets(cmd, cwd=t_cwd, repo_root=base_repo):
-                    if m_op != "archive":
-                        _add_path(tgt, t_cwd)
+                for _, tgt in _filter_container_dir_updates(
+                    [(m_op, tgt) for m_op, tgt in extract_shell_write_targets(cmd, cwd=t_cwd, repo_root=base_repo) if m_op != "archive"],
+                    t_cwd,
+                ):
+                    _add_path(tgt, t_cwd)
 
     for kind, a, b, cid in _iter_turn_events(turn):
         if kind == "tool":
@@ -4860,7 +4859,10 @@ def _scan_turn_harness_events(entries: list[dict], cwd: str | None) -> dict[str,
                 prev_sep, prev_was_false = sep_after, False
                 continue
 
-            writes = [w for w in (entry.get("writes") or []) if isinstance(w, tuple) and w[0] != "archive"]
+            writes = _filter_container_dir_updates(
+                [w for w in (entry.get("writes") or []) if isinstance(w, tuple) and w[0] != "archive"],
+                cur_cwd,
+            )
             if writes:
                 is_in_place = bool(re.match(r"^\s*(?:sed|gsed|perl|patch)\b", seg_clean))
                 matched_spec = False
