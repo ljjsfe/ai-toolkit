@@ -4073,6 +4073,45 @@ class GuardCheckTests(unittest.TestCase):
                     for c in (["git", "init", "-qb", "main"], ["git", "config", "user.email", "t@e.com"], ["git", "config", "user.name", "T"], ["git", "add", "."], ["git", "commit", "-qm", "legacy"]):
                         subprocess.run(c, cwd=r_dr, check=True, capture_output=True)
                     self.assertEqual(self._run_hook({"hook_event_name": "PreToolUse", "session_id": "bdr", "tool_use_id": "tdr", "transcript_path": str(tp_fx), "cwd": str(r_dr), "tool_name": "Edit", "tool_input": {"file_path": str(r_dr / "src/a.py")}}, td / "g_bdr"), {})
+
+                    # 88ab7f2 Opus P1-1: removed_wts clears on `;` / `||` / `!`, still ALLOWs uninterrupted `&&`
+                    wt_p88 = td / "wt_p88"; wt_d88 = wt_p88 / "wt"; wt_p88.mkdir(parents=True)
+                    subprocess.run(["git", "worktree", "add", "-q", "-b", "wb88", str(wt_d88)], cwd=web, check=True, capture_output=True)
+                    (wt_d88 / "dirty.txt").write_text("keep\n", encoding="utf-8")
+                    try:
+                        for idx_w8, w8_cmd in enumerate((
+                            f"git worktree remove {wt_d88} && echo ok; rm -rf {wt_p88}",
+                            f"git worktree remove {wt_d88} && git branch -D wb88; rm -rf {wt_p88}",
+                            f"(git worktree remove {wt_d88} && echo ok); rm -rf {wt_p88}",
+                            f"! git worktree remove {wt_d88} && rm -rf {wt_p88}",
+                            f"git worktree remove {wt_d88} && echo ok || rm -rf {wt_p88}",
+                        )):
+                            for m_w8 in ("enforce", "warn"):
+                                self.assertEqual(self._run_hook({"hook_event_name": "PreToolUse", "session_id": f"w8_{idx_w8}_{m_w8}", "tool_use_id": "t1", "transcript_path": str(tp_fx), "cwd": str(web), "tool_name": "Bash", "tool_input": {"command": w8_cmd}}, td / f"g_w8_{idx_w8}_{m_w8}", mode=m_w8).get("hookSpecificOutput", {}).get("permissionDecision"), "deny", f"88ab7f2 P1-1 escaped [{m_w8}]: {w8_cmd}")
+                        self.assertEqual(self._run_hook({"hook_event_name": "PreToolUse", "session_id": "w8_ok", "tool_use_id": "t1", "transcript_path": str(tp_fx), "cwd": str(web), "tool_name": "Bash", "tool_input": {"command": f"git worktree remove {wt_d88} && git branch -D wb88 && rm -rf {wt_p88}"}}, td / "g_w8_ok"), {})
+                    finally:
+                        subprocess.run(["git", "worktree", "remove", "--force", str(wt_d88)], cwd=web, capture_output=True)
+
+                    # 88ab7f2 Opus P1-2 + P2-1 + P2-2: dir/staged reverts ALLOW; formatter lang filter, 4th undeclared, ruff&&cp, uv run
+                    r_88 = td / "r_88_fp"
+                    for d_sub in ("specs/changes/c1/specs/bil", "src/bil", "src/auth", "src/ord", "app"):
+                        (r_88 / d_sub).mkdir(parents=True)
+                    (r_88 / "specs/index.md").write_text("# Specs\n", encoding="utf-8")
+                    (r_88 / "specs/changes/c1/proposal.md").write_text("# Bil\n\n## Why\nPrevent billing calculation drift across invoice line items cleanly.\n\n## What changes\n- bil\n\n## Non-goals\n- auth\n\n## Decisions needing sign-off\nNone\n", encoding="utf-8")
+                    (r_88 / "specs/changes/c1/specs/bil/spec.md").write_text("## Purpose\nBil.\n\n## ADDED Requirements\n\n### Requirement: [REQ-BIL-001] R\nThe system SHALL compute.\n\n#### Scenario: S\n- **WHEN** x\n- **THEN** y\n", encoding="utf-8")
+                    (r_88 / "specs/changes/c1/tasks.md").write_text("## File Plan\n- [Modify] src/bil/c.py\n- [Modify] src/ord/a.py\n- [Modify] src/ord/b.py\n- [Modify] src/ord/c.py\n\n## 1. Impl\n- [ ] 1.1 Do [REQ-BIL-001] — verify: pytest\n", encoding="utf-8")
+                    for fp_s, body_s in (("src/bil/c.py", "C=1\n"), ("src/auth/a.py", "A=1\n"), ("src/auth/b.py", "B=1\n"), ("src/ord/a.py", "1\n"), ("src/ord/b.py", "2\n"), ("src/ord/c.py", "3\n"), ("src/ord/d.py", "4\n"), ("app/page.ts", "export const x=1;\n")):
+                        (r_88 / fp_s).write_text(body_s, encoding="utf-8")
+                    for c in (["git", "init", "-qb", "main"], ["git", "config", "user.email", "t@e.com"], ["git", "config", "user.name", "T"], ["git", "add", "."], ["git", "commit", "-qm", "init"]):
+                        subprocess.run(c, cwd=r_88, check=True, capture_output=True)
+                    (r_88 / "src/auth/a.py").write_text("A=2\n", encoding="utf-8"); (r_88 / "src/auth/b.py").write_text("B=2\n", encoding="utf-8")
+                    for cmd_ok in ("git restore src/auth/", "git checkout -- src/auth/", "git restore --staged src/auth/", "git restore -S src/auth/a.py", "gofmt -w ."):
+                        self.assertEqual(self._run_hook({"hook_event_name": "PreToolUse", "session_id": f"ok88_{abs(hash(cmd_ok))}", "tool_use_id": "t1", "transcript_path": str(tp_fx), "cwd": str(r_88), "tool_name": "Bash", "tool_input": {"command": cmd_ok}}, td / f"g_ok88_{abs(hash(cmd_ok))}"), {}, f"88ab7f2 falsely denied: {cmd_ok}")
+                    for cmd_dn in ("git restore --staged --worktree --source=HEAD~1 src/auth/", "git restore -sHEAD~1 src/auth/", "ruff format src/ord/", f"ruff format src/ord/ && cp {stg}/README.md src/ord/", "uv run ruff format src/ord/"):
+                        self.assertEqual(self._run_hook({"hook_event_name": "PreToolUse", "session_id": f"dn88_{abs(hash(cmd_dn))}", "tool_use_id": "t1", "transcript_path": str(tp_fx), "cwd": str(r_88), "tool_name": "Bash", "tool_input": {"command": cmd_dn}}, td / f"g_dn88_{abs(hash(cmd_dn))}").get("hookSpecificOutput", {}).get("permissionDecision"), "deny", f"88ab7f2 missed deny: {cmd_dn}")
+                    # Declare all .py files -> `ruff format .` ALLOW despite undeclared app/page.ts
+                    (r_88 / "specs/changes/c1/tasks.md").write_text("## File Plan\n- [Modify] src/bil/c.py\n- [Modify] src/auth/a.py\n- [Modify] src/auth/b.py\n- [Modify] src/ord/a.py\n- [Modify] src/ord/b.py\n- [Modify] src/ord/c.py\n- [Modify] src/ord/d.py\n\n## 1. Impl\n- [ ] 1.1 Do [REQ-BIL-001] — verify: pytest\n", encoding="utf-8")
+                    self.assertEqual(self._run_hook({"hook_event_name": "PreToolUse", "session_id": "ok88_ruff_all", "tool_use_id": "t1", "transcript_path": str(tp_fx), "cwd": str(r_88), "tool_name": "Bash", "tool_input": {"command": "ruff format ."}}, td / "g_ok88_ruff_all"), {})
                 finally:
                     if wt_m.exists():
                         subprocess.run(["rm", "-rf", str(wt_m)], check=False)

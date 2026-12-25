@@ -676,6 +676,13 @@ def _has_claim_assertion(text: str, pattern: re.Pattern[str]) -> bool:
                         or (is_adv_start and bool(re.search(_CLAUSE_GOV_VERB_PAT, prev_cl, re.I)))
                         or _governs_claim_object(prev_cl)
                         or (re.match(r"^\s*(?:it|this|that)\s+", prev_cl, re.I) and _is_present_subord_check(prev_cl))
+                        or (
+                            is_and_cl
+                            and j_prev > 0
+                            and sent_body[cl_ends[j_prev - 1] : cl_starts[j_prev]].strip() == ","
+                            and bool(re.match(r"^\s*to\s+[a-z]+(?:\s+[a-z]+){0,3}\s*$", cl_texts[j_prev - 1], re.I))
+                            and bool(re.search(r"\b(?:must|should|need(?:s)?\s+to|has\s+to|have\s+to)\b", prev_cl, re.I))
+                        )
                     ):
                         comma_governed = True
                         break
@@ -689,6 +696,13 @@ def _has_claim_assertion(text: str, pattern: re.Pattern[str]) -> bool:
                 if ADVISORY_PREFIX_RE.search(eff_prefix):
                     continue
                 if _governs_claim_object(left_prefix):
+                    continue
+                if (
+                    ci_start > 0
+                    and sent_body[cl_ends[ci_start - 1] : cl_starts[ci_start]].strip() == ","
+                    and re.match(r"^\s*to\s+[a-z]+(?:\s+[a-z]+){0,3}\s*$", cl_texts[ci_start - 1], re.I)
+                    and re.search(r"\b(?:must|should|need(?:s)?\s+to|has\s+to|have\s+to)\b", left_prefix, re.I)
+                ):
                     continue
             elif ADVISORY_SENTENCE_RE.match(full_clause) or ADVISORY_PREFIX_RE.search(raw_clause):
                 continue
@@ -1333,18 +1347,44 @@ def _seg_heredoc_body(seg: str, hd_by_idx: dict[str, dict[str, str]]) -> str | N
     return "\n".join(bodies) if bodies else None
 
 
+def _entry_filtered_writes(entry: dict[str, object]) -> list[tuple[str, str]]:
+    writes = entry.get("writes")
+    if not isinstance(writes, list):
+        return []
+    non_arch = [(str(m), str(t)) for m, t in writes if m != "archive"]
+    if not non_arch:
+        return []
+    cwd_e = entry.get("cwd")
+    return _filter_container_dir_updates(non_arch, cwd_e if isinstance(cwd_e, Path) else None)
+
+
+def _is_doc_only_write_entry(entry: dict[str, object]) -> bool:
+    fw = _entry_filtered_writes(entry)
+    if not fw:
+        return False
+    if any(
+        t == "<inline-script-write>"
+        or not (t.strip().lower().endswith(DOC_SUFFIXES) or Path(t.strip()).name.lower() == ".openspec.yaml")
+        for _, t in fw
+    ):
+        return False
+    seg_s = str(entry.get("seg") or "")
+    if any(x in seg_s for x in ("$(", "`", "<(", ">(")):
+        return False
+    toks = _unwrap_transparent_runners([str(t) for t in (entry.get("tokens") or [])])
+    prog = Path(toks[0]).name if toks else ""
+    return prog in ("", "cp", "mv", "tee", "cat", "echo", "printf", "touch")
+
+
 def _entry_writes(entry: dict[str, object]) -> bool:
     seg_c = str(entry.get("seg_clean") or "")
     if "archive" in seg_c and _archive_segment_kind(seg_c):
         return False
-    writes = entry.get("writes")
-    if isinstance(writes, list) and any(
-        m != "archive"
-        and (
-            t == "<inline-script-write>"
-            or not (str(t).strip().lower().endswith(DOC_SUFFIXES) or Path(str(t).strip()).name.lower() == ".openspec.yaml")
-        )
-        for m, t in writes
+    fw = _entry_filtered_writes(entry)
+    if fw and any(
+        t == "<inline-script-write>"
+        or not (t.strip().lower().endswith(DOC_SUFFIXES) or Path(t.strip()).name.lower() == ".openspec.yaml")
+        for _, t in fw
     ):
         return True
     toks = entry.get("tokens") if isinstance(entry.get("tokens"), list) else []
@@ -2047,7 +2087,7 @@ def _cmd_verifier_kind(cmd: str, cwd: Path | None, repo_root: Path | None, _dept
             continue
         if _archive_segment_kind(seg_c) or _match_spec_tool_segment(seg_c) is not None:
             continue
-        if prog in _PURE_PREFIX_SHELL_BUILTINS or _is_strictly_readonly_shell_cmd(seg_s):
+        if prog in _PURE_PREFIX_SHELL_BUILTINS or _is_strictly_readonly_shell_cmd(seg_s) or _is_doc_only_write_entry(ent):
             continue
         if not any(x in seg_s for x in ("$(", "`", "<(", ">(")):
             if prog in _POST_VERIF_NON_MUTATING_PROGS:
@@ -2673,15 +2713,15 @@ def _eval_verification_state(
                     cmds = None
             if isinstance(cmds, list) and cmds:
                 cstrs: list[str] = []
-                ctxs: list[tuple[str, Path | None, Path | None]] = []
+                ctxs: list[tuple[str, Path | None, Path | None, bool, bool]] = []
                 any_writes, any_runs = False, False
                 for item in cmds:
                     cstr = item.get("command") if isinstance(item, dict) else (item if isinstance(item, str) else "")
                     ic_s, ir_s = _ctx_strs(item) if isinstance(item, dict) else (cwd_s, repo_s)
                     if cstr:
                         cstrs.append(cstr)
-                        ctxs.append((cstr, Path(ic_s) if ic_s else None, Path(ir_s) if ir_s else None))
                         w, r = _shell_effect(cstr, ic_s, ir_s)
+                        ctxs.append((cstr, Path(ic_s) if ic_s else None, Path(ir_s) if ir_s else None, w, r))
                         any_writes = any_writes or w
                         any_runs = any_runs or r
                 non_ro_mc = [c for c in cstrs if not _is_strictly_readonly_shell_cmd(c)]
@@ -2694,12 +2734,49 @@ def _eval_verification_state(
                     _recompute_last_edit()
                 if any_runs and not failed:
                     last_run = step + 0.5 if any_writes else step
-                    kinds = [_cmd_verifier_kind(c, cp, rp) for c, cp, rp in ctxs]
-                    mc_kind = (
-                        "pure_strong" if (kinds and all(k == "pure_strong" for k in kinds))
-                        else ("script_verif" if (kinds and all(k in ("pure_strong", "script_verif") for k in kinds))
-                        else ("chained_strong" if (kinds and all(k in ("pure_strong", "chained_strong") for k in kinds)) else "weak"))
+                    def _is_harmless_companion_cmd(c_str: str, c_p: Path | None, r_p: Path | None) -> bool:
+                        tr_c, _ = _analyze_cmd_trace(c_str, cwd=c_p, repo_root=r_p)
+                        for e_c in tr_c:
+                            if e_c.get("is_meta") or not str(e_c.get("seg_clean") or "").strip():
+                                continue
+                            if _entry_writes(e_c):
+                                return False
+                            if _is_doc_only_write_entry(e_c):
+                                continue
+                            sc_c = str(e_c.get("seg_clean") or "").strip()
+                            ss_c = str(e_c.get("seg") or "")
+                            if _archive_segment_kind(sc_c) or _match_spec_tool_segment(sc_c) is not None:
+                                continue
+                            toks_c = _unwrap_transparent_runners([str(t) for t in (e_c.get("tokens") or [])])
+                            prog_c = Path(toks_c[0]).name if toks_c else ""
+                            if prog_c in _PURE_PREFIX_SHELL_BUILTINS or _is_strictly_readonly_shell_cmd(ss_c):
+                                continue
+                            if not any(x in ss_c for x in ("$(", "`", "<(", ">(")):
+                                if prog_c in _POST_VERIF_NON_MUTATING_PROGS:
+                                    continue
+                                if prog_c == "git":
+                                    sub_c = _git_subcommand_with_cwd(toks_c, None)
+                                    if sub_c and sub_c[0] in _POST_VERIF_NON_MUTATING_GIT_SUBS and not any(
+                                        t == "--output" or t.startswith("--output=") for t in sub_c[1]
+                                    ):
+                                        continue
+                            return False
+                        return True
+                    verif_kinds = [_cmd_verifier_kind(c, cp, rp) for c, cp, rp, _w, r_ok in ctxs if r_ok]
+                    has_opaque_side = any(
+                        not r_ok and (w_ok or not _is_harmless_companion_cmd(c, cp, rp))
+                        for c, cp, rp, w_ok, r_ok in ctxs
                     )
+                    if has_opaque_side or not verif_kinds:
+                        mc_kind = "weak"
+                    elif all(k == "pure_strong" for k in verif_kinds):
+                        mc_kind = "chained_strong" if any_writes else "pure_strong"
+                    elif all(k in ("pure_strong", "script_verif") for k in verif_kinds):
+                        mc_kind = "script_verif"
+                    elif all(k in ("pure_strong", "chained_strong") for k in verif_kinds):
+                        mc_kind = "chained_strong"
+                    else:
+                        mc_kind = "weak"
                     if ev_mc is not None:
                         ev_mc["is_verif"] = True
                         ev_mc["verif_kind"] = mc_kind
@@ -2741,21 +2818,25 @@ def _eval_verification_state(
                     rev_ps, has_inline_commit = rev_res
                     is_pure_revert = not has_inline_commit
                     cur_d = _git_dirty_files(t_repo_p)
+                    def _rev_covers(path_s: str) -> bool:
+                        return any(path_s == rp or rp == "." or path_s.startswith(rp.rstrip("/") + "/") for rp in rev_ps)
                     # Pure Git ground-truth commit check: never clear files committed this turn (works for unrelated commits & wrapped commits!)
-                    if isinstance(cur_d, set) and all(rp not in cur_d for rp in rev_ps):
+                    if isinstance(cur_d, set) and not any(_rev_covers(d) for d in cur_d):
                         committed_ps = _turn_committed_paths(t_repo_p)
                         if committed_ps is not None:
-                            all_uncommitted = all(rp not in committed_ps for rp in rev_ps)
+                            all_uncommitted = not any(_rev_covers(cp) for cp in committed_ps)
                         else:
                             head_ps = _git_head_changed_paths(t_repo_p) if (has_inline_commit or last_non_revert_shell_step >= 0) else set()
-                            all_uncommitted = all(
-                                not (rp in edited_file_steps and (has_inline_commit or last_non_revert_shell_step > edited_file_steps[rp]) and rp in head_ps)
-                                for rp in rev_ps
+                            all_uncommitted = not any(
+                                _rev_covers(hp)
+                                and hp in edited_file_steps
+                                and (has_inline_commit or last_non_revert_shell_step > edited_file_steps[hp])
+                                for hp in head_ps
                             )
                         if all_uncommitted:
                             saw_pure_revert = True
-                            for rp in rev_ps:
-                                edited_file_steps.pop(rp, None)
+                            for ep in [k for k in edited_file_steps if _rev_covers(k)]:
+                                edited_file_steps.pop(ep, None)
                             _recompute_last_edit()
                             writes = False
                 if writes:
@@ -4853,9 +4934,12 @@ def _scan_turn_harness_events(entries: list[dict], cwd: str | None) -> dict[str,
                     rr = _ensure_root(rv, cur_cwd)
                     r_rel = _cached_rel(rv, rr, cur_cwd)
                     if r_rel:
-                        st["edited_prod_files"].discard(r_rel)
-                        st["edited_signal_files"].discard(r_rel)
-                        st["edited_code_paths"].discard(r_rel)
+                        pref_r = "" if r_rel == "." else (r_rel.rstrip("/") + "/")
+                        for key_set in ("edited_prod_files", "edited_signal_files", "edited_code_paths"):
+                            st[key_set] = {
+                                x for x in st[key_set]
+                                if not (x == r_rel or r_rel == "." or x.startswith(pref_r))
+                            }
                 prev_sep, prev_was_false = sep_after, False
                 continue
 

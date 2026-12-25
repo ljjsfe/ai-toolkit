@@ -126,6 +126,7 @@ from _harness_shell import (  # noqa: E402
     _expand_shell_vars_rich as _expand_shell_vars,
     _extract_codex_exec_calls,
     _extract_git_head_revert_paths_from_tokens,
+    _unwrap_exec_runners,
     _extract_nested_shell_scripts,
     _extract_quoted_bracket_vals,
     _extract_redir_matches,
@@ -1289,6 +1290,8 @@ def _check_global_cmd(
     )
     for info in seg_iter:
         sep_after = str(info.get("sep_after") or "")
+        if prev_sep != "&&":
+            removed_wts.clear()
         if info.get("empty"):
             prev_pipe_text, prev_find_roots, prev_find_secrets, prev_sep = None, [], [], sep_after
             continue
@@ -1366,7 +1369,7 @@ def _check_global_cmd(
             if err:
                 return err
 
-        if prog == "git" and sep_after == "&&":
+        if prog == "git" and sep_after == "&&" and not str(info.get("seg") or "").lstrip(" \t({").startswith("!"):
             removed_wts.update(_extract_git_worktree_remove_paths(rest, seg_cwd, seg_vars, allowed_worktrees=cmd_reg_wts))
 
         if prog == "rm":
@@ -2363,7 +2366,10 @@ def _run_tier0_gate(
                 continue
             is_rev, rev_paths = _extract_git_head_revert_paths(t_name, t_args, cwd=cwd, repo_root=repo_root)
             if rev_paths:
-                turn_edits -= rev_paths
+                turn_edits = {
+                    e for e in turn_edits
+                    if not any(e == rv or rv == "." or e.startswith(rv.rstrip("/") + "/") for rv in rev_paths)
+                }
             if is_rev:
                 continue
             is_ed_tr = t_name in EDIT_TOOLS or _is_mcp_apply_edits(t_name)
@@ -2650,14 +2656,68 @@ def _evaluate_for_root(
                     is_claude=is_claude,
                 )
 
-    targets = _filter_container_dir_updates(targets, cwd, case_insensitive=ci)
     captured_outs = set((_read_receipt(gdir, sess_key) if sess_key else {}).get("captured_output_files", []))
     is_structured_edit_ev = tool_name in EDIT_TOOLS or _is_mcp_apply_edits(tool_name)
+    _fmt_exts_map: dict[str, tuple[str, ...]] = {
+        "ruff": (".py", ".pyi", ".ipynb"),
+        "black": (".py", ".pyi", ".ipynb"),
+        "isort": (".py", ".pyi", ".ipynb"),
+        "gofmt": (".go",),
+        "rubocop": (".rb", ".rake", ".gemspec"),
+        "eslint": (".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs", ".mts", ".cts", ".vue", ".svelte"),
+        "biome": (".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs", ".mts", ".cts", ".json", ".jsonc", ".css"),
+    }
+    dir_update_rels = {
+        r for m_d, rt_d in targets
+        if m_d == "update"
+        and (r := _resolve_rel(rt_d, cwd, repo_root, case_insensitive=ci))
+        and _safe_is_dir(repo_root if r == "." else (repo_root / r))
+    }
+    dir_fmt_exts: dict[str, set[str] | None] = {}
+    if dir_update_rels and (tool_name in EXEC_TOOLS or _is_mcp_run_checks(tool_name)):
+        for cmd_s, cmd_c in _extract_shell_commands_with_cwd(tool_name, tool_input, base_cwd=cwd):
+            seg_trace: list[dict[str, object]] = []
+            _extract_shell_write_targets(cmd_s, cwd=cmd_c, repo_root=repo_root, segment_sink=seg_trace)
+            for s_ent in seg_trace:
+                s_writes = s_ent.get("writes")
+                if not isinstance(s_writes, list) or not s_writes:
+                    continue
+                s_cwd = s_ent["cwd"] if isinstance(s_ent.get("cwd"), Path) else cmd_c
+                u_toks = _unwrap_exec_runners([str(t) for t in (s_ent.get("tokens") or [])])
+                u_prog = Path(u_toks[0]).name if u_toks else ""
+                f_exts = _fmt_exts_map.get(u_prog)
+                for wm, wt in s_writes:
+                    if wm != "update":
+                        continue
+                    w_rel = _resolve_rel(str(wt), s_cwd or cwd, repo_root, case_insensitive=ci)
+                    if w_rel not in dir_update_rels:
+                        continue
+                    if f_exts is None:
+                        dir_fmt_exts[w_rel] = None
+                    elif w_rel not in dir_fmt_exts:
+                        dir_fmt_exts[w_rel] = set(f_exts)
+                    elif dir_fmt_exts[w_rel] is not None:
+                        dir_fmt_exts[w_rel].update(f_exts)
+    declared_skip_hint: set[str] = set()
+    if dir_update_rels or any(m_d == "delete" for m_d, _ in targets):
+        for ch_h in active:
+            if ch_h.name not in same_turn_created:
+                declared_skip_hint.update(_change_declared_files(ch_h))
     prod_targets_tier0: list[str] = []
     prod_targets_strict: list[str] = []
-    def _sample_dir_prod_files(dir_p: Path, *, allow_untracked_runtime_artifacts: bool, limit: int = 3, max_walk: int = 5000) -> tuple[list[str], list[str]]:
+    def _sample_dir_prod_files(
+        dir_p: Path,
+        *,
+        allow_untracked_runtime_artifacts: bool,
+        limit: int = 3,
+        max_walk: int = 5000,
+        allowed_exts: tuple[str, ...] | None = None,
+        skip_declared: set[str] | None = None,
+    ) -> tuple[list[str], list[str]]:
         s_t0: list[str] = []
         s_st: list[str] = []
+        decl_t0: list[str] = []
+        decl_st: list[str] = []
         rr_s = _safe_resolve(repo_root) or repo_root
         dir_r = _safe_resolve(dir_p) or dir_p
         batch: list[str] = []
@@ -2671,9 +2731,16 @@ def _evaluate_for_root(
             for rel_c in batch:
                 if not _is_production_source(rel_c, allow_companion_configs=False, repo_root=repo_root, allow_untracked_runtime_artifacts=allow_untracked_runtime_artifacts):
                     continue
+                is_t0 = _is_production_source(rel_c, allow_companion_configs=True, repo_root=None)
+                if skip_declared and _file_plan_matches(rel_c, skip_declared, case_insensitive=ci):
+                    if not decl_st:
+                        decl_st.append(rel_c)
+                    if is_t0 and not decl_t0:
+                        decl_t0.append(rel_c)
+                    continue
                 if len(s_st) < limit:
                     s_st.append(rel_c)
-                if len(s_t0) < limit and _is_production_source(rel_c, allow_companion_configs=True, repo_root=None):
+                if len(s_t0) < limit and is_t0:
                     s_t0.append(rel_c)
                 if len(s_t0) >= limit and len(s_st) >= limit:
                     batch.clear()
@@ -2687,6 +2754,11 @@ def _evaluate_for_root(
                 root_p = Path(root_s)
                 for fn in sorted(fnames):
                     walked += 1
+                    if allowed_exts is not None and not fn.lower().endswith(allowed_exts):
+                        if walked >= max_walk:
+                            _flush_batch()
+                            return (s_t0 or decl_t0), (s_st or decl_st)
+                        continue
                     try:
                         rel_f = _norm_repo_rel((root_p / fn).relative_to(rr_s).as_posix())
                     except ValueError:
@@ -2697,18 +2769,18 @@ def _evaluate_for_root(
                         if allow_untracked_runtime_artifacts and _is_untracked_runtime_artifact(rel_f, repo_root):
                             if walked >= max_walk:
                                 _flush_batch()
-                                return s_t0, s_st
+                                return (s_t0 or decl_t0), (s_st or decl_st)
                             continue
                         batch.append(rel_f)
                         if len(batch) >= 400 and _flush_batch():
-                            return s_t0, s_st
+                            return (s_t0 or decl_t0), (s_st or decl_st)
                     if walked >= max_walk:
                         _flush_batch()
-                        return s_t0, s_st
+                        return (s_t0 or decl_t0), (s_st or decl_st)
         except OSError:
             pass
         _flush_batch()
-        return s_t0, s_st
+        return (s_t0 or decl_t0), (s_st or decl_st)
 
     for t_mode, raw_target in targets:
         rel = _resolve_rel(raw_target, cwd, repo_root, case_insensitive=ci)
@@ -2716,7 +2788,7 @@ def _evaluate_for_root(
             continue
         p_t = repo_root if rel == "." else (repo_root / rel)
         if t_mode in ("delete", "update") and _safe_is_dir(p_t):
-            has_child_t = any(
+            has_child_t = t_mode == "delete" and any(
                 (r_c := _resolve_rel(rt_c, cwd, repo_root, case_insensitive=ci))
                 and r_c != rel
                 and (rel == "." or r_c.startswith(rel.rstrip("/") + "/"))
@@ -2724,7 +2796,13 @@ def _evaluate_for_root(
                 if m_c == t_mode
             )
             if not has_child_t:
-                s_t0, s_st = _sample_dir_prod_files(p_t, allow_untracked_runtime_artifacts=not is_structured_edit_ev)
+                a_exts = tuple(sorted(dir_fmt_exts[rel])) if (t_mode == "update" and rel in dir_fmt_exts and dir_fmt_exts[rel] is not None) else None
+                s_t0, s_st = _sample_dir_prod_files(
+                    p_t,
+                    allow_untracked_runtime_artifacts=not is_structured_edit_ev,
+                    allowed_exts=a_exts,
+                    skip_declared=declared_skip_hint or None,
+                )
                 prod_targets_tier0.extend(s_t0)
                 prod_targets_strict.extend(s_st)
                 continue
@@ -2741,26 +2819,48 @@ def _evaluate_for_root(
         if unmerged and prod_targets_tier0 and all(r in unmerged for r in prod_targets_tier0):
             return _allow(is_agy)
 
-    # Allow pure reverts of dirty non-structural files back to HEAD
+    # Allow pure reverts of dirty non-structural files or directories back to HEAD
     if is_only_revert and cur_reverted:
         cur_dirty = _git_dirty_files(repo_root)
-        if cur_dirty is not None and all(r in cur_dirty for r in cur_reverted) and not any(_is_structural_boundary(r) for r in cur_reverted):
-            for rk in (k for k in (turn_key, sess_key) if k):
-                def _drop_reverted(rec: dict) -> bool:
-                    ch_r = False
-                    if "touched_source_files" in rec:
-                        updated = sorted(set(rec["touched_source_files"]) - cur_reverted)
-                        if updated != rec["touched_source_files"]:
-                            rec["touched_source_files"] = updated
-                            ch_r = True
-                    if isinstance(rec.get("cur_turn_tier0_reservations"), list):
-                        kept = [it for it in rec["cur_turn_tier0_reservations"] if not (isinstance(it, dict) and it.get("path") in cur_reverted)]
-                        if kept != rec["cur_turn_tier0_reservations"]:
-                            rec["cur_turn_tier0_reservations"] = kept
-                            ch_r = True
-                    return ch_r
-                _update_receipt(gdir, rk, _drop_reverted)
-            return _allow(is_agy)
+        if cur_dirty is not None:
+            expanded_rev: set[str] = set()
+            all_valid_rev = True
+            for r in cur_reverted:
+                if r in cur_dirty:
+                    expanded_rev.add(r)
+                    continue
+                prefix_r = "" if r == "." else (r.rstrip("/") + "/")
+                dir_dirty = {f for f in cur_dirty if r == "." or f.startswith(prefix_r)}
+                p_rev = repo_root if r == "." else (repo_root / r)
+                if dir_dirty or _safe_is_dir(p_rev):
+                    expanded_rev.update(dir_dirty)
+                else:
+                    all_valid_rev = False
+                    break
+            if all_valid_rev and not any(_is_structural_boundary(f) for f in (expanded_rev | cur_reverted)):
+                def _is_rev_match(p_val: str) -> bool:
+                    return p_val in expanded_rev or any(
+                        p_val == rv or rv == "." or p_val.startswith(rv.rstrip("/") + "/") for rv in cur_reverted
+                    )
+                for rk in (k for k in (turn_key, sess_key) if k):
+                    def _drop_reverted(rec: dict) -> bool:
+                        ch_r = False
+                        if "touched_source_files" in rec:
+                            updated = sorted(x for x in set(rec["touched_source_files"]) if not _is_rev_match(x))
+                            if updated != rec["touched_source_files"]:
+                                rec["touched_source_files"] = updated
+                                ch_r = True
+                        if isinstance(rec.get("cur_turn_tier0_reservations"), list):
+                            kept = [
+                                it for it in rec["cur_turn_tier0_reservations"]
+                                if not (isinstance(it, dict) and isinstance(it.get("path"), str) and _is_rev_match(it["path"]))
+                            ]
+                            if kept != rec["cur_turn_tier0_reservations"]:
+                                rec["cur_turn_tier0_reservations"] = kept
+                                ch_r = True
+                        return ch_r
+                    _update_receipt(gdir, rk, _drop_reverted)
+                return _allow(is_agy)
 
     tier0_kwargs = dict(
         repo_root=repo_root, cwd=cwd, ci=ci, entries=entries, targets=targets, prod_targets_tier0=prod_targets_tier0,
@@ -3227,17 +3327,44 @@ def evaluate(payload: dict) -> dict:
     ev_sess_wt = _find_git_worktree_root(cwd) or _find_git_worktree_root(cwd_repo_root)
     ev_reg_wts = _registered_linked_worktrees(_read_git_common_dir_fast(ev_sess_wt) if ev_sess_wt is not None else None)
     removed_wts_ev: set[Path] = set()
+    unguarded_del_paths: set[Path] = set()
     for seg_list in early_segs.values():
+        cur_rem: set[Path] = set()
+        p_sep = ""
         for s_info in seg_list:
-            if s_info.get("empty") or str(s_info.get("prog") or "") != "git":
+            sep_a = str(s_info.get("sep_after") or "")
+            if p_sep != "&&":
+                cur_rem.clear()
+            if s_info.get("empty"):
+                p_sep = sep_a
                 continue
-            if str(s_info.get("sep_after") or "") != "&&":
-                continue
+            s_prog = str(s_info.get("prog") or "")
             s_cwd = s_info["cwd"] if isinstance(s_info.get("cwd"), Path) else eff_cwd
             s_vars: dict[str, str] = dict(s_info["env_vars"])  # type: ignore[arg-type]
-            removed_wts_ev.update(
-                _extract_git_worktree_remove_paths(list(s_info["rest"]), s_cwd, s_vars, allowed_worktrees=ev_reg_wts)  # type: ignore[arg-type]
-            )
+            if s_prog == "git" and sep_a == "&&" and not str(s_info.get("seg") or "").lstrip(" \t({").startswith("!"):
+                cur_rem.update(
+                    _extract_git_worktree_remove_paths(list(s_info["rest"]), s_cwd, s_vars, allowed_worktrees=ev_reg_wts)  # type: ignore[arg-type]
+                )
+            elif s_prog in ("rm", "rmdir", "shred", "unlink", "find"):
+                if cur_rem:
+                    removed_wts_ev.update(cur_rem)
+                else:
+                    del_args = (
+                        _find_roots_before_predicates(list(s_info["rest"]))  # type: ignore[arg-type]
+                        if s_prog == "find"
+                        else _non_flag_args(list(s_info["rest"]))  # type: ignore[arg-type]
+                    )
+                    for raw_dt in del_args:
+                        dp = Path(_expand_tilde(raw_dt))
+                        if not dp.is_absolute():
+                            dp = s_cwd / dp
+                        unguarded_del_paths.add(_safe_resolve(dp) or dp)
+            p_sep = sep_a
+    if unguarded_del_paths and removed_wts_ev:
+        removed_wts_ev = {
+            w for w in removed_wts_ev
+            if not any(_path_within_any(u, {w}) or _path_within_any(w, {u}) for u in unguarded_del_paths)
+        }
 
     root_groups: dict[Path, list[tuple[str, str]]] = {}
     fallback_root = cwd_managed if cwd_managed is not None else cwd_repo_root

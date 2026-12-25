@@ -7833,6 +7833,51 @@ class ClaimCheckTests(unittest.TestCase):
             tp_cp.write_text("\n".join(json.dumps(x) for x in rows_cp) + "\n", encoding="utf-8")
             self.assertNotEqual(_inv(HOOK, {"hook_event_name": "Stop", "cwd": str(r_cp), "session_id": "scp", "transcript_path": str(tp_cp), "last_assistant_message": "Updated src/orders/a.py and copied docs; all tests pass."}, r_cp, e_cp).get("decision"), "block")
 
+            # 7. 88ab7f2 Carbon P1-1 + Opus P2-3 + Opus P2-4 + Carbon P2-1 (reftable)
+            self.assertFalse(claims_success("To merge, the branch must be up to date and all checks pass."))
+            self.assertFalse(claims_success("To release, CI must be green, and all tests pass."))
+            self.assertTrue(claims_success("To merge, I fixed it and all checks pass."))
+            self.assertTrue(claims_success("To summarize, all checks pass."))
+            ver_sh = r_cp / "verify.sh"
+            ver_sh.write_text(f"#!/bin/sh\n{ut}\n", encoding="utf-8"); ver_sh.chmod(0o755)
+            subprocess.run("git add verify.sh && git commit -qm ver", shell=True, cwd=r_cp, env=env_base, check=True, capture_output=True)
+            for tag8, tn8, ti8, post8, exp_blk in (
+                ("cp_ver", "Bash", {"command": f"cp {stg}/README.md docs/ && ./verify.sh"}, lambda rr: (rr / "docs/README.md").write_text("# Doc\n", encoding="utf-8"), False),
+                ("ut_cp", "Bash", {"command": f"{ut} && cp {stg}/a.md {stg}/b.md docs/"}, lambda rr: ((rr / "docs/a.md").write_text("# A\n", encoding="utf-8"), (rr / "docs/b.md").write_text("# B\n", encoding="utf-8")), False),
+                ("mcp_cp", "mcp_agy-fast_fast_run_checks", {"commands": [{"command": ut}, {"command": f"cp {stg}/a.md {stg}/b.md docs/"}]}, lambda rr: ((rr / "docs/a.md").write_text("# A\n", encoding="utf-8"), (rr / "docs/b.md").write_text("# B\n", encoding="utf-8")), False),
+                ("ut_evil", "Bash", {"command": f"{ut} && cp {stg}/README.md src/orders/evil.py"}, lambda rr: (rr / "src/orders/evil.py").write_text("# x\n", encoding="utf-8"), True),
+            ):
+                e8 = dict(env_base, TOOLKIT_GUARD_DIR=str(td / f"g8_{tag8}"))
+                tp8 = td / f"tp8_{tag8}.jsonl"
+                rows8: list[dict] = [{"type": "user", "uuid": "u1", "message": {"content": "go"}}]
+                tp8.write_text(json.dumps(rows8[0]) + "\n", encoding="utf-8")
+                _inv(guard_hook, {"hook_event_name": "PreToolUse", "cwd": str(r_cp), "session_id": f"s8_{tag8}", "transcript_path": str(tp8), "tool_name": "Write", "tool_use_id": "e1", "tool_input": {"file_path": str(r_cp / "src/orders/a.py"), "content": "A = 2\n"}}, r_cp, e8)
+                (r_cp / "src/orders/a.py").write_text("A = 2\n", encoding="utf-8")
+                _inv(guard_hook, {"hook_event_name": "PreToolUse", "cwd": str(r_cp), "session_id": f"s8_{tag8}", "transcript_path": str(tp8), "tool_name": tn8, "tool_use_id": "v1", "tool_input": ti8}, r_cp, e8)
+                post8(r_cp)
+                rows8 += [
+                    {"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "e1", "name": "Write", "input": {"file_path": str(r_cp / "src/orders/a.py"), "content": "A = 2\n"}}, {"type": "tool_use", "id": "v1", "name": tn8, "input": ti8}]}},
+                    {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "e1", "content": "ok"}, {"type": "tool_result", "tool_use_id": "v1", "content": "Ran 1 test\nOK"}]}},
+                    {"type": "assistant", "message": {"content": [{"type": "text", "text": "All tests pass and docs copied."}]}},
+                ]
+                tp8.write_text("\n".join(json.dumps(x) for x in rows8) + "\n", encoding="utf-8")
+                res8 = _inv(HOOK, {"hook_event_name": "Stop", "cwd": str(r_cp), "session_id": f"s8_{tag8}", "transcript_path": str(tp8), "last_assistant_message": "All tests pass and docs copied."}, r_cp, e8)
+                self.assertEqual(res8.get("decision") == "block", exp_blk, f"88ab7f2 Carbon P1-1 {tag8}: {res8}")
+                subprocess.run("git checkout -- . && git clean -fd", shell=True, cwd=r_cp, env=env_base, check=True, capture_output=True)
+                (r_cp / "docs").mkdir(exist_ok=True)
+            # Opus P2-4: post-test git restore --staged MUST ALLOW at Stop
+            self.assertNotEqual(_run(loc_bl, "p24_staged", [("Write", "A = 2 # s\n"), ("Bash", "git add src/a.py"), ("Bash", ut), ("Bash", "git restore --staged src/a.py")], "All tests pass; unstaged.")[0].get("decision"), "block")
+            # Carbon P2-1: reftable HEAD/reflog fallback when local git supports --ref-format=reftable
+            rt_p = td / "rt_88"
+            if subprocess.run(["git", "init", "-q", "-b", "main", "--ref-format=reftable", str(rt_p)], env=env_base, capture_output=True).returncode == 0:
+                (rt_p / "a.txt").write_text("1\n", encoding="utf-8")
+                subprocess.run("git add . && git commit -qm c1 && echo 2 > a.txt && git add . && git commit -qm c2", shell=True, cwd=rt_p, env=env_base, check=True, capture_output=True)
+                import _harness_git as _hg_rt  # noqa: E402
+                rt_head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=rt_p, text=True).strip()
+                self.assertEqual(_hg_rt.read_git_head_fast(rt_p), rt_head)
+                self.assertGreaterEqual(_hg_rt._git_head_reflog_count(rt_p), 2)
+                self.assertIn(rt_head, _hg_rt._git_worktree_turn_commit_shas(rt_p, 1))
+
 
 if __name__ == "__main__":
     unittest.main()

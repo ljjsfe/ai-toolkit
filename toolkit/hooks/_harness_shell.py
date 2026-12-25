@@ -1850,7 +1850,8 @@ def _extract_git_head_revert_paths_from_tokens(
         if not before_dd or before_dd == ["HEAD"]:
             return list(sub_args[dd + 1 :]), g_cwd
     elif sub_name == "restore":
-        staged_only = any(t in ("--staged", "-S") for t in sub_args) and not any(t in ("--worktree", "-W") for t in sub_args)
+        has_staged = False
+        has_worktree = False
         has_non_head_src = False
         pos_rs: list[str] = []
         idx, after_dd = 0, False
@@ -1870,12 +1871,21 @@ def _extract_git_head_revert_paths_from_tokens(
                     has_non_head_src = True
                 idx += 1
                 continue
+            if not after_dd and tok.startswith("-s") and len(tok) > 2 and not tok.startswith("--"):
+                if tok[2:] != "HEAD":
+                    has_non_head_src = True
+                idx += 1
+                continue
             if not after_dd and tok.startswith("-"):
+                if tok in ("-S", "--staged") or (not tok.startswith("--") and "S" in tok[1:]):
+                    has_staged = True
+                if tok in ("-W", "--worktree") or (not tok.startswith("--") and "W" in tok[1:]):
+                    has_worktree = True
                 idx += 1
                 continue
             pos_rs.append(tok)
             idx += 1
-        if not staged_only and not has_non_head_src:
+        if not (has_staged and not has_worktree) and not has_non_head_src:
             return pos_rs, g_cwd
     return [], g_cwd
 
@@ -2443,6 +2453,8 @@ def _extract_git_write_ops(
         out.append(("update", "<inline-script-write>"))
     elif sub_name == "restore":
         pos_rs, idx_rs, after_dd = [], 0, False
+        has_staged = False
+        has_worktree = False
         while idx_rs < len(sub_args):
             tok = sub_args[idx_rs]
             if not after_dd and tok == "--":
@@ -2452,13 +2464,67 @@ def _extract_git_write_ops(
             if not after_dd and tok in ("-s", "--source") and idx_rs + 1 < len(sub_args):
                 idx_rs += 2
                 continue
+            if not after_dd and tok.startswith("-s") and len(tok) > 2 and not tok.startswith("--"):
+                idx_rs += 1
+                continue
             if not after_dd and tok.startswith("-"):
+                if tok in ("-S", "--staged") or (not tok.startswith("--") and "S" in tok[1:]):
+                    has_staged = True
+                if tok in ("-W", "--worktree") or (not tok.startswith("--") and "W" in tok[1:]):
+                    has_worktree = True
                 idx_rs += 1
                 continue
             pos_rs.append(tok)
             idx_rs += 1
-        for t in pos_rs:
-            emit_fn("update", t, git_cwd)
+        if not (has_staged and not has_worktree):
+            for t in pos_rs:
+                emit_fn("update", t, git_cwd)
+
+
+_SHELL_RUNNER_VALUE_FLAGS = frozenset({
+    "-p", "--package", "--extra", "--with", "--python", "--directory", "--project",
+    "--group", "--env-file", "-C", "--cwd", "--from", "-n", "--name", "-e", "--env",
+})
+
+
+def _unwrap_exec_runners(tokens: list[str]) -> list[str]:
+    """Unwrap transparent task/env runners (`uv run`, `poetry run`, `npx`, `bundle exec`, etc.) for command inspection."""
+    u = list(tokens)
+    sub_runners = {
+        "run": frozenset({"uv", "poetry", "pipenv", "rye", "pdm", "hatch", "conda", "pipx"}),
+        "exec": frozenset({"bundle", "npm", "pnpm", "yarn"}),
+        "dlx": frozenset({"yarn", "pnpm"}),
+    }
+    for _ in range(4):
+        if len(u) < 2:
+            break
+        p0 = Path(u[0]).name
+        if u[1] in sub_runners and p0 in sub_runners[u[1]]:
+            idx = 2
+            while idx < len(u) and (u[idx].startswith("-") or (u[1] == "exec" and u[idx] == "--")):
+                if u[idx] == "--":
+                    idx += 1
+                    break
+                idx += 2 if u[idx] in _SHELL_RUNNER_VALUE_FLAGS else 1
+            if idx < len(u):
+                u = u[idx:]
+                continue
+        if p0 in ("npx", "pnpx", "bunx", "uvx", "dotenv", "cross-env"):
+            idx = 1
+            while idx < len(u) and (
+                u[idx].startswith("-")
+                or (p0 == "dotenv" and u[idx] == "--")
+                or (p0 == "cross-env" and "=" in u[idx])
+            ):
+                if u[idx] == "--":
+                    idx += 1
+                    break
+                idx += 2 if u[idx] in _SHELL_RUNNER_VALUE_FLAGS else 1
+            if idx < len(u):
+                u = u[idx:]
+                continue
+        break
+    return u
 
 
 def _extract_command_write_ops(
@@ -2477,6 +2543,11 @@ def _extract_command_write_ops(
     capture_pipe_src: bool = False,
 ) -> None:
     """Extract direct write targets for everyday shell commands (obscure tools are reconciled on disk by Stop Git OIDs)."""
+    u_toks = _unwrap_exec_runners(tokens)
+    if u_toks and u_toks != tokens:
+        prog = Path(u_toks[0]).name
+        tokens = u_toks
+        rest = u_toks[1:]
     if prog == "tee":
         for t in _non_flag_args(rest):
             if t == "-" or t.lower().endswith(CAPTURE_SUFFIXES):
@@ -2752,7 +2823,11 @@ def _emit_copy_or_move_target(
     if prog_name == "mv":
         for src in expanded_srcs:
             emit_fn("delete", src, base_cwd, recurse_delete=True)
+    is_living_spec_dest = any(p.lower() == "specs" for p in dest_abs.parts) and not any(
+        p.lower() == "changes" for p in dest_abs.parts
+    )
     if is_symlink:
+        emitted_child = False
         for src in expanded_srcs:
             link_path = (dest_abs / Path(src).name) if dest_is_dir_hint else dest_abs
             sym_target = Path(_expand_tilde(src))
@@ -2761,11 +2836,12 @@ def _emit_copy_or_move_target(
                 out.append(("update", str(res_t)))
             if dest_is_dir_hint and Path(src).name not in ("", ".", ".."):
                 emit_concrete_fn("update", str(link_path), base_cwd, allow_secret_outside=True)
-        emit_fn("update", dest_exp, base_cwd)
+                emitted_child = True
+        if not emitted_child or is_living_spec_dest:
+            emit_fn("update", dest_exp, base_cwd)
         return
     if dest_is_dir_hint:
-        if _not_scratch_target(str(dest_abs), cwd=base_cwd, repo_root=repo_root):
-            out.append(("update", str(dest_abs)))
+        emitted_child = False
         for src in expanded_srcs:
             src_abs = _resolve_with_cwd(src, base_cwd)
             if _safe_is_dir(src_abs) and (is_recursive or prog_name == "mv"):
@@ -2775,6 +2851,7 @@ def _emit_copy_or_move_target(
                     children = _sample_dir_copy_files(src_abs)
                 for ch in children:
                     emit_concrete_fn("update", str(base_dst / ch.relative_to(src_abs)), base_cwd)
+                    emitted_child = True
             elif is_recursive and not _safe_is_file(src_abs):
                 if _not_scratch_target(str(dest_abs), cwd=base_cwd, repo_root=repo_root):
                     out.append(("update", "<inline-script-write>"))
@@ -2782,6 +2859,9 @@ def _emit_copy_or_move_target(
                 src_name = Path(src).name
                 if src_name and src_name not in (".", ".."):
                     emit_concrete_fn("update", str(dest_abs / src_name), base_cwd, allow_secret_outside=True)
+                    emitted_child = True
+        if (not emitted_child or is_living_spec_dest) and _not_scratch_target(str(dest_abs), cwd=base_cwd, repo_root=repo_root):
+            out.append(("update", str(dest_abs)))
         return
     if len(expanded_srcs) == 1:
         src_abs = _resolve_with_cwd(expanded_srcs[0], base_cwd)
@@ -2791,7 +2871,8 @@ def _emit_copy_or_move_target(
                 children = _sample_dir_copy_files(src_abs)
             for ch in children:
                 emit_concrete_fn("update", str(dest_abs / ch.relative_to(src_abs)), base_cwd, allow_secret_outside=True)
-            emit_concrete_fn("update", str(dest_abs), base_cwd, allow_secret_outside=True)
+            if not children or is_living_spec_dest:
+                emit_concrete_fn("update", str(dest_abs), base_cwd, allow_secret_outside=True)
             return
         if is_recursive and not _safe_is_file(src_abs):
             emit_concrete_fn("update", str(dest_abs), base_cwd, allow_secret_outside=True)

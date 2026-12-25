@@ -50,6 +50,24 @@ _CORE_DIGEST_FILES = (
 
 # ---- Fast 0-subprocess HEAD & core version digest ------------------------------------------
 
+def _is_reftable_git_dir(gdir: Path | None) -> bool:
+    """True when `gdir` (or its `commondir`) uses Git's `reftable` ref backend."""
+    if gdir is None:
+        return False
+    if (gdir / "reftable").is_dir():
+        return True
+    cd_f = gdir / "commondir"
+    if cd_f.is_file():
+        cd_raw = _safe_read_text(cd_f).strip()
+        if cd_raw:
+            cd_p = Path(cd_raw)
+            if not cd_p.is_absolute():
+                cd_p = gdir / cd_p
+            if (cd_p / "reftable").is_dir():
+                return True
+    return False
+
+
 def read_git_head_fast(repo_dir: Path) -> str:
     """Read git HEAD SHA directly from `.git/` (walking up for monorepo sub-packages) without spawning a subprocess."""
     git_root = _find_git_worktree_root(repo_dir)
@@ -69,16 +87,30 @@ def read_git_head_fast(repo_dir: Path) -> str:
     if not head.startswith("ref:"):
         return head
     ref_name = head.split(":", 1)[1].strip()
-    ref_file = git_entry / ref_name
-    if ref_file.is_file():
-        return _safe_read_text(ref_file).strip()
-    packed = git_entry / "packed-refs"
-    if packed.is_file():
-        for ln in _safe_read_text(packed).splitlines():
-            if ln and not ln.startswith(("#", "^")):
-                parts = ln.split()
-                if len(parts) >= 2 and parts[1] == ref_name:
-                    return parts[0]
+    search_dirs: list[Path] = [git_entry]
+    cd_f = git_entry / "commondir"
+    if cd_f.is_file():
+        cd_raw = _safe_read_text(cd_f).strip()
+        if cd_raw:
+            cd_p = Path(cd_raw)
+            if not cd_p.is_absolute():
+                cd_p = git_entry / cd_p
+            if cd_p.is_dir() and cd_p != git_entry:
+                search_dirs.append(cd_p)
+    for base_d in search_dirs:
+        ref_file = base_d / ref_name
+        if ref_file.is_file():
+            return _safe_read_text(ref_file).strip()
+    for base_d in search_dirs:
+        packed = base_d / "packed-refs"
+        if packed.is_file():
+            for ln in _safe_read_text(packed).splitlines():
+                if ln and not ln.startswith(("#", "^")):
+                    parts = ln.split()
+                    if len(parts) >= 2 and parts[1] == ref_name:
+                        return parts[0]
+    if _is_reftable_git_dir(git_entry):
+        return _git_head_sha(git_root) or ""
     return ""
 
 
@@ -416,12 +448,22 @@ def _git_all_refs(repo_root: Path) -> dict[str, str]:
 
 
 def _git_head_reflog_count(repo_root: Path) -> int:
-    """Return line count of THIS worktree's own `HEAD` reflog (0-subprocess, isolated from other worktrees)."""
+    """Return line count of THIS worktree's own `HEAD` reflog (0-subprocess on files backend, reftable fallback)."""
     gdir = _git_dir_path(repo_root)
     if gdir is None:
         return 0
     rf = gdir / "logs" / "HEAD"
     if not rf.is_file():
+        if _is_reftable_git_dir(gdir):
+            try:
+                r = subprocess.run(
+                    ["git", "rev-list", "-g", "--count", "HEAD"],
+                    cwd=repo_root, capture_output=True, text=True, check=False, timeout=2,
+                )
+                if r.returncode == 0 and r.stdout.strip().isdigit():
+                    return int(r.stdout.strip())
+            except (OSError, subprocess.SubprocessError):
+                pass
         return 0
     try:
         with rf.open("rb") as fh:
@@ -431,13 +473,35 @@ def _git_head_reflog_count(repo_root: Path) -> int:
 
 
 def _git_worktree_turn_commit_shas(repo_root: Path, start_len: int) -> set[str]:
-    """Return commit SHAs newly created in THIS worktree's own `HEAD` reflog since `start_len` (0-subprocess)."""
+    """Return commit SHAs newly created in THIS worktree's own `HEAD` reflog since `start_len` (0-subprocess on files backend, reftable fallback)."""
     gdir = _git_dir_path(repo_root)
     if gdir is None:
         return set()
     rf = gdir / "logs" / "HEAD"
     if not rf.is_file():
-        return set()
+        if not _is_reftable_git_dir(gdir):
+            return set()
+        try:
+            r = subprocess.run(
+                ["git", "log", "-g", "--format=%H%x09%gs", "HEAD"],
+                cwd=repo_root, capture_output=True, text=True, check=False, timeout=2,
+            )
+            if r.returncode != 0:
+                return set()
+            r_lines = list(reversed(r.stdout.splitlines()))
+        except (OSError, subprocess.SubprocessError):
+            return set()
+        base = max(0, int(start_len)) if isinstance(start_len, int) else 0
+        out_rt: set[str] = set()
+        for ln in r_lines[base:]:
+            new_sha, sep, msg = ln.partition("\t")
+            new_sha = new_sha.strip()
+            if not sep or not re.fullmatch(r"[0-9a-f]{40}", new_sha) or new_sha == "0" * 40:
+                continue
+            action = msg.split(":", 1)[0].strip().lower()
+            if action.startswith(("commit", "merge", "cherry-pick", "rebase", "revert", "am")) or action == "":
+                out_rt.add(new_sha)
+        return out_rt
     try:
         lines = rf.read_text(encoding="utf-8", errors="replace").splitlines()
     except OSError:
