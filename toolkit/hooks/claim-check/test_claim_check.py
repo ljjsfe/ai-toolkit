@@ -1483,9 +1483,18 @@ class ClaimCheckTests(unittest.TestCase):
 
             ch = root / "specs" / "changes" / "orders-v2"
             (ch / "specs" / "orders").mkdir(parents=True)
-            (ch / "proposal.md").write_text("# Orders\n\n## Decisions needing sign-off\nNone\n", encoding="utf-8")
-            (ch / "specs" / "orders" / "spec.md").write_text("# Orders (Delta)\n", encoding="utf-8")
-            (ch / "tasks.md").write_text("## File Plan\n- [Modify] `src/orders/cart.py`\n- [Modify] `src/orders/pricing.py`\n\n- [ ] 1.1 work\n", encoding="utf-8")
+            (ch / "proposal.md").write_text(
+                "# Orders\n\n## Why\nEnsure cart and pricing calculations stay consistent across checkout order flows.\n\n"
+                "## What changes\n- orders\n\n## Non-goals\n- auth\n\n## Decisions needing sign-off\nNone\n",
+                encoding="utf-8",
+            )
+            (ch / "specs" / "orders" / "spec.md").write_text(
+                "## Purpose\nOrder cart and pricing calculation rules.\n\n## ADDED Requirements\n\n"
+                "### Requirement: [REQ-ORD-001] Cart total\nThe system SHALL compute deterministic cart totals.\n\n"
+                "#### Scenario: Total\n- **WHEN** items are priced\n- **THEN** total matches sum\n",
+                encoding="utf-8",
+            )
+            (ch / "tasks.md").write_text("## File Plan\n- [Modify] `src/orders/cart.py`\n- [Modify] `src/orders/pricing.py`\n\n## 1. Impl\n- [ ] 1.1 work [REQ-ORD-001] — verify: pytest\n", encoding="utf-8")
             (ch / ".openspec.yaml").write_text("phase: implementing\ncreated: 2026-12-20\n", encoding="utf-8")
             subprocess.run(["git", "add", "."], cwd=root, check=True, capture_output=True)
             subprocess.run(["git", "commit", "-m", "add change"], cwd=root, check=True, capture_output=True)
@@ -3126,8 +3135,13 @@ class ClaimCheckTests(unittest.TestCase):
                 (root / "src" / name).write_text(f"{name}=0\n", encoding="utf-8")
             ch = root / "specs" / "changes" / "feat-cg"
             ch.mkdir(parents=True)
-            (ch / "proposal.md").write_text("# CG\n\n## Decisions needing sign-off\n- [x] [DEC-01] ok\n", encoding="utf-8")
-            (ch / "tasks.md").write_text("## File Plan\n- [Modify] `src/a.py`\n\n- [ ] 1.1 edit a\n", encoding="utf-8")
+            (ch / ".openspec.yaml").write_text("skip_specs: true\n", encoding="utf-8")
+            (ch / "proposal.md").write_text(
+                "# CG\n\n## Why\nRefactor internal helper module without changing external behavior or contracts.\n\n"
+                "## What changes\n- src/a.py\n\n## Non-goals\n- api\n\n## Decisions needing sign-off\n- [x] [DEC-01] ok\n",
+                encoding="utf-8",
+            )
+            (ch / "tasks.md").write_text("## File Plan\n- [Modify] `src/a.py`\n\n## 1. Impl\n- [ ] 1.1 edit a — verify: pytest\n", encoding="utf-8")
             subprocess.run(["git", "add", "."], cwd=root, check=True, capture_output=True)
             subprocess.run(["git", "commit", "-m", "init"], cwd=root, check=True, capture_output=True)
             # Pre-session branch `topic` touching src/c.py
@@ -3290,9 +3304,17 @@ class ClaimCheckTests(unittest.TestCase):
             (seed / "specs" / "auth" / "spec.md").write_text("# Auth\n\n### Requirement: R1\nlog in\n", encoding="utf-8")
             ch = seed / "specs" / "changes" / "feat-git"
             (ch / "specs" / "auth").mkdir(parents=True)
-            (ch / "proposal.md").write_text("# Git\n\n## Decisions needing sign-off\n- [x] [DEC-01] ok\n", encoding="utf-8")
-            (ch / "tasks.md").write_text("## File Plan\n- [Modify] `src/a.py`\n- [Modify] `src/d.py`\n\n- [ ] 1.1 edit a\n", encoding="utf-8")
-            (ch / "specs" / "auth" / "spec.md").write_text("## ADDED Requirements\n### Requirement: R2\n#### Scenario: s\n- WHEN x\n- THEN y\n", encoding="utf-8")
+            (ch / "proposal.md").write_text(
+                "# Git\n\n## Why\nUpdate authentication handlers cleanly while keeping git synchronization intact.\n\n"
+                "## What changes\n- auth\n\n## Non-goals\n- billing\n\n## Decisions needing sign-off\n- [x] [DEC-01] ok\n",
+                encoding="utf-8",
+            )
+            (ch / "tasks.md").write_text("## File Plan\n- [Modify] `src/a.py`\n- [Modify] `src/d.py`\n\n## 1. Impl\n- [ ] 1.1 edit a [REQ-AUTH-002] — verify: pytest\n", encoding="utf-8")
+            (ch / "specs" / "auth" / "spec.md").write_text(
+                "## ADDED Requirements\n\n### Requirement: [REQ-AUTH-002] Token check\nThe system SHALL verify session tokens.\n\n"
+                "#### Scenario: s\n- **WHEN** x\n- **THEN** y\n",
+                encoding="utf-8",
+            )
             (seed / "src").mkdir()
             for fn in ("a.py", "b.py", "c.py", "d.py"):
                 (seed / "src" / fn).write_text(f"{fn}=v0\n", encoding="utf-8")
@@ -4971,9 +4993,14 @@ class ClaimCheckTests(unittest.TestCase):
             (r_inv / "src" / "a.py").write_text("a = 1\n", encoding="utf-8")
             (r_inv / "src" / "b.py").write_text("b = 1\n", encoding="utf-8")
             (r_inv / "specs" / "changes" / "feat").mkdir(parents=True)
+            (r_inv / "specs" / "changes" / "feat" / ".openspec.yaml").write_text("skip_specs: true\n", encoding="utf-8")
             prop = r_inv / "specs" / "changes" / "feat" / "proposal.md"
-            prop.write_text("# Proposal\n\n## Why\nW.\n\n## What Changes\n- x\n\n## Decisions needing sign-off\n- [x] [DEC-01] ok\n", encoding="utf-8")
-            (r_inv / "specs" / "changes" / "feat" / "tasks.md").write_text("## File Plan\n- [Modify] `src/a.py`\n\n- [ ] 1.1 work\n", encoding="utf-8")
+            prop.write_text(
+                "# Proposal\n\n## Why\nVerify internal module invariant enforcement across runtime language wrappers.\n\n"
+                "## What changes\n- src/a.py\n\n## Non-goals\n- external api\n\n## Decisions needing sign-off\n- [x] [DEC-01] ok\n",
+                encoding="utf-8",
+            )
+            (r_inv / "specs" / "changes" / "feat" / "tasks.md").write_text("## File Plan\n- [Modify] `src/a.py`\n\n## 1. Impl\n- [ ] 1.1 work — verify: pytest\n", encoding="utf-8")
             subprocess.run(["git", "init", "-b", "main"], cwd=r_inv, check=True, capture_output=True)
             subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=r_inv, check=True, capture_output=True)
             subprocess.run(["git", "config", "user.name", "T"], cwd=r_inv, check=True, capture_output=True)
@@ -7594,7 +7621,7 @@ class ClaimCheckTests(unittest.TestCase):
                     subprocess.run(f"git remote add origin {orig} && git push -qu origin main", shell=True, cwd=r, env=env_base, check=True, capture_output=True)
                 return r, orig
 
-            def _run(r: Path, tag: str, steps: list[tuple[str, str]], msg: str, *, uid: str = "u1", rows_in: list[dict] | None = None) -> tuple[dict, list[dict]]:
+            def _run(r: Path, tag: str, steps: list[tuple[str, str]], msg: str, *, uid: str = "u1", rows_in: list[dict] | None = None, stop_elapsed: list[float] | None = None) -> tuple[dict, list[dict]]:
                 e = dict(env_base, TOOLKIT_GUARD_DIR=str(td / f"g_{tag}"))
                 tp = td / f"tp_{tag}.jsonl"
                 rows = list(rows_in) if rows_in is not None else []
@@ -7623,7 +7650,11 @@ class ClaimCheckTests(unittest.TestCase):
                         rows.append({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": cid, "content": out, "is_error": False}]}})
                 rows.append({"type": "assistant", "message": {"content": [{"type": "text", "text": msg}]}})
                 tp.write_text("\n".join(json.dumps(x) for x in rows) + "\n", encoding="utf-8")
-                return _inv(HOOK, {"hook_event_name": "Stop", "cwd": str(r), "session_id": f"s_{tag}", "transcript_path": str(tp), "last_assistant_message": msg}, r, e), rows
+                t_stop0 = time.monotonic()
+                res_stop = _inv(HOOK, {"hook_event_name": "Stop", "cwd": str(r), "session_id": f"s_{tag}", "transcript_path": str(tp), "last_assistant_message": msg}, r, e)
+                if stop_elapsed is not None:
+                    stop_elapsed.append(time.monotonic() - t_stop0)
+                return res_stop, rows
 
             # 2. Consensus Opus P1-3 + Carbon P1-1: Turn-2 git revert & local merge WITHOUT Turn-2 verifier -> BLOCK
             r_t2, _ = _mk_repo("t2_rev_notest")
@@ -7674,15 +7705,15 @@ class ClaimCheckTests(unittest.TestCase):
             subprocess.run("git add src/a.py && git commit -qm local", shell=True, cwd=r_120, env=env_base, check=True, capture_output=True)
             self.assertNotEqual(_run(r_120, "branches_120", [("Bash", ut), ("Bash", "git pull -q --no-rebase --no-edit origin main")], "Pulled; all tests pass.")[0].get("decision"), "block")
 
-            # 6. Opus P1-1: 300 untracked PNGs in screenshots/ MUST NOT trigger N+1 git ls-files Stop timeout
+            # 6. Opus P1-1 + Carbon P2-2: 300 untracked PNGs in screenshots/ MUST NOT trigger N+1 git ls-files Stop timeout (time Stop itself)
             r_png, _ = _mk_repo("png_stop_perf")
             (r_png / "screenshots").mkdir()
             for i_p in range(300):
                 (r_png / f"screenshots/s{i_p:03d}.png").write_bytes(b"\x89PNG\r\n\x1a\n")
-            t0_png = time.monotonic()
-            out_png, _ = _run(r_png, "png_stop_perf", [("Write", "A = 2\n"), ("Bash", ut)], "Fixed; all tests pass.")
+            stop_dt: list[float] = []
+            out_png, _ = _run(r_png, "png_stop_perf", [("Write", "A = 2\n"), ("Bash", ut)], "Fixed; all tests pass.", stop_elapsed=stop_dt)
             self.assertNotEqual(out_png.get("decision"), "block")
-            self.assertLess(time.monotonic() - t0_png, 5.0, "Opus P1-1 Stop w/ 300 untracked PNGs too slow!")
+            self.assertLess(stop_dt[0], 3.0, "Opus P1-1 Stop w/ 300 untracked PNGs too slow!")
 
     def test_b22e560_business_ensure_claims_gitflow_integration_branches_tag_fetch_and_new_reflog_perf(self) -> None:
         """Regressions for b22e560 Opus P1-1/P1-2/P1-3 and Carbon P2-1."""
@@ -7898,6 +7929,102 @@ class ClaimCheckTests(unittest.TestCase):
             self.assertEqual(_cc_pm._cmd_verifier_kind("npm install && ./verify.sh", None, None), "script_verif")
             self.assertEqual(_cc_pm._cmd_verifier_kind(f"{ut} && uv lock --upgrade > docs/lock.md", None, None), "weak")
             self.assertEqual(_cc_pm._cmd_verifier_kind(f"git stash pop > docs/stash.md && {ut}", None, None), "chained_strong")
+            # 4e46ba4 Opus P1-1..P1-5, P2-1 & Carbon P1-2/P1-3 regressions
+            for ok_gp in ("PRs must be reviewed and all checks pass", "To merge, the PR must have one approval and all checks pass", "To merge, the branch needs to be up to date and all checks pass."):
+                self.assertFalse(claims_success(ok_gp), f"Gate policy FP: {ok_gp}")
+            for bad_gp in ("Updated src/a.py. The branch needs to be rebased on main, and all tests pass.", "The PR needs to be approved and all tests pass locally.", "Updated src/a.py. This commit must have fixed the bug and all tests pass."):
+                self.assertTrue(claims_success(bad_gp), f"Gate policy FN: {bad_gp}")
+            for r_4e in (
+                "uv run -v pytest", "poetry run -v pytest", "dotenv -v FOO=1 -- pytest", "pnpm -w test",
+                "npx @biomejs/biome@1.9.0 check src/", "npx @playwright/test@1.49.0 test",
+                "uv format --check src/", "uv --directory sub format --check src/", "hatch fmt --check src/", "hatch -e dev fmt --check src/",
+            ):
+                self.assertEqual(_cc_pm._cmd_verifier_kind(r_4e, None, None), "pure_strong", f"4e46ba4 verifier weak: {r_4e}")
+            self.assertTrue(_cc_pm._is_silent_verify_segment("uv format --check src/"))
+            self.assertTrue(_cc_pm._is_silent_verify_segment("hatch fmt --check src/"))
+            for wk_4e in ("hatch run ci:release", "pdm run build:watch", "npx @evil/noop", "uv format src/", "hatch fmt src/"):
+                self.assertEqual(_cc_pm._cmd_verifier_kind(wk_4e, None, None), "weak", f"4e46ba4 non-verifier accepted: {wk_4e}")
+            # Opus P1-4: read-only commands redirected to docs after tests ALLOW; mutating commands stay weak
+            for ro_doc in (f"{ut} && git log --oneline > docs/CHANGELOG.md", f"{ut} && git diff > docs/diff.md", f"{ut} && ls > docs/files.md", f"{ut} && find src -name '*.py' > docs/f.md"):
+                self.assertEqual(_cc_pm._cmd_verifier_kind(ro_doc, r_cp, r_cp), "pure_strong", f"Opus P1-4 ro doc weak: {ro_doc}")
+            for bad_doc in (f"{ut} && uv lock --upgrade > docs/lock.md", f"{ut} && git stash pop > docs/stash.md", f"{ut} && sort -o src/orders/a.py src/orders/a.py > docs/s.md"):
+                self.assertEqual(_cc_pm._cmd_verifier_kind(bad_doc, r_cp, r_cp), "weak", f"Opus P1-4 mutating doc accepted: {bad_doc}")
+            # Opus P1-5: pre-script edit + ./verify.sh ALLOW; self-mutating ./verify.sh BLOCKS with accurate reason
+            ver_mut = r_cp / "verify_mut.sh"
+            ver_mut.write_text(f"#!/bin/sh\n{ut}\necho 'M = 1' > src/orders/b.py\n", encoding="utf-8"); ver_mut.chmod(0o755)
+            subprocess.run("git add verify_mut.sh && git commit -qm vm", shell=True, cwd=r_cp, env=env_base, check=True, capture_output=True)
+            for tag_sv, cmd_sv, exp_sv_blk in (
+                ("sed_sv", "sed -i '' 's/1/2/' src/orders/a.py && ./verify.sh", False),
+                ("hd_sv", "cat <<'EOF' > src/orders/a.py\nA = 2\nEOF\n./verify.sh", False),
+                ("mut_sv", "sed -i '' 's/1/2/' src/orders/a.py && ./verify_mut.sh", True),
+            ):
+                e_sv = dict(env_base, TOOLKIT_GUARD_DIR=str(td / f"g_sv_{tag_sv}"))
+                tp_sv = td / f"tp_sv_{tag_sv}.jsonl"
+                tp_sv.write_text('{"type":"user","uuid":"u1","message":{"content":"go"}}\n', encoding="utf-8")
+                _inv(guard_hook, {"hook_event_name": "PreToolUse", "cwd": str(r_cp), "session_id": f"sv_{tag_sv}", "transcript_path": str(tp_sv), "tool_name": "Bash", "tool_use_id": "b1", "tool_input": {"command": cmd_sv}}, r_cp, e_sv)
+                q_sv = subprocess.run(cmd_sv, shell=True, cwd=r_cp, env=e_sv, text=True, capture_output=True, check=True)
+                tp_sv.write_text("\n".join(json.dumps(x) for x in [
+                    {"type": "user", "uuid": "u1", "message": {"content": "go"}},
+                    {"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "b1", "name": "Bash", "input": {"command": cmd_sv}}]}},
+                    {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "b1", "content": q_sv.stdout + q_sv.stderr}]}},
+                ]) + "\n", encoding="utf-8")
+                r_sv_out = _inv(HOOK, {"hook_event_name": "Stop", "cwd": str(r_cp), "session_id": f"sv_{tag_sv}", "transcript_path": str(tp_sv), "last_assistant_message": "All tests pass."}, r_cp, e_sv)
+                self.assertEqual(r_sv_out.get("decision") == "block", exp_sv_blk, f"Opus P1-5 {tag_sv}: {r_sv_out}")
+                if exp_sv_blk:
+                    self.assertIn("during or after verification", str(r_sv_out.get("reason") or ""))
+                subprocess.run("git reset --hard -q && git clean -fdq", shell=True, cwd=r_cp, env=env_base, check=True, capture_output=True)
+                (r_cp / "docs").mkdir(exist_ok=True)
+            # Opus P1-2 + Carbon P1-3: same-turn follow-up proposal allows approved c1 work, while pre-existing invalid c2 blocks python3 -c
+            ov_r = td / "ov_stop"; (ov_r / "src/auth").mkdir(parents=True); (ov_r / "specs/auth").mkdir(parents=True)
+            (ov_r / "specs/changes/c1/specs/auth").mkdir(parents=True); (ov_r / "specs/changes/c2/specs/pay").mkdir(parents=True)
+            (ov_r / "src/auth/a.py").write_text("A=1\n"); (ov_r / "src/auth/d.py").write_text("D=1\n")
+            (ov_r / "specs/index.md").write_text("# Specs\n- [auth](auth/spec.md)\n")
+            (ov_r / "specs/auth/spec.md").write_text("# Auth\n\n## Purpose\nAuthentication and token lifecycle.\n\n## Requirements\n\n### Requirement: [REQ-AUTH-001] Login\nThe system SHALL log in.\n\n#### Scenario: S\n- **WHEN** x\n- **THEN** y\n")
+            (ov_r / "specs/changes/c1/proposal.md").write_text("# C1\n\n## Why\nUpdate login token expiry handling cleanly across all web session endpoints.\n\n## What changes\n- auth\n\n## Non-goals\n- pay\n\n## Decisions needing sign-off\n- [x] [DEC-01] Approved\n")
+            (ov_r / "specs/changes/c1/specs/auth/spec.md").write_text("## MODIFIED Requirements\n\n### Requirement: [REQ-AUTH-001] Login\nThe system SHALL log in strictly.\n\n#### Scenario: S\n- **WHEN** x\n- **THEN** y\n")
+            (ov_r / "specs/changes/c1/tasks.md").write_text("## File Plan\n- [Modify] src/auth/*.py\n\n## 1. Impl\n- [ ] 1.1 Do [REQ-AUTH-001] — verify: pytest\n")
+            (ov_r / "specs/changes/c2/proposal.md").write_text("# C2\n\n## Why\nMigrate payment gateway settlement currency handling across regional gateways.\n\n## What changes\n- pay\n\n## Non-goals\n- auth\n\n## Decisions needing sign-off\nNone\n")
+            (ov_r / "specs/changes/c2/specs/pay/spec.md").write_text("## Purpose\nTBD\n\n## ADDED Requirements\n\n### Requirement: Bad\nNot normative.\n")
+            (ov_r / "specs/changes/c2/tasks.md").write_text("## File Plan\n- [Modify] src/auth/d.py\n\n## 1. Impl\n- [ ] 1.1 Pay\n")
+            subprocess.run("git init -q -b main && git add . && git commit -qm c0", shell=True, cwd=ov_r, env=env_base, check=True, capture_output=True)
+            e_ov = dict(env_base, TOOLKIT_GUARD_DIR=str(td / "g_ov_stop"))
+            tp_ov = td / "tp_ov_stop.jsonl"
+            py_mut_d = f"{py} -c \"open('src/auth/d.py','w').write('D=2\\\\n')\""
+            tp_ov.write_text('{"type":"user","uuid":"u1","message":{"content":"go"}}\n', encoding="utf-8")
+            _inv(guard_hook, {"hook_event_name": "PreToolUse", "cwd": str(ov_r), "session_id": "sov", "transcript_path": str(tp_ov), "tool_name": "Bash", "tool_use_id": "b1", "tool_input": {"command": py_mut_d}}, ov_r, e_ov)
+            (ov_r / "src/auth/d.py").write_text("D=2\n")
+            tp_ov.write_text("\n".join(json.dumps(x) for x in [
+                {"type": "user", "uuid": "u1", "message": {"content": "go"}},
+                {"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "b1", "name": "Bash", "input": {"command": py_mut_d}}]}},
+                {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "b1", "content": ""}]}},
+            ]) + "\n", encoding="utf-8")
+            self.assertEqual(_inv(HOOK, {"hook_event_name": "Stop", "cwd": str(ov_r), "session_id": "sov", "transcript_path": str(tp_ov), "last_assistant_message": "Updated src/auth/d.py."}, ov_r, e_ov).get("decision"), "block")
+            # Remove pre-existing invalid c2, finish approved c1, then draft same-turn c3 listing src/auth/a.py -> Stop ALLOW (Opus P1-2)
+            subprocess.run("git reset --hard -q && git rm -rfq specs/changes/c2 && git commit -qm rm_c2", shell=True, cwd=ov_r, env=env_base, check=True, capture_output=True)
+            e_ov2 = dict(env_base, TOOLKIT_GUARD_DIR=str(td / "g_ov_stop2"))
+            tp_ov2 = td / "tp_ov_stop2.jsonl"
+            rows_ov2: list[dict] = [{"type": "user", "uuid": "u1", "message": {"content": "finish c1 and draft c3"}}]
+            c3_prop = "# C3\n\n## Why\nFollow-up token refresh improvement for auth sessions.\n\n## What changes\n- auth\n\n## Non-goals\n- pay\n\n## Decisions needing sign-off\n- [ ] [DEC-01] Refresh TTL?\n"
+            c3_tasks = "## File Plan\n- [Modify] src/auth/a.py\n\n## 1. Impl\n- [ ] 1.1 Refresh [REQ-AUTH-001] — verify: pytest\n"
+            for cid2, tn2, ti2 in (
+                ("w1", "Write", {"file_path": str(ov_r / "src/auth/a.py"), "content": "A=2\n"}),
+                ("b1", "Bash", {"command": "git add src/auth/a.py && git commit -qm c1_done"}),
+                ("w2", "Write", {"file_path": str(ov_r / "specs/changes/c3/proposal.md"), "content": c3_prop}),
+                ("w3", "Write", {"file_path": str(ov_r / "specs/changes/c3/tasks.md"), "content": c3_tasks}),
+            ):
+                tp_ov2.write_text("\n".join(json.dumps(x) for x in rows_ov2) + "\n", encoding="utf-8")
+                self.assertEqual(_inv(guard_hook, {"hook_event_name": "PreToolUse", "cwd": str(ov_r), "session_id": "sov2", "transcript_path": str(tp_ov2), "tool_name": tn2, "tool_use_id": cid2, "tool_input": ti2}, ov_r, e_ov2), {})
+                if tn2 == "Write":
+                    p2 = Path(ti2["file_path"]); p2.parent.mkdir(parents=True, exist_ok=True); p2.write_text(ti2["content"], encoding="utf-8")
+                else:
+                    subprocess.run(ti2["command"], shell=True, cwd=ov_r, env=e_ov2, check=True, capture_output=True)
+                rows_ov2 += [
+                    {"type": "assistant", "message": {"content": [{"type": "tool_use", "id": cid2, "name": tn2, "input": ti2}]}},
+                    {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": cid2, "content": "ok"}]}},
+                ]
+            tp_ov2.write_text("\n".join(json.dumps(x) for x in rows_ov2) + "\n", encoding="utf-8")
+            self.assertNotEqual(_inv(HOOK, {"hook_event_name": "Stop", "cwd": str(ov_r), "session_id": "sov2", "transcript_path": str(tp_ov2), "last_assistant_message": "Committed c1 and drafted c3 for sign-off."}, ov_r, e_ov2).get("decision"), "block")
+
             # Opus P2-4: sibling <repo>.git bare remote URL pull ALLOW
             sib_bare = td / "sibrepo.git"; sib_loc = td / "sibrepo"; sib_seed = td / "sibrepo_seed"
             subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(sib_bare)], env=env_base, check=True)

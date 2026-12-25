@@ -1249,6 +1249,28 @@ def _discover_active_change_dirs(
     return active
 
 
+def _is_legacy_stock_openspec(change: Path, repo_root: Path) -> bool:
+    mod = _load_spec_check()
+    return bool(mod.is_legacy_stock_openspec(change, repo_root)) if (mod and hasattr(mod, "is_legacy_stock_openspec")) else False
+
+
+def _validate_active_change(change: Path, baseline_ref: str | None = "HEAD") -> list[str]:
+    mod = _load_spec_check()
+    if mod is not None:
+        try:
+            try:
+                errors, _ = mod.validate_change(change, require_signoff=True, baseline_ref=baseline_ref)
+            except TypeError:
+                errors, _ = mod.validate_change(change, require_signoff=True)
+            return list(errors)
+        except Exception as exc:
+            return [f"change validation error ({type(exc).__name__}): {exc}"]
+    prop = change / "proposal.md"
+    if not prop.is_file():
+        return ["proposal.md is missing"]
+    return [f"decision awaiting sign-off: {item}" for item in _proposal_unchecked_decisions(prop)]
+
+
 def _parse_iso_timestamp(raw: str) -> datetime | None:
     s = raw.strip().strip("'\"")
     if not s:

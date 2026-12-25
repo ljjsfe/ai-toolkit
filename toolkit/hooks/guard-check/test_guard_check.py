@@ -4165,6 +4165,39 @@ class GuardCheckTests(unittest.TestCase):
                         self.assertEqual(self._run_hook({"hook_event_name": "PreToolUse", "session_id": "ifneg9", "tool_use_id": "t1", "transcript_path": str(tp_fx), "cwd": str(web), "tool_name": "Bash", "tool_input": {"command": f"if ! git worktree remove {wt_d9} && rm -rf {wt_p9}; then :; fi"}}, td / "g_ifneg9").get("hookSpecificOutput", {}).get("permissionDecision"), "deny")
                     finally:
                         subprocess.run(["git", "worktree", "remove", "--force", str(wt_d9)], cwd=web, capture_output=True)
+
+                    # 4e46ba4 Opus P1-1/P1-6/P2-2 & Carbon P1-1/P2-1 regressions
+                    for m_r1 in ("enforce", "warn"):
+                        for bad_r1 in ("uv run -v rm -rf ~", "poetry run -v rm -rf ~", "poetry run -v docker compose down -v", "pnpm -w exec docker compose down -v"):
+                            self.assertEqual(self._run_hook({"hook_event_name": "PreToolUse", "session_id": f"r1_{m_r1}_{abs(hash(bad_r1))}", "tool_use_id": "t1", "transcript_path": str(tp_fx), "cwd": str(r_88), "tool_name": "Bash", "tool_input": {"command": bad_r1}}, td / f"g_r1_{m_r1}_{abs(hash(bad_r1))}", mode=m_r1).get("hookSpecificOutput", {}).get("permissionDecision"), "deny", f"4e46ba4 Rule1 [{m_r1}]: {bad_r1}")
+                    for bad_fmt in ("uv --directory . format src/auth/", "hatch -e dev fmt src/auth/"):
+                        self.assertEqual(self._run_hook({"hook_event_name": "PreToolUse", "session_id": f"bf4_{abs(hash(bad_fmt))}", "tool_use_id": "t1", "transcript_path": str(tp_fx), "cwd": str(r_88), "tool_name": "Bash", "tool_input": {"command": bad_fmt}}, td / f"g_bf4_{abs(hash(bad_fmt))}").get("hookSpecificOutput", {}).get("permissionDecision"), "deny", f"4e46ba4 fmt: {bad_fmt}")
+                    # Carbon P1-1: monorepo sub-package :/ and :(top) reverts anchor to git worktree root
+                    mono4 = td / "mono4"; pkg4 = mono4 / "packages/web"
+                    (pkg4 / "src").mkdir(parents=True); (pkg4 / "specs/auth").mkdir(parents=True); (pkg4 / "specs/changes/c1/specs/auth").mkdir(parents=True)
+                    (pkg4 / "src/a.py").write_text("A=1\n"); (pkg4 / "src/b.py").write_text("B=1\n")
+                    (pkg4 / "specs/index.md").write_text("# Specs\n- [auth](auth/spec.md)\n")
+                    (pkg4 / "specs/auth/spec.md").write_text("# Auth\n\n## Purpose\nAuthentication and token lifecycle.\n\n## Requirements\n\n### Requirement: [REQ-AUTH-001] Login\nThe system SHALL log in.\n\n#### Scenario: S\n- **WHEN** x\n- **THEN** y\n")
+                    (pkg4 / "specs/changes/c1/proposal.md").write_text("# C1\n\n## Why\nUpdate login token expiry handling cleanly across web session endpoints.\n\n## What changes\n- auth\n\n## Non-goals\n- pay\n\n## Decisions needing sign-off\nNone\n")
+                    (pkg4 / "specs/changes/c1/specs/auth/spec.md").write_text("## MODIFIED Requirements\n\n### Requirement: [REQ-AUTH-001] Login\nThe system SHALL log in strictly.\n\n#### Scenario: S\n- **WHEN** x\n- **THEN** y\n")
+                    (pkg4 / "specs/changes/c1/tasks.md").write_text("## File Plan\n- [Modify] src/a.py\n\n## 1. Impl\n- [ ] 1.1 Do [REQ-AUTH-001] — verify: pytest\n")
+                    for c in (["git", "init", "-qb", "main"], ["git", "config", "user.email", "t@e.com"], ["git", "config", "user.name", "T"], ["git", "add", "."], ["git", "commit", "-qm", "init"]):
+                        subprocess.run(c, cwd=mono4, check=True, capture_output=True)
+                    (pkg4 / "src/b.py").write_text("B=2\n")
+                    for r_m4 in ("git restore :/packages/web/src/b.py", "git restore :(top)packages/web/src/b.py"):
+                        self.assertEqual(self._run_hook({"hook_event_name": "PreToolUse", "session_id": f"m4_{abs(hash(r_m4))}", "tool_use_id": "t1", "transcript_path": str(tp_fx), "cwd": str(pkg4), "tool_name": "Bash", "tool_input": {"command": r_m4}}, td / f"g_m4_{abs(hash(r_m4))}"), {}, f"Carbon P1-1 monorepo revert: {r_m4}")
+                    # Opus P1-6: multi-group & non-git brace expansion across write commands
+                    (pkg4 / "src/auth").mkdir(); (pkg4 / "src/other").mkdir()
+                    for p_b4 in ("src/auth/a.py", "src/auth/b.py", "src/auth/x.py", "src/other/a.py", "src/other/x.py", "src/auth/undeclared.py"):
+                        (pkg4 / p_b4).write_text("X=1\n")
+                    (pkg4 / "specs/changes/c1/tasks.md").write_text("## File Plan\n- [Modify] src/auth/a.py\n- [Modify] src/auth/b.py\n- [Modify] src/auth/x.py\n- [Modify] src/other/a.py\n- [Modify] src/other/x.py\n\n## 1. Impl\n- [ ] 1.1 Do [REQ-AUTH-001] — verify: pytest\n")
+                    subprocess.run(["git", "add", "."], cwd=mono4, check=True, capture_output=True)
+                    subprocess.run(["git", "commit", "-qm", "br"], cwd=mono4, check=True, capture_output=True)
+                    for p_b4 in ("src/auth/a.py", "src/auth/b.py", "src/auth/x.py", "src/other/a.py", "src/other/x.py"):
+                        (pkg4 / p_b4).write_text("X=2\n")
+                    for ok_br in ("touch src/auth/{a,b}.py", "rm src/auth/{a,b}.py", "sed -i '' 's/1/2/' src/auth/{a,b}.py", "ruff format src/auth/{a,b}.py", "prettier --write src/auth/{a,b}.py", "git restore src/{auth,other}/{a,x}.py"):
+                        self.assertEqual(self._run_hook({"hook_event_name": "PreToolUse", "session_id": f"br_{abs(hash(ok_br))}", "tool_use_id": "t1", "transcript_path": str(tp_fx), "cwd": str(pkg4), "tool_name": "Bash", "tool_input": {"command": ok_br}}, td / f"g_br_{abs(hash(ok_br))}"), {}, f"Opus P1-6 brace allow: {ok_br}")
+                    self.assertEqual(self._run_hook({"hook_event_name": "PreToolUse", "session_id": "br_bad", "tool_use_id": "t1", "transcript_path": str(tp_fx), "cwd": str(pkg4), "tool_name": "Bash", "tool_input": {"command": "touch src/auth/{a,undeclared}.py"}}, td / "g_br_bad").get("hookSpecificOutput", {}).get("permissionDecision"), "deny")
                 finally:
                     if wt_m.exists():
                         subprocess.run(["rm", "-rf", str(wt_m)], check=False)

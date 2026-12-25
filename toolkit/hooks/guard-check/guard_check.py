@@ -67,6 +67,7 @@ from _harness_common import (  # noqa: E402
     _is_case_insensitive_fs,
     _is_claude_code,
     _is_ephemeral_or_ignored_path,
+    _is_legacy_stock_openspec,
     _is_managed_repo_dir,
     _is_mcp_apply_edits,
     _is_mcp_run_checks,
@@ -98,6 +99,7 @@ from _harness_common import (  # noqa: E402
     _strip_markdown_fences,
     _tool_cwd,
     _update_receipt,
+    _validate_active_change,
     _write_receipt,
     log_guard_warning,
     read_guard_mode,
@@ -830,28 +832,6 @@ def _change_capacity_status(change: Path, baseline_ref: str | None = "HEAD") -> 
         except Exception:
             pass
     return {}
-
-
-def _validate_active_change(change: Path, baseline_ref: str | None = "HEAD") -> list[str]:
-    mod = _load_spec_check()
-    if mod is not None:
-        try:
-            try:
-                errors, _ = mod.validate_change(change, require_signoff=True, baseline_ref=baseline_ref)
-            except TypeError:
-                errors, _ = mod.validate_change(change, require_signoff=True)
-            return list(errors)
-        except Exception as exc:
-            return [f"change validation error ({type(exc).__name__}): {exc}"]
-    prop = change / "proposal.md"
-    if not prop.is_file():
-        return ["proposal.md is missing"]
-    return [f"decision awaiting sign-off: {item}" for item in _proposal_unchecked_decisions(prop)]
-
-
-def _is_legacy_stock_openspec(change: Path, repo_root: Path) -> bool:
-    mod = _load_spec_check()
-    return bool(mod.is_legacy_stock_openspec(change, repo_root)) if (mod and hasattr(mod, "is_legacy_stock_openspec")) else False
 
 
 def _is_grandfathered_change(change: Path, repo_root: Path, meta_written_by_agent: bool = False) -> bool:

@@ -39,6 +39,7 @@ from _harness_common import (
     _HEREDOC_OPENER_RE,
     _SHELL_WORD_ATOM_PAT,
     _expand_tilde,
+    _find_git_worktree_root,
     _find_managed_root_for_path,
     _is_ephemeral_or_ignored_path,
     _is_production_source,
@@ -1297,59 +1298,114 @@ def _split_segments(cmd: str) -> list[str]:
     return [seg for seg, _, _, _ in _split_segments_with_scopes(cmd) if seg]
 
 
-_SHELL_RUNNER_VALUE_FLAGS = frozenset({
-    "-p", "--package", "--extra", "--with", "--python", "--directory", "--project",
-    "--group", "--env-file", "-C", "--cwd", "--from", "-n", "--name", "-e", "--env",
-    "--filter", "-F", "--dir", "--prefix", "--workspace", "-w", "-f", "--file", "-v", "--var",
-})
+_RUNNER_VALUE_FLAGS: dict[str, frozenset[str]] = {
+    "npx": frozenset({"-p", "--package", "-c", "--call", "--cache", "--userconfig"}),
+    "pnpx": frozenset({"-p", "--package", "-c", "--call"}),
+    "bunx": frozenset({"-p", "--package"}),
+    "uvx": frozenset({
+        "--from", "--with", "--with-editable", "--with-requirements", "-p", "--python",
+        "--index-url", "--extra-index-url", "--config-file", "--cache-dir",
+    }),
+    "dotenv": frozenset({"-e", "--env", "-f", "--file", "-v", "--var", "-c", "--cascade", "-p"}),
+    "cross-env": frozenset(),
+    "uv": frozenset({
+        "-p", "--python", "--with", "--with-editable", "--with-requirements", "--from",
+        "--directory", "--project", "--group", "--only-group", "--no-group", "--extra",
+        "--package", "--env-file", "-C", "--config-file", "--cache-dir",
+        "--index-url", "--extra-index-url",
+    }),
+    "poetry": frozenset({"-C", "--directory", "-P", "--project"}),
+    "pipenv": frozenset({"--python"}),
+    "rye": frozenset({"--pyproject"}),
+    "pdm": frozenset({"-p", "--project", "-G", "--group"}),
+    "hatch": frozenset({"-e", "--env", "--project", "--data-dir", "--cache-dir", "--config"}),
+    "conda": frozenset({"-n", "--name", "-p", "--prefix", "--cwd"}),
+    "pipx": frozenset({"--spec", "--python", "--index-url", "--pip-args"}),
+    "bundle": frozenset({"--gemfile"}),
+    "npm": frozenset({"-w", "--workspace", "--prefix", "-C", "--userconfig"}),
+    "pnpm": frozenset({"--filter", "-F", "-C", "--dir", "--prefix", "--config"}),
+    "yarn": frozenset({"--cwd", "--mode"}),
+    "bun": frozenset({"--cwd", "-c", "--config", "--env-file"}),
+}
 _VERIFY_SCRIPT_NAMES = frozenset({
     "test", "tests", "check", "checks", "lint", "typecheck", "verify",
     "validate", "ci", "e2e", "audit", "vet", "build", "compile",
 })
+_VERIFY_COLON_PREFIXES = frozenset({"test", "tests", "lint", "typecheck", "types", "check", "e2e", "verify"})
+_NON_VERIFY_COLON_SUFFIXES = frozenset({
+    "clean", "fix", "autofix", "format", "fmt", "watch", "release", "deploy",
+    "publish", "dev", "serve", "server", "start", "stop", "restart", "up", "down",
+    "docs", "doc", "gen", "generate", "codegen", "install", "info", "help", "list",
+})
 
 
 def _normalize_tool_name(raw: str) -> str:
-    """Normalize scoped/version-pinned tool tokens (`ruff@latest`, `black==24.1`, `@biomejs/biome@1.9.0`, `vitest@2`)."""
+    """Normalize scoped/version-pinned tool tokens (`ruff@latest`, `black==24.1`, `@biomejs/biome@1.9.0`, `@playwright/test`, `vitest@2`)."""
     name = raw
     if name.startswith("@") and "/" in name:
-        name = name.split("/", 1)[1]
-    else:
-        name = Path(name).name
+        scope, pkg = name.split("/", 1)
+        for sep in ("@", "==", ">=", "<=", "~=", "!="):
+            if sep in pkg and not pkg.startswith(sep):
+                pkg = pkg.split(sep, 1)[0]
+        if scope == "@playwright" and pkg == "test":
+            return "playwright"
+        return pkg
+    name = Path(name).name
     for sep in ("@", "==", ">=", "<=", "~=", "!="):
         if sep in name and not name.startswith(sep):
             name = name.split(sep, 1)[0]
     return name
 
 
-def _expand_simple_braces(word: str, limit: int = 32) -> list[str]:
-    """Expand a single non-nested shell brace list (`src/auth/{a,b}.py` -> `['src/auth/a.py', 'src/auth/b.py']`)."""
-    lb = word.find("{")
-    if lb == -1:
+def _expand_simple_braces(word: str, limit: int = 64) -> list[str]:
+    """Expand non-nested shell brace lists (`src/{auth,other}/{a,x}.py`), bounded by `limit`."""
+    if "{" not in word or "}" not in word or "${" in word:
         return [word]
-    rb = word.find("}", lb + 1)
-    if rb == -1 or "{" in word[lb + 1 : rb]:
-        return [word]
-    inner = word[lb + 1 : rb]
-    if "," not in inner:
-        return [word]
-    parts = inner.split(",")
-    if len(parts) > limit:
-        return [word]
-    pre, suf = word[:lb], word[rb + 1 :]
-    return [f"{pre}{p}{suf}" for p in parts]
+    results = [word]
+    for _ in range(4):
+        changed = False
+        next_res: list[str] = []
+        for cur in results:
+            pos = 0
+            expanded_one = False
+            while True:
+                lb = cur.find("{", pos)
+                if lb == -1:
+                    break
+                rb = cur.find("}", lb + 1)
+                if rb == -1 or "{" in cur[lb + 1 : rb]:
+                    return [word]
+                inner = cur[lb + 1 : rb]
+                if "," not in inner:
+                    pos = rb + 1
+                    continue
+                parts = inner.split(",")
+                if len(next_res) + len(parts) > limit:
+                    return [word]
+                pre, suf = cur[:lb], cur[rb + 1 :]
+                next_res.extend(f"{pre}{p}{suf}" for p in parts)
+                changed = True
+                expanded_one = True
+                break
+            if not expanded_one:
+                next_res.append(cur)
+        results = next_res
+        if not changed:
+            break
+    return results
 
 
 def _normalize_git_pathspec(raw_p: str, git_cwd: Path | None, repo_root: Path | None) -> tuple[str, Path | None]:
-    """Strip Git `:/` or `:(top)` root pathspec prefix and resolve relative to `repo_root`."""
-    if raw_p.startswith(":/"):
-        return (raw_p[2:] or "."), (repo_root or git_cwd)
-    if raw_p.startswith(":(top)"):
-        return (raw_p[6:] or "."), (repo_root or git_cwd)
+    """Strip Git `:/` or `:(top)` root pathspec prefix and resolve relative to Git worktree root."""
+    if raw_p.startswith(":/") or raw_p.startswith(":(top)"):
+        stripped = (raw_p[2:] if raw_p.startswith(":/") else raw_p[6:]) or "."
+        git_top = _find_git_worktree_root(git_cwd or repo_root)
+        return stripped, (git_top or repo_root or git_cwd)
     return raw_p, git_cwd
 
 
 def _unwrap_exec_runners(tokens: list[str]) -> list[str]:
-    """Single-source transparent runner unwrapper supporting leading flags, `uv tool run`, `bun x`, `dotenv run`, and colon-scoped `hatch`/`pdm` scripts."""
+    """Single-source transparent runner unwrapper supporting per-runner value flags, `uv tool run`, `bun x`, `dotenv run`, and colon-scoped `hatch`/`pdm` scripts."""
     u = list(tokens)
     sub_runners = {
         "run": frozenset({"uv", "poetry", "pipenv", "rye", "pdm", "hatch", "conda", "pipx"}),
@@ -1361,6 +1417,7 @@ def _unwrap_exec_runners(tokens: list[str]) -> list[str]:
         if len(u) < 2:
             break
         p0 = Path(u[0]).name
+        vflags = _RUNNER_VALUE_FLAGS.get(p0, frozenset())
         if p0 in ("npx", "pnpx", "bunx", "uvx", "dotenv", "cross-env"):
             idx = 1
             while idx < len(u) and (
@@ -1374,7 +1431,7 @@ def _unwrap_exec_runners(tokens: list[str]) -> list[str]:
                 if p0 == "dotenv" and u[idx] == "run":
                     idx += 1
                     continue
-                idx += 2 if u[idx] in _SHELL_RUNNER_VALUE_FLAGS else 1
+                idx += 2 if u[idx] in vflags else 1
             if idx < len(u):
                 u = u[idx:]
                 continue
@@ -1384,7 +1441,7 @@ def _unwrap_exec_runners(tokens: list[str]) -> list[str]:
                 if u[j] == "--":
                     j = len(u)
                     break
-                j += 2 if u[j] in _SHELL_RUNNER_VALUE_FLAGS else 1
+                j += 2 if u[j] in vflags else 1
             if j < len(u):
                 sub_w = u[j]
                 idx = -1
@@ -1401,11 +1458,16 @@ def _unwrap_exec_runners(tokens: list[str]) -> list[str]:
                         if u[idx] == "--":
                             idx += 1
                             break
-                        idx += 2 if u[idx] in _SHELL_RUNNER_VALUE_FLAGS else 1
+                        idx += 2 if u[idx] in vflags else 1
                     if idx < len(u):
                         # Preserve named project scripts like `hatch run dev:test`, `hatch run py312:test`, `pdm run e2e`, `pdm run test:unit`
-                        if is_run_sub and any(part in _VERIFY_SCRIPT_NAMES for part in u[idx].lower().split(":")):
-                            break
+                        if is_run_sub:
+                            sc_parts = u[idx].lower().split(":")
+                            if (
+                                sc_parts[-1] in _VERIFY_SCRIPT_NAMES
+                                or (len(sc_parts) > 1 and sc_parts[0] in _VERIFY_COLON_PREFIXES and sc_parts[-1] not in _NON_VERIFY_COLON_SUFFIXES)
+                            ):
+                                break
                         u = u[idx:]
                         continue
         break
@@ -2789,13 +2851,32 @@ def _extract_command_write_ops(
                     emit_fn("update", t, seg_cwd)
             else:
                 out.append(("update", "<inline-script-write>"))
-    elif (
-        (prog == "uv" and _non_flag_args(rest)[:1] == ["format"] and not any(t in ("--check", "--diff", "--help", "-h") for t in rest))
-        or (prog == "hatch" and _non_flag_args(rest)[:1] == ["fmt"] and not any(t in ("--check", "--diff", "--help", "-h") for t in rest))
-    ):
-        pos_uf = _non_flag_args(rest)[1:]
-        for t in (pos_uf if pos_uf else ["."]):
-            emit_fn("update", t, seg_cwd)
+    elif prog in ("uv", "hatch") and not any(t in ("--check", "--diff", "--help", "-h") for t in rest):
+        vflags_uh = _RUNNER_VALUE_FLAGS.get(prog, frozenset())
+        fmt_cwd, pos_uh, i_uh, after_dd_uh = seg_cwd, [], 0, False
+        while i_uh < len(rest):
+            t_uh = rest[i_uh]
+            if not after_dd_uh and t_uh == "--":
+                after_dd_uh = True
+                i_uh += 1
+                continue
+            if not after_dd_uh and t_uh.startswith("-"):
+                if t_uh in ("--directory", "--project", "-C") and i_uh + 1 < len(rest):
+                    fmt_cwd = _resolve_with_cwd(rest[i_uh + 1], fmt_cwd)
+                    i_uh += 2
+                    continue
+                if t_uh.startswith(("--directory=", "--project=")):
+                    fmt_cwd = _resolve_with_cwd(t_uh.split("=", 1)[1], fmt_cwd)
+                    i_uh += 1
+                    continue
+                i_uh += 2 if t_uh in vflags_uh else 1
+                continue
+            pos_uh.append(t_uh)
+            i_uh += 1
+        if (prog == "uv" and pos_uh[:1] == ["format"]) or (prog == "hatch" and pos_uh[:1] == ["fmt"]):
+            pos_uf = pos_uh[1:]
+            for t in (pos_uf if pos_uf else ["."]):
+                emit_fn("update", t, fmt_cwd)
     elif (
         (prog == "cargo" and _non_flag_args(rest)[:1] == ["fmt"] and not any(t in ("--check", "--help", "-h") for t in rest))
         or (prog == "go" and _non_flag_args(rest)[:1] == ["fmt"] and not any(t in ("--help", "-h") for t in rest))
@@ -2933,18 +3014,18 @@ def _emit_copy_or_move_target(
         else:
             out.append(("update", "<inline-script-write>"))
     dest_abs = _resolve_with_cwd(dest_exp, base_cwd)
-    dest_is_dir_hint = dest_exp.endswith("/") or dest_exp in (".", "..") or len(srcs) > 1 or _safe_is_dir(dest_abs)
-
     expanded_srcs: list[str] = []
     for s_raw in srcs:
-        for s_v in _expand_shell_vars_rich(s_raw, shell_vars):
-            bi = _expand_tilde(s_v)
-            src_quoted = (s_raw in qv) or (bi in qv)
-            if _has_glob_meta(bi) and not _is_literal_bracket_route(bi, quoted=src_quoted):
-                ms = _expand_shell_glob(bi, base_cwd)
-                expanded_srcs.extend(ms if ms else [bi])
-            else:
-                expanded_srcs.append(bi)
+        for s_v0 in _expand_shell_vars_rich(s_raw, shell_vars):
+            for s_v in _expand_simple_braces(s_v0):
+                bi = _expand_tilde(s_v)
+                src_quoted = (s_raw in qv) or (bi in qv)
+                if _has_glob_meta(bi) and not _is_literal_bracket_route(bi, quoted=src_quoted):
+                    ms = _expand_shell_glob(bi, base_cwd)
+                    expanded_srcs.extend(ms if ms else [bi])
+                else:
+                    expanded_srcs.append(bi)
+    dest_is_dir_hint = dest_exp.endswith("/") or dest_exp in (".", "..") or len(expanded_srcs) > 1 or _safe_is_dir(dest_abs)
 
     if prog_name == "cp" and not is_recursive and not is_symlink and not dest_is_dir_hint and len(expanded_srcs) == 1:
         src_p = _resolve_with_cwd(expanded_srcs[0], base_cwd)
@@ -3244,27 +3325,28 @@ def extract_shell_write_targets(
     ) -> None:
         if not raw_target:
             return
-        for cand in _expand_shell_vars_rich(raw_target, cur_shell_vars):
-            if not cand:
-                continue
-            if "__DYNAMIC__" in cand or ("$" in cand and not SCRATCH_TARGET_RE.match(cand)):
-                if "__DYNAMIC__" not in cand and _is_secret_path(cand):
-                    out.append((mode, cand))
-                continue
-            item = _expand_tilde(cand)
-            if item == "/dev/null" or (SCRATCH_TARGET_RE.match(item) and not _not_scratch_target(item, cwd=base_cwd, repo_root=repo_root)):
-                continue
-            if _has_glob_meta(item):
-                is_q = quoted or (raw_target in cur_quoted_vals) or (item in cur_quoted_vals)
-                if _is_literal_bracket_route(item, quoted=is_q):
-                    _emit_concrete(mode, item, base_cwd, recurse_delete=recurse_delete, allow_secret_outside=allow_secret_outside)
+        for cand0 in _expand_shell_vars_rich(raw_target, cur_shell_vars):
+            for cand in (_expand_simple_braces(cand0) if not quoted else [cand0]):
+                if not cand:
                     continue
-                matches = _expand_shell_glob(item, base_cwd)
-                if matches:
-                    for m_p in matches:
-                        _emit_concrete(mode, m_p, base_cwd, recurse_delete=recurse_delete, allow_secret_outside=allow_secret_outside)
-            else:
-                _emit_concrete(mode, item, base_cwd, recurse_delete=recurse_delete, allow_secret_outside=allow_secret_outside)
+                if "__DYNAMIC__" in cand or ("$" in cand and not SCRATCH_TARGET_RE.match(cand)):
+                    if "__DYNAMIC__" not in cand and _is_secret_path(cand):
+                        out.append((mode, cand))
+                    continue
+                item = _expand_tilde(cand)
+                if item == "/dev/null" or (SCRATCH_TARGET_RE.match(item) and not _not_scratch_target(item, cwd=base_cwd, repo_root=repo_root)):
+                    continue
+                if _has_glob_meta(item):
+                    is_q = quoted or (raw_target in cur_quoted_vals) or (item in cur_quoted_vals)
+                    if _is_literal_bracket_route(item, quoted=is_q):
+                        _emit_concrete(mode, item, base_cwd, recurse_delete=recurse_delete, allow_secret_outside=allow_secret_outside)
+                        continue
+                    matches = _expand_shell_glob(item, base_cwd)
+                    if matches:
+                        for m_p in matches:
+                            _emit_concrete(mode, m_p, base_cwd, recurse_delete=recurse_delete, allow_secret_outside=allow_secret_outside)
+                else:
+                    _emit_concrete(mode, item, base_cwd, recurse_delete=recurse_delete, allow_secret_outside=allow_secret_outside)
 
     def _emit_copy_or_move(
         prog_name: str, srcs: list[str], dest_raw: str, base_cwd: Path | None, *, is_recursive: bool = False, is_symlink: bool = False
@@ -3403,6 +3485,40 @@ _STRICT_READONLY_GIT_SUBS = frozenset({
 })
 
 
+def _is_strictly_readonly_tokens(toks: list[str]) -> bool:
+    """True when a parsed, redirection-stripped command token list is guaranteed read-only."""
+    if not toks:
+        return True
+    prog = Path(toks[0]).name
+    rest = toks[1:]
+    if prog in _STRICT_READONLY_PROGS:
+        if prog in ("sort", "tree") and any(
+            t in ("-o", "--output") or t.startswith("--output=") or (t.startswith("-") and not t.startswith("--") and "o" in t[1:])
+            for t in rest
+        ):
+            return False
+        if prog == "uniq" and len(_non_flag_args(rest)) >= 2:
+            return False
+        return True
+    if prog == "git":
+        sub = _git_subcommand(toks)
+        if not sub or sub[0] not in _STRICT_READONLY_GIT_SUBS:
+            return False
+        if any(t == "--output" or t.startswith("--output=") for t in sub[1]):
+            return False
+        if sub[0] in ("branch", "tag") and any(
+            t in ("-d", "-D", "-m", "-M", "-c", "-C", "-f", "--delete", "--move", "--copy", "--force")
+            for t in sub[1]
+        ):
+            return False
+        if sub[0] == "remote" and any(not t.startswith("-") for t in sub[1]):
+            return False
+        return True
+    if prog == "find":
+        return not any(t in ("-delete", "-exec", "-execdir", "-ok", "-okdir") or t.startswith(("-fprint", "-fls")) for t in rest)
+    return False
+
+
 def _is_strictly_readonly_shell_cmd(cmd: str) -> bool:
     """Single-source predicate shared by Guard & Stop: True only when every segment is guaranteed read-only."""
     if not cmd or not cmd.strip():
@@ -3416,36 +3532,6 @@ def _is_strictly_readonly_shell_cmd(cmd: str) -> bool:
         if _extract_redir_matches(seg, regex=REDIRECT_RE):
             return False
         toks = _strip_shell_wrappers(_shlex_tokens(seg))
-        if not toks:
-            continue
-        prog = Path(toks[0]).name
-        rest = toks[1:]
-        if prog in _STRICT_READONLY_PROGS:
-            if prog in ("sort", "tree") and any(
-                t in ("-o", "--output") or t.startswith("--output=") or (t.startswith("-") and not t.startswith("--") and "o" in t[1:])
-                for t in rest
-            ):
-                return False
-            if prog == "uniq" and len(_non_flag_args(rest)) >= 2:
-                return False
-            continue
-        if prog == "git":
-            sub = _git_subcommand(toks)
-            if not sub or sub[0] not in _STRICT_READONLY_GIT_SUBS:
-                return False
-            if any(t == "--output" or t.startswith("--output=") for t in sub[1]):
-                return False
-            if sub[0] in ("branch", "tag") and any(
-                t in ("-d", "-D", "-m", "-M", "-c", "-C", "-f", "--delete", "--move", "--copy", "--force")
-                for t in sub[1]
-            ):
-                return False
-            if sub[0] == "remote" and any(not t.startswith("-") for t in sub[1]):
-                return False
-            continue
-        if prog == "find":
-            if any(t in ("-delete", "-exec", "-execdir", "-ok", "-okdir") or t.startswith(("-fprint", "-fls")) for t in rest):
-                return False
-            continue
-        return False
+        if not _is_strictly_readonly_tokens(toks):
+            return False
     return True

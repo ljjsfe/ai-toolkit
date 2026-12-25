@@ -61,6 +61,7 @@ from _harness_common import (  # noqa: E402
     _find_managed_root_for_path as _find_managed_root,
     _find_repo_root,
     _is_antigravity,
+    _is_legacy_stock_openspec,
     _is_managed_repo_dir as _is_managed_repo,
     _is_mcp_apply_edits,
     _is_mcp_run_checks,
@@ -86,6 +87,7 @@ from _harness_common import (  # noqa: E402
     _strip_markdown_fences,
     _tool_cwd,
     _update_receipt,
+    _validate_active_change,
     log_guard_warning,
     read_guard_mode,
 )
@@ -113,6 +115,7 @@ from _harness_git import (  # noqa: E402
     read_git_head_fast,
 )
 from _harness_shell import (  # noqa: E402
+    _RUNNER_VALUE_FLAGS,
     _effective_capture_prog,
     _expand_shell_vars_rich,
     _extract_codex_exec_calls,
@@ -128,6 +131,7 @@ from _harness_shell import (  # noqa: E402
     _extract_redir_matches,
     _git_subcommand_with_cwd,
     _is_strictly_readonly_shell_cmd,
+    _is_strictly_readonly_tokens,
     _non_flag_args,
     _parse_heredocs,
     _render_simple_printf,
@@ -353,7 +357,7 @@ _SUBCMD_VERIFY_PROGS: dict[str, frozenset[str]] = {
     "terraform": frozenset({"validate", "plan", "test", "apply"}),
     "tofu": frozenset({"validate", "plan", "test", "apply"}),
     "helm": frozenset({"lint", "template", "test"}),
-    "uv": frozenset({"build"}),
+    "uv": frozenset({"build", "format"}),
     "poetry": frozenset({"build", "check"}),
     "rails": frozenset({"test", "spec"}),
     "dune": frozenset({"test", "runtest", "build"}),
@@ -409,6 +413,7 @@ _NON_VERIFY_TASK_SUFFIXES = (
     ":fix", "-fix", ":format", "-format", ":fmt", "-fmt", ":clean", "-clean",
     ":dev", "-dev", ":serve", "-serve", ":start", "-start",
     ":deploy", "-deploy", ":publish", "-publish",
+    ":release", "-release", ":watch", "-watch",
     ":migrate", "-migrate", ":seed", "-seed", ":reset", "-reset",
     ":install", "-install",
 )
@@ -546,16 +551,29 @@ _CLAUSE_GOV_VERB_PAT = (
 )
 
 
-_GATE_POLICY_CLAUSE_PAT = (
+_GATE_POLICY_MUST_PAT = (
+    r"\b(?:branch(?:es)?|pr|prs|pull\s+requests?|merge\s+requests?|ci|commits?)\s+must\b"
+)
+_GATE_POLICY_NEED_PAT = (
     r"\b(?:branch(?:es)?|pr|prs|pull\s+requests?|merge\s+requests?|ci|commits?)\s+"
-    r"(?:must|need(?:s)?\s+to|has\s+to|have\s+to)\s+"
-    r"(?:be\s+(?:up\s+to\s+date|green|clean|approved|signed|rebased|synced|passing)|pass\b)"
+    r"(?:need(?:s)?\s+to|has\s+to|have\s+to)\b"
+)
+_GATE_POLICY_LEAD_PAT = (
+    r"^\s*(?:to|before|in\s+order\s+to)\s+(?:merg(?:e|ing)|releas(?:e|ing)|ship(?:ping)?|deploy(?:ing)?)\b"
 )
 
 
-def _is_gate_policy_clause(text: str) -> bool:
-    """True only for strict CI/merge-gate requirement prose (never `should` or `now`/`already` confidence claims)."""
-    return bool(re.search(_GATE_POLICY_CLAUSE_PAT, text, re.I) and not re.search(r"\b(?:now|already|finally)\b", text, re.I))
+def _is_gate_policy_clause(text: str, sent_body: str = "") -> bool:
+    """True only for strict CI/merge-gate requirement prose (`must`, or `needs/has to` under an explicit merge/release lead-in)."""
+    if re.search(
+        r"\b(?:now|already|finally)\b|\bmust\s+have\s+(?:been|fixed|resolved|passed|worked|broken|cleared|updated)\b",
+        text,
+        re.I,
+    ):
+        return False
+    if re.search(_GATE_POLICY_MUST_PAT, text, re.I):
+        return True
+    return bool(sent_body and re.search(_GATE_POLICY_LEAD_PAT, sent_body, re.I) and re.search(_GATE_POLICY_NEED_PAT, text, re.I))
 
 
 def _governs_claim_object(text: str) -> bool:
@@ -690,7 +708,7 @@ def _has_claim_assertion(text: str, pattern: re.Pattern[str]) -> bool:
                         or (is_adv_start and bool(re.search(_CLAUSE_GOV_VERB_PAT, prev_cl, re.I)))
                         or _governs_claim_object(prev_cl)
                         or (re.match(r"^\s*(?:it|this|that)\s+", prev_cl, re.I) and _is_present_subord_check(prev_cl))
-                        or (is_and_cl and _is_gate_policy_clause(prev_cl))
+                        or (is_and_cl and _is_gate_policy_clause(prev_cl, sent_body))
                     ):
                         comma_governed = True
                         break
@@ -705,7 +723,7 @@ def _has_claim_assertion(text: str, pattern: re.Pattern[str]) -> bool:
                     continue
                 if _governs_claim_object(left_prefix):
                     continue
-                if _is_gate_policy_clause(left_prefix):
+                if _is_gate_policy_clause(left_prefix, sent_body):
                     continue
             elif ADVISORY_SENTENCE_RE.match(full_clause) or ADVISORY_PREFIX_RE.search(raw_clause):
                 continue
@@ -947,11 +965,14 @@ def _is_non_verify_task_name(prog: str, task: str) -> bool:
         t = t.lstrip(":").split(":")[-1]
     elif prog == "nx" and ":" in t:
         t = t.split(":", 1)[1]
+    elif ":" in t and t.split(":")[-1] in _NON_VERIFY_TASK_EXACT:
+        return True
     return t in _NON_VERIFY_TASK_EXACT or t.endswith(_NON_VERIFY_TASK_SUFFIXES) or t.startswith(_NON_VERIFY_TASK_PREFIXES)
 
 
 def _pos_args_skipping_flags(prog: str, rest: list[str], *, skip_kv: bool = False) -> list[str]:
     pos: list[str] = []
+    runner_vflags = _RUNNER_VALUE_FLAGS.get(prog, frozenset())
     i = 0
     while i < len(rest):
         tok = rest[i]
@@ -961,7 +982,7 @@ def _pos_args_skipping_flags(prog: str, rest: list[str], *, skip_kv: bool = Fals
         if prog == "cargo" and not pos and tok.startswith("+"):
             i += 1
             continue
-        if tok in _TASK_VALUE_FLAGS:
+        if tok in _TASK_VALUE_FLAGS or tok in runner_vflags:
             i += 2
             continue
         if tok in ("-j", "--jobs") and i + 1 < len(rest) and rest[i + 1].isdigit():
@@ -1061,6 +1082,8 @@ def _is_verification_segment(
             return False
         if prog == "cargo" and pos and pos[0] == "fmt":
             return "--check" in rest
+        if prog == "uv" and pos and pos[0] == "format":
+            return any(t in ("--check", "--diff") for t in rest)
         if prog == "cargo" and pos and pos[0] == "audit" and ((len(pos) >= 2 and pos[1] == "fix") or "--fix" in rest):
             return False
         if prog == "cargo" and pos and pos[0] == "clippy" and "--fix" in rest:
@@ -1068,11 +1091,15 @@ def _is_verification_segment(
         if prog == "cargo" and pos and pos[0] in ("test", "nextest", "bench") and "--no-run" in rest:
             return False
         return bool(pos and pos[0] in _SUBCMD_VERIFY_PROGS[prog])
+    if prog == "hatch":
+        pos_h = _pos_args_skipping_flags(prog, rest)
+        if pos_h and pos_h[0] == "fmt":
+            return any(t in ("--check", "--diff") for t in rest)
     if prog in ("npm", "pnpm", "yarn", "bun"):
         pos_pkg: list[str] = []
         i = 0
         while i < len(rest):
-            if rest[i] in _PKG_MGR_VALUE_FLAGS:
+            if rest[i] in _PKG_MGR_VALUE_FLAGS and not (prog == "pnpm" and rest[i] == "-w"):
                 i += 2
                 continue
             if not rest[i].startswith("-"):
@@ -1145,16 +1172,20 @@ def _is_verification_segment(
             return not _is_pure_print_script(prog, rest, stdin_code=heredoc_body)
         return any(not t.startswith("-") for t in rest)
 
-    # Category 5: Project-local executable scripts (`./verify.sh`, `scripts/test.sh`), never system utilities
-    if raw_head.startswith(("./", "../")) or ("/" in raw_head and not raw_head.startswith(_SYSTEM_BIN_PREFIXES)):
+    # Category 5: Project-local executable scripts (`./verify.sh`, `scripts/test.sh`), never system utilities or scoped npm packages
+    if raw_head.startswith(("./", "../")) or ("/" in raw_head and not raw_head.startswith("@") and not raw_head.startswith(_SYSTEM_BIN_PREFIXES)):
         return Path(raw_head).name not in ("spec_check.py", "check_indexes.py", "wsgi.py", "asgi.py")
 
     # Category 6: Generic ecosystem CLIs invoked with an explicit verification subcommand (`ng test`, `dbt test`, `astro check`, `pixi run test`, `hatch run dev:test`, `pdm run test:unit`)
     if prog not in _NON_VERIFY_SHELL_UTILS and prog not in _GENERIC_NON_VERIFY_PROGS:
-        pos_u = [p.lower() for p in _non_flag_args(rest)]
+        pos_u = [p.lower() for p in _pos_args_skipping_flags(prog, rest)]
         if pos_u and not any(_is_non_verify_task_name(prog, p) for p in pos_u[:2]):
-            if any(part in _GENERIC_VERIFY_SUBCMDS for p in pos_u[:2] for part in p.split(":")):
-                return True
+            for p_tok in pos_u[:2]:
+                parts_c = p_tok.split(":")
+                if parts_c[-1] in _GENERIC_VERIFY_SUBCMDS or (
+                    len(parts_c) > 1 and parts_c[0] in ("test", "tests", "lint", "typecheck", "types", "check", "e2e", "verify")
+                ):
+                    return True
 
     return False
 
@@ -1171,14 +1202,14 @@ def _is_silent_verify_segment(seg: str) -> bool:
     if not u:
         return False
     p = _normalize_tool_name(u[0])
-    if p in ("go", "cargo"):
+    if p in ("go", "cargo", "uv", "hatch"):
         args = _pos_args_skipping_flags(p, u[1:])
     else:
         args = []
         i = 1
         while i < len(u):
             t = u[i]
-            if p in ("npm", "pnpm", "yarn", "bun") and t in _PKG_MGR_VALUE_FLAGS:
+            if p in ("npm", "pnpm", "yarn", "bun") and t in _PKG_MGR_VALUE_FLAGS and not (p == "pnpm" and t == "-w"):
                 i += 2
                 continue
             if not t.startswith("-"):
@@ -1186,7 +1217,11 @@ def _is_silent_verify_segment(seg: str) -> bool:
             i += 1
     if p == "go" and args and args[0] in ("vet", "build", "generate"):
         return True
-    if p == "cargo" and args and args[0] in ("check", "build", "clippy"):
+    if p == "cargo" and args and (args[0] in ("check", "build", "clippy") or (args[0] == "fmt" and "--check" in u[1:])):
+        return True
+    if p == "uv" and args and args[0] == "format" and any(t in ("--check", "--diff") for t in u[1:]):
+        return True
+    if p == "hatch" and args and args[0] == "fmt" and any(t in ("--check", "--diff") for t in u[1:]):
         return True
     if p in ("flutter", "dart") and args and args[0] == "analyze":
         return True
@@ -1365,7 +1400,7 @@ def _is_doc_only_write_entry(entry: dict[str, object]) -> bool:
         return False
     if toks and ("/" in toks[0] and not toks[0].startswith(_SYSTEM_BIN_PREFIXES)):
         return False
-    if prog in _DOC_COMPANION_PROGS:
+    if prog in _DOC_COMPANION_PROGS or _is_strictly_readonly_tokens(toks):
         return True
     if prog == "git":
         sub_d = _git_subcommand_with_cwd(toks, None)
@@ -1964,7 +1999,7 @@ def _script_verifier_kind(toks: list[str], heredoc_body: str | None = None) -> s
     if not u:
         return ""
     raw_head = u[0]
-    prog = Path(raw_head).name
+    prog = _normalize_tool_name(raw_head)
     rest = u[1:]
     if prog in SHELL_PROGS:
         pos_sh = [t for t in rest if not t.startswith("-")]
@@ -1999,12 +2034,63 @@ def _script_verifier_kind(toks: list[str], heredoc_body: str | None = None) -> s
             return "inline_weak" if _hc.SCRATCH_TARGET_RE.match(pos_i[0]) else "script_verif"
         return "inline_weak"
     if (
-        (raw_head.startswith(("./", "../")) or ("/" in raw_head and not raw_head.startswith(_SYSTEM_BIN_PREFIXES)))
+        (raw_head.startswith(("./", "../")) or ("/" in raw_head and not raw_head.startswith("@") and not raw_head.startswith(_SYSTEM_BIN_PREFIXES)))
         and prog not in _DEDICATED_VERIFY_PROGS
         and prog not in _SUBCMD_VERIFY_PROGS
     ):
         return "inline_weak" if _hc.SCRATCH_TARGET_RE.match(raw_head) else "script_verif"
     return ""
+
+
+def _pre_script_concrete_writes(cmd: str, cwd: Path | None, repo_root: Path | None) -> set[str]:
+    """Return repo-relative paths written by statically visible segments BEFORE the final project-script verifier."""
+    trace, hd_by_idx = _analyze_cmd_trace(cmd, cwd=cwd, repo_root=repo_root)
+    unreach = _basic_unreachable_mask(trace)
+    last_sv_idx = -1
+    for idx_e, ent in enumerate(trace):
+        if unreach[idx_e] or ent.get("is_meta") or _entry_writes(ent):
+            continue
+        toks = [str(t) for t in (ent.get("tokens") or [])]
+        if not toks:
+            continue
+        seg_s = str(ent.get("seg") or "")
+        hd_body = _seg_heredoc_body(seg_s, hd_by_idx)
+        u = _unwrap_transparent_runners(toks)
+        prog = Path(u[0]).name if u else ""
+        if prog in SHELL_PROGS or prog == "eval":
+            nested = _extract_nested_shell_scripts(u)
+            if nested:
+                nk = [_cmd_verifier_kind(ns, cwd, repo_root, 1) for ns in nested]
+                if any(k == "script_verif" for k in nk) and all(k in ("pure_strong", "chained_strong", "script_verif") for k in nk):
+                    last_sv_idx = idx_e
+            elif _script_verifier_kind(toks, hd_body) == "script_verif":
+                last_sv_idx = idx_e
+        elif _script_verifier_kind(toks, hd_body) == "script_verif":
+            last_sv_idx = idx_e
+    if last_sv_idx <= 0:
+        return set()
+    rr = (_safe_resolve(repo_root) or repo_root) if repo_root is not None else None
+    pre_paths: set[str] = set()
+    for idx_e in range(last_sv_idx):
+        if unreach[idx_e]:
+            continue
+        ent = trace[idx_e]
+        e_cwd = ent.get("cwd") if isinstance(ent.get("cwd"), Path) else cwd
+        for _, raw_t in _entry_filtered_writes(ent):
+            if not raw_t or raw_t == "<inline-script-write>":
+                continue
+            p_t = Path(_expand_tilde(raw_t.strip()))
+            if not p_t.is_absolute() and e_cwd is not None:
+                p_t = e_cwd / p_t
+            rp_t = _safe_resolve(p_t) or p_t
+            if rr is not None:
+                try:
+                    pre_paths.add(rp_t.relative_to(rr).as_posix())
+                    continue
+                except ValueError:
+                    pass
+            pre_paths.add(str(rp_t))
+    return pre_paths
 
 
 _PURE_PREFIX_SHELL_BUILTINS = frozenset({"set", "shopt", "export", "unset", "umask", "ulimit"})
@@ -2896,8 +2982,13 @@ def _eval_verification_state(
                 last_run = step + 0.5 if writes else step
                 if ev_run is not None:
                     ev_run["is_verif"] = True
-                    ev_run["verif_kind"] = _cmd_verifier_kind(cmd, t_cwd_p, t_repo_p)
+                    vk_r = _cmd_verifier_kind(cmd, t_cwd_p, t_repo_p)
+                    ev_run["verif_kind"] = vk_r
                     ev_run["step"] = float(last_run)
+                    if vk_r == "script_verif" and writes:
+                        pre_sw = _pre_script_concrete_writes(cmd, t_cwd_p, t_repo_p)
+                        if pre_sw:
+                            ev_run["pre_script_writes"] = pre_sw
 
     for kind, a, b, cid in _iter_turn_events(turn):
         step += 1
@@ -2952,6 +3043,7 @@ def _eval_verification_state(
 
             # Inline weak scripts lose verifier status on ANY non-noise file/HEAD change; project scripts (`script_verif`) only on code/HEAD change
             revoked_any_weak = False
+            revoked_mutated_files: set[str] = set()
             captured_outs_v = {str(x) for x in (srec_v.get("captured_output_files") or []) if isinstance(x, str)}
             for idx_w, ev_w in enumerate(exec_events):
                 vk_w = str(ev_w.get("verif_kind") or "weak")
@@ -2965,6 +3057,7 @@ def _eval_verification_state(
                 b_wt = bsn.get("wt_oids") if isinstance(bsn.get("wt_oids"), dict) else {}
                 mutated = False
                 is_strict_inline = vk_w == "weak"
+                pre_sw_w: set[str] = ev_w.get("pre_script_writes") if isinstance(ev_w.get("pre_script_writes"), set) else set()
                 if sw_idx + 1 < len(exec_snaps):
                     asn = exec_snaps[sw_idx + 1]
                     a_head = str(asn.get("head") or "")
@@ -2972,12 +3065,15 @@ def _eval_verification_state(
                     if is_strict_inline:
                         if a_head != b_head:
                             mutated = True
+                            revoked_mutated_files.add("HEAD")
                         else:
                             diff_keys = [k for k in (set(b_wt) | set(a_wt)) if b_wt.get(k) != a_wt.get(k)]
                             if diff_keys:
                                 _prime_git_ignored_cache(eff_root, diff_keys)
-                                if any(k not in captured_outs_v and not _is_reconcile_noise(k, repo_root=eff_root) for k in diff_keys):
+                                bad_k = [k for k in diff_keys if k not in captured_outs_v and not _is_reconcile_noise(k, repo_root=eff_root)]
+                                if bad_k:
                                     mutated = True
+                                    revoked_mutated_files.update(bad_k)
                     else:
                         head_diff = (_git_paths_changed_between(eff_root, b_head, a_head) or set()) if (b_head and a_head and a_head != b_head) else set()
                         diff_keys = sorted(set(b_wt) | set(a_wt) | head_diff)
@@ -2985,7 +3081,8 @@ def _eval_verification_state(
                             _prime_git_ignored_cache(eff_root, diff_keys)
                             cand_sd = [
                                 k for k in diff_keys
-                                if _is_inv_b_candidate(k, eff_root, captured_outs_v)
+                                if k not in pre_sw_w
+                                and _is_inv_b_candidate(k, eff_root, captured_outs_v)
                                 and not _is_lockfile_or_snapshot_path(k)
                             ]
                             if cand_sd:
@@ -3001,15 +3098,20 @@ def _eval_verification_state(
                                     oid_a = a_wt[k] if k in a_wt else a_h_oids.get(k, "__ABSENT__")
                                     if oid_a != oid_b:
                                         mutated = True
+                                        revoked_mutated_files.add(k)
                                         break
                 else:
                     if is_strict_inline:
                         cur_h_w = read_git_head_fast(eff_root)
-                        if (cur_h_w and b_head and cur_h_w != b_head) or _git_code_changed_since(eff_root, srec_v, b_head, b_wt, include_all_non_noise=True):
+                        ch_inl = _git_code_changed_since(eff_root, srec_v, b_head, b_wt, include_all_non_noise=True)
+                        if (cur_h_w and b_head and cur_h_w != b_head) or ch_inl:
                             mutated = True
+                            revoked_mutated_files.update(ch_inl or {"HEAD"})
                     else:
-                        if _git_code_changed_since(eff_root, srec_v, b_head, b_wt, allow_unbounded_lock_exempt=True):
+                        ch_sv = _git_code_changed_since(eff_root, srec_v, b_head, b_wt, allow_unbounded_lock_exempt=True) - pre_sw_w
+                        if ch_sv:
                             mutated = True
+                            revoked_mutated_files.update(ch_sv)
                 if mutated:
                     ev_w["is_verif"] = False
                     revoked_any_weak = True
@@ -3018,6 +3120,11 @@ def _eval_verification_state(
                 if last_edit >= 0 and eff_last_run < last_edit:
                     unverified = True
                     last_run = eff_last_run
+                    if revoked_mutated_files:
+                        if git_changed_sink is not None:
+                            git_changed_sink.update(revoked_mutated_files)
+                        if post_verif_changed_sink is not None:
+                            post_verif_changed_sink.update(revoked_mutated_files)
                 elif eff_last_run < 0:
                     last_run = -1.0
 
@@ -3027,7 +3134,7 @@ def _eval_verification_state(
                 v_kind = str(exec_events[ev_idx].get("verif_kind") or "weak")
                 if s_idx is not None:
                     snap_obj = exec_snaps[s_idx]
-                    is_chained = v_kind == "chained_strong" or bool(snap_obj.get("chained"))
+                    is_chained = v_kind == "chained_strong" or bool(snap_obj.get("chained")) or bool(exec_events[ev_idx].get("pre_script_writes"))
                     idx_ref = (s_idx + 1) if is_chained else s_idx
                     ref_s = exec_snaps[idx_ref] if idx_ref < len(exec_snaps) else None
                     if v_kind in ("pure_strong", "script_verif") and not is_chained:
@@ -3317,22 +3424,32 @@ def _has_open_active_decisions(
     repo_root: Path,
     agent_created_emergencies: set[str] | None = None,
     edited_code_paths: set[str] | None = None,
+    same_turn_created_proposals: set[str] | None = None,
 ) -> bool:
     if _emergency_active(repo_root, agent_created_emergencies) or not _is_managed_repo(repo_root):
         return False
     open_changes: list[Path] = []
+    pre_open_changes: list[Path] = []
     approved_changes: list[Path] = []
+    same_turn_set = same_turn_created_proposals or set()
+    rr = _safe_resolve(repo_root)
     for d in _discover_active_change_dirs(repo_root):
         prop = d / "proposal.md"
         if prop.is_file():
             if _proposal_has_open_decisions(prop):
                 open_changes.append(d)
+                rd = _safe_resolve(d)
+                try:
+                    d_rel = rd.relative_to(rr).as_posix() if (rd is not None and rr is not None) else d.name
+                except ValueError:
+                    d_rel = d.name
+                if d.name not in same_turn_set and d_rel not in same_turn_set:
+                    pre_open_changes.append(d)
             else:
                 approved_changes.append(d)
     if not open_changes:
         return False
     if edited_code_paths:
-        rr = _safe_resolve(repo_root)
         norm_edited: set[str] = set()
         for raw_p in edited_code_paths:
             p = Path(raw_p)
@@ -3349,7 +3466,7 @@ def _has_open_active_decisions(
             if rel:
                 norm_edited.add(rel)
         if norm_edited:
-            open_declared = set().union(*(_change_declared_files(c) for c in open_changes))
+            open_declared = set().union(*(_change_declared_files(c) for c in pre_open_changes)) if pre_open_changes else set()
             if not any(_file_plan_matches(p, open_declared) for p in norm_edited):
                 for ch in approved_changes:
                     declared = _change_declared_files(ch)
@@ -3739,24 +3856,33 @@ def _check_reconciled_file_plan_and_tier0(
     has_unbounded_legacy = False
     degraded_undeclared_slugs: list[str] = []
     open_dec_slugs: list[str] = []
-    open_dec_fp_by_slug: list[tuple[str, set[str]]] = []
+    locked_fp_by_slug: list[tuple[str, set[str], bool, str]] = []
     same_turn_set = same_turn_created_proposals or set()
     rr_fp = _safe_resolve(repo_root) or repo_root
 
     for ch in active_changes:
         prop = ch / "proposal.md"
-        if not prop.is_file():
-            continue
         rc = _safe_resolve(ch) or ch
         try:
             ch_rel = rc.relative_to(rr_fp).as_posix()
         except ValueError:
             ch_rel = ch.name
-        if ch.name in same_turn_set or ch_rel in same_turn_set or _proposal_has_open_decisions(prop):
+        is_same_turn = ch.name in same_turn_set or ch_rel in same_turn_set
+        if is_same_turn:
             open_dec_slugs.append(ch.name)
             dec_unapp = _change_declared_files(ch)
             if dec_unapp:
-                open_dec_fp_by_slug.append((ch.name, dec_unapp))
+                locked_fp_by_slug.append((ch.name, dec_unapp, True, "created this turn and awaiting sign-off"))
+            continue
+        if not _is_legacy_stock_openspec(ch, repo_root):
+            val_errs = _validate_active_change(ch, baseline_ref=baseline_head or "HEAD")
+            if val_errs:
+                open_dec_slugs.append(ch.name)
+                dec_unapp = _change_declared_files(ch)
+                if dec_unapp:
+                    locked_fp_by_slug.append((ch.name, dec_unapp, False, val_errs[0]))
+                continue
+        elif not prop.is_file():
             continue
         declared = _change_declared_files(ch)
         has_open_tasks = False
@@ -3789,18 +3915,20 @@ def _check_reconciled_file_plan_and_tier0(
         h = _file_sha256(repo_root / rel)
         return bool(reconciled_prod.get(rel) and h == reconciled_prod.get(rel))
 
-    if open_dec_fp_by_slug:
-        for slug_u, dec_u in open_dec_fp_by_slug:
+    effective_approved_fp = approved_fp_union | archived_approved_fp
+    if locked_fp_by_slug:
+        for slug_u, dec_u, is_st, reason_u in locked_fp_by_slug:
             hit_u = sorted(
                 rel for rel in newly_dirty
                 if not _is_already_reconciled(rel)
                 and (_is_prod_source_path(rel, repo_root=repo_root) or _is_structural_boundary(rel))
                 and _file_plan_matches(rel, dec_u)
+                and not (is_st and effective_approved_fp and _file_plan_matches(rel, effective_approved_fp))
             )
             if hit_u:
                 return (
-                    f"Ground-truth git check blocked: {', '.join(hit_u)} changed under unapproved "
-                    f"`changes/{slug_u}/` (awaiting human `[DEC-NN]` sign-off). Revert or obtain sign-off first."
+                    f"Ground-truth git check blocked: {', '.join(hit_u)} changed under unapproved/invalid "
+                    f"`changes/{slug_u}/` ({reason_u}). Revert or fix/obtain sign-off first."
                 )
 
     if in_progress_fp_slugs:
@@ -5278,7 +5406,9 @@ def active_harness_block_reason(
         if last_audit < last_living_spec_edit or (_has_spec_index(repo_root) and last_index_check < last_living_spec_edit):
             return LIVING_SPEC_AUDIT_REASON
 
-    if (last_code_edit >= 0 or added_dirty_prod) and repo_root is not None and _has_open_active_decisions(repo_root, agent_emergencies, edited_code_paths | edited_prod_files):
+    if (last_code_edit >= 0 or added_dirty_prod) and repo_root is not None and _has_open_active_decisions(
+        repo_root, agent_emergencies, edited_code_paths | edited_prod_files, same_turn_created_proposals=same_turn_created_proposals
+    ):
         return OPEN_DEC_REASON
 
     if last_merge_write >= 0:
