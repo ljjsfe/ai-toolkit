@@ -11,6 +11,23 @@ Before giving the user a script, ask yourself two things: (1) what is the other 
 
 Structure: **When [specific behavior], it makes me feel [feeling]. What I'd like is [specific request].**
 
+## Repairing safety in high-emotion conversations (Crucial Conversations)
+
+When stakes are high and the other person turns silent (withdrawing, passive compliance) or
+violent (defensive, interrupting, attacking), facts stop landing until psychological safety is
+restored:
+
+1. **Contrasting (fix misunderstandings fast):** explicitly deny the hostile intent they fear,
+   then affirm your real constructive intent:
+   > *"I don't mean to question your ownership of the launch [what I don't want]; I do want to
+   > make sure the migration risk doesn't surprise either of us on Friday [what I do want]."*
+2. **Rebuild Mutual Purpose:** step back from competing positions to the shared goal you both
+   care about (*"We both want Q2 shipping cleanly without burning out the team — let's solve
+   for that together"*).
+3. **Separate observed facts from invented stories:** lead only with verifiable actions
+   (*"The API contract changed twice since Tuesday"*), never the motive you guessed (*"you don't
+   respect our timeline"*), then invite their read (*"Help me understand what changed on your side?"*).
+
 ## Push back on unreasonable requests
 
 ```

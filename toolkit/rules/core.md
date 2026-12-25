@@ -20,3 +20,7 @@ Always loaded. Keep this file short; detail lives in skills.
   - **Tier 0 (1 source file, no contract/schema/auth/money shift):** `debugging` / `tdd` → `verification` (unsure → Tier 1).
   - **Tier 1 (feature, contract/data/auth/money change, or multi-file edit in a spec-managed repo):** `spec` (halt for human sign-off) → `tdd` → `verification` (+ `product-qa` on UI/API flows) → archive (only when requested or human-approved).
   - **Tier 2 (unsettled design or parallel workers):** `design-discussion` / `system-design` → `spec` → `agent-orchestration`.
+- **Challenge the frame on high-stakes non-engineering moves** (new venture/product, career/org
+  move, contested deal, major bet or resource shift): surface hidden premises and blind spots
+  before optimizing inside the ask, and chain the matching skills (`market-scan`/`verified-research`
+  → `liu-ayi` → `leadership-and-leverage` / `career-navigator` / `negotiation`).

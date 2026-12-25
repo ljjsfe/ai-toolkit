@@ -39,6 +39,22 @@ Working with peers day to day. For power structures, taking sides and threat gra
 **The temptation to overshare (an enthusiastic new coworker)**
 - For the first 6 months: only talk about work, hobbies, news. Never share personal judgments or opinions about other people.
 
+## Fox and lion — reading traps vs stopping wolves
+
+You need both halves: **the fox** spots traps and subtext; **the lion** sets boundaries on the
+spot. Most people lean heavily to one side — lions speak boldly in meetings and walk straight
+into traps; foxes read the whole room silently and complain to friends at night. Practice the
+half you lack (lions: pre-check two people before speaking; foxes: say `"I see it differently"`,
+`"I can't take that this month"`, or `"That number is off"` in the room, then stop).
+
+| Situation | Type | Concrete move |
+|---|---|---|
+| "Lead this — great visibility opportunity for you!" | Trap | Find out what happened to the previous owner first |
+| Interrupted a third time in a meeting | Wolf | `"Please let me finish."` — then keep speaking |
+| New process targets only your team | Trap | Ask who proposed it and why now |
+| "Everyone thinks you messed this up." | Wolf | `"Who specifically? I'd like to talk to them directly."` |
+| Normally cold colleague turns suddenly warm | Trap | Respond warmly; sign or commit nothing this week |
+
 ## Rules of evidence
 
 - Positive can be written, negative only spoken (SKILL.md principle 7). Written praise is better than

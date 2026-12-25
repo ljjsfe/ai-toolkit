@@ -71,3 +71,15 @@ about; the leverage inventory has no empty row.
 **After the cycle:** promoted → back to stage 2 at the new level, with a higher bar. Not
 promoted → get the reason from the sponsor, update the gap list, and decide with `liu-ayi`
 whether this board is still worth playing.
+
+## Continuous baseline — build levees in fair weather
+
+Half of a career is luck (acquisitions, reorgs, budget cuts in another country); the other half
+is the levee you build while the sky is clear — when it feels like a waste of time:
+
+- **Fair-weather five:** (1) 3–6 months of living expenses in cash, (2) one skill another company
+  will pay for today, (3) three people outside your chain who would pick up your call today,
+  (4) a resume ready to send this week, and (5) one senior leader who knows your actual work.
+- **Winner's rigidity check (every January or after every promotion):** ask *which habit that got
+  me promoted last year (e.g. raw speed, solo execution) will break me in this new role?* People
+  rarely abandon the formula that made them win — until the regime shifts and it costs them.

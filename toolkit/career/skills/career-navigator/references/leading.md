@@ -1,6 +1,7 @@
 # Leading — leading projects, leading people
 
 To be a good manager, you need to be a good coach. The core signal of the next level up: **influencing people who don't report to you directly**.
+*(For broader AI-era executive orchestration — Grove TRM delegation across humans and AI agents, cross-channel resource & network portfolios, wartime/peacetime leadership, and hard org calls — switch to `leadership-and-leverage`.)*
 
 ## Working with subordinates (also applies to tech leads / startup teams)
 
@@ -54,6 +55,17 @@ When a report is a net negative and firing is slow or blocked, managers use quie
 Hard limit: never use any of this on someone who has recently complained, reported a problem or
 taken protected leave. That is retaliation, the one situation where HR and the law side against
 the manager — the exact case where the manager loses.
+
+## Hard news and dissent (when you hold authority)
+
+- **Bad news all at once, good news in instalments:** if you must cut budget, drop contractors or
+  re-scope, announce all cuts in a single pass and state clearly "this stops here." Dripping cuts
+  month after month keeps the whole team waiting for the next axe. Stagger praise, wins and
+  rewards over time instead.
+- **The first dissent test:** once you hold budget or title, people will flatter you by default.
+  Pick two or three candid advisors and explicitly ask for their honest read before deciding —
+  then remember: **how you treat the very first person who tells you an uncomfortable truth sets
+  what the entire team will tell you for the next two years.**
 
 ## Giving feedback to team members
 

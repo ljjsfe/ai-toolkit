@@ -79,6 +79,33 @@ Finding a counter-intuitive risk is not the goal; being right is. Pre-mortems an
 After the analysis, compare it with the baseline and base rate: a large departure needs
 evidence proportional to the departure.
 
+## Human-nature and actor-incentive checks (political, business and life bets)
+
+The institutional checks in `SKILL.md` model **structure**; these checks model **human actors**
+inside that structure (political events, reforms, co-founder/partner bets, and life moves).
+Each is a testable realism check, never an excuse for cynicism or bad faith:
+
+- **Reality over ought:** judge governments, partners and counterparties by what their survival
+  incentives and constraints force them to do, not by stated ideals or press releases.
+  *Disconfirm:* the actor repeatedly absorbs real cost to uphold a norm.
+- **Concentrated loss vs diffuse gain:** in any reform, policy shift or disruption, the few
+  losing concrete status or patrimony fight to the death while the many who might gain later
+  stay passive until gains materialize. Count who loses *today*, not only net upside.
+- **Hatred breaks every fortress:** firmness and credible leverage stabilise a position;
+  stripping an actor's core patrimony, livelihood or dignity creates a permanent enemy who
+  waits for any future weakness ("people forget a father's death faster than lost patrimony").
+- **Kingmaker and scapegoat hazard:** helping another actor into power demonstrates you can
+  also unmake them unless incentives remain locked or publicly witnessed; executing dirty work
+  for a patron without shared public ownership or a pre-negotiated landing makes you
+  structurally disposable once order returns.
+- **Equivocal neutrality loses twice:** in a decisive contest, hedging to please both camps
+  earns neither the winner's debt nor the loser's shelter; either commit clearly on principle
+  or interest, or exit cleanly and explicitly.
+- **Early pathology and winner's rigidity:** decline, partnership rot and regime shifts are
+  cheap to reverse while signals are faint and ruinous once obvious. Build levees in fair
+  weather, and test whether the temperament that won the last regime (e.g. speed, aggression)
+  now destroys you in the next (consolidation, patience).
+
 ## Geopolitical and power situations
 
 - **Then what?** Trace from an action to the end state the actor wants, and find where the

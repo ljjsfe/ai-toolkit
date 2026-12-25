@@ -60,6 +60,12 @@ one of the three, fix it before the meeting, not in it.
 - End with the ask: the exact decision or next step.
 - If you can't say it simply, you don't understand it well enough yet. That's your problem, not
   the audience's.
+- **High-context upward persuasion (`《韩非子·说难》` — mind the reverse scale):** when persuading a
+  senior leader, the fatal error is rarely weak logic — it is exposing a private motive they want
+  to conceal or touching **the reverse scale** (a past mistake, insecurity, or turf scar). Never
+  make them feel outsmarted or stripped of face: frame your proposal so it advances their stated
+  public goal *while quietly solving their real private concern*, and let them own the winning
+  banner.
 
 > "You mentioned [their goal or pain]. We have a way to cut [metric] by [X] — [one line on why
 > us]. It matters now because [date or event]. Could we get 30 minutes with [person] before
@@ -75,6 +81,11 @@ prepared and stress-tested the objections beforehand.
 - The worst moment is someone you did not map saying "I have a concern" from an angle you never
   prepared. Before the decision meeting, ask the influencers directly: "What concerns would you
   expect to come up?" — then pre-wire (`office-politics.md`, "Getting inside the circle").
+- **Asymmetric voice in change proposals:** the one person losing status or ownership from a new
+  process fights loudest; the thirty people who would save time stay silent because gains aren't
+  real yet. Before the meeting, (1) interview the owner of the old process first, adopt what works,
+  and credit/co-author them in the new version; (2) pre-recruit two quiet beneficiaries to each
+  voice one concrete line of support in the room.
 - Climb the levels. Meetings with ICs and managers surface objections cheaply; carry the answers
   up to director, VP, then the decider. Each level up raises the stake.
 - Rehearse the two hardest objections with `rehearsal.md`.

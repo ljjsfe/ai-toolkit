@@ -5,12 +5,13 @@ description: >-
   mapping, BATNA/Open/Walk, clock asymmetry, EN/ZH playbooks, no-naked-discount trades, MESO NPV &
   Ackerman math (deal_calc.py). Trigger on 谈判, 谈薪, 议价, 还价, 砍价, 博弈, offer negotiation,
   MESO. Product pricing: pricing.
-version: 1.0.0
+version: 1.1.0
 sources:
   - 'Chris Voss, "Never Split the Difference" (2016) — ideas only, paraphrased: accusation audit, tactical labeling, calibrated How/What questions, 4-step Ackerman concession sequence with non-round final offer and non-monetary chip [port "accusation audit" "calibrated how/what questions" "ackerman concession sequence"]'
   - 'Roger Fisher, William Ury & Bruce Patton, "Getting to Yes" / "Getting Past No" — ideas only, paraphrased: bilateral BATNA, reservation price, Golden Bridge face-saving exit [port "bilateral batna" "golden bridge"]'
   - 'David Lax & James Sebenius, "3-D Negotiation" (2006) — ideas only, paraphrased: away-from-the-table setup, MESO multi-issue packages, sequencing coalitions [port "meso multi-issue packages" "away-from-the-table setup"]'
-  - 'authored for this toolkit — benign/positive-sum scope gate, 3D principal-agent & revealed-preference penetration, clock asymmetry, litmus probe for hidden veto players, EN/ZH high/low-context adaptive scripts, OPC no-naked-discount iron law, deterministic deal_calc.py NPV/margin engine, ./deals/<slug>.md ledger, and hidden-card red/blue sandbox [port "benign / positive-sum scope gate" "clock asymmetry" "litmus probe" "never give a naked discount" "scripts/deal_calc.py"]'
+  - 'Thomas Schelling, "The Strategy of Conflict" (1960); Robert Cialdini, "Pre-Suasion" (2016) & "Influence"; William Ury, "The Power of a Positive No" (2007); Stuart Diamond, "Getting More" (2010) — ideas only, paraphrased: credible commitment, focal points, pre-suasion framing, anti-manipulation shield, Positive No, and using the counterpart''s own standards [port "credible commitment" "focal point (schelling point)" "anti-manipulation defense" "use their standards"]'
+  - 'authored for this toolkit — benign/positive-sum scope gate, 3D principal-agent & revealed-preference penetration, clock asymmetry, litmus probe for hidden veto players, EN/ZH high/low-context adaptive scripts, OPC no-naked-discount iron law, deterministic deal_calc.py NPV/margin engine, ./deals/<slug>.md ledger, legal/IP red-flag pause, and hidden-card red/blue sandbox [port "benign / positive-sum scope gate" "clock asymmetry" "litmus probe" "never give a naked discount" "scripts/deal_calc.py"]'
 ---
 
 # Negotiation
@@ -81,6 +82,11 @@ Choose the opening posture deliberately rather than reacting:
   always build a **Golden Bridge** so the other side can say yes while saving face with their
   leadership (give them a crisp internal justification memo or headline concession paired with
   your real economic floor).
+- **Pre-Suasion, Credible Commitment & Anti-Manipulation Shield**: frame attention *before* terms
+  open (anchor on the cost of delay/failure first), use Schelling **credible commitment** and
+  face-saving **focal points**, apply **Positive No** (`Yes! → No. → Yes?`) and **Use Their
+  Standards**, and pause for qualified legal/CPA review on any equity, IP, liability-cap or
+  exclusivity clause (full mechanics in `references/board-and-playbooks.md`, "Advanced Game Mechanics").
 
 ## Step 3 — Bilingual (EN/ZH) & High/Low-Context Adaptive Playbooks
 

@@ -43,6 +43,7 @@ that has to earn its place.
 | thinker | lens | use | bias to correct |
 |---|---|---|---|
 | Liu Zhongjing (刘仲敬) | order production vs consumption; institutions evolve like customary law | is a system generating more trust and order than it uses? | declinist and deterministic — it always finds entropy; never let it override evidence of growing capability |
+| Machiavelli (马基雅维利) | actor incentives and human-nature realism: reality over ought, concentrated loss vs diffuse gain, hatred vs leverage, fortune vs preparation | what do actors' survival incentives, fear of loss and temperament push them to do regardless of rhetoric? | cynical zero-sum framing — assumes betrayal and treats repeated-game trust or customary order as naive; always cross-check against order-production evidence and repeated-game reputation |
 | Wang Yangming (王阳明) | unity of knowing and doing (知行合一) | knowing a pattern without acting differently is analysis theatre | can excuse action without enough knowledge |
 | Li Zehou (李泽厚) | emotion as foundation (情本体) | a "right" move that makes you miserable is not right | can rationalise preference as insight |
 | Jung | the shadow | the work you avoid is often the capability you need | unfalsifiable when over-applied |

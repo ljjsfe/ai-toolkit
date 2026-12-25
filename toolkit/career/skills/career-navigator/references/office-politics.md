@@ -17,6 +17,11 @@ Any recent org changes / new leader / re-org / strategy shift? (power reshuffles
 
 Without this map, every piece of advice is a guess.
 
+**Fast way to find informal power (reverse-trace three surprises):** pick three decisions from
+last month that surprised you and trace backwards — who knew first, whom did the decider call
+before the meeting, and who could kill it with one sentence? The two or three names that keep
+recurring are the real power map, whatever the org chart says.
+
 ## Five types of politics + the corresponding play
 
 | Type | What it looks like | Play |
@@ -24,7 +29,7 @@ Without this map, every piece of advice is a guess.
 | **Resource competition** | Fighting over projects, people, scope | Let your manager be the gatekeeper; don't be the bad guy yourself; use written scope definitions to prevent drift |
 | **Information politics** | You're the last to know; excluded from meetings; information asymmetry | Build horizontal information channels (peer 1:1s, other team leaders); proactively send updates to own the narrative |
 | **Credit/blame** | Credit-stealing, blame-shifting | Narrate as you go + written milestone updates; clarify negative attributions only verbally |
-| **Taking sides** | Two leaders don't get along; you're asked to pick a side | Don't take sides; with both sides, talk only about the work and the facts; never carry messages |
+| **Taking sides** | Two leaders clash; you're pressured to align | **Equivocal neutrality loses twice** — telling both sides "you have a point" earns neither loyalty nor shelter. Personal feud → state explicitly you're staying out and stick to it; substantive proposal fight → openly back the *proposal* on customer/data grounds without attacking the *person*; never carry messages |
 | **Power vacuum/reshuffle** | Re-org, new manager, strategy shift | The first 30 days are critical: build a direct relationship with the new leader, reconfirm priorities |
 
 ## How power is actually allocated (big-company mechanics)
@@ -106,6 +111,10 @@ Rules:
   fall or a departure doesn't take you down too.
 - When a backer starts falling (two weak trajectory signals), don't defect publicly. Shift your
   visible work toward the new centre of gravity quietly; leave no grievance behind.
+- **Keep kingmaker favours visible.** Helping a peer or report rise is good, but someone you
+  helped into power above you knows you have the leverage to make or unmake them — and private
+  two-person favours are the easiest to forget or resent. Put help in the open: cc leadership
+  on introductions, mention the assist in meetings, keep third-party witnesses.
 
 ## Turf: defending and taking scope
 
@@ -124,6 +133,20 @@ Rules:
   faster releases.
 - Sell the bigger value story (double the release rate, double the revenue), not the other
   team's weakness.
+- **Never cross from firmness into hatred.** Setting boundaries earns respect; stripping someone's
+  credit, budget or flagship project creates a permanent enemy (people forgive harsh words far
+  faster than lost patrimony). When absorbing scope, protect the previous owner's credit and face.
+
+**The Borgia trap — hot-potato / dirty-work mandates:**
+When a leader gives you a verbal "you have my full support" to cut headcount, enforce unpopular
+rules, or clean up a political mess, remember how patrons resolve the resulting anger: once order
+is restored, the enforcer is sacrificed and replaced with a friendlier manager. Before saying yes,
+settle three things:
+1. **Who signs it?** Have the sponsor send the unpopular announcement under their own name.
+2. **Written confirmation:** get scope and target in writing ("Confirming you want the roster
+   trimmed to ten by June, correct?").
+3. **Your landing afterwards:** agree on your next role or reward *before* you start — once the
+   heat lands on you, your leverage is gone.
 
 **When a counterpart is toxic:** assign one resilient person as the single interface, tell them
 plainly that shielding the team is the job, and reward them visibly afterwards.
@@ -152,7 +175,7 @@ The vast majority of "office politics" is yellow and green. The most common mist
 
 1. **Keep it professional, don't overshare** — personal life, complaints about the company or people, salary, thoughts about leaving, visa anxiety — none of it gets said. Any overshare can be used against you.
 2. **Positive stays written, negative only spoken** (SKILL.md principle 7).
-3. **Don't take sides, don't carry messages, don't evaluate a third party.** If someone comes to you to complain, respond: "Have you shared that with them directly?"
+3. **Never hedge to please both sides, don't carry messages, don't evaluate a third party.** On personal feuds, opt out explicitly ("I'm staying out of this one") rather than nodding to both sides; on substantive work disputes, back the stronger proposal on facts without attacking the person. If someone comes to you to complain, respond: "Have you shared that with them directly?"
 4. **Don't assume hostility.** Ask about intent first. Most "politics" is someone else solving their own problem, not targeting you. But —
 5. **Assume good faith once, verify once; a second occurrence is a pattern.** If the same person does the same thing a second time, stop giving the benefit of the doubt — start keeping a record (for yourself, don't send it: date, what was said, who was there) and make sure your manager knows the facts.
 6. **Don't isolate yourself.** People with no horizontal relationships are the first to be sacrificed during a reshuffle, because no one speaks up for them.
@@ -166,6 +189,21 @@ The vast majority of "office politics" is yellow and green. The most common mist
 - **Push back with reason**: people who get pushed around are people who don't push back. One professional pushback defines your boundaries in other people's eyes.
 - **Give credit**: publicly praise whoever deserves it (not sucking up). This is the cheapest relationship investment there is.
 - **Give, then take**: help first, ask later.
+
+## Early marginalization ladder (act while it is still cheap)
+
+Almost nobody is pushed out overnight. By the time a red warning sign is obvious, the decision
+is usually made; intervene at week one while it still costs a coffee, not month six when it costs
+a lawyer:
+
+- **Week 1:** left off a meeting you normally attend → ask immediately, lightly, without accusation:
+  *"I noticed I wasn't on Tuesday's invite — did I miss a context shift or something I should loop in on?"*
+  (Usually an honest miss; ask anyway so the boundary stays clear.)
+- **Month 2:** an extra "reviewer" or "helper" is quietly placed over your project → clarify decision
+  rights and RACI with your manager in your next 1:1.
+- **Month 4:** someone else presents your results upward → reclaim visibility immediately
+  (`branding-and-sponsorship.md`, colour commentator + milestone updates).
+- **Month 6:** "your role is under review" → red zone (`exits-and-severance.md`).
 
 ## Warning signs: when the environment is no longer worth staying in
 

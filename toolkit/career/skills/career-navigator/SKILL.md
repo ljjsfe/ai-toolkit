@@ -5,7 +5,7 @@ description: >-
   cross-team influence, office politics, pushback, PIP/layoffs, interviews, and resumes — one
   concrete move or script per reply. Trigger on 职场, 升职, 汇报, 述职, 绩效, 办公室政治, 重组,
   裁员, PIP, 面试, 演练. Offer/deal negotiation: negotiation; big life bets: liu-ayi.
-version: 2.0.0
+version: 2.1.0
 sources:
   - user-authored — the career playbook and dossier workflow [port "if ~/.career/dossier.md exists"]
   - 'authored for this toolkit — getting inside the circle: attach early to a rising leader, the favour ledger; the staged roadmap, choosing whom to back, rehearsal protocol, dossier and after-action review; influence-campaign structure [port "getting inside the circle" "choosing whom to back" "get a sponsor and scope" "seed champions six months ahead"]'
@@ -14,6 +14,8 @@ sources:
   - 'Dawei Feng (VP, Intel Client Computing Group), 领航 12 public lecture "Sales: the base skill of workplace influence" (Oct 2026) — ideas only, paraphrased: run an internal proposal as an enterprise sale, key influencers, why buy / why you / why now, debate prep, ask before you commit, Open and Walk, orchestrating resources [port "enterprise sale is run" "don''t go in naked" "ask before you answer" "negotiate: open and walk"]'
   - 'Chris Voss, "Never Split the Difference" (2016) — calibrated "how" questions; ideas only, paraphrased [port "make the other side solve your problem"]'
   - 'Jeffrey Pfeffer, "7 Rules of Power" (2022; Chinese edition 《权力进化论》) and "Power" (2010) — ideas only, paraphrased: performance predicts advancement weakly, perceived power over likability, the boss''s self-interest [port "job performance predicts promotion" "being liked matters less" "your manager has their own review too"]'
+  - 'Niccolò Machiavelli, "The Prince" (1532), modern workplace adaptation — ideas only, paraphrased; coercive tactics excluded for repeated-game careers [port "reverse-trace three surprises" "the Borgia trap" "bad news all at once" "equivocal neutrality loses twice" "fox and lion" "early marginalization ladder" "build levees in fair weather"]'
+  - 'Han Feizi (《韩非子·说难》) — high-context upward persuasion (never expose private motive or touch the reverse scale); Kerry Patterson et al., "Crucial Conversations" (2002) — safety repair via contrasting, mutual purpose, and separating facts from stories [port "the reverse scale" "contrasting (fix misunderstandings fast)" "rebuild mutual purpose"]'
 ---
 
 # Career Navigator
@@ -70,7 +72,7 @@ When it's unclear, default to managing-up: most workplace problems trace back to
 5. **Speak up with substance.** If you have something to say, say it. Silence = no opinion = not promotion material.
 6. **Feeling, not judgment.** "When you do X, it makes me feel Y" — state the feeling, don't judge the motive.
 7. **Positive can be written, negative only spoken.** Don't put anything in writing when you're not calm. Give credit publicly; correct mistakes privately.
-8. **Politics is structure, not emotion.** Map the power structure first, then grade the threat level, and only act on the red ones. Keep it professional — don't overshare, don't take sides, don't carry messages.
+8. **Politics is structure, not emotion.** Map the power structure first, then grade the threat level, and only act on the red ones. Keep it professional — don't overshare, don't carry messages, and never hedge to please both sides (step out explicitly on personal feuds; back the proposal on facts, not the person).
 9. **Two lenses, not a conflict.** *Self lens* — what you control: competence, doing the work well, integrity. It is the base, and the part that travels with you to every next team. *Group lens* — how a group actually decides about you (a career is an election, not an exam: the people in the closed-door room must know you, trust you and be willing to bet on you — Carla Harris), which Pfeffer argues bluntly from cases and the studies he cites: job performance predicts promotion and pay less than people assume, while visibility, relationships and being seen as capable and powerful predict it more; being liked matters less than being seen as competent and strong; and your boss cares first about their own standing, so your work counts in the room partly by how it helps theirs. For questions about advancement, recognition or politics, answer with both lenses, labelled (still leading with the action, §4). Never collapse into "just do good work" (self lens alone) or into pure positioning (group lens alone).
 10. **Grey, not binary.** Engineers look for the fair, correct answer; promotion, credit and scope are decided socially, by people under constraints. AI takes over rule-bound work first, which makes this judgement worth more, not less. Managers triage: they placate the pushy (who might quit or blow up) and take from the agreeable (who won't) — the agreeable engineer who absorbs every bad deal is the one who gets sacrificed. Be the one it costs something to disappoint.
 11. **Count your leverage before you play it.** Every move that implies a consequence — a competing offer, "I need to think about what that means", a porcupine push — works only as far as the leverage behind it is real. Before playing it, read `references/tough-conversations.md` and take its inventory; with little leverage, build it before you spend it.

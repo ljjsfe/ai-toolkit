@@ -6,7 +6,7 @@ Core idea: **Manage your manager to manage you.** Your manager isn't there to gu
 
 1. **Understand your boss's goals and needs** — don't assume; give the benefit of the doubt; ask about intent privately and look for a win-win
 2. **Provide full transparency, create positive visibility** — keep your manager informed of progress; forward any positive feedback (thank-you notes) you get from others to your manager
-3. **Escalate on time** — surface problems early, with a problem statement + impact + proposed solutions, not just dumping the problem on them
+3. **Escalate on time — bad news all at once, good news in instalments** — surface problems early, with a problem statement + impact + proposed solutions, not just dumping the problem on them. When you make a mistake or hit a slip, lay out the full truth on the first pass: dripping bad news across three updates destroys trust permanently. Stagger positive milestones instead of dumping them in one note.
 4. **Push back on unreasonable requests** — with respect (privately), with reason (give reasoning + alternatives)
 
 ## ✅ Clearly understand your manager's deliverables and obstacles
@@ -61,6 +61,19 @@ share (Ethan Evans's version: 10 of 800 people, about 1%) on a bet you believe i
 manager it exists, and frame it as upside for them: "I'm using 99% of the team on your goals;
 I'd like to keep 1% on this bet." For an IC the 1% is your own time, and only after the core
 work is visibly solid.
+
+## Reading your boss early (interview or first 30 days)
+
+Before trusting a manager's judgment, check who stays in their inner circle: secure leaders keep
+capable people who push back; insecure ones surround themselves with yes-men.
+
+- **Test early with one small, evidence-backed problem** and listen to their first sentence:
+  1. *Sees it themselves* before you finish — rare, top-tier.
+  2. *Gets it once shown evidence* ("Tell me more") — workable minimum bar.
+  3. *Refuses evidence* ("We've always done it this way") — no amount of data will save you; plan accordingly.
+- **Watch for the non-consulting flipper:** a boss who never asks for input before announcing a
+  plan, then folds and reverses the moment anyone pushes back. Never stake your own credibility
+  on their un-wired announcements until the decision survives first contact.
 
 ## Adjusting your message to your manager's style
 

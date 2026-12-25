@@ -92,3 +92,41 @@ to pay rather than *whether* to cut your margin:
    - Did the user breach their own NPV/margin floor?
    - Did the user uncover the hidden veto player or clock asymmetry via probes/calibrated questions?
    - Rewrite the single weakest turn verbatim.
+
+## 5. Advanced Game Mechanics, Pre-Suasion & Anti-Manipulation Shield
+
+### Credible Commitment & Focal Points (Thomas Schelling)
+- **Credible commitment:** stating "this is my final price" is cheap talk. Commitment becomes
+  credible only when backing down is visibly costly (e.g., published rate card, hard capacity
+  bound, written parity clause with existing clients, or a real competing offer). Never bluff a
+  commitment you cannot enforce.
+- **Focal point (Schelling point):** when two sides deadlock over arbitrary splits, propose a
+  natural, objective **focal point** that neither side feels humiliated accepting (e.g., published
+  market midpoint, standard 4-year vesting with 1-year cliff, pro-rata by measurable cost).
+
+### Pre-Suasion & Anti-Manipulation Shield (Robert Cialdini)
+- **Pre-Suasion (first-60-second attention framing):** what gets discussed *before* numbers hit
+  the table sets the weighting of the entire deal. Anchor attention on reliability, outage cost,
+  or time-to-market *before* showing price — never open cold with a discountable number.
+- **Anti-manipulation defense (recognize and neutralize in real time):**
+  - *Artificial scarcity / exploding deadline:* test calmly — *"If this offer genuinely expires
+    at 5pm before we can review the terms properly, I'll have to pass; otherwise let's review
+    Thursday."*
+  - *Uninvited reciprocity trap (free perks/favors before an ask):* separate the kindness from
+    the terms — thank them warmly, then evaluate the economics purely against your floor.
+  - *Good-cop / bad-cop or sudden "higher authority" nibbling at signing:* refuse late unilateral
+    re-trades — *"Every new requirement re-opens the whole package; here is what changes on price
+    or timeline if we add that."*
+
+### Positive No & Use Their Standards (William Ury / Stuart Diamond)
+- **Positive No (`Yes! → No. → Yes?`):** affirm the core value or relationship first (`Yes!`),
+  deliver a clean, unambiguous refusal without apology (`No.`), then offer a constructive path
+  that protects your floor (`Yes?`).
+- **Use Their Standards:** instead of arguing fairness in the abstract, hold the counterpart to
+  *their own* stated policy, prior email, public benchmark, or company principle (*"Earlier you
+  mentioned consistency across partners is critical — how do we apply that same standard here?"*).
+
+### Legal, IP & Equity Red-Flag Pause
+Never treat a negotiation script as legal advice. Pause and retain qualified counsel/CPA before
+signing any term involving **equity vesting/buyback, IP ownership or employment moonlighting,
+uncapped liability/indemnification, non-compete/exclusivity, or cross-border tax/83(b) elections**.

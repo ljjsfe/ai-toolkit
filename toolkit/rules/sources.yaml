@@ -3,7 +3,7 @@
 # `sources:`; validated and synced to CREDITS.md by `python3 scripts/check.py`.
 core:
   - upstream/everything-claude-code/rules/common/{git-workflow,coding-style}.md (MIT) — validation at system boundaries [port "validate at system boundaries"]
-  - authored for this toolkit from a stated need (active harness routing and authority order) — authority hierarchy and 3-tier change routing [port "accepted adrs/principles" "tier 0 (1 source file" "tier 1 (feature, contract"]
+  - authored for this toolkit from a stated need (active harness routing and authority order) — authority hierarchy, 3-tier change routing, and high-stakes frame-challenge routing [port "accepted adrs/principles" "tier 0 (1 source file" "tier 1 (feature, contract" "challenge the frame on high-stakes non-engineering moves"]
 cpp:
   - C++ Core Guidelines (CP.44, CP.51, F.16, F.45, ES.84; MIT) — unnamed lock guards incl. unique_lock member shadowing, lambda and coroutine reference lifetimes, views over temporaries [port "always name the guard" "a reference parameter dangles" "over a borrowed"]
 data-and-containers:
