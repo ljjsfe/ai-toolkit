@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+import os
 import sys
 import tempfile
 import unittest
@@ -11,6 +12,27 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import check_indexes  # noqa: E402
+
+_MOD_RECEIPTS_TMP: tempfile.TemporaryDirectory[str] | None = None
+_MOD_PREV_RECEIPTS_ENV: str | None = None
+
+
+def setUpModule() -> None:
+    global _MOD_RECEIPTS_TMP, _MOD_PREV_RECEIPTS_ENV
+    _MOD_PREV_RECEIPTS_ENV = os.environ.get("TOOLKIT_SPEC_RECEIPTS_DIR")
+    _MOD_RECEIPTS_TMP = tempfile.TemporaryDirectory(prefix="check-indexes-test-receipts-")
+    os.environ["TOOLKIT_SPEC_RECEIPTS_DIR"] = _MOD_RECEIPTS_TMP.name
+
+
+def tearDownModule() -> None:
+    global _MOD_RECEIPTS_TMP
+    if _MOD_PREV_RECEIPTS_ENV is None:
+        os.environ.pop("TOOLKIT_SPEC_RECEIPTS_DIR", None)
+    else:
+        os.environ["TOOLKIT_SPEC_RECEIPTS_DIR"] = _MOD_PREV_RECEIPTS_ENV
+    if _MOD_RECEIPTS_TMP is not None:
+        _MOD_RECEIPTS_TMP.cleanup()
+        _MOD_RECEIPTS_TMP = None
 
 
 def write(root: Path, relative: str, text: str = "# Record\n") -> None:

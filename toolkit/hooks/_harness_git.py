@@ -516,6 +516,218 @@ def _git_commit_blob_oids(repo_root: Path, commit_path_pairs: list[tuple[str, st
     return out
 
 
+def _git_is_ancestor(repo_root: Path, anc: str, desc: str) -> bool:
+    if not anc or not desc:
+        return False
+    try:
+        r = subprocess.run(
+            ["git", "merge-base", "--is-ancestor", anc, desc],
+            cwd=repo_root, capture_output=True, check=False, timeout=2,
+        )
+        return r.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def _git_blob_sha256(repo_root: Path, blob_oid: str) -> str:
+    if not blob_oid:
+        return ""
+    try:
+        r = subprocess.run(
+            ["git", "cat-file", "blob", blob_oid],
+            cwd=repo_root, capture_output=True, check=False, timeout=3,
+        )
+        if r.returncode != 0:
+            return ""
+        return hashlib.sha256(r.stdout).hexdigest()
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
+def _git_verified_merge_blob_match(
+    repo_root: Path,
+    baseline_head: str,
+    a_sha: str,
+    rel_path: str,
+    cur_blob: str,
+    reconciled_prod: dict[str, object],
+    *,
+    other_arch_blobs: set[str] | None = None,
+    all_arch_shas: set[str] | None = None,
+) -> bool:
+    """True when `cur_blob` is the exact clean merge result of a merge commit `M` in `baseline_head..HEAD` whose `p2` brings `a_sha` and whose `p1` is verified (rejects evil merges via `--cc`)."""
+    if not baseline_head or not a_sha or not cur_blob or not rel_path:
+        return False
+    try:
+        r_m = subprocess.run(
+            ["git", "rev-list", "--merges", "--parents", f"{baseline_head}..HEAD"],
+            cwd=repo_root, capture_output=True, text=True, check=False, timeout=3,
+        )
+        if r_m.returncode != 0 or not r_m.stdout.strip():
+            return False
+    except (OSError, subprocess.SubprocessError):
+        return False
+    merges: list[tuple[str, str, str]] = []
+    for ln in r_m.stdout.splitlines():
+        parts = ln.strip().split()
+        if len(parts) >= 3:
+            merges.append((parts[0], parts[1], parts[2]))
+    if not merges:
+        return False
+    merge_by_sha = {m: (p1, p2) for m, p1, p2 in merges}
+    pairs: list[tuple[str, str]] = [(baseline_head, rel_path)]
+    for m_sha, p1, p2 in merges:
+        pairs.append((m_sha, rel_path))
+        pairs.append((p1, rel_path))
+        pairs.append((p2, rel_path))
+    oids = _git_commit_blob_oids(repo_root, pairs)
+    base_blob = oids.get((baseline_head, rel_path))
+    prefix = _git_toplevel_prefix(repo_root)
+    git_rel = f"{prefix}/{rel_path}" if prefix else rel_path
+    rec_sha256 = reconciled_prod.get(rel_path) if isinstance(reconciled_prod, dict) else None
+    rec_sha256_s = str(rec_sha256) if isinstance(rec_sha256, str) and rec_sha256 else ""
+    extra_blobs = other_arch_blobs or set()
+    arch_shas = set(all_arch_shas or ()) | {a_sha}
+    cc_clean_cache: dict[str, bool] = {}
+
+    def _is_cc_clean(m_sha_q: str) -> bool:
+        if m_sha_q in cc_clean_cache:
+            return cc_clean_cache[m_sha_q]
+        try:
+            r_cc = subprocess.run(
+                ["git", "diff-tree", "--no-commit-id", "-r", "-p", "--cc", m_sha_q, "--", git_rel],
+                cwd=repo_root, capture_output=True, text=True, check=False, timeout=3,
+            )
+            ok = r_cc.returncode == 0 and not r_cc.stdout.strip()
+        except (OSError, subprocess.SubprocessError):
+            ok = False
+        cc_clean_cache[m_sha_q] = ok
+        return ok
+
+    def _p1_verified(p1_sha: str, depth: int = 0) -> bool:
+        p1_b = oids.get((p1_sha, rel_path))
+        if p1_b == base_blob:
+            return True
+        if p1_b and p1_b in extra_blobs:
+            return True
+        if p1_b and rec_sha256_s and _git_blob_sha256(repo_root, p1_b) == rec_sha256_s:
+            return True
+        if depth < 3 and p1_sha in merge_by_sha:
+            pp1, pp2 = merge_by_sha[p1_sha]
+            if _is_cc_clean(p1_sha) and _p1_verified(pp1, depth + 1):
+                if any(_git_is_ancestor(repo_root, s, pp2) and not _git_is_ancestor(repo_root, s, pp1) for s in arch_shas):
+                    return True
+        return False
+
+    for m_sha, p1, p2 in merges:
+        if oids.get((m_sha, rel_path)) != cur_blob:
+            continue
+        if not (_git_is_ancestor(repo_root, a_sha, p2) and not _git_is_ancestor(repo_root, a_sha, p1)):
+            continue
+        if not _is_cc_clean(m_sha):
+            continue
+        if _p1_verified(p1):
+            return True
+    return False
+
+
+def _git_reverted_archive_dirs(
+    repo_root: Path,
+    baseline_head: str,
+    arch_rels: list[str],
+) -> set[str]:
+    """Return subset of `arch_rels` legitimately reverted by a cryptographically verified `git revert` commit in `baseline_head..HEAD`."""
+    if not baseline_head or not arch_rels:
+        return set()
+    wanted = [a.rstrip("/") for a in arch_rels if a]
+    if not wanted:
+        return set()
+    try:
+        r_log = subprocess.run(
+            ["git", "log", "--no-merges", "--format=%H%x1f%B%x1e", f"{baseline_head}..HEAD"],
+            cwd=repo_root, capture_output=True, text=True, check=False, timeout=3,
+        )
+        if r_log.returncode != 0 or not r_log.stdout:
+            return set()
+    except (OSError, subprocess.SubprocessError):
+        return set()
+    prefix = _git_toplevel_prefix(repo_root)
+    prefix_slash = f"{prefix}/" if prefix else ""
+    reverted: set[str] = set()
+    marker = "This reverts commit "
+    hex_chars = frozenset("0123456789abcdef")
+    for entry in r_log.stdout.split("\x1e"):
+        if "\x1f" not in entry:
+            continue
+        rev_sha, body = entry.split("\x1f", 1)
+        rev_sha = rev_sha.strip()
+        if len(rev_sha) != 40 or not all(c in hex_chars for c in rev_sha.lower()):
+            continue
+        targets: list[str] = []
+        idx = 0
+        while True:
+            pos = body.find(marker, idx)
+            if pos < 0:
+                break
+            cand = body[pos + len(marker) : pos + len(marker) + 40]
+            if len(cand) == 40 and all(c in hex_chars for c in cand.lower()):
+                targets.append(cand)
+            idx = pos + len(marker)
+        if not targets:
+            continue
+        for tgt in targets:
+            if not _git_is_ancestor(repo_root, tgt, f"{rev_sha}^"):
+                continue
+            try:
+                r_par = subprocess.run(
+                    ["git", "rev-parse", "--verify", f"{tgt}^"],
+                    cwd=repo_root, capture_output=True, text=True, check=False, timeout=2,
+                )
+                if r_par.returncode != 0 or not r_par.stdout.strip():
+                    continue
+                tgt_par = r_par.stdout.strip()
+            except (OSError, subprocess.SubprocessError):
+                continue
+            tgt_touched = _git_commit_touched_paths(repo_root, tgt, prefix_slash)
+            if not tgt_touched:
+                continue
+            matched_a = [a for a in wanted if a not in reverted and any(p == a or p.startswith(a + "/") for p in tgt_touched)]
+            if not matched_a:
+                continue
+            fwd_pid = _git_patch_id_of_diff(repo_root, f"{rev_sha}^", rev_sha)
+            inv_pid = _git_patch_id_of_diff(repo_root, tgt, tgt_par)
+            verified_rev = bool(fwd_pid and inv_pid and fwd_pid == inv_pid)
+            if not verified_rev:
+                rev_touched = _git_commit_touched_paths(repo_root, rev_sha, prefix_slash)
+                if rev_touched == tgt_touched:
+                    # Fallback when an intervening commit shifted context lines in a non-archive file:
+                    # require exact inverse patch-id on each archive dir AND whole-commit file set parity.
+                    verified_rev = True
+                    for a in matched_a:
+                        git_a = f"{prefix}/{a}" if prefix else a
+                        a_fwd = _git_patch_id_of_diff(repo_root, f"{rev_sha}^", rev_sha, path_filter=git_a)
+                        a_inv = _git_patch_id_of_diff(repo_root, tgt, tgt_par, path_filter=git_a)
+                        if not (a_fwd and a_inv and a_fwd == a_inv):
+                            verified_rev = False
+                            break
+            if not verified_rev:
+                continue
+            for a in matched_a:
+                git_a = f"{prefix}/{a}" if prefix else a
+                try:
+                    r_q = subprocess.run(
+                        ["git", "diff", "--quiet", tgt_par, "--", git_a],
+                        cwd=repo_root, capture_output=True, check=False, timeout=2,
+                    )
+                    if r_q.returncode == 0:
+                        reverted.add(a)
+                except (OSError, subprocess.SubprocessError):
+                    continue
+        if len(reverted) == len(wanted):
+            break
+    return reverted
+
+
 def _emergency_active(repo_root: Path | None, blocked: set[str]) -> bool:
     """Only honor unexpired emergency files committed into git HEAD (immune to shell creation)."""
     if repo_root is None:

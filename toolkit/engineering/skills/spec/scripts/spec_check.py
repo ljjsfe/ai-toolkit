@@ -1418,6 +1418,27 @@ def _prune_old_tmp_receipts(rdir: Path, max_age_sec: int = 7 * 86400) -> None:
                     fp.unlink(missing_ok=True)
             except OSError:
                 pass
+        for idx_name in ("_audit_receipts.json", "_index_receipts.json", "_archive_receipts.json"):
+            jp = rdir / idx_name
+            if not jp.is_file():
+                continue
+            try:
+                loaded = json.loads(jp.read_text(encoding="utf-8"))
+                if not isinstance(loaded, dict):
+                    continue
+                cleaned: dict[str, object] = {}
+                changed = False
+                for k, v in loaded.items():
+                    if isinstance(k, str) and k.startswith("/"):
+                        raw_p = k.split(":", 1)[0]
+                        if not Path(raw_p).exists():
+                            changed = True
+                            continue
+                    cleaned[k] = v
+                if changed:
+                    _atomic_write_json(jp, cleaned)
+            except (OSError, json.JSONDecodeError):
+                pass
     except OSError:
         pass
 
@@ -1438,7 +1459,14 @@ def _merge_receipts_dir(probe_path: Path) -> Path:
 
 
 def _merge_receipt_path(change: Path, living_path: Path) -> Path:
-    """Locate private merge receipt (in .git/spec-merge-receipts/ when in git, else isolated/tmp dir)."""
+    """Locate private merge receipt keyed by worktree-relative POSIX path (portable across linked worktrees)."""
+    ch_key = _canonical_receipt_key(change)
+    liv_key = _canonical_receipt_key(living_path)
+    key = hashlib.sha256(f"{ch_key}|{liv_key}".encode("utf-8")).hexdigest()[:24]
+    return _merge_receipts_dir(living_path.parent) / f"{key}.json"
+
+
+def _legacy_merge_receipt_path(change: Path, living_path: Path) -> Path:
     ch_res = str(change.resolve())
     liv_res = str(living_path.resolve())
     key = hashlib.sha256(f"{ch_res}|{liv_res}".encode("utf-8")).hexdigest()[:24]
@@ -1457,8 +1485,9 @@ def _archive_dir_names_for_change(change: Path) -> list[str]:
 
 def _is_stale_slug_receipt(change: Path, data: dict[str, object]) -> bool:
     """True when `data` belongs to an older archived incarnation of the same slug."""
+    same_worktree_dir = str(data.get("change_dir") or "") == str(change.resolve())
     saved_ino = data.get("change_dir_ino")
-    if isinstance(saved_ino, int):
+    if same_worktree_dir and isinstance(saved_ino, int):
         try:
             cur_ino = change.stat().st_ino
             if cur_ino != saved_ino:
@@ -1476,8 +1505,9 @@ def _is_stale_slug_receipt(change: Path, data: dict[str, object]) -> bool:
 
 
 def _list_change_receipts(change: Path, specs_root: Path | None = None) -> list[tuple[Path, dict[str, object]]]:
-    """Return all active merge receipts belonging to `change` (skips stale receipts from archived same-slug changes)."""
+    """Return all active merge receipts belonging to `change` (worktree-portable; skips archived same-slug receipts)."""
     ch_res = str(change.resolve())
+    ch_rel = _canonical_receipt_key(change)
     probe = specs_root if specs_root is not None else change
     rdir = _merge_receipts_dir(probe)
     if not rdir.is_dir():
@@ -1491,7 +1521,9 @@ def _list_change_receipts(change: Path, specs_root: Path | None = None) -> list[
                 data = json.loads(fp.read_text(encoding="utf-8"))
             except (OSError, json.JSONDecodeError):
                 continue
-            if isinstance(data, dict) and str(data.get("change_dir") or "") == ch_res:
+            if not isinstance(data, dict):
+                continue
+            if str(data.get("change_rel") or "") == ch_rel or str(data.get("change_dir") or "") == ch_res:
                 if _is_stale_slug_receipt(change, data):
                     continue
                 out.append((fp, data))
@@ -1507,8 +1539,8 @@ def _atomic_write_json(path: Path, data: object) -> None:
         tmp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
         os.chmod(tmp, 0o600)
         os.replace(tmp, path)
-    except OSError:
-        pass
+    except OSError as exc:
+        print(f"spec_check: warning: could not write receipt {path}: {exc}", file=sys.stderr)
 
 
 def _locked_update_json_dict(path: Path, updates: dict[str, object]) -> None:
@@ -1517,7 +1549,8 @@ def _locked_update_json_dict(path: Path, updates: dict[str, object]) -> None:
         return
     try:
         path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    except OSError:
+    except OSError as exc:
+        print(f"spec_check: warning: could not write receipt {path}: {exc}", file=sys.stderr)
         return
     lock_path = path.with_suffix(".lock")
     lock_fd: int | None = None
@@ -1535,8 +1568,8 @@ def _locked_update_json_dict(path: Path, updates: dict[str, object]) -> None:
                 cur = {}
         cur.update(updates)
         _atomic_write_json(path, cur)
-    except OSError:
-        pass
+    except OSError as exc:
+        print(f"spec_check: warning: could not write receipt {path}: {exc}", file=sys.stderr)
     finally:
         if lock_fd is not None:
             try:
@@ -1563,7 +1596,7 @@ def _stat_mtime_ns(path: Path) -> int:
 def _load_receipts_snapshot(rdir: Path) -> dict[str, object]:
     """Build or reuse an O(1) cached snapshot of merge, audit, index, and archive receipts in `rdir`."""
     empty: dict[str, object] = {
-        "latest_merge": {},
+        "merges_by_living": {},
         "change_props": set(),
         "change_dirs": set(),
         "audit_map": {},
@@ -1582,7 +1615,7 @@ def _load_receipts_snapshot(rdir: Path) -> dict[str, object]:
     if cached is not None and cached[0] == sig:
         return cached[1]
 
-    latest_merge: dict[str, tuple[tuple[int, int], str]] = {}
+    merges_by_living: dict[str, list[tuple[tuple[int, int], str, str, str, str]]] = {}
     change_props: set[tuple[str, str]] = set()
     change_dirs: set[str] = set()
     max_written_ns = 0
@@ -1604,13 +1637,16 @@ def _load_receipts_snapshot(rdir: Path) -> dict[str, object]:
                 max_written_ns = w_int
             order = (w_int, mtime_ns)
             m_sha = str(data.get("merged_sha256") or "")
+            wt_str = str(data.get("worktree_root") or "")
+            b_head = str(data.get("branch_head") or "")
+            b_name = str(data.get("branch_name") or "")
             if m_sha:
+                seen_lk: set[str] = set()
                 for lk in (str(data.get("living_rel") or ""), str(data.get("living_path") or "")):
-                    if not lk:
+                    if not lk or lk in seen_lk:
                         continue
-                    prev = latest_merge.get(lk)
-                    if prev is None or order >= prev[0]:
-                        latest_merge[lk] = (order, m_sha)
+                    seen_lk.add(lk)
+                    merges_by_living.setdefault(lk, []).append((order, m_sha, wt_str, b_head, b_name))
             prop_sha = str(data.get("proposal_sha256") or "")
             for ck in (str(data.get("change_rel") or ""), str(data.get("change_dir") or "")):
                 if not ck:
@@ -1631,7 +1667,7 @@ def _load_receipts_snapshot(rdir: Path) -> dict[str, object]:
             return {}
 
     snap: dict[str, object] = {
-        "latest_merge": latest_merge,
+        "merges_by_living": merges_by_living,
         "change_props": change_props,
         "change_dirs": change_dirs,
         "audit_map": _read_dict(audit_p),
@@ -1645,23 +1681,91 @@ def _load_receipts_snapshot(rdir: Path) -> dict[str, object]:
     return snap
 
 
+def _living_sha_in_head_history(wt_root: Path, living_rel: str, target_shas: set[str]) -> bool:
+    """True if any recent commit in `wt_root`'s `HEAD` history has `living_rel` matching a SHA-256 in `target_shas`."""
+    if not target_shas or not living_rel:
+        return False
+    log_out = _git_output(wt_root, ["log", "-n", "25", "--format=%H", "--", living_rel])
+    if not log_out or not log_out.strip():
+        return False
+    commits = [ln.strip() for ln in log_out.splitlines() if ln.strip()]
+    if not commits:
+        return False
+    stdin_data = "".join(f"{c}:{living_rel}\n" for c in commits).encode("utf-8")
+    try:
+        r = subprocess.run(
+            ["git", "cat-file", "--batch"],
+            cwd=wt_root, input=stdin_data, capture_output=True, check=False, timeout=3,
+        )
+        if r.returncode != 0:
+            return False
+        buf = r.stdout
+        pos = 0
+        n_buf = len(buf)
+        while pos < n_buf:
+            nl = buf.find(b"\n", pos)
+            if nl < 0:
+                break
+            hdr = buf[pos:nl].decode("utf-8", errors="replace").split()
+            pos = nl + 1
+            if len(hdr) >= 3 and hdr[1] == "blob":
+                try:
+                    sz = int(hdr[2])
+                except ValueError:
+                    break
+                blob = buf[pos : pos + sz]
+                pos += sz + 1
+                if hashlib.sha256(blob).hexdigest() in target_shas:
+                    return True
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return False
+
+
 def is_verified_merged_living_spec(living_path: Path, cur_sha256: str) -> bool:
-    """True ONLY when `cur_sha256` matches the NEWEST `spec_check.py merge --write` receipt for `living_path` (blocks silent rollback to older slices)."""
+    """True when `cur_sha256` matches a merge receipt for `living_path` not superseded in THIS worktree or `HEAD` history."""
     if not cur_sha256 or cur_sha256 == "__DELETED__":
         return False
     rdir = _merge_receipts_dir(living_path.parent)
     snap = _load_receipts_snapshot(rdir)
-    latest_merge = snap["latest_merge"]
-    if not isinstance(latest_merge, dict) or not latest_merge:
+    merges_by_living = snap["merges_by_living"]
+    if not isinstance(merges_by_living, dict) or not merges_by_living:
         return False
     rel_key = _canonical_receipt_key(living_path)
     abs_key = str(living_path.resolve())
-    best: tuple[tuple[int, int], str] | None = None
+    recs: list[tuple[tuple[int, int], str, str, str, str]] = []
+    seen_rec: set[tuple[tuple[int, int], str, str, str, str]] = set()
     for k in (rel_key, abs_key):
-        cand = latest_merge.get(k)
-        if cand is not None and (best is None or cand[0] >= best[0]):
-            best = cand
-    return best is not None and best[1] == cur_sha256
+        for item in merges_by_living.get(k) or ():
+            if item not in seen_rec:
+                seen_rec.add(item)
+                recs.append(item)
+    if not recs:
+        return False
+    match_orders = [ord_i for ord_i, sha_i, _, _, _ in recs if sha_i == cur_sha256]
+    if not match_orders:
+        return False
+    best_match = max(match_orders)
+    newer = [(ord_i, sha_i, wt_i, hd_i, br_i) for ord_i, sha_i, wt_i, hd_i, br_i in recs if ord_i > best_match and sha_i != cur_sha256]
+    if not newer:
+        return True
+    probe = _existing_ancestor(living_path.parent if not living_path.exists() else living_path)
+    probe_dir = probe if probe.is_dir() else probe.parent
+    wt_root, _ = _git_worktree_and_common_dir(str(probe_dir.resolve()))
+    if wt_root is None:
+        return False
+    cur_wt_str = str(wt_root.resolve())
+    cur_head = (_git_output(wt_root, ["rev-parse", "HEAD"]) or "").strip()
+    cur_branch = (_git_output(wt_root, ["symbolic-ref", "--short", "HEAD"]) or "").strip()
+    foreign_newer_shas: set[str] = set()
+    for _, sha_n, wt_n, hd_n, br_n in newer:
+        # Uncommitted or same-HEAD newer merge in THIS exact worktree & branch immediately supersedes older SHAs:
+        if wt_n and wt_n == cur_wt_str and br_n == cur_branch and (not hd_n or (cur_head and hd_n == cur_head)):
+            return False
+        foreign_newer_shas.add(sha_n)
+    if foreign_newer_shas and _living_sha_in_head_history(wt_root, rel_key, foreign_newer_shas):
+        return False
+    return True
 
 
 def has_merge_receipt_for_change(orig_change_dir: Path, proposal_sha256: str = "") -> bool:
@@ -1678,7 +1782,7 @@ def has_merge_receipt_for_change(orig_change_dir: Path, proposal_sha256: str = "
 
 
 def _record_audit_receipts(files: list[Path]) -> None:
-    """Persist exact raw-byte SHA-256 hashes of living specs that passed `spec_check.py audit` (worktree-relative, locked)."""
+    """Persist content-addressed SHA-256 audit facts (`rel_key:sha256 -> True`) so parallel worktrees never clobber each other."""
     grouped: dict[Path, dict[str, object]] = {}
     for fp in files:
         if not fp.is_file():
@@ -1686,7 +1790,8 @@ def _record_audit_receipts(files: list[Path]) -> None:
         try:
             h = hashlib.sha256(fp.read_bytes()).hexdigest()
             rec_path = _merge_receipts_dir(fp.parent) / "_audit_receipts.json"
-            grouped.setdefault(rec_path, {})[_canonical_receipt_key(fp)] = h
+            rel_k = _canonical_receipt_key(fp)
+            grouped.setdefault(rec_path, {})[f"{rel_k}:{h}"] = True
         except OSError:
             continue
     for rec_path, updates in grouped.items():
@@ -1700,7 +1805,7 @@ def has_audit_receipts_store(probe_path: Path) -> bool:
 
 
 def is_verified_audited_living_spec(living_path: Path, cur_sha256: str) -> bool:
-    """True when `living_path` at exact SHA `cur_sha256` previously passed `spec_check.py audit` (worktree-portable)."""
+    """True when `living_path` at exact SHA `cur_sha256` previously passed `spec_check.py audit` (worktree-safe content-addressed)."""
     if not cur_sha256 or cur_sha256 == "__DELETED__":
         return False
     rdir = _merge_receipts_dir(living_path.parent)
@@ -1710,13 +1815,19 @@ def is_verified_audited_living_spec(living_path: Path, cur_sha256: str) -> bool:
         return False
     rel_key = _canonical_receipt_key(living_path)
     abs_key = str(living_path.resolve())
-    return audit_map.get(rel_key) == cur_sha256 or audit_map.get(abs_key) == cur_sha256
+    return (
+        audit_map.get(f"{rel_key}:{cur_sha256}") is True
+        or audit_map.get(f"{abs_key}:{cur_sha256}") is True
+        or audit_map.get(rel_key) == cur_sha256
+        or audit_map.get(abs_key) == cur_sha256
+    )
 
 
 def record_archive_receipt(
     orig_change_dir: Path,
     proposal_sha256: str,
     file_hashes: dict[str, str] | None = None,
+    head_sha: str = "",
 ) -> None:
     """Record a repo-shared archive receipt (worktree-portable & subagent-visible, under `fcntl.flock`)."""
     if not proposal_sha256:
@@ -1728,6 +1839,7 @@ def record_archive_receipt(
         "change_rel": rel_key,
         "proposal_sha256": proposal_sha256,
         "file_hashes": dict(file_hashes or {}),
+        "head_sha": str(head_sha or ""),
         "written_at_ns": time.time_ns(),
     }
     _locked_update_json_dict(rec_path, {f"{rel_key}:{proposal_sha256}": entry})
@@ -1777,8 +1889,37 @@ def has_index_receipts_store(repo_root: Path) -> bool:
     return (_merge_receipts_dir(repo_root) / "_index_receipts.json").is_file()
 
 
+_CHECK_INDEXES_MOD: list[object] = []
+
+
+def spec_index_is_clean(repo_root: Path) -> bool:
+    """Live in-process verification of `specs/index.md` & `openspec/specs/index.md` (fallback for read-only `.git` sandboxes like Codex)."""
+    if not _CHECK_INDEXES_MOD:
+        ci_path = Path(__file__).resolve().with_name("check_indexes.py")
+        loaded = None
+        if ci_path.is_file():
+            try:
+                import importlib.util
+                spec = importlib.util.spec_from_file_location("_toolkit_check_indexes", ci_path)
+                if spec and spec.loader:
+                    mod_ci = importlib.util.module_from_spec(spec)
+                    sys.modules["_toolkit_check_indexes"] = mod_ci
+                    spec.loader.exec_module(mod_ci)
+                    loaded = mod_ci
+            except Exception:
+                loaded = None
+        _CHECK_INDEXES_MOD.append(loaded)
+    mod_ci = _CHECK_INDEXES_MOD[0]
+    if mod_ci is None or not hasattr(mod_ci, "index_problems"):
+        return False
+    try:
+        return len(mod_ci.index_problems(repo_root, only_dirs={"specs", "openspec/specs"})) == 0
+    except Exception:
+        return False
+
+
 def is_verified_spec_index(repo_root: Path) -> bool:
-    """True when every existing `specs/index.md` or `openspec/specs/index.md` matches a clean `check_indexes.py` receipt for current living specs."""
+    """True when every existing `specs/index.md` or `openspec/specs/index.md` matches a content-addressed `check_indexes.py` fact."""
     checked_any = False
     for d_rel in ("openspec/specs", "specs"):
         folder = repo_root / d_rel
@@ -1793,16 +1934,19 @@ def is_verified_spec_index(repo_root: Path) -> bool:
             return False
         rel_key = _canonical_receipt_key(index_file)
         abs_key = str(index_file.resolve())
-        entry = index_map.get(rel_key) or index_map.get(abs_key)
-        if not isinstance(entry, dict):
-            return False
         try:
             idx_sha = hashlib.sha256(index_file.read_bytes()).hexdigest()
             sp_dig = _living_specs_digest(folder)
-            if not sp_dig or entry.get("index_sha256") != idx_sha or entry.get("specs_digest") != sp_dig:
-                return False
         except OSError:
             return False
+        if not sp_dig:
+            return False
+        if index_map.get(f"{rel_key}:{idx_sha}:{sp_dig}") is True or index_map.get(f"{abs_key}:{idx_sha}:{sp_dig}") is True:
+            continue
+        entry = index_map.get(rel_key) or index_map.get(abs_key)
+        if isinstance(entry, dict) and entry.get("index_sha256") == idx_sha and entry.get("specs_digest") == sp_dig:
+            continue
+        return False
     return checked_any
 
 
@@ -1838,7 +1982,9 @@ def change_deltas_merged(
 def _read_merge_receipt(change: Path, living_path: Path) -> dict[str, object] | None:
     p = _merge_receipt_path(change, living_path)
     if not p.is_file():
-        return None
+        p = _legacy_merge_receipt_path(change, living_path)
+        if not p.is_file():
+            return None
     try:
         data = json.loads(p.read_text(encoding="utf-8"))
         if not isinstance(data, dict):
@@ -1858,17 +2004,24 @@ def _write_merge_receipt(change: Path, living_path: Path, data: dict[str, object
     payload["written_at_ns"] = max(time.time_ns(), prev_max + 1)
     payload.setdefault("change_rel", _canonical_receipt_key(change))
     payload.setdefault("living_rel", _canonical_receipt_key(living_path))
+    probe = _existing_ancestor(living_path.parent if not living_path.exists() else living_path)
+    probe_dir = probe if probe.is_dir() else probe.parent
+    wt_root, _ = _git_worktree_and_common_dir(str(probe_dir.resolve()))
+    if wt_root is not None:
+        payload["worktree_root"] = str(wt_root.resolve())
+        payload["branch_head"] = (_git_output(wt_root, ["rev-parse", "HEAD"]) or "").strip()
+        payload["branch_name"] = (_git_output(wt_root, ["symbolic-ref", "--short", "HEAD"]) or "").strip()
     _atomic_write_json(p, payload)
     _RECEIPT_SNAP_CACHE.pop(str(rdir), None)
 
 
 def _delete_merge_receipt(change: Path, living_path: Path) -> None:
-    p = _merge_receipt_path(change, living_path)
-    try:
-        p.unlink(missing_ok=True)
-    except OSError:
-        pass
-    _RECEIPT_SNAP_CACHE.pop(str(p.parent), None)
+    for p in (_merge_receipt_path(change, living_path), _legacy_merge_receipt_path(change, living_path)):
+        try:
+            p.unlink(missing_ok=True)
+        except OSError:
+            pass
+    _RECEIPT_SNAP_CACHE.pop(str(_merge_receipt_path(change, living_path).parent), None)
 
 
 def _receipt_matches_known_base(

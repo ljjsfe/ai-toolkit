@@ -2087,11 +2087,12 @@ def _record_allowed_turn_action(
                                                 if _file_plan_matches(df_a, decl_a, case_insensitive=ci_m):
                                                     cand_rels.add(df_a)
                                         for cr_a in sorted(cand_rels)[:200]:
-                                            fh_a = _file_sha256(repo_root / cr_a)
-                                            if fh_a:
-                                                file_hashes_a[cr_a] = fh_a
+                                            p_cr = repo_root / cr_a
+                                            file_hashes_a[cr_a] = (_file_sha256(p_cr) or "__DELETED__") if p_cr.exists() else "__DELETED__"
                                     try:
-                                        mod_sc.record_archive_receipt(ch_d_a, p_sha, file_hashes_a)
+                                        mod_sc.record_archive_receipt(
+                                            ch_d_a, p_sha, file_hashes_a, head_sha=read_git_head_fast(repo_root)
+                                        )
                                     except Exception:
                                         pass
             if sorted(turn_w) != (srec.get("cur_turn_write_paths") or []):

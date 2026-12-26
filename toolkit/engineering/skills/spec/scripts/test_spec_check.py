@@ -14,6 +14,27 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import spec_check  # noqa: E402
 
+_MOD_RECEIPTS_TMP: tempfile.TemporaryDirectory[str] | None = None
+_MOD_PREV_RECEIPTS_ENV: str | None = None
+
+
+def setUpModule() -> None:
+    global _MOD_RECEIPTS_TMP, _MOD_PREV_RECEIPTS_ENV
+    _MOD_PREV_RECEIPTS_ENV = os.environ.get("TOOLKIT_SPEC_RECEIPTS_DIR")
+    _MOD_RECEIPTS_TMP = tempfile.TemporaryDirectory(prefix="spec-check-test-receipts-")
+    os.environ["TOOLKIT_SPEC_RECEIPTS_DIR"] = _MOD_RECEIPTS_TMP.name
+
+
+def tearDownModule() -> None:
+    global _MOD_RECEIPTS_TMP
+    if _MOD_PREV_RECEIPTS_ENV is None:
+        os.environ.pop("TOOLKIT_SPEC_RECEIPTS_DIR", None)
+    else:
+        os.environ["TOOLKIT_SPEC_RECEIPTS_DIR"] = _MOD_PREV_RECEIPTS_ENV
+    if _MOD_RECEIPTS_TMP is not None:
+        _MOD_RECEIPTS_TMP.cleanup()
+        _MOD_RECEIPTS_TMP = None
+
 PROPOSAL = """# Session hardening
 
 ## Why
@@ -2742,6 +2763,164 @@ class ActiveHarnessKernelTests(unittest.TestCase):
             for cf in cap_files:
                 h_cf = hashlib.sha256(cf.read_bytes()).hexdigest()
                 self.assertTrue(spec_check.is_verified_audited_living_spec(cf, h_cf), f"Lost concurrent audit receipt for {cf}")
+
+    def test_7b720cd_parallel_worktrees_stacked_branches_and_cross_worktree_resync(self) -> None:
+        """Regressions for 7b720cd Opus P1-1 (content-addressed audit/index), P1-3 (stacked branches), and Carbon P2-1 (cross-worktree resync)."""
+        import hashlib
+        idx_script = Path(__file__).resolve().with_name("check_indexes.py")
+        with tempfile.TemporaryDirectory() as td_s:
+            td = Path(td_s)
+            repo = td / "main"
+            wt_a = td / "wt_a"
+            wt_b = td / "wt_b"
+            wt_fb = td / "wt_fb"
+            (repo / "specs/changes").mkdir(parents=True)
+            (repo / "specs/index.md").write_text(
+                "# Specs Index\n\n<!-- check-indexes:start -->\n| Capability | Spec |\n|---|---|\n<!-- check-indexes:end -->\n",
+                encoding="utf-8",
+            )
+            env_git = {
+                **os.environ,
+                "GIT_AUTHOR_NAME": "t",
+                "GIT_AUTHOR_EMAIL": "t@t",
+                "GIT_COMMITTER_NAME": "t",
+                "GIT_COMMITTER_EMAIL": "t@t",
+            }
+            subprocess.run(["git", "init", "-q", "-b", "main"], cwd=repo, env=env_git, check=True)
+            subprocess.run(["git", "add", "."], cwd=repo, env=env_git, check=True)
+            subprocess.run(["git", "commit", "-qm", "init"], cwd=repo, env=env_git, check=True)
+
+            # 1) Opus P1-1: Worktrees A & B archive DIFFERENT capabilities; both audit + sync index -> NEITHER clobbers the other!
+            subprocess.run(["git", "worktree", "add", "-q", "-b", "br-a", str(wt_a)], cwd=repo, env=env_git, check=True)
+            subprocess.run(["git", "worktree", "add", "-q", "-b", "br-b", str(wt_b)], cwd=repo, env=env_git, check=True)
+            for wt_i, slug_i, cap_i, req_i in (
+                (wt_a, "c-alpha", "alpha", "REQ-ALP-001"),
+                (wt_b, "c-beta", "beta", "REQ-BET-001"),
+            ):
+                ch_i = wt_i / f"specs/changes/{slug_i}"
+                (ch_i / f"specs/{cap_i}").mkdir(parents=True)
+                (ch_i / "proposal.md").write_text(
+                    f"# {cap_i}\n\n## Why\nDeliver {cap_i} in parallel worktree without overwriting sibling receipts.\n\n"
+                    f"## What changes\n- {cap_i}\n\n## Non-goals\n- None\n\n## Decisions needing sign-off\nNone\n",
+                    encoding="utf-8",
+                )
+                (ch_i / f"specs/{cap_i}/spec.md").write_text(
+                    f"# {cap_i}\n\n## Purpose\n{cap_i}.\n\n## ADDED Requirements\n\n"
+                    f"### Requirement: [{req_i}] {cap_i}\nThe system SHALL support {cap_i}.\n\n"
+                    f"#### Scenario: ok\n- **WHEN** ok\n- **THEN** ok\n",
+                    encoding="utf-8",
+                )
+                (ch_i / "tasks.md").write_text(f"## File Plan\n- [Create] `src/{cap_i}.py`\n\n## 1. Impl\n- [x] 1.1 Done [{req_i}] — verify: pytest\n", encoding="utf-8")
+                spec_check.merge_change(ch_i, wt_i / "specs", write=True, retire=set())
+                self.assertEqual(spec_check.main(["audit", str(wt_i / "specs")]), 0)
+                subprocess.run([sys.executable, str(idx_script), "--root", str(wt_i), "--sync"], check=True, capture_output=True)
+            # Worktree A's audit AND index receipts MUST STILL BE VERIFIED after Worktree B ran!
+            liv_a = wt_a / "specs/alpha/spec.md"
+            self.assertTrue(spec_check.is_verified_audited_living_spec(liv_a, hashlib.sha256(liv_a.read_bytes()).hexdigest()))
+            self.assertTrue(spec_check.is_verified_spec_index(wt_a))
+            self.assertTrue(spec_check.is_verified_spec_index(wt_b))
+
+            # 2) Opus P1-3: Stacked branches fb on fa both updating specs/auth/spec.md -> merging ONLY fa into main MUST verify!
+            subprocess.run(["git", "checkout", "-q", "-b", "fa"], cwd=repo, env=env_git, check=True)
+            ch_fa = repo / "specs/changes/c-fa"
+            (ch_fa / "specs/auth").mkdir(parents=True)
+            (ch_fa / "proposal.md").write_text(
+                "# FA\n\n## Why\nAdd baseline auth requirement v1 on branch fa before stacked branch fb starts.\n\n"
+                "## What changes\n- auth v1\n\n## Non-goals\n- None\n\n## Decisions needing sign-off\nNone\n",
+                encoding="utf-8",
+            )
+            (ch_fa / "specs/auth/spec.md").write_text(
+                "# Auth\n\n## Purpose\nAuth.\n\n## ADDED Requirements\n\n"
+                "### Requirement: [REQ-AU-001] Auth\nThe system SHALL enforce v1.\n\n#### Scenario: ok\n- **WHEN** ok\n- **THEN** v1\n",
+                encoding="utf-8",
+            )
+            (ch_fa / "tasks.md").write_text("## File Plan\n- [Create] `src/auth.py`\n\n## 1. Impl\n- [x] 1.1 Auth [REQ-AU-001] — verify: pytest\n", encoding="utf-8")
+            spec_check.merge_change(ch_fa, repo / "specs", write=True, retire=set())
+            (repo / "specs/changes/archive").mkdir(parents=True, exist_ok=True)
+            ch_fa.rename(repo / "specs/changes/archive/2026-12-26-c-fa")
+            subprocess.run(["git", "add", "-A"], cwd=repo, env=env_git, check=True)
+            subprocess.run(["git", "commit", "-qm", "fa done"], cwd=repo, env=env_git, check=True)
+            h_fa = hashlib.sha256((repo / "specs/auth/spec.md").read_bytes()).hexdigest()
+
+            # Create stacked branch fb in a separate worktree AND merge a v2 update to specs/auth/spec.md!
+            subprocess.run(["git", "worktree", "add", "-q", "-b", "fb", str(wt_fb), "fa"], cwd=repo, env=env_git, check=True)
+            ch_fb = wt_fb / "specs/changes/c-fb"
+            (ch_fb / "specs/auth").mkdir(parents=True)
+            (ch_fb / "proposal.md").write_text(
+                "# FB\n\n## Why\nStack auth v2 refinement on top of fa in a separate branch before fa lands on main.\n\n"
+                "## What changes\n- auth v2\n\n## Non-goals\n- None\n\n## Decisions needing sign-off\nNone\n",
+                encoding="utf-8",
+            )
+            (ch_fb / "specs/auth/spec.md").write_text(
+                "# Auth\n\n## MODIFIED Requirements\n\n"
+                "### Requirement: [REQ-AU-001] Auth\nThe system SHALL enforce v2.\n\n#### Scenario: ok\n- **WHEN** ok\n- **THEN** v2\n",
+                encoding="utf-8",
+            )
+            (ch_fb / "tasks.md").write_text("## File Plan\n- [Modify] `src/auth.py`\n\n## 1. Impl\n- [x] 1.1 Auth [REQ-AU-001] — verify: pytest\n", encoding="utf-8")
+            spec_check.merge_change(ch_fb, wt_fb / "specs", write=True, retire=set())
+            ch_fb.rename(wt_fb / "specs/changes/archive/2026-12-26-c-fb")
+            subprocess.run(["git", "add", "-A"], cwd=wt_fb, env=env_git, check=True)
+            subprocess.run(["git", "commit", "-qm", "fb done"], cwd=wt_fb, env=env_git, check=True)
+
+            # Switch main back & fast-forward/merge ONLY fa -> specs/auth/spec.md at h_fa MUST verify!
+            subprocess.run(["git", "checkout", "-q", "main"], cwd=repo, env=env_git, check=True)
+            subprocess.run(["git", "merge", "-q", "--ff-only", "fa"], cwd=repo, env=env_git, check=True)
+            self.assertTrue(spec_check.is_verified_merged_living_spec(repo / "specs/auth/spec.md", h_fa), "Stacked fb falsely superseded fa on main!")
+
+            # Also verify same-worktree stacked branch fb2 on fa (branched off fa in SAME worktree, then main FF to fa -> MUST verify!)
+            subprocess.run(["git", "checkout", "-q", "-b", "fb-same", "fa"], cwd=repo, env=env_git, check=True)
+            ch_fbs = repo / "specs/changes/c-fbs"
+            (ch_fbs / "specs/auth").mkdir(parents=True)
+            (ch_fbs / "proposal.md").write_text(
+                "# FB Same\n\n## Why\nStack auth v3 in the same worktree on another branch to test branch-scoped supersession.\n\n"
+                "## What changes\n- auth v3\n\n## Non-goals\n- None\n\n## Decisions needing sign-off\nNone\n",
+                encoding="utf-8",
+            )
+            (ch_fbs / "specs/auth/spec.md").write_text(
+                "# Auth\n\n## MODIFIED Requirements\n\n"
+                "### Requirement: [REQ-AU-001] Auth\nThe system SHALL enforce v3.\n\n#### Scenario: ok\n- **WHEN** ok\n- **THEN** v3\n",
+                encoding="utf-8",
+            )
+            (ch_fbs / "tasks.md").write_text("## File Plan\n- [Modify] `src/auth.py`\n\n## 1. Impl\n- [x] 1.1 Auth [REQ-AU-001] — verify: pytest\n", encoding="utf-8")
+            spec_check.merge_change(ch_fbs, repo / "specs", write=True, retire=set())
+            ch_fbs.rename(repo / "specs/changes/archive/2026-12-26-c-fbs")
+            subprocess.run(["git", "add", "-A"], cwd=repo, env=env_git, check=True)
+            subprocess.run(["git", "commit", "-qm", "fb-same done"], cwd=repo, env=env_git, check=True)
+            subprocess.run(["git", "checkout", "-q", "main"], cwd=repo, env=env_git, check=True)
+            self.assertTrue(spec_check.is_verified_merged_living_spec(repo / "specs/auth/spec.md", h_fa), "Same-worktree stacked fb-same falsely superseded fa on main!")
+
+            # Now merge fb into main so v2 IS in main's HEAD history -> rolling back to h_fa MUST FAIL!
+            subprocess.run(["git", "merge", "-q", "--no-edit", "fb"], cwd=repo, env=env_git, check=True)
+            self.assertFalse(spec_check.is_verified_merged_living_spec(repo / "specs/auth/spec.md", h_fa), "Rollback to superseded h_fa escaped after fb landed on main!")
+
+            # 3) Carbon P2-1: Cross-worktree unarchived `merge --write` resync finds worktree-relative receipt cleanly!
+            subprocess.run(["git", "checkout", "-q", "-b", "resync-br"], cwd=repo, env=env_git, check=True)
+            ch_rs = repo / "specs/changes/c-rs"
+            (ch_rs / "specs/rs").mkdir(parents=True)
+            (ch_rs / "proposal.md").write_text(
+                "# Resync\n\n## Why\nTest cross-worktree unarchived merge resync using worktree-relative receipt paths.\n\n"
+                "## What changes\n- rs\n\n## Non-goals\n- None\n\n## Decisions needing sign-off\nNone\n",
+                encoding="utf-8",
+            )
+            (ch_rs / "specs/rs/spec.md").write_text(
+                "# RS\n\n## Purpose\nRS.\n\n## ADDED Requirements\n\n"
+                "### Requirement: [REQ-RS-001] RS\nThe system SHALL resync v1.\n\n#### Scenario: ok\n- **WHEN** ok\n- **THEN** v1\n",
+                encoding="utf-8",
+            )
+            (ch_rs / "tasks.md").write_text("## File Plan\n- [Create] `src/rs.py`\n\n## 1. Impl\n- [x] 1.1 RS [REQ-RS-001] — verify: pytest\n", encoding="utf-8")
+            spec_check.merge_change(ch_rs, repo / "specs", write=True, retire=set())
+            subprocess.run(["git", "add", "-A"], cwd=repo, env=env_git, check=True)
+            subprocess.run(["git", "commit", "-qm", "rs merged unarchived"], cwd=repo, env=env_git, check=True)
+            wt_rs = td / "wt_rs"
+            subprocess.run(["git", "worktree", "add", "-q", "-b", "resync-wt", str(wt_rs), "resync-br"], cwd=repo, env=env_git, check=True)
+            # Re-running merge --write in wt_rs after updating delta v1 -> v2 MUST cleanly resync using the shared receipt!
+            (wt_rs / "specs/changes/c-rs/specs/rs/spec.md").write_text(
+                "# RS\n\n## Purpose\nRS.\n\n## ADDED Requirements\n\n"
+                "### Requirement: [REQ-RS-001] RS\nThe system SHALL resync v2.\n\n#### Scenario: ok\n- **WHEN** ok\n- **THEN** v2\n",
+                encoding="utf-8",
+            )
+            spec_check.merge_change(wt_rs / "specs/changes/c-rs", wt_rs / "specs", write=True, retire=set())
+            self.assertIn("resync v2", (wt_rs / "specs/rs/spec.md").read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":

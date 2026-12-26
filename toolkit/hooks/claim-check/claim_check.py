@@ -110,8 +110,10 @@ from _harness_git import (  # noqa: E402
     _git_path_existed_in_range,
     _git_paths_changed_between,
     _git_paths_in_rev_range,
+    _git_reverted_archive_dirs,
     _git_show_ref,
     _git_toplevel_prefix,
+    _git_verified_merge_blob_match,
     _git_working_tree_oids,
     _git_worktree_turn_commit_shas,
     _is_preexisting_commit,
@@ -3708,11 +3710,37 @@ def _verified_archived_change_info(
         return False, set(), False, {}
     ch_root, arch_name = m_ar.group(1), m_ar.group(2)
     # Fast path: previously reconciled archive verified by directory digest (0 git calls).
-    # When not archived in this turn, return empty FP so prior archived files cannot be mutated freely in later turns!
+    # Return declared FP + archive receipt metadata so Turn 2 after an `include_prod=False` Turn 1 can reconcile untouched archive-time blobs,
+    # while steady-state turns (where `reconciled_prod` is populated) still perform 0 git calls and post-archive edits still hard-block!
     if reconciled_archives and arch_rel in reconciled_archives:
         cur_dig = _archive_dir_digest(arch_ch)
         if cur_dig and cur_dig == reconciled_archives.get(arch_rel):
-            return True, (_change_declared_files(arch_ch) if from_turn_mv else set()), False, {}
+            decl_r = _change_declared_files(arch_ch)
+            bf_r = False
+            if not decl_r and mod is not None and hasattr(mod, "file_plan_status"):
+                try:
+                    bf_r = mod.file_plan_status(arch_ch, repo_root=repo_root) == "disabled_legacy"
+                except Exception:
+                    bf_r = False
+            mv_fhs_r: dict[str, str] = {}
+            prop_r = arch_ch / "proposal.md"
+            p_sha_r = _file_sha256(prop_r) if prop_r.is_file() else ""
+            if p_sha_r and mod is not None and hasattr(mod, "get_archive_receipt"):
+                stripped_r = re.sub(r"^\d{4}-\d{2}-\d{2}-", "", arch_name)
+                for slug_r in ([stripped_r] + ([arch_name] if arch_name != stripped_r else [])):
+                    try:
+                        arec_r = mod.get_archive_receipt(repo_root / f"{ch_root}/{slug_r}", p_sha_r)
+                    except Exception:
+                        arec_r = None
+                    if isinstance(arec_r, dict):
+                        fhs_r = arec_r.get("file_hashes")
+                        if isinstance(fhs_r, dict):
+                            mv_fhs_r = {str(k): str(v) for k, v in fhs_r.items() if isinstance(k, str) and isinstance(v, str)}
+                        h_sha_r = str(arec_r.get("head_sha") or "")
+                        if h_sha_r:
+                            mv_fhs_r["__HEAD_SHA__"] = h_sha_r
+                        break
+            return True, decl_r, bf_r, mv_fhs_r
         return False, set(), False, {}
     if baseline_head:
         in_base_arch = (
@@ -3806,6 +3834,9 @@ def _verified_archived_change_info(
                 fhs = arec.get("file_hashes")
                 if isinstance(fhs, dict):
                     mv_file_hashes = {str(k): str(v) for k, v in fhs.items() if isinstance(k, str) and isinstance(v, str)}
+                h_sha = str(arec.get("head_sha") or "")
+                if h_sha:
+                    mv_file_hashes["__HEAD_SHA__"] = h_sha
         if not prior_active and arch_prop_sha and guard_arch:
             prior_active = (f"{orig_rel}:{arch_prop_sha}" in guard_arch) or (f"{slug}:{arch_prop_sha}" in guard_arch)
         if not prior_active and has_delta and mod is not None and hasattr(mod, "has_merge_receipt_for_change"):
@@ -4155,8 +4186,7 @@ def _living_audit_and_index_ok(
     last_index_check: float,
     audit_targets: list[Path] | None = None,
 ) -> tuple[bool, bool]:
-    """Authoritatively verify audit & spec-index coverage via SHA-256 receipts (with target-checked fallback for simulated transcripts)."""
-    has_audit_store = bool(mod is not None and hasattr(mod, "has_audit_receipts_store") and mod.has_audit_receipts_store(repo_root))
+    """Authoritatively verify audit & spec-index coverage via content-addressed receipts, with live in-process fallback for read-only `.git` sandboxes."""
     targets = audit_targets or []
     audit_ok = True
     for r in living_rels:
@@ -4179,9 +4209,6 @@ def _living_audit_and_index_ok(
         if targets and not _path_covered_by_targets(liv_p, targets):
             audit_ok = False
             break
-        if has_audit_store:
-            audit_ok = False
-            break
         if mod is not None and hasattr(mod, "audit_living") and liv_p.is_file():
             try:
                 if mod.audit_living(liv_p):
@@ -4195,8 +4222,13 @@ def _living_audit_and_index_ok(
         has_idx_store = bool(mod is not None and hasattr(mod, "has_index_receipts_store") and mod.has_index_receipts_store(repo_root))
         if mod is not None and hasattr(mod, "is_verified_spec_index") and bool(mod.is_verified_spec_index(repo_root)):
             index_ok = True
-        elif last_index_check >= 0 and not has_idx_store:
-            index_ok = True
+        elif last_index_check >= 0:
+            if not has_idx_store:
+                index_ok = True
+            elif mod is not None and hasattr(mod, "spec_index_is_clean") and bool(mod.spec_index_is_clean(repo_root)):
+                index_ok = True
+            else:
+                index_ok = False
         else:
             index_ok = False
     return audit_ok, index_ok
@@ -4247,18 +4279,28 @@ def _git_reconcile_block_reason(
     reconciled_living = srec.get("reconciled_living_hashes") if isinstance(srec.get("reconciled_living_hashes"), dict) else {}
     reconciled_prod = srec.get("reconciled_prod_hashes") if isinstance(srec.get("reconciled_prod_hashes"), dict) else {}
     reconciled_archives = srec.get("reconciled_archives") if isinstance(srec.get("reconciled_archives"), dict) else {}
-
+    reverted_archives: set[str] = set()
+    bad_reconciled_archives: list[str] = []
     for prev_arch_rel, prev_dig in reconciled_archives.items():
         if not isinstance(prev_arch_rel, str) or not isinstance(prev_dig, str):
             continue
         prev_ad = repo_root / prev_arch_rel
         if not prev_ad.is_dir() or _archive_dir_digest(prev_ad) != prev_dig:
+            bad_reconciled_archives.append(prev_arch_rel)
+    if bad_reconciled_archives:
+        if baseline_head:
+            reverted_archives = _git_reverted_archive_dirs(repo_root, baseline_head, bad_reconciled_archives)
+        still_tampered = [a for a in bad_reconciled_archives if a not in reverted_archives]
+        if still_tampered:
             return (
-                f"Ground-truth git check blocked: `{prev_arch_rel}` under `changes/archive/` was modified or deleted "
+                f"Ground-truth git check blocked: `{still_tampered[0]}` under `changes/archive/` was modified or deleted "
                 "after being archived in this session. Revert archive tampering.",
                 False,
                 {},
             )
+        if state_sink is not None and reverted_archives:
+            state_sink["dropped_reconciled_archives"] = set(reverted_archives)
+        reconciled_archives = {k: v for k, v in reconciled_archives.items() if k not in reverted_archives}
 
     cur_dirty = _git_dirty_files(repo_root)
     if cur_dirty is None:
@@ -4378,6 +4420,8 @@ def _git_reconcile_block_reason(
     for rel in sorted(newly_dirty):
         m_ar = re.match(r"^((?:openspec/|specs/)?changes/archive/[^/]+)/", rel, re.I)
         if m_ar:
+            if m_ar.group(1) in reverted_archives:
+                continue
             ad = repo_root / m_ar.group(1)
             rad = (_safe_resolve(ad) or ad) if ad.exists() else ad
             if rad not in seen_arch:
@@ -4468,20 +4512,28 @@ def _git_reconcile_block_reason(
                 if not matched:
                     continue
                 a_sha = arch_commits.get(a_rel, "")
+                fb_head = str(mv_fhs.get("__HEAD_SHA__") or "") if not a_sha else ""
                 cand_matches.append((a_rel, a_sha, mv_fhs, matched))
-                if a_sha:
+                ref_for_blobs = a_sha or fb_head
+                if ref_for_blobs:
                     for r in matched:
-                        commit_pairs.append((a_sha, r))
+                        commit_pairs.append((ref_for_blobs, r))
             blob_map = _git_commit_blob_oids(repo_root, commit_pairs) if commit_pairs else {}
+            all_arch_shas = {s for _, s, _, _ in cand_matches if s}
             cur_blob_cache: dict[str, str] = {}
             cur_sha_cache: dict[str, str] = {}
             for _, a_sha, mv_fhs, matched in cand_matches:
+                fb_head = str(mv_fhs.get("__HEAD_SHA__") or "") if not a_sha else ""
                 for r in matched:
                     if r in hist_archived_verified_rels:
                         continue
                     p_r = repo_root / r
                     if a_sha:
                         exp_blob = blob_map.get((a_sha, r))
+                        other_blobs = {
+                            b for (s_k, r_k), b in blob_map.items()
+                            if r_k == r and s_k != a_sha and b
+                        }
                         if exp_blob is not None:
                             cb = cur_blob_cache.get(r)
                             if cb is None:
@@ -4490,17 +4542,49 @@ def _git_reconcile_block_reason(
                             if cb and cb == exp_blob:
                                 hist_archived_verified_rels.add(r)
                                 continue
+                            if cb and _git_verified_merge_blob_match(
+                                repo_root, baseline_head, a_sha, r, cb, reconciled_prod,
+                                other_arch_blobs=other_blobs, all_arch_shas=all_arch_shas,
+                            ):
+                                hist_archived_verified_rels.add(r)
+                                continue
                         elif not p_r.exists():
                             hist_archived_verified_rels.add(r)
                             continue
-                    elif mv_fhs.get(r):
-                        cs = cur_sha_cache.get(r)
-                        if cs is None:
-                            cs = _file_sha256(p_r)
-                            cur_sha_cache[r] = cs
-                        if cs and cs == mv_fhs.get(r):
-                            hist_archived_verified_rels.add(r)
-                            continue
+                        else:
+                            cb = cur_blob_cache.get(r)
+                            if cb is None:
+                                cb = _git_blob_sha1(p_r)
+                                cur_blob_cache[r] = cb
+                            if cb and _git_verified_merge_blob_match(
+                                repo_root, baseline_head, a_sha, r, cb, reconciled_prod,
+                                other_arch_blobs=other_blobs, all_arch_shas=all_arch_shas,
+                            ):
+                                hist_archived_verified_rels.add(r)
+                                continue
+                    else:
+                        mv_exp = mv_fhs.get(r)
+                        if mv_exp:
+                            cs = cur_sha_cache.get(r)
+                            if cs is None:
+                                cs = (_file_sha256(p_r) or "__DELETED__") if p_r.exists() else "__DELETED__"
+                                cur_sha_cache[r] = cs
+                            if cs == mv_exp:
+                                hist_archived_verified_rels.add(r)
+                                continue
+                        elif fb_head:
+                            exp_fb = blob_map.get((fb_head, r))
+                            if exp_fb is not None:
+                                cb = cur_blob_cache.get(r)
+                                if cb is None:
+                                    cb = _git_blob_sha1(p_r)
+                                    cur_blob_cache[r] = cb
+                                if cb and cb == exp_fb:
+                                    hist_archived_verified_rels.add(r)
+                                    continue
+                            elif not p_r.exists():
+                                hist_archived_verified_rels.add(r)
+                                continue
     if state_sink is not None and hist_archived_verified_rels:
         state_sink["verified_hist_prod"] = set(hist_archived_verified_rels)
 
@@ -4762,6 +4846,17 @@ def _persist_reconciled_git_state(
                     d_ch = True
             if d_ch:
                 rec[field] = d_cur
+                ch = True
+        dropped_arch = reconciled_state.get("dropped_reconciled_archives") if isinstance(reconciled_state, dict) else None
+        if isinstance(dropped_arch, set) and dropped_arch and isinstance(rec.get("reconciled_archives"), dict):
+            ra_cur = dict(rec["reconciled_archives"])
+            ra_ch = False
+            for da in dropped_arch:
+                if da in ra_cur:
+                    del ra_cur[da]
+                    ra_ch = True
+            if ra_ch:
+                rec["reconciled_archives"] = ra_cur
                 ch = True
         if audited_living:
             if not isinstance(rec.get("reconciled_living_hashes"), dict):
@@ -5699,12 +5794,6 @@ def active_harness_block_reason(
 
     if git_block is not None:
         return git_block
-    if verified_archive_digests and not persist_on_allow and repo_root is not None and session_id:
-        _persist_reconciled_git_state(
-            repo_root, session_id, audited_living=False, include_prod=False,
-            verified_archives=verified_archive_digests, mark_stop_completed=False,
-            reconciled_state=recon_state,
-        )
     if added_dirty_prod and not turn_had_sync_edits and last_merge_write < 0 and last_archive_mv < 0:
         last_sync_edit = float(st["step"])
         synced_this_turn = edited_delta_spec or is_pure_merge_or_archive or (last_spec_drift >= last_sync_edit and last_spec_drift >= 0)

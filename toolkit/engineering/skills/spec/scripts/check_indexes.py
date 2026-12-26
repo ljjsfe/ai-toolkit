@@ -308,7 +308,7 @@ def _receipts_dir_and_key(index_file: Path) -> tuple[Path, str]:
 
 
 def _record_index_receipts(root: Path, only_dirs: set[str] | None = None) -> None:
-    grouped: dict[Path, dict[str, dict[str, str]]] = {}
+    grouped: dict[Path, dict[str, object]] = {}
     for spec in discover_collections(root):
         if not spec.nested_spec:
             continue
@@ -327,16 +327,14 @@ def _record_index_receipts(root: Path, only_dirs: set[str] | None = None) -> Non
             sp_dig = hashlib.sha256("".join(f"{r}:{h}\n" for r, h in rows).encode("utf-8")).hexdigest()
             rdir, idx_key = _receipts_dir_and_key(index_file)
             rec_path = rdir / "_index_receipts.json"
-            grouped.setdefault(rec_path, {})[idx_key] = {
-                "index_sha256": idx_sha,
-                "specs_digest": sp_dig,
-            }
+            grouped.setdefault(rec_path, {})[f"{idx_key}:{idx_sha}:{sp_dig}"] = True
         except OSError:
             continue
     for rec_path, updates in grouped.items():
         try:
             rec_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        except OSError:
+        except OSError as exc:
+            print(f"check_indexes: warning: could not write receipt {rec_path}: {exc}", file=sys.stderr)
             continue
         lock_fd: int | None = None
         try:
@@ -356,8 +354,8 @@ def _record_index_receipts(root: Path, only_dirs: set[str] | None = None) -> Non
             tmp.write_text(json.dumps(cur, ensure_ascii=False), encoding="utf-8")
             os.chmod(tmp, 0o600)
             os.replace(tmp, rec_path)
-        except OSError:
-            pass
+        except OSError as exc:
+            print(f"check_indexes: warning: could not write receipt {rec_path}: {exc}", file=sys.stderr)
         finally:
             if lock_fd is not None:
                 try:
