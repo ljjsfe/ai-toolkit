@@ -2060,12 +2060,23 @@ def _record_allowed_turn_action(
                 s_changed = True
         if targets:
             turn_w = set(srec.get("cur_turn_write_paths") or [])
-            for _, raw_t in targets:
+            arch_props = set(srec.get("guard_archived_proposals") or [])
+            for t_mode, raw_t in targets:
                 rel_t = _resolve_rel(raw_t, eff_cwd, repo_root, case_insensitive=ci_m)
                 if rel_t:
                     turn_w.add(rel_t)
+                    if t_mode == "archive":
+                        ch_d_a, ck_a = _resolve_change_dir_from_rel(repo_root, rel_t, ci_m)
+                        if ch_d_a and _safe_is_file(ch_d_a / "proposal.md"):
+                            p_sha = _file_sha256(ch_d_a / "proposal.md")
+                            if p_sha:
+                                for tag_a in {x for x in (rel_t.rstrip("/"), ck_a, ch_d_a.name) if x}:
+                                    arch_props.add(f"{tag_a}:{p_sha}")
             if sorted(turn_w) != (srec.get("cur_turn_write_paths") or []):
                 srec["cur_turn_write_paths"] = sorted(turn_w)
+                s_changed = True
+            if sorted(arch_props) != (srec.get("guard_archived_proposals") or []):
+                srec["guard_archived_proposals"] = sorted(arch_props)
                 s_changed = True
             if srec.get("stop_completed") is True:
                 srec["stop_completed"] = False

@@ -13,8 +13,12 @@ CLI:
 from __future__ import annotations
 
 import argparse
+import hashlib
+import json
+import os
 import posixpath
 import re
+import subprocess
 import sys
 from pathlib import Path, PurePosixPath
 from typing import NamedTuple
@@ -245,6 +249,71 @@ def sync_indexes(
     return updated, protected
 
 
+def _receipts_dir(probe_path: Path) -> Path:
+    probe = probe_path
+    while not probe.exists() and probe != probe.parent:
+        probe = probe.parent
+    if probe.exists():
+        try:
+            r = subprocess.run(
+                ["git", "rev-parse", "--git-common-dir"],
+                cwd=probe, capture_output=True, text=True, check=False, timeout=2,
+            )
+            if r.returncode == 0 and r.stdout.strip():
+                gp = Path(r.stdout.strip())
+                if not gp.is_absolute():
+                    gp = (probe / gp).resolve()
+                return gp / "spec-merge-receipts"
+        except (OSError, subprocess.SubprocessError):
+            pass
+    return Path(f"/tmp/toolkit-spec-merge-{os.getuid()}")
+
+
+def _record_index_receipts(root: Path, only_dirs: set[str] | None = None) -> None:
+    grouped: dict[Path, dict[str, dict[str, str]]] = {}
+    for spec in discover_collections(root):
+        if not spec.nested_spec:
+            continue
+        if only_dirs and spec.rel_dir.as_posix() not in only_dirs:
+            continue
+        folder = root / spec.rel_dir
+        index_file = root / spec.index_rel
+        if not index_file.is_file():
+            continue
+        try:
+            idx_sha = hashlib.sha256(index_file.read_bytes()).hexdigest()
+            rows = [
+                (rel.as_posix(), hashlib.sha256((folder / rel).read_bytes()).hexdigest())
+                for rel in _scan_records(root, spec)
+            ]
+            sp_dig = hashlib.sha256("".join(f"{r}:{h}\n" for r, h in rows).encode("utf-8")).hexdigest()
+            rec_path = _receipts_dir(folder) / "_index_receipts.json"
+            grouped.setdefault(rec_path, {})[str(index_file.resolve())] = {
+                "index_sha256": idx_sha,
+                "specs_digest": sp_dig,
+            }
+        except OSError:
+            continue
+    for rec_path, updates in grouped.items():
+        cur: dict[str, object] = {}
+        if rec_path.is_file():
+            try:
+                loaded = json.loads(rec_path.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    cur = loaded
+            except (OSError, json.JSONDecodeError):
+                cur = {}
+        cur.update(updates)
+        try:
+            rec_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            tmp = rec_path.with_name(f".{rec_path.name}.{os.getpid()}.tmp")
+            tmp.write_text(json.dumps(cur, ensure_ascii=False), encoding="utf-8")
+            os.chmod(tmp, 0o600)
+            os.replace(tmp, rec_path)
+        except OSError:
+            pass
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Audit or sync collection index.md files.")
     parser.add_argument("--root", type=Path, default=Path.cwd(), help="repository root (default: cwd)")
@@ -265,6 +334,8 @@ def main(argv: list[str] | None = None) -> int:
     problems = index_problems(opts.root, only_dirs=only_dirs)
     for item in problems:
         print(item, file=sys.stderr)
+    if not problems:
+        _record_index_receipts(opts.root, only_dirs=only_dirs)
     return 1 if problems else 0
 
 

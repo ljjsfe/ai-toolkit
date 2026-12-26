@@ -5,7 +5,7 @@ description: >-
   WHEN/THEN scenarios with stable IDs), conditional design, and vertical tasks; surface human-gated
   decisions; merge deltas into timeless living specs after verification. Not for open framing
   (design-discussion) or sizing (system-design).
-version: 1.3.0
+version: 1.4.0
 sources:
   - 'upstream/fission-ai-openspec v2.0.0 schemas/spec-driven/{schema.yaml,templates/*} (MIT, https://github.com/Fission-AI/OpenSpec) — proposal/specs/design/tasks artifact DAG, capability-named layout, normative SHALL/MUST requirements with WHEN/THEN scenarios, conditional design, zero-delta escape hatch [port "draft artifacts in dependency order" "names a cohesive capability" "at least one when/then scenario per requirement" "write only when cross-cutting" "no spec delta: observable behaviour unchanged"]'
   - 'upstream/fission-ai-openspec v2.0.0 src/core/specs-apply.ts and skills/openspec-{propose,apply-change,sync-specs,update-change,archive-change} (MIT, https://github.com/Fission-AI/OpenSpec) — full-block MODIFIED anti-loss rule, RENAMED/REMOVED/MODIFIED/ADDED merge order, capability retirement guard, bi-directional change reconciliation [port "modified copies the entire requirement block" "apply operations in strict order" "confirm retirement intent" "reconcile in whichever direction"]'
@@ -15,6 +15,7 @@ sources:
   - 'upstream/google-elephant-goldfish-model (Apache-2.0, https://github.com/google/elephant-goldfish-model) — explicit file-plan annotations, cold-read goldfish sign-off verification, and post-change Drift Report [port "create|modify|delete" "cold-read goldfish check" "drift report"]'
   - 'upstream/google-research-harness2 (Apache-2.0, https://github.com/google-research/harness2) — three-field cue + lesson + evidence admission gate for archived learnings [port "cue + lesson + evidence"]'
   - 'authored for this toolkit from a stated need (CLI-free active harness spec workflow) — stable requirement IDs, human sign-off decisions, timeless living specs, GLOSSARY.md (_Avoid_), 4-state ADR impact check, controlled technical writing, AP-0010 emergency ledger, and deterministic collection indexes [port "stable id + uppercase" "decisions needing sign-off" "zero changelog" "4-state adr impact check" "check_indexes.py --sync"]'
+  - authored for this toolkit (autonomous batch & lightweight hardening workflow) — single Turn-1 batch sign-off for autonomous execution, skip_specs hardening track, and 2-3 slice session cadence [port "lightweight bugfix / hardening track" "single turn-1 sign-off"]
 ---
 
 # Behavioral Specifications (`spec`)
@@ -99,6 +100,8 @@ Draft artifacts in dependency order (`proposal` → delta `specs` + `design` →
 
 - **Controlled File Plan granularity**: declare exact paths or narrow globs with depth ≥ 2 (`src/orders/*.py`, `pkg/sub/**`). Broad wildcards (`*`, `**`, `src/**`, `app/**`) and wildcards on structural boundaries (`migrations/`, `*.sql`, `schema.*`, `*.tf`, `*.tf.json`, `Dockerfile*`, `.github/workflows/*`) are rejected. Omitting `## File Plan` on a new change emits an explicit `[NO-FILE-PLAN]` warning and bounds edits to one non-structural file; once declared on an in-progress change, any unlisted production edit is blocked until tasks finish.
 - **Per-change scope & age limits**: soft warnings above 10 requirement deltas, 3 capabilities, or 7 days open; hard limits at 24 deltas (human-overridable via `max_deltas:` in `.openspec.yaml`) and 4 capabilities. Changes open >14 days, pre-existing over-limit changes already committed in git `HEAD`, or human-marked `legacy_unscoped: true` packages automatically enter `[DRAIN-ONLY]` mode — existing fixes, code completion, and `merge --write` stay unblocked while new capabilities, new `### Requirement:` additions, and 1-for-1 `[REQ-ID]` swaps are blocked. Agents must never write `legacy_unscoped` or `max_deltas`.
+- **Lightweight bugfix / hardening track (`skip_specs: true`)**: for a concrete batch of bug fixes or hardening work that does not alter externally observable contracts, set `skip_specs: true` in `.openspec.yaml` and skip `design.md` and delta `specs/` — keep only a concise `proposal.md` (`No spec delta: observable behaviour unchanged`) and `tasks.md` with an explicit `## File Plan` and verification commands.
+- **Autonomous multi-slice batch sign-off & session cadence**: when the user wants autonomous end-to-end implementation from an already-settled design, present the batch's `proposal.md` (with `## Decisions needing sign-off` settled or `None`) and complete `## File Plan` for a **single Turn-1 sign-off** so Turn 2+ executes across slices without tripping the same-turn lock; on long multi-slice builds, start a fresh session or run `/compact` every 2–3 slices (after committing archived changes) to keep context sharp and session diffs small.
 
 Before requesting sign-off on a non-trivial or multi-capability change, run a **cold-read goldfish check**
 (`../design-discussion/references/builder-check.md`) so a zero-context subagent restates the proposal

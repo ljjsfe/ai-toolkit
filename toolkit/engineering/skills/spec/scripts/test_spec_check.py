@@ -2575,6 +2575,74 @@ class ActiveHarnessKernelTests(unittest.TestCase):
             self.assertEqual(errs, [], f"Opus P2-2 [DRAIN-ONLY] short Why errored: {errs}")
             self.assertTrue(any("## Why is 6 chars" in w for w in warns), warns)
 
+    def test_verified_merge_audit_and_index_receipts_survive_archive_and_reject_tamper(self) -> None:
+        """Merged+audited+indexed living specs remain verified after archiving, while any 1-byte tamper invalidates."""
+        import hashlib
+        idx_script = Path(__file__).resolve().with_name("check_indexes.py")
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            (repo / "specs").mkdir(parents=True)
+            (repo / "specs/index.md").write_text("# Specs Index\n\n<!-- check-indexes:start -->\n| Capability | Spec |\n|---|---|\n<!-- check-indexes:end -->\n", encoding="utf-8")
+            ch = repo / "specs/changes/s1-core"
+            (ch / "specs/comparison").mkdir(parents=True)
+            (ch / "proposal.md").write_text(
+                "# S1 Core\n\n## Why\nDeliver core comparison engine for real-world multi-slice lifecycle.\n\n"
+                "## What changes\n- Add comparison capability.\n\n## Non-goals\n- None\n\n## Decisions needing sign-off\nNone\n",
+                encoding="utf-8",
+            )
+            (ch / "specs/comparison/spec.md").write_text(
+                "# Comparison (Delta)\n\n## Purpose\nCompare two runs deterministically.\n\n## ADDED Requirements\n\n"
+                "### Requirement: [REQ-CMP-001] Compare runs\nThe system SHALL return deterministic diff counts.\n\n"
+                "#### Scenario: equal\n- **WHEN** two identical runs are compared\n- **THEN** diff count is 0\n",
+                encoding="utf-8",
+            )
+            (ch / "tasks.md").write_text("## File Plan\n- [Create] `src/compare.py`\n\n## 1. Impl\n- [x] 1.1 Compare [REQ-CMP-001] — verify: pytest\n", encoding="utf-8")
+            for c in (["git", "init", "-qb", "main"], ["git", "config", "user.email", "t@e.com"], ["git", "config", "user.name", "T"], ["git", "add", "."], ["git", "commit", "-qm", "init"]):
+                subprocess.run(c, cwd=repo, check=True, capture_output=True)
+
+            prop_sha = hashlib.sha256((ch / "proposal.md").read_bytes()).hexdigest()
+            spec_check.merge_change(ch, repo / "specs", write=True, retire=set())
+            living = repo / "specs/comparison/spec.md"
+            liv_sha = hashlib.sha256(living.read_bytes()).hexdigest()
+            self.assertTrue(spec_check.is_verified_merged_living_spec(living, liv_sha))
+            self.assertTrue(spec_check.has_merge_receipt_for_change(ch, proposal_sha256=prop_sha))
+            self.assertFalse(spec_check.has_merge_receipt_for_change(ch, proposal_sha256="0" * 64))
+            self.assertFalse(spec_check.is_verified_audited_living_spec(living, liv_sha))
+            self.assertFalse(spec_check.is_verified_spec_index(repo))
+
+            self.assertEqual(spec_check.main(["audit", str(repo / "specs")]), 0)
+            self.assertTrue(spec_check.is_verified_audited_living_spec(living, liv_sha))
+            self.assertFalse(spec_check.is_verified_spec_index(repo))
+
+            subprocess.run([sys.executable, str(idx_script), "--root", str(repo), "--sync"], check=True, capture_output=True)
+            self.assertTrue(spec_check.is_verified_spec_index(repo))
+
+            # Archive s1 and commit — all receipts still verify against archived s1
+            arch = repo / "specs/changes/archive/2026-12-25-s1-core"
+            arch.parent.mkdir(parents=True, exist_ok=True)
+            ch.rename(arch)
+            subprocess.run(["git", "add", "-A"], cwd=repo, check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-qm", "archive s1"], cwd=repo, check=True, capture_output=True)
+            self.assertTrue(spec_check.is_verified_merged_living_spec(living, liv_sha))
+            self.assertTrue(spec_check.is_verified_audited_living_spec(living, liv_sha))
+            self.assertTrue(spec_check.has_merge_receipt_for_change(ch, proposal_sha256=prop_sha))
+            self.assertTrue(spec_check.is_verified_spec_index(repo))
+
+            # Negative control 1: 1-byte living spec tamper invalidates merge, audit, and index receipts
+            orig_liv = living.read_text(encoding="utf-8")
+            living.write_text(orig_liv + " ", encoding="utf-8")
+            tampered_sha = hashlib.sha256(living.read_bytes()).hexdigest()
+            self.assertFalse(spec_check.is_verified_merged_living_spec(living, tampered_sha))
+            self.assertFalse(spec_check.is_verified_audited_living_spec(living, tampered_sha))
+            self.assertFalse(spec_check.is_verified_spec_index(repo))
+
+            # Negative control 2: 1-byte index.md tamper invalidates index receipt
+            living.write_text(orig_liv, encoding="utf-8")
+            self.assertTrue(spec_check.is_verified_spec_index(repo))
+            idx_p = repo / "specs/index.md"
+            idx_p.write_text(idx_p.read_text(encoding="utf-8") + "\n<!-- tamper -->\n", encoding="utf-8")
+            self.assertFalse(spec_check.is_verified_spec_index(repo))
+
 
 if __name__ == "__main__":
     unittest.main()

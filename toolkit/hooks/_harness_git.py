@@ -415,6 +415,22 @@ def _git_ls_tree_ref(repo_root: Path, ref: str, rel_dir: str) -> list[str]:
         return []
 
 
+def _git_path_existed_in_range(repo_root: Path, base_ref: str, rel_path: str) -> bool:
+    """True when `rel_path` was added or modified in any commit strictly after `base_ref` up to HEAD."""
+    if not base_ref or not rel_path:
+        return False
+    try:
+        prefix = _git_toplevel_prefix(repo_root)
+        git_rel = f"{prefix}/{rel_path}" if prefix else rel_path
+        r = subprocess.run(
+            ["git", "log", "-n", "1", "--format=%H", "--diff-filter=AM", f"{base_ref}..HEAD", "--", git_rel],
+            cwd=repo_root, capture_output=True, text=True, check=False, timeout=2,
+        )
+        return r.returncode == 0 and bool(r.stdout.strip())
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
 def _emergency_active(repo_root: Path | None, blocked: set[str]) -> bool:
     """Only honor unexpired emergency files committed into git HEAD (immune to shell creation)."""
     if repo_root is None:

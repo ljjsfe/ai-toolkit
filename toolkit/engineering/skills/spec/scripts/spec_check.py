@@ -1398,6 +1398,8 @@ def _list_change_receipts(change: Path, specs_root: Path | None = None) -> list[
     out: list[tuple[Path, dict[str, object]]] = []
     try:
         for fp in sorted(rdir.glob("*.json")):
+            if fp.name.startswith("_"):
+                continue
             try:
                 data = json.loads(fp.read_text(encoding="utf-8"))
             except (OSError, json.JSONDecodeError):
@@ -1409,6 +1411,158 @@ def _list_change_receipts(change: Path, specs_root: Path | None = None) -> list[
     except OSError:
         return []
     return out
+
+
+def _atomic_write_json(path: Path, data: object) -> None:
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+        tmp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, path)
+    except OSError:
+        pass
+
+
+def is_verified_merged_living_spec(living_path: Path, cur_sha256: str) -> bool:
+    """True when `cur_sha256` matches any `spec_check.py merge --write` receipt for `living_path` (including archived changes)."""
+    if not cur_sha256 or cur_sha256 == "__DELETED__":
+        return False
+    rdir = _merge_receipts_dir(living_path.parent)
+    if not rdir.is_dir():
+        return False
+    liv_res = str(living_path.resolve())
+    try:
+        for fp in sorted(rdir.glob("*.json")):
+            if fp.name.startswith("_"):
+                continue
+            try:
+                data = json.loads(fp.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                continue
+            if not isinstance(data, dict) or str(data.get("living_path") or "") != liv_res:
+                continue
+            if data.get("merged_sha256") == cur_sha256:
+                return True
+            known_m = data.get("known_merged_shas")
+            if isinstance(known_m, list) and cur_sha256 in known_m:
+                return True
+    except OSError:
+        return False
+    return False
+
+
+def has_merge_receipt_for_change(orig_change_dir: Path, proposal_sha256: str = "") -> bool:
+    """True when `spec_check.py merge --write` recorded a merge receipt for `orig_change_dir` (optionally matching `proposal_sha256`)."""
+    rdir = _merge_receipts_dir(orig_change_dir.parent)
+    if not rdir.is_dir():
+        return False
+    ch_res = str(orig_change_dir.resolve())
+    try:
+        for fp in sorted(rdir.glob("*.json")):
+            if fp.name.startswith("_"):
+                continue
+            try:
+                data = json.loads(fp.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                continue
+            if not isinstance(data, dict) or str(data.get("change_dir") or "") != ch_res:
+                continue
+            if proposal_sha256:
+                rec_prop = str(data.get("proposal_sha256") or "")
+                if rec_prop and rec_prop != proposal_sha256:
+                    continue
+                if not rec_prop:
+                    continue
+            return True
+    except OSError:
+        return False
+    return False
+
+
+def _record_audit_receipts(files: list[Path]) -> None:
+    """Persist exact raw-byte SHA-256 hashes of living specs that passed `spec_check.py audit`."""
+    grouped: dict[Path, dict[str, str]] = {}
+    for fp in files:
+        if not fp.is_file():
+            continue
+        try:
+            h = hashlib.sha256(fp.read_bytes()).hexdigest()
+            rec_path = _merge_receipts_dir(fp.parent) / "_audit_receipts.json"
+            grouped.setdefault(rec_path, {})[str(fp.resolve())] = h
+        except OSError:
+            continue
+    for rec_path, updates in grouped.items():
+        cur: dict[str, str] = {}
+        if rec_path.is_file():
+            try:
+                loaded = json.loads(rec_path.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    cur = {str(k): str(v) for k, v in loaded.items() if isinstance(k, str) and isinstance(v, str)}
+            except (OSError, json.JSONDecodeError):
+                cur = {}
+        cur.update(updates)
+        _atomic_write_json(rec_path, cur)
+
+
+def is_verified_audited_living_spec(living_path: Path, cur_sha256: str) -> bool:
+    """True when `living_path` at exact SHA `cur_sha256` previously passed `spec_check.py audit`."""
+    if not cur_sha256 or cur_sha256 == "__DELETED__":
+        return False
+    rec_path = _merge_receipts_dir(living_path.parent) / "_audit_receipts.json"
+    if not rec_path.is_file():
+        return False
+    try:
+        data = json.loads(rec_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return False
+    return isinstance(data, dict) and data.get(str(living_path.resolve())) == cur_sha256
+
+
+def _living_specs_digest(specs_dir: Path) -> str:
+    rows: list[tuple[str, str]] = []
+    if specs_dir.is_dir():
+        for item in sorted(specs_dir.rglob("spec.md")):
+            if not item.is_file():
+                continue
+            try:
+                rel_parts = item.relative_to(specs_dir).parts
+            except ValueError:
+                continue
+            if "changes" in rel_parts or any(part.startswith(".") for part in rel_parts):
+                continue
+            try:
+                rows.append(("/".join(rel_parts), hashlib.sha256(item.read_bytes()).hexdigest()))
+            except OSError:
+                return ""
+    rows.sort(key=lambda pair: pair[0])
+    return hashlib.sha256("".join(f"{r}:{h}\n" for r, h in rows).encode("utf-8")).hexdigest()
+
+
+def is_verified_spec_index(repo_root: Path) -> bool:
+    """True when every existing `specs/index.md` or `openspec/specs/index.md` matches a clean `check_indexes.py` receipt for current living specs."""
+    checked_any = False
+    for d_rel in ("openspec/specs", "specs"):
+        folder = repo_root / d_rel
+        index_file = folder / "index.md"
+        if not index_file.is_file():
+            continue
+        checked_any = True
+        rec_path = _merge_receipts_dir(folder) / "_index_receipts.json"
+        if not rec_path.is_file():
+            return False
+        try:
+            data = json.loads(rec_path.read_text(encoding="utf-8"))
+            entry = data.get(str(index_file.resolve())) if isinstance(data, dict) else None
+            if not isinstance(entry, dict):
+                return False
+            idx_sha = hashlib.sha256(index_file.read_bytes()).hexdigest()
+            sp_dig = _living_specs_digest(folder)
+            if not sp_dig or entry.get("index_sha256") != idx_sha or entry.get("specs_digest") != sp_dig:
+                return False
+        except (OSError, json.JSONDecodeError):
+            return False
+    return checked_any
 
 
 def change_deltas_merged(
@@ -2348,9 +2502,17 @@ def merge_change(change: Path, specs_root: Path, write: bool, retire: set[str], 
                         ch_ino = change.stat().st_ino
                     except OSError:
                         ch_ino = None
+                    prop_file = change / "proposal.md"
+                    prop_sha = ""
+                    if prop_file.is_file():
+                        try:
+                            prop_sha = hashlib.sha256(prop_file.read_bytes()).hexdigest()
+                        except OSError:
+                            prop_sha = ""
                     _write_merge_receipt(change, living, {
                         "change_dir": str(change.resolve()),
                         "change_dir_ino": ch_ino,
+                        "proposal_sha256": prop_sha,
                         "archive_snapshot": _archive_dir_names_for_change(change),
                         "living_path": str(living.resolve()),
                         "capability": delta.capability,
@@ -3263,6 +3425,8 @@ def main(argv: list[str] | None = None) -> int:
     errors = [e for f in files for e in audit_living(f)]
     for e in errors:
         print(f"error: {e}")
+    if not errors and files:
+        _record_audit_receipts(files)
     print(f"OK: {len(files)} living spec(s)" if not errors else f"FAILED: {len(errors)} error(s)")
     return 1 if errors else 0
 

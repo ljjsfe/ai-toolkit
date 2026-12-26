@@ -4,7 +4,7 @@ description: >-
   Back completion claims ("done", "fixed", "passing", "deployed") with fresh session evidence:
   exact command and environment, re-runs after edits, item-by-item spec/requirement coverage before
   archiving, and artifact-only challenge passes. Not for LLM/agent benchmarks (use agent-evals).
-version: 1.5.0
+version: 1.6.0
 sources:
   - upstream/superpowers/skills/verification-before-completion (MIT) — fresh evidence before claims, partial evidence, what each claim needs [port "no success claim without fresh evidence" "partial evidence proves only its part" "what each claim needs"]
   - authored for this toolkit from a stated need (results challenged as unverified) — state how and where; answer challenges with evidence [port "say how and where" "when challenged by the user"]
@@ -17,6 +17,7 @@ sources:
   - authored for this toolkit from a stated need (an internal spec-driven workflow reviewed 2026-10-30) — unrequested behaviour and contradictions as findings; three repair passes, then stop and report [port "look the other way too" "fix and recheck at most three times"]
   - authored for this toolkit (anti-patch-loop triage) — group recurring or batch findings by earliest failure origin before fixing [port "group them by earliest failure"]
   - authored for this toolkit (bulk-data and rule-engine verification) — full real-dataset old-vs-new diff checked by an implementation-independent oracle [port "full real-dataset old-vs-new output diff" "independent of the implementation under test"]
+  - authored for this toolkit (cross-layer runtime wiring) — trace real composition-root entrypoints, IaC/cloud APIs, and realistic-scale cold start beyond mocked unit tests [port "composition-root wiring check" "real runtime entrypoint"]
 ---
 
 # Verification
@@ -47,6 +48,7 @@ produced earlier.
 | bug fixed | the original reproduction was red on the unfixed code and is green on the fix | "code changed"; a repro only ever run on the fix |
 | bulk-data, rule-engine or transform change | full real-dataset old-vs-new output diff (counts, distributions and changed records) checked by an oracle independent of the implementation under test | a few hand-picked examples, or assertions that reuse or mirror the production code's own logic |
 | prompt, skill or instruction text fixed | a model run on the old text and on the new one, showing the behaviour changed (`agent-evals` for more than one case) | a check that the new text is present — that proves the edit, not the behaviour |
+| wired / ready to deploy | real runtime entrypoint (`main()`, `app.py`, `Dockerfile`, IaC/Terraform, env vars) traced end-to-end to real runtime implementations, required cloud APIs/IAM declared, and realistic-scale cold start exercised | mocked unit tests, passing specs/drift checks, or isolated module tests |
 | deployed | the running version or commit hash read from the target, plus a live check | "the pipeline finished" |
 | UI works | for L2a display-only edits or prototypes/static sites without an E2E runner: drive the page in a real browser (`webapp-testing`, `herdr-web-browser`, or `agent-browser`) with before/after visual screenshots/snapshots, zero console/pageerror/5xx, and zero horizontal overflow; for L2b/L3 stateful or high-risk flows (or repos with an E2E runner): runtime QA via `product-qa` (`qa_audit.py` exit 0) adding `page.reload()` persistence, `break-ui` worst-case data, fault-injected form retention, and (L3) two-tenant isolation + `@axe-core` + `mobile-native` viewport/real-hardware handoff | the component compiling, a passing unit test, or a single happy-path screenshot |
 | requirement met | each requirement checked off against observed behaviour | tests passing |
@@ -85,7 +87,12 @@ stateful or high-risk UI or public API/CLI flows (or a repo with an E2E runner),
 without an E2E runner, complete the real-browser check in the table above.
 `spec` may merge the delta into
 living specs and archive the change only after this check and the Drift Report are green (with any
-`not applicable` descoped items removed from the delta first).
+`not applicable` descoped items removed from the delta first). Before claiming a multi-layer or
+deployable system is ready, also run a **composition-root wiring check**: trace the real runtime
+entrypoint (`main()`, `app.py`, `Dockerfile`, IaC/Terraform, env vars) to confirm newly built
+implementations are wired into production startup (not left behind mocks/stubs), required cloud
+APIs and IAM bindings are enabled, and realistic-scale cold start/memory fits runtime limits —
+100% green unit tests, specs, and drift do not catch cross-layer wiring gaps.
 
 ```
 | [REQ-ID] requirement / scenario | covered · not covered · not verified · not applicable | evidence or reason |

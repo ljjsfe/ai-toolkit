@@ -4,10 +4,11 @@ description: >-
   Run runtime end-to-end product QA across UI, API, and user journeys: risk-tiered L1/L2a/L2b/L3
   suites, zero silent console/pageerror/5xx gates, reload persistence, worst-case inputs, two-tenant
   checks, and deterministic qa_audit.py sign-off. Trigger on E2E, QA, 端到端测试, 冒烟测试, 交付验收, smoke test.
-version: 1.0.0
+version: 1.1.0
 sources:
   - upstream/gstack/qa (MIT) — diff-aware route scoping and browser console/network health monitoring [idea]
   - 'authored for this toolkit — risk-tiered L0/L1/L2a/L2b/L3 QA pyramid, reload-persistence and form-retention gates, two-tenant and double-submit runtime checks, and deterministic qa_audit.py cross-artifact verifier [port "l2a — display" "l2b — stateful" "page.reload()" "two-tenant negative control" "scripts/qa_audit.py"]'
+  - authored for this toolkit (composition-root smoke) — boot real production entrypoints against live wiring/IaC without silent mock fallbacks [port "composition-root & live wiring" "real production entrypoint"]
 ---
 
 # Product End-to-End QA (`product-qa`)
@@ -74,6 +75,10 @@ CLI, and Desktop recipes.
 5. **Responsive, a11y & real-hardware handoff (`mobile-native`)**: desktop (`1280x800`) + mobile
    (`390x844`) zero horizontal overflow, `@axe-core` zero `critical`/`serious` violations on L3,
    and explicit `Needs real hardware` list for soft keyboard, notch/safe-area, and touch gestures.
+6. **Composition-root & live wiring**: boot through the real production entrypoint (`main()`,
+   `app.py`, container `CMD`, real env/IaC config) rather than a test-only app factory — confirm
+   real cloud/storage backends are wired (no silent mock fallback), required cloud APIs/IAM
+   bindings are declared, and realistic-scale cold start stays within runtime memory/latency limits.
 
 ## Running `scripts/qa_audit.py`
 
