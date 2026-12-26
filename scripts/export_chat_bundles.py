@@ -13,6 +13,7 @@ from __future__ import annotations
 import argparse
 import json
 import re
+import shutil
 import sys
 import zipfile
 from pathlib import Path
@@ -51,6 +52,57 @@ BUNDLE_SPECS: tuple[tuple[str, str, tuple[str, ...]], ...] = (
 )
 
 _FM_RE = re.compile(r"^---\r?\n(.*?)\r?\n---\r?\n?", re.S)
+_CLAUDE_ALLOWED_FM_KEYS = frozenset({"name", "description", "license", "allowed-tools", "compatibility", "metadata"})
+
+
+def _sanitize_skill_frontmatter_for_claude_zip(text: str) -> str:
+    """Keep only Anthropic's 6 allowed Agent Skills top-level YAML keys inside exported Claude.ai `.zip` packages.
+
+    Folds `version` under `metadata.version` and drops toolkit-internal keys (`sources`, `disable-model-invocation`)
+    in the zipped copy only; repository `SKILL.md` files remain unchanged.
+    """
+    m = _FM_RE.match(text)
+    if not m:
+        return text
+    fm_lines = m.group(1).splitlines()
+    body = text[m.end() :]
+    blocks: list[tuple[str, list[str]]] = []
+    cur_key = ""
+    cur_lines: list[str] = []
+    for raw_ln in fm_lines:
+        if raw_ln and not raw_ln[0].isspace() and ":" in raw_ln and not raw_ln.lstrip().startswith("#"):
+            if cur_key:
+                blocks.append((cur_key, cur_lines))
+            cur_key = raw_ln.split(":", 1)[0].strip()
+            cur_lines = [raw_ln]
+        elif cur_key:
+            cur_lines.append(raw_ln)
+    if cur_key:
+        blocks.append((cur_key, cur_lines))
+
+    kept: list[tuple[str, list[str]]] = []
+    version_val = ""
+    has_metadata = False
+    for k, blines in blocks:
+        if k == "version":
+            version_val = blines[0].split(":", 1)[1].strip().strip("'\"")
+            continue
+        if k in _CLAUDE_ALLOWED_FM_KEYS:
+            if k == "metadata":
+                has_metadata = True
+            kept.append((k, list(blines)))
+
+    if version_val:
+        ver_line = f'  version: "{version_val}"'
+        if has_metadata:
+            for k, blines in kept:
+                if k == "metadata" and not any(ln.strip().startswith("version:") for ln in blines[1:]):
+                    blines.append(ver_line)
+        else:
+            kept.append(("metadata", ["metadata:", ver_line]))
+
+    out_fm = "\n".join("\n".join(blines) for _, blines in kept)
+    return f"---\n{out_fm}\n---\n{body}"
 
 
 class SkillEntry(NamedTuple):
@@ -247,18 +299,32 @@ def _render_instructions(bundle_map: list[tuple[str, str, list[SkillEntry]]]) ->
     return "\n".join(lines).rstrip() + "\n"
 
 
+def _is_zip_excluded(path: Path, *, include_local: bool) -> bool:
+    if "__pycache__" in path.parts or ".pytest_cache" in path.parts:
+        return True
+    name = path.name
+    if name == ".DS_Store" or path.suffix in (".pyc", ".pyo"):
+        return True
+    if name.startswith("test_") and path.suffix == ".py":
+        return True
+    if not include_local and ".local." in name:
+        return True
+    return False
+
+
 def _write_skill_zip(skill: SkillEntry, dst_zip: Path, *, include_local: bool = False) -> None:
     dst_zip.parent.mkdir(parents=True, exist_ok=True)
     with zipfile.ZipFile(dst_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
         for p in sorted(skill.skill_dir.rglob("*")):
-            if not p.is_file():
+            if not p.is_file() or _is_zip_excluded(p, include_local=include_local):
                 continue
-            if "__pycache__" in p.parts or p.suffix == ".pyc":
-                continue
-            if not include_local and p.name.endswith(".local.md"):
-                continue
-            arcname = f"{skill.name}/{p.relative_to(skill.skill_dir).as_posix()}"
-            zf.write(p, arcname=arcname)
+            rel = p.relative_to(skill.skill_dir).as_posix()
+            arcname = f"{skill.name}/{rel}"
+            if rel == "SKILL.md":
+                sanitized = _sanitize_skill_frontmatter_for_claude_zip(p.read_text(encoding="utf-8"))
+                zf.writestr(arcname, sanitized.encode("utf-8"))
+            else:
+                zf.write(p, arcname=arcname)
         if include_local:
             cat_local = skill.skill_dir.parent.parent / "personal.local.md"
             if cat_local.is_file():
@@ -306,8 +372,10 @@ def export_bundles(
     instr_path.write_text(instr_text, encoding="utf-8")
 
     zip_count = 0
+    zips_dir = out_dir / "claude-skills-zips"
+    if zips_dir.is_dir():
+        shutil.rmtree(zips_dir)
     if include_zips:
-        zips_dir = out_dir / "claude-skills-zips"
         zips_dir.mkdir(parents=True, exist_ok=True)
         for sk in skills:
             _write_skill_zip(sk, zips_dir / f"{sk.name}.zip", include_local=include_local)

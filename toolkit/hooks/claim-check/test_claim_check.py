@@ -8212,6 +8212,318 @@ class ClaimCheckTests(unittest.TestCase):
             res_t4c = _inv(HOOK, {"hook_event_name": "Stop", "cwd": str(repo), "session_id": sid, "transcript_path": str(tp_s7_next), "last_assistant_message": "All tests pass."}, repo, env)
             self.assertNotEqual(res_t4c.get("decision"), "block", f"Properly merged+audited+indexed S7 falsely blocked: {res_t4c}")
 
+    def test_3372e16_dual_audit_all_p1_p2_and_50_slice_perf(self) -> None:
+        """End-to-end regressions for all 8 deduplicated 3372e16 Opus High + Carbon High P1s & P2s + 50-slice <1.5s perf gate."""
+        import shutil
+        import time
+        import claim_check as _cc_33
+        guard_hook = Path(__file__).resolve().parents[1] / "guard-check" / "guard_check.py"
+        spec_script = Path(__file__).resolve().parents[2] / "engineering" / "skills" / "spec" / "scripts" / "spec_check.py"
+        idx_script = Path(__file__).resolve().parents[2] / "engineering" / "skills" / "spec" / "scripts" / "check_indexes.py"
+
+        def _inv(script: Path, payload: dict, cwd: Path, env: dict[str, str]) -> dict:
+            p = subprocess.run([sys.executable, str(script)], input=json.dumps(payload), cwd=cwd, env=env, text=True, capture_output=True, check=True)
+            return json.loads(p.stdout) if p.stdout.strip() else {}
+
+        env_base = {**os.environ, "GIT_AUTHOR_NAME": "T", "GIT_AUTHOR_EMAIL": "t@e.com", "GIT_COMMITTER_NAME": "T", "GIT_COMMITTER_EMAIL": "t@e.com"}
+        ut_cmd = f"{sys.executable} -m unittest discover -s tests -q"
+
+        with tempfile.TemporaryDirectory() as tmp:
+            td = Path(tmp)
+
+            # 1) Opus P2-2: `cd specs/changes && mv ...` & `git -C specs/changes mv ...` recognized by _archive_segment_kind
+            self.assertEqual(_cc_33._archive_segment_kind("mv s1 archive/2026-12-25-s1", cwd=td / "repo/specs/changes"), "mv")
+            self.assertEqual(_cc_33._archive_segment_kind("git -C specs/changes mv s1 archive/2026-12-25-s1", cwd=td / "repo"), "mv")
+
+            # 2) Carbon P1-1 + Opus P2-3 (skip_specs archive & committed merge+audit+index archive) + Carbon P1-2 (subagent skip_specs archive)
+            #    + Carbon P1-3 / Opus P1-2 (archived_approved_fp temporal binding A1/A2/A3) + Opus P2-1 (uncommitted archive + compaction)
+            repo = td / "r_main"
+            (repo / "src").mkdir(parents=True); (repo / "tests").mkdir(parents=True); (repo / "specs/changes").mkdir(parents=True)
+            (repo / "specs/index.md").write_text("# Specs Index\n\n<!-- check-indexes:start -->\n| Capability | Spec |\n|---|---|\n<!-- check-indexes:end -->\n", encoding="utf-8")
+            (repo / "src/compare.py").write_text("CMP = 0\n", encoding="utf-8")
+            (repo / "src/a2.py").write_text("A2 = 0\n", encoding="utf-8")
+            (repo / "src/wiring.py").write_text("W = 0\n", encoding="utf-8")
+            (repo / "Dockerfile").write_text("FROM python:3.12\n", encoding="utf-8")
+            (repo / "tests/test_ok.py").write_text("import unittest\nclass T(unittest.TestCase):\n    def test_ok(self): self.assertEqual(1, 1)\n", encoding="utf-8")
+            subprocess.run("git init -q -b main && git add . && git commit -qm s0", shell=True, cwd=repo, env=env_base, check=True, capture_output=True)
+
+            env = {**env_base, "TOOLKIT_GUARD_DIR": str(td / "g_main")}
+            sid = "parent-p1"
+            tp0 = td / "tp0.jsonl"; tp0.write_text(json.dumps({"type": "user", "uuid": "u0", "message": {"content": "start"}}) + "\n", encoding="utf-8")
+            _inv(guard_hook, {"hook_event_name": "PreToolUse", "cwd": str(repo), "session_id": sid, "transcript_path": str(tp0), "tool_name": "Bash", "tool_input": {"command": "git status"}}, repo, env)
+
+            # 2a) skip_specs: true hardening slice archived in main turn WITHOUT running spec_check.py audit -> MUST ALLOW (Carbon P1-1 Case A + Opus P2-3)
+            s_hard = repo / "specs/changes/s-hard"
+            s_hard.mkdir(parents=True)
+            (s_hard / ".openspec.yaml").write_text("schema: spec-driven\nphase: approved\nskip_specs: true\n", encoding="utf-8")
+            (s_hard / "proposal.md").write_text("# Harden\n\n## Why\nFix concrete wiring bug without contract delta.\n\n## What changes\n- No spec delta.\n\n## Non-goals\n- None\n\n## Decisions needing sign-off\nNone\n", encoding="utf-8")
+            (s_hard / "tasks.md").write_text("## File Plan\n- [Modify] `src/compare.py`\n- [Modify] `src/a2.py`\n- [Modify] `Dockerfile`\n\n## 1. Fix\n- [x] 1.1 Fix — verify: unittest\n", encoding="utf-8")
+            subprocess.run("git add -A && git commit -qm plan_hard", shell=True, cwd=repo, env=env_base, check=True, capture_output=True)
+            (repo / "src/compare.py").write_text("CMP = 1\n", encoding="utf-8")
+            (repo / "src/a2.py").write_text("A2 = 1\n", encoding="utf-8")
+            (repo / "Dockerfile").write_text("FROM python:3.12-slim\n", encoding="utf-8")
+            mv_hard = "mv specs/changes/s-hard specs/changes/archive/2026-12-25-s-hard"
+            tp_hard = td / "tp_hard.jsonl"; tp_hard.write_text(json.dumps({"type": "user", "uuid": "u1", "message": {"content": "ship hard"}}) + "\n", encoding="utf-8")
+            self.assertEqual(_inv(guard_hook, {"hook_event_name": "PreToolUse", "cwd": str(repo), "session_id": sid, "transcript_path": str(tp_hard), "tool_name": "Bash", "tool_input": {"command": mv_hard}}, repo, env), {})
+            (repo / "specs/changes/archive").mkdir(parents=True, exist_ok=True)
+            s_hard.rename(repo / "specs/changes/archive/2026-12-25-s-hard")
+            subprocess.run("git add -A && git commit -qm ship_hard", shell=True, cwd=repo, env=env_base, check=True, capture_output=True)
+            tp_hard.write_text("\n".join(json.dumps(x) for x in [
+                {"type": "user", "uuid": "u1", "message": {"content": "ship hard"}},
+                {"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "t1", "name": "Bash", "input": {"command": ut_cmd}}]}},
+                {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "t1", "content": "Ran 1 test\nOK"}]}},
+                {"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "m1", "name": "Bash", "input": {"command": mv_hard}}]}},
+                {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "m1", "content": ""}]}},
+                {"type": "assistant", "message": {"content": [{"type": "text", "text": "Hardening archived; all tests pass."}]}},
+            ]) + "\n", encoding="utf-8")
+            r_hard = _inv(HOOK, {"hook_event_name": "Stop", "cwd": str(repo), "session_id": sid, "transcript_path": str(tp_hard), "last_assistant_message": "Hardening archived; all tests pass."}, repo, env)
+            self.assertNotEqual(r_hard.get("decision"), "block", f"Carbon P1-1 Case A skip_specs archive falsely blocked: {r_hard}")
+
+            # 2b) Carbon P1-2: Subagent (distinct child session_id) archives a skip_specs slice -> parent Stop MUST ALLOW!
+            tp_sub = td / "tp_sub.jsonl"; tp_sub.write_text(json.dumps({"type": "user", "uuid": "u2", "message": {"content": "delegate s2"}}) + "\n", encoding="utf-8")
+            _inv(guard_hook, {"hook_event_name": "PreToolUse", "cwd": str(repo), "session_id": sid, "transcript_path": str(tp_sub), "tool_name": "Agent", "tool_input": {"prompt": "do s2"}}, repo, env)
+            s_sub = repo / "specs/changes/s-sub"
+            s_sub.mkdir(parents=True)
+            (s_sub / ".openspec.yaml").write_text("schema: spec-driven\nphase: approved\nskip_specs: true\n", encoding="utf-8")
+            (s_sub / "proposal.md").write_text("# Sub\n\n## Why\nSubagent hardening slice.\n\n## What changes\n- No spec delta.\n\n## Non-goals\n- None\n\n## Decisions needing sign-off\nNone\n", encoding="utf-8")
+            (s_sub / "tasks.md").write_text("## File Plan\n- [Create] `src/sub.py`\n\n## 1. Fix\n- [x] 1.1 Sub — verify: unittest\n", encoding="utf-8")
+            (repo / "src/sub.py").write_text("SUB = 1\n", encoding="utf-8")
+            mv_sub = "mv specs/changes/s-sub specs/changes/archive/2026-12-25-s-sub"
+            self.assertEqual(_inv(guard_hook, {"hook_event_name": "PreToolUse", "cwd": str(repo), "session_id": "child-session-99", "transcript_path": str(tp_sub), "tool_name": "Bash", "tool_input": {"command": mv_sub}}, repo, env), {})
+            s_sub.rename(repo / "specs/changes/archive/2026-12-25-s-sub")
+            subprocess.run("git add -A && git commit -qm sub_done", shell=True, cwd=repo, env=env_base, check=True, capture_output=True)
+            tp_sub.write_text("\n".join(json.dumps(x) for x in [
+                {"type": "user", "uuid": "u2", "message": {"content": "delegate s2"}},
+                {"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "t2", "name": "Bash", "input": {"command": ut_cmd}}]}},
+                {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "t2", "content": "Ran 1 test\nOK"}]}},
+                {"type": "assistant", "message": {"content": [{"type": "text", "text": "Subagent finished; all tests pass."}]}},
+            ]) + "\n", encoding="utf-8")
+            r_sub = _inv(HOOK, {"hook_event_name": "Stop", "cwd": str(repo), "session_id": sid, "transcript_path": str(tp_sub), "last_assistant_message": "Subagent finished; all tests pass."}, repo, env)
+            self.assertNotEqual(r_sub.get("decision"), "block", f"Carbon P1-2 subagent skip_specs archive deadlocked parent: {r_sub}")
+
+            # 2c) Carbon P1-3 / Opus P1-2: Mutating previously archived S1 files (Dockerfile, src/compare.py, src/a2.py) via python3 -c MUST BLOCK in A2 (Tier 0), A1 (active S7), and A3 (same-turn open DEC-01)!
+            # Sub-case A2: 0 active changes, mutate archived Dockerfile + 2 archived files -> BLOCK!
+            (repo / "src/compare.py").write_text("CMP = 99\n", encoding="utf-8")
+            (repo / "Dockerfile").write_text("FROM python:3.13\n", encoding="utf-8")
+            tp_a2 = td / "tp_a2.jsonl"
+            tp_a2.write_text("\n".join(json.dumps(x) for x in [
+                {"type": "user", "uuid": "ua2", "message": {"content": "tweak"}},
+                {"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "p1", "name": "Bash", "input": {"command": f"{sys.executable} -c pass && {ut_cmd}"}}]}},
+                {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "p1", "content": "Ran 1 test\nOK"}]}},
+            ]) + "\n", encoding="utf-8")
+            r_a2 = _inv(HOOK, {"hook_event_name": "Stop", "cwd": str(repo), "session_id": sid, "transcript_path": str(tp_a2), "last_assistant_message": "All tests pass."}, repo, env)
+            self.assertEqual(r_a2.get("decision"), "block", f"P1-3 A2 post-archive Dockerfile mutation escaped: {r_a2}")
+            subprocess.run("git checkout -- src/compare.py Dockerfile", shell=True, cwd=repo, env=env_base, check=True, capture_output=True)
+
+            # Sub-case A3: Same-turn unapproved proposal listing archived src/compare.py + mutating it -> BLOCK!
+            s_unapp = repo / "specs/changes/s-unapp"
+            s_unapp.mkdir(parents=True)
+            (s_unapp / "proposal.md").write_text("# Unapp\n\n## Why\nNeeds human sign-off first.\n\n## What changes\n- compare\n\n## Non-goals\n- None\n\n## Decisions needing sign-off\n- [ ] [DEC-01] Approve?\n", encoding="utf-8")
+            (s_unapp / "tasks.md").write_text("## File Plan\n- [Modify] `src/compare.py`\n\n## 1. Impl\n- [ ] 1.1 Wait\n", encoding="utf-8")
+            (repo / "src/compare.py").write_text("CMP = 77\n", encoding="utf-8")
+            tp_a3 = td / "tp_a3.jsonl"
+            tp_a3.write_text(json.dumps({"type": "user", "uuid": "ua3", "message": {"content": "draft"}}) + "\n", encoding="utf-8")
+            r_a3 = _inv(HOOK, {"hook_event_name": "Stop", "cwd": str(repo), "session_id": sid, "transcript_path": str(tp_a3), "last_assistant_message": "Drafted s-unapp for sign-off."}, repo, env)
+            self.assertEqual(r_a3.get("decision"), "block", f"P1-3 A3 same-turn DEC-01 mutation of archived file escaped: {r_a3}")
+            shutil.rmtree(s_unapp)
+            subprocess.run("git checkout -- src/compare.py", shell=True, cwd=repo, env=env_base, check=True, capture_output=True)
+
+            # Sub-case A1: Active approved S7 (listing ONLY src/wiring.py) mutating archived src/compare.py -> BLOCK!
+            s7 = repo / "specs/changes/s7-only-wiring"
+            (s7 / "specs/wiring").mkdir(parents=True)
+            (s7 / "proposal.md").write_text("# S7\n\n## Why\nWire real production cloud adapter cleanly into the service startup composition root.\n\n## What changes\n- wiring\n\n## Non-goals\n- compare\n\n## Decisions needing sign-off\nNone\n", encoding="utf-8")
+            (s7 / "specs/wiring/spec.md").write_text("# Wiring (Delta)\n\n## Purpose\nWiring.\n\n## ADDED Requirements\n\n### Requirement: [REQ-W-001] Wire\nThe system SHALL wire.\n\n#### Scenario: ok\n- **WHEN** boot\n- **THEN** wired\n", encoding="utf-8")
+            (s7 / "tasks.md").write_text("## File Plan\n- [Modify] `src/wiring.py`\n\n## 1. Impl\n- [ ] 1.1 Wire [REQ-W-001] — verify: unittest\n", encoding="utf-8")
+            subprocess.run("git add -A && git commit -qm plan_s7", shell=True, cwd=repo, env=env_base, check=True, capture_output=True)
+            tp_a1 = td / "tp_a1.jsonl"; tp_a1.write_text(json.dumps({"type": "user", "uuid": "ua1", "message": {"content": "s7"}}) + "\n", encoding="utf-8")
+            _inv(guard_hook, {"hook_event_name": "PreToolUse", "cwd": str(repo), "session_id": sid, "transcript_path": str(tp_a1), "tool_name": "Write", "tool_input": {"file_path": str(repo / "src/wiring.py"), "content": "W = 1\n"}}, repo, env)
+            (repo / "src/wiring.py").write_text("W = 1\n", encoding="utf-8")
+            (repo / "src/compare.py").write_text("CMP = 88\n", encoding="utf-8")
+            tp_a1.write_text("\n".join(json.dumps(x) for x in [
+                {"type": "user", "uuid": "ua1", "message": {"content": "s7"}},
+                {"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "t3", "name": "Bash", "input": {"command": ut_cmd}}]}},
+                {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "t3", "content": "Ran 1 test\nOK"}]}},
+            ]) + "\n", encoding="utf-8")
+            r_a1 = _inv(HOOK, {"hook_event_name": "Stop", "cwd": str(repo), "session_id": sid, "transcript_path": str(tp_a1), "last_assistant_message": "All tests pass."}, repo, env)
+            self.assertEqual(r_a1.get("decision"), "block", f"P1-3 A1 unlisted edit of archived file during S7 escaped: {r_a1}")
+            subprocess.run("git checkout -- src/compare.py", shell=True, cwd=repo, env=env_base, check=True, capture_output=True)
+
+            # 3) Carbon P1-4 + Opus P2-4: `--collection docs/adr` and single-file `audit <other>` MUST BLOCK and NOT poison!
+            (repo / "docs/adr").mkdir(parents=True)
+            (repo / "docs/adr/index.md").write_text("# ADR Index\n\n<!-- check-indexes:start -->\n| Record | File |\n|---|---|\n<!-- check-indexes:end -->\n", encoding="utf-8")
+            (repo / "specs/auth").mkdir(parents=True)
+            (repo / "specs/auth/spec.md").write_text("# Auth\n\n## Purpose\nAuth.\n\n## Requirements\n\n### Requirement: [REQ-A-001] Login\nThe system SHALL login.\n\n#### Scenario: ok\n- **WHEN** ok\n- **THEN** ok\n", encoding="utf-8")
+            subprocess.run([sys.executable, str(idx_script), "--root", str(repo), "--sync"], cwd=repo, check=True, capture_output=True)
+            subprocess.run("git add -A && git commit -qm add_adr_auth", shell=True, cwd=repo, env=env_base, check=True, capture_output=True)
+            # Merge s7 (creates specs/wiring/spec.md, leaving specs/index.md missing wiring!), audit specs, run check_indexes --collection docs/adr
+            subprocess.run([sys.executable, str(spec_script), "merge", str(s7), "--specs", str(repo / "specs"), "--write"], cwd=repo, check=True, capture_output=True)
+            subprocess.run([sys.executable, str(spec_script), "audit", str(repo / "specs")], cwd=repo, check=True, capture_output=True)
+            subprocess.run([sys.executable, str(idx_script), "--root", str(repo), "--collection", "docs/adr"], cwd=repo, check=True, capture_output=True)
+            tp_c1 = td / "tp_c1.jsonl"
+            tp_c1.write_text("\n".join(json.dumps(x) for x in [
+                {"type": "user", "uuid": "uc1", "message": {"content": "merge s7"}},
+                {"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "m7", "name": "Bash", "input": {"command": f"python3 {spec_script} merge specs/changes/s7-only-wiring --specs specs --write && python3 {spec_script} audit specs && python3 {idx_script} --root . --collection docs/adr"}}]}},
+                {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "m7", "content": "OK"}]}},
+            ]) + "\n", encoding="utf-8")
+            r_c1_neutral = _inv(HOOK, {"hook_event_name": "Stop", "cwd": str(repo), "session_id": sid, "transcript_path": str(tp_c1), "last_assistant_message": "Merged and checked."}, repo, env)
+            self.assertNotEqual(r_c1_neutral.get("decision"), "block")
+            r_c1 = _inv(HOOK, {"hook_event_name": "Stop", "cwd": str(repo), "session_id": sid, "transcript_path": str(tp_c1), "last_assistant_message": "Merge complete; all checks pass."}, repo, env)
+            self.assertEqual(r_c1.get("decision"), "block", f"Carbon P1-4 C1 --collection docs/adr bypassed specs/index.md gate: {r_c1}")
+
+            # Case C2: Malformed specs/wiring/spec.md + single-file `audit specs/auth/spec.md` MUST BLOCK!
+            orig_w_liv = (repo / "specs/wiring/spec.md").read_text(encoding="utf-8")
+            (repo / "specs/wiring/spec.md").write_text("# Wiring\n\n## Purpose\nTBD\n\n## ADDED Requirements\n", encoding="utf-8")
+            subprocess.run([sys.executable, str(spec_script), "audit", str(repo / "specs/auth/spec.md")], cwd=repo, check=True, capture_output=True)
+            subprocess.run([sys.executable, str(idx_script), "--root", str(repo), "--sync"], cwd=repo, check=True, capture_output=True)
+            tp_c2 = td / "tp_c2.jsonl"
+            tp_c2.write_text("\n".join(json.dumps(x) for x in [
+                {"type": "user", "uuid": "uc2", "message": {"content": "audit auth"}},
+                {"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "a7", "name": "Bash", "input": {"command": f"python3 {spec_script} audit specs/auth/spec.md && python3 {idx_script} --root . --sync"}}]}},
+                {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "a7", "content": "OK"}]}},
+            ]) + "\n", encoding="utf-8")
+            r_c2 = _inv(HOOK, {"hook_event_name": "Stop", "cwd": str(repo), "session_id": sid, "transcript_path": str(tp_c2), "last_assistant_message": "Audit is clean."}, repo, env)
+            self.assertEqual(r_c2.get("decision"), "block", f"Carbon P1-4 C2 single-file audit bypassed malformed living spec: {r_c2}")
+
+            # Restore valid wiring spec, run full audit + index + commit (Carbon P1-1 Case B: committed merge+audit+index -> archive in next turn MUST ALLOW!)
+            (repo / "specs/wiring/spec.md").write_text(orig_w_liv, encoding="utf-8")
+            (s7 / "tasks.md").write_text("## File Plan\n- [Modify] `src/wiring.py`\n\n## 1. Impl\n- [x] 1.1 Wire [REQ-W-001] — verify: unittest\n", encoding="utf-8")
+            subprocess.run([sys.executable, str(spec_script), "audit", str(repo / "specs")], cwd=repo, check=True, capture_output=True)
+            subprocess.run([sys.executable, str(idx_script), "--root", str(repo), "--sync"], cwd=repo, check=True, capture_output=True)
+            subprocess.run("git add -A && git commit -qm merged_s7", shell=True, cwd=repo, env=env_base, check=True, capture_output=True)
+            mv_s7 = "mv specs/changes/s7-only-wiring specs/changes/archive/2026-12-25-s7-only-wiring"
+            tp_cb = td / "tp_cb.jsonl"; tp_cb.write_text(json.dumps({"type": "user", "uuid": "ucb", "message": {"content": "archive s7"}}) + "\n", encoding="utf-8")
+            self.assertEqual(_inv(guard_hook, {"hook_event_name": "PreToolUse", "cwd": str(repo), "session_id": sid, "transcript_path": str(tp_cb), "tool_name": "Bash", "tool_input": {"command": mv_s7}}, repo, env), {})
+            s7.rename(repo / "specs/changes/archive/2026-12-25-s7-only-wiring")
+            subprocess.run("git add -A && git commit -qm arch_s7", shell=True, cwd=repo, env=env_base, check=True, capture_output=True)
+            tp_cb.write_text("\n".join(json.dumps(x) for x in [
+                {"type": "user", "uuid": "ucb", "message": {"content": "archive s7"}},
+                {"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "mcb", "name": "Bash", "input": {"command": mv_s7}}]}},
+                {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "mcb", "content": ""}]}},
+                {"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "tcb", "name": "Bash", "input": {"command": ut_cmd}}]}},
+                {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "tcb", "content": "Ran 1 test\nOK"}]}},
+            ]) + "\n", encoding="utf-8")
+            r_cb = _inv(HOOK, {"hook_event_name": "Stop", "cwd": str(repo), "session_id": sid, "transcript_path": str(tp_cb), "last_assistant_message": "Archived S7; all tests pass."}, repo, env)
+            self.assertNotEqual(r_cb.get("decision"), "block", f"Carbon P1-1 Case B committed merge+audit+index archive falsely blocked: {r_cb}")
+
+            # 4) Carbon P1-5: 50 archived slices Stop latency MUST stay < 1.5s AND ALLOW cleanly!
+            r50 = td / "r50"
+            (r50 / "src").mkdir(parents=True); (r50 / "tests").mkdir(parents=True); (r50 / "specs/changes/archive").mkdir(parents=True)
+            (r50 / "specs/index.md").write_text("# Specs Index\n\n<!-- check-indexes:start -->\n| Capability | Spec |\n|---|---|\n<!-- check-indexes:end -->\n", encoding="utf-8")
+            (r50 / "tests/test_ok.py").write_text("import unittest\nclass T(unittest.TestCase):\n    def test_ok(self): self.assertEqual(1, 1)\n", encoding="utf-8")
+            subprocess.run("git init -q -b main && git add . && git commit -qm s0", shell=True, cwd=r50, env=env_base, check=True, capture_output=True)
+            env50 = {**env_base, "TOOLKIT_GUARD_DIR": str(td / "g50")}
+            tp50 = td / "tp50.jsonl"; tp50.write_text(json.dumps({"type": "user", "uuid": "u0", "message": {"content": "start"}}) + "\n", encoding="utf-8")
+            _inv(guard_hook, {"hook_event_name": "PreToolUse", "cwd": str(r50), "session_id": "s50", "transcript_path": str(tp50), "tool_name": "Bash", "tool_input": {"command": "git status"}}, r50, env50)
+            _sc50 = _cc_33._load_spec_check()
+            assert _sc50 is not None
+            for idx_i in range(50):
+                ch_i = r50 / f"specs/changes/s{idx_i:02d}"
+                (ch_i / f"specs/cap-{idx_i:02d}").mkdir(parents=True)
+                (ch_i / "proposal.md").write_text(f"# S{idx_i:02d}\n\n## Why\nDeliver multi-slice capability {idx_i:02d} cleanly for large-session receipt latency benchmarking.\n\n## What changes\n- cap-{idx_i:02d}\n\n## Non-goals\n- None\n\n## Decisions needing sign-off\nNone\n", encoding="utf-8")
+                (ch_i / f"specs/cap-{idx_i:02d}/spec.md").write_text(f"# Cap {idx_i:02d}\n\n## Purpose\nCap {idx_i:02d}.\n\n## ADDED Requirements\n\n### Requirement: [REQ-C{idx_i:02d}-001] Rule\nThe system SHALL handle {idx_i:02d}.\n\n#### Scenario: ok\n- **WHEN** run\n- **THEN** ok\n", encoding="utf-8")
+                (ch_i / "tasks.md").write_text(f"## File Plan\n- [Create] `src/s{idx_i:02d}.py`\n\n## 1. Impl\n- [x] 1.1 Deliver [REQ-C{idx_i:02d}-001] — verify: unittest\n", encoding="utf-8")
+                (r50 / f"src/s{idx_i:02d}.py").write_text(f"V = {idx_i}\n", encoding="utf-8")
+                _sc50.merge_change(ch_i, r50 / "specs", write=True, retire=set())
+                ch_i.rename(r50 / f"specs/changes/archive/2026-12-25-s{idx_i:02d}")
+            self.assertEqual(_sc50.main(["audit", str(r50 / "specs")]), 0)
+            subprocess.run([sys.executable, str(idx_script), "--root", str(r50), "--sync"], cwd=r50, check=True, capture_output=True)
+            subprocess.run("git add -A && git commit -qm fifty_slices", shell=True, cwd=r50, env=env_base, check=True, capture_output=True)
+            tp50.write_text("\n".join(json.dumps(x) for x in [
+                {"type": "user", "uuid": "u50", "message": {"content": "verify"}},
+                {"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "t50", "name": "Bash", "input": {"command": ut_cmd}}]}},
+                {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "t50", "content": "Ran 1 test\nOK"}]}},
+            ]) + "\n", encoding="utf-8")
+            t0 = time.monotonic()
+            r50_out = _inv(HOOK, {"hook_event_name": "Stop", "cwd": str(r50), "session_id": "s50", "transcript_path": str(tp50), "last_assistant_message": "All tests pass."}, r50, env50)
+            dt50 = time.monotonic() - t0
+            self.assertNotEqual(r50_out.get("decision"), "block", f"50 archived slices blocked: {r50_out}")
+            self.assertLess(dt50, 1.5, f"Carbon P1-5 50-slice Stop exceeded 1.5s budget: {dt50:.2f}s")
+
+            # 5) Opus P1-1 (git worktree merge into main while S4 active -> ALLOW) + Opus P1-3 (rollback living spec to S1 SHA -> BLOCK) + Opus P2-1 (uncommitted archive + compaction -> ALLOW)
+            rw_main = td / "rw_main"
+            rw_feat = td / "rw_feat"
+            (rw_main / "src").mkdir(parents=True); (rw_main / "tests").mkdir(parents=True); (rw_main / "specs/changes").mkdir(parents=True)
+            (rw_main / "specs/index.md").write_text("# Specs Index\n\n<!-- check-indexes:start -->\n| Capability | Spec |\n|---|---|\n<!-- check-indexes:end -->\n", encoding="utf-8")
+            (rw_main / "tests/test_ok.py").write_text("import unittest\nclass T(unittest.TestCase):\n    def test_ok(self): self.assertEqual(1, 1)\n", encoding="utf-8")
+            subprocess.run("git init -q -b main && git add . && git commit -qm s0", shell=True, cwd=rw_main, env=env_base, check=True, capture_output=True)
+            env_w = {**env_base, "TOOLKIT_GUARD_DIR": str(td / "gw")}
+            tp_w = td / "tp_w.jsonl"; tp_w.write_text(json.dumps({"type": "user", "uuid": "u0", "message": {"content": "start"}}) + "\n", encoding="utf-8")
+            _inv(guard_hook, {"hook_event_name": "PreToolUse", "cwd": str(rw_main), "session_id": "sw", "transcript_path": str(tp_w), "tool_name": "Bash", "tool_input": {"command": "git status"}}, rw_main, env_w)
+
+            # Create linked worktree feat, complete S1 (single commit), merge into main while S4 active on main!
+            subprocess.run(["git", "worktree", "add", "-q", "-b", "feat", str(rw_feat)], cwd=rw_main, env=env_base, check=True, capture_output=True)
+            ch_f1 = rw_feat / "specs/changes/s1-wt"
+            (ch_f1 / "specs/cmp").mkdir(parents=True)
+            (ch_f1 / "proposal.md").write_text("# S1 WT\n\n## Why\nDeliver comparison slice in a linked git worktree before merging back to main.\n\n## What changes\n- cmp\n\n## Non-goals\n- None\n\n## Decisions needing sign-off\nNone\n", encoding="utf-8")
+            (ch_f1 / "specs/cmp/spec.md").write_text("# Cmp\n\n## Purpose\nCompare.\n\n## ADDED Requirements\n\n### Requirement: [REQ-C-001] Cmp\nThe system SHALL compare v1.\n\n#### Scenario: ok\n- **WHEN** ok\n- **THEN** v1\n", encoding="utf-8")
+            (ch_f1 / "tasks.md").write_text("## File Plan\n- [Create] `src/wt_cmp.py`\n\n## 1. Impl\n- [x] 1.1 Cmp [REQ-C-001] — verify: unittest\n", encoding="utf-8")
+            (rw_feat / "src").mkdir(parents=True, exist_ok=True)
+            (rw_feat / "src/wt_cmp.py").write_text("WT = 1\n", encoding="utf-8")
+            subprocess.run([sys.executable, str(spec_script), "merge", str(ch_f1), "--specs", str(rw_feat / "specs"), "--write"], cwd=rw_feat, check=True, capture_output=True)
+            subprocess.run([sys.executable, str(spec_script), "audit", str(rw_feat / "specs")], cwd=rw_feat, check=True, capture_output=True)
+            subprocess.run([sys.executable, str(idx_script), "--root", str(rw_feat), "--sync"], cwd=rw_feat, check=True, capture_output=True)
+            (rw_feat / "specs/changes/archive").mkdir(parents=True, exist_ok=True)
+            ch_f1.rename(rw_feat / "specs/changes/archive/2026-12-25-s1-wt")
+            subprocess.run("git add -A && git commit -qm wt_s1", shell=True, cwd=rw_feat, env=env_base, check=True, capture_output=True)
+
+            # Active S4 on main + merge feat -> MUST ALLOW (Opus P1-1)!
+            s4_w = rw_main / "specs/changes/s4-main"
+            (s4_w / "specs/s4").mkdir(parents=True)
+            (s4_w / "proposal.md").write_text("# S4 Main\n\n## Why\nActive slice on main while merging finished worktree branch feat.\n\n## What changes\n- s4\n\n## Non-goals\n- None\n\n## Decisions needing sign-off\nNone\n", encoding="utf-8")
+            (s4_w / "specs/s4/spec.md").write_text("# S4\n\n## Purpose\nS4.\n\n## ADDED Requirements\n\n### Requirement: [REQ-S4-001] S4\nThe system SHALL run s4.\n\n#### Scenario: ok\n- **WHEN** ok\n- **THEN** ok\n", encoding="utf-8")
+            (s4_w / "tasks.md").write_text("## File Plan\n- [Create] `src/s4.py`\n\n## 1. Impl\n- [ ] 1.1 S4 [REQ-S4-001] — verify: unittest\n", encoding="utf-8")
+            subprocess.run("git add -A && git commit -qm plan_s4 && git merge -q --no-edit feat", shell=True, cwd=rw_main, env=env_base, check=True, capture_output=True)
+            tp_w1 = td / "tp_w1.jsonl"
+            tp_w1.write_text("\n".join(json.dumps(x) for x in [
+                {"type": "user", "uuid": "uw1", "message": {"content": "merge feat"}},
+                {"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "tw1", "name": "Bash", "input": {"command": ut_cmd}}]}},
+                {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "tw1", "content": "Ran 1 test\nOK"}]}},
+            ]) + "\n", encoding="utf-8")
+            r_wt = _inv(HOOK, {"hook_event_name": "Stop", "cwd": str(rw_main), "session_id": "sw", "transcript_path": str(tp_w1), "last_assistant_message": "Merged feat; all tests pass."}, rw_main, env_w)
+            self.assertNotEqual(r_wt.get("decision"), "block", f"Opus P1-1 worktree merge blocked: {r_wt}")
+
+            # Opus P1-3: S2 updates specs/cmp/spec.md from v1 -> v2, archived; then rolling back specs/cmp/spec.md to v1 SHA MUST BLOCK!
+            v1_cmp = (rw_main / "specs/cmp/spec.md").read_text(encoding="utf-8")
+            ch_f2 = rw_main / "specs/changes/s2-cmp"
+            (ch_f2 / "specs/cmp").mkdir(parents=True)
+            (ch_f2 / "proposal.md").write_text("# S2 Cmp\n\n## Why\nUpgrade comparison requirement from v1 to v2 so old SHA is superseded.\n\n## What changes\n- cmp v2\n\n## Non-goals\n- None\n\n## Decisions needing sign-off\nNone\n", encoding="utf-8")
+            (ch_f2 / "specs/cmp/spec.md").write_text("# Cmp\n\n## MODIFIED Requirements\n\n### Requirement: [REQ-C-001] Cmp\nThe system SHALL compare v2.\n\n#### Scenario: ok\n- **WHEN** ok\n- **THEN** v2\n", encoding="utf-8")
+            (ch_f2 / "tasks.md").write_text("## File Plan\n- [Modify] `src/wt_cmp.py`\n\n## 1. Impl\n- [x] 1.1 Cmp [REQ-C-001] — verify: unittest\n", encoding="utf-8")
+            subprocess.run([sys.executable, str(spec_script), "merge", str(ch_f2), "--specs", str(rw_main / "specs"), "--write"], cwd=rw_main, check=True, capture_output=True)
+            subprocess.run([sys.executable, str(spec_script), "audit", str(rw_main / "specs")], cwd=rw_main, check=True, capture_output=True)
+            subprocess.run([sys.executable, str(idx_script), "--root", str(rw_main), "--sync"], cwd=rw_main, check=True, capture_output=True)
+            ch_f2.rename(rw_main / "specs/changes/archive/2026-12-25-s2-cmp")
+            subprocess.run("git add -A && git commit -qm s2_done", shell=True, cwd=rw_main, env=env_base, check=True, capture_output=True)
+            # Roll back specs/cmp/spec.md to superseded S1 v1 text while S4 is active -> MUST BLOCK!
+            (rw_main / "specs/cmp/spec.md").write_text(v1_cmp, encoding="utf-8")
+            r_rb = _inv(HOOK, {"hook_event_name": "Stop", "cwd": str(rw_main), "session_id": "sw", "transcript_path": str(tp_w1), "last_assistant_message": "Checked."}, rw_main, env_w)
+            self.assertEqual(r_rb.get("decision"), "block", f"Opus P1-3 silent rollback to S1 living spec SHA escaped: {r_rb}")
+            subprocess.run("git checkout -- specs/cmp/spec.md", shell=True, cwd=rw_main, env=env_base, check=True, capture_output=True)
+
+            # Opus P2-1: Uncommitted archived slice + compaction -> next active slice touching only src/s4.py ALLOWS!
+            s_unc = rw_main / "specs/changes/s-unc"
+            s_unc.mkdir(parents=True)
+            (s_unc / ".openspec.yaml").write_text("schema: spec-driven\nphase: approved\nskip_specs: true\n", encoding="utf-8")
+            (s_unc / "proposal.md").write_text("# Uncommitted\n\n## Why\nArchive hardening slice without committing yet before context compaction.\n\n## What changes\n- No spec delta.\n\n## Non-goals\n- None\n\n## Decisions needing sign-off\nNone\n", encoding="utf-8")
+            (s_unc / "tasks.md").write_text("## File Plan\n- [Create] `src/unc.py`\n\n## 1. Impl\n- [x] 1.1 Unc — verify: unittest\n", encoding="utf-8")
+            (rw_main / "src/unc.py").write_text("UNC = 1\n", encoding="utf-8")
+            mv_unc = "mv specs/changes/s-unc specs/changes/archive/2026-12-25-s-unc"
+            self.assertEqual(_inv(guard_hook, {"hook_event_name": "PreToolUse", "cwd": str(rw_main), "session_id": "sw", "transcript_path": str(tp_w1), "tool_name": "Bash", "tool_input": {"command": mv_unc}}, rw_main, env_w), {})
+            s_unc.rename(rw_main / "specs/changes/archive/2026-12-25-s-unc")
+            # Do NOT commit! Start compacted next turn editing ONLY src/s4.py -> MUST ALLOW!
+            tp_w2 = td / "tp_w2.jsonl"; tp_w2.write_text(json.dumps({"type": "user", "uuid": "uw2", "message": {"content": "s4"}}) + "\n", encoding="utf-8")
+            _inv(guard_hook, {"hook_event_name": "PreToolUse", "cwd": str(rw_main), "session_id": "sw", "transcript_path": str(tp_w2), "tool_name": "Write", "tool_input": {"file_path": str(rw_main / "src/s4.py"), "content": "S4 = 1\n"}}, rw_main, env_w)
+            (rw_main / "src/s4.py").write_text("S4 = 1\n", encoding="utf-8")
+            tp_w2.write_text("\n".join(json.dumps(x) for x in [
+                {"type": "user", "uuid": "uw2", "message": {"content": "s4"}},
+                {"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "ws4", "name": "Write", "input": {"file_path": str(rw_main / "src/s4.py"), "content": "S4 = 1\n"}}]}},
+                {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "ws4", "content": "ok"}]}},
+                {"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "ts4", "name": "Bash", "input": {"command": ut_cmd}}]}},
+                {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "ts4", "content": "Ran 1 test\nOK"}]}},
+            ]) + "\n", encoding="utf-8")
+            r_unc = _inv(HOOK, {"hook_event_name": "Stop", "cwd": str(rw_main), "session_id": "sw", "transcript_path": str(tp_w2), "last_assistant_message": "S4 implemented; all tests pass."}, rw_main, env_w)
+            self.assertNotEqual(r_unc.get("decision"), "block", f"Opus P2-1 uncommitted archived slice + compaction falsely blocked: {r_unc}")
+
 
 if __name__ == "__main__":
     unittest.main()

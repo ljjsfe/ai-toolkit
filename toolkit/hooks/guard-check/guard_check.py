@@ -2072,6 +2072,28 @@ def _record_allowed_turn_action(
                             if p_sha:
                                 for tag_a in {x for x in (rel_t.rstrip("/"), ck_a, ch_d_a.name) if x}:
                                     arch_props.add(f"{tag_a}:{p_sha}")
+                                mod_sc = _load_spec_check()
+                                if mod_sc is not None and hasattr(mod_sc, "record_archive_receipt"):
+                                    file_hashes_a: dict[str, str] = {}
+                                    decl_a = _change_declared_files(ch_d_a)
+                                    if decl_a:
+                                        cand_rels: set[str] = set()
+                                        for pat_a in decl_a:
+                                            if not _has_glob_meta(pat_a):
+                                                cand_rels.add(pat_a)
+                                        cur_dirty_a = _git_dirty_files(repo_root)
+                                        if cur_dirty_a:
+                                            for df_a in cur_dirty_a:
+                                                if _file_plan_matches(df_a, decl_a, case_insensitive=ci_m):
+                                                    cand_rels.add(df_a)
+                                        for cr_a in sorted(cand_rels)[:200]:
+                                            fh_a = _file_sha256(repo_root / cr_a)
+                                            if fh_a:
+                                                file_hashes_a[cr_a] = fh_a
+                                    try:
+                                        mod_sc.record_archive_receipt(ch_d_a, p_sha, file_hashes_a)
+                                    except Exception:
+                                        pass
             if sorted(turn_w) != (srec.get("cur_turn_write_paths") or []):
                 srec["cur_turn_write_paths"] = sorted(turn_w)
                 s_changed = True

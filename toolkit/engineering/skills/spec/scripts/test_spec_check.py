@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+import os
 import subprocess
 import sys
 import tempfile
@@ -121,9 +122,15 @@ class Fixture:
             self.living.write_text(living, encoding="utf-8")
 
     def __enter__(self) -> "Fixture":
+        self._prev_receipts_dir = os.environ.get("TOOLKIT_SPEC_RECEIPTS_DIR")
+        os.environ["TOOLKIT_SPEC_RECEIPTS_DIR"] = str(self.root / ".spec-receipts")
         return self
 
     def __exit__(self, *exc: object) -> None:
+        if self._prev_receipts_dir is None:
+            os.environ.pop("TOOLKIT_SPEC_RECEIPTS_DIR", None)
+        else:
+            os.environ["TOOLKIT_SPEC_RECEIPTS_DIR"] = self._prev_receipts_dir
         self.tmp.cleanup()
 
 
@@ -2642,6 +2649,99 @@ class ActiveHarnessKernelTests(unittest.TestCase):
             idx_p = repo / "specs/index.md"
             idx_p.write_text(idx_p.read_text(encoding="utf-8") + "\n<!-- tamper -->\n", encoding="utf-8")
             self.assertFalse(spec_check.is_verified_spec_index(repo))
+
+    def test_worktree_relative_receipts_monotonic_rollback_block_and_locked_audit(self) -> None:
+        """Regressions for Opus P1-1 (worktree receipts), Opus P1-3 (rollback to S1 blocked), and Carbon P2-2/Opus P2-6 (concurrent locked audit)."""
+        import concurrent.futures
+        import hashlib
+        idx_script = Path(__file__).resolve().with_name("check_indexes.py")
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            repo = base / "main_repo"
+            wt = base / "wt_feat"
+            (repo / "specs").mkdir(parents=True)
+            (repo / "specs/index.md").write_text(
+                "# Specs Index\n\n<!-- check-indexes:start -->\n| Capability | Spec |\n|---|---|\n<!-- check-indexes:end -->\n",
+                encoding="utf-8",
+            )
+            for c in (["git", "init", "-qb", "main"], ["git", "config", "user.email", "t@e.com"], ["git", "config", "user.name", "T"], ["git", "add", "."], ["git", "commit", "-qm", "init"]):
+                subprocess.run(c, cwd=repo, check=True, capture_output=True)
+
+            # 1) Opus P1-1: Merge, audit, index, and archive inside linked git worktree -> main worktree verifies cleanly!
+            subprocess.run(["git", "worktree", "add", "-q", "-b", "feat", str(wt)], cwd=repo, check=True, capture_output=True)
+            ch_wt = wt / "specs/changes/s1-wt"
+            (ch_wt / "specs/comparison").mkdir(parents=True)
+            (ch_wt / "proposal.md").write_text(
+                "# S1 WT\n\n## Why\nDeliver comparison spec inside linked worktree cleanly.\n\n"
+                "## What changes\n- Add comparison.\n\n## Non-goals\n- None\n\n## Decisions needing sign-off\nNone\n",
+                encoding="utf-8",
+            )
+            (ch_wt / "specs/comparison/spec.md").write_text(
+                "# Comparison (Delta)\n\n## Purpose\nCompare runs.\n\n## ADDED Requirements\n\n"
+                "### Requirement: [REQ-CMP-001] Compare\nThe system SHALL compare v1.\n\n"
+                "#### Scenario: s\n- **WHEN** compared\n- **THEN** returns v1\n",
+                encoding="utf-8",
+            )
+            (ch_wt / "tasks.md").write_text("## File Plan\n- [Create] `src/cmp.py`\n\n## 1. Impl\n- [x] 1.1 Compare [REQ-CMP-001] — verify: pytest\n", encoding="utf-8")
+            p1_sha = hashlib.sha256((ch_wt / "proposal.md").read_bytes()).hexdigest()
+            spec_check.merge_change(ch_wt, wt / "specs", write=True, retire=set())
+            self.assertEqual(spec_check.main(["audit", str(wt / "specs")]), 0)
+            subprocess.run([sys.executable, str(idx_script), "--root", str(wt), "--sync"], check=True, capture_output=True)
+            spec_check.record_archive_receipt(ch_wt, p1_sha, {"src/cmp.py": "abc"})
+            arch_wt = wt / "specs/changes/archive/2026-12-25-s1-wt"
+            arch_wt.parent.mkdir(parents=True, exist_ok=True)
+            ch_wt.rename(arch_wt)
+            subprocess.run(["git", "add", "-A"], cwd=wt, check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-qm", "wt s1 done"], cwd=wt, check=True, capture_output=True)
+
+            # Merge feat into main -> main resolves receipts by worktree-relative path!
+            subprocess.run(["git", "merge", "-q", "feat"], cwd=repo, check=True, capture_output=True)
+            main_liv = repo / "specs/comparison/spec.md"
+            h_v1 = hashlib.sha256(main_liv.read_bytes()).hexdigest()
+            self.assertTrue(spec_check.is_verified_merged_living_spec(main_liv, h_v1))
+            self.assertTrue(spec_check.is_verified_audited_living_spec(main_liv, h_v1))
+            self.assertTrue(spec_check.has_merge_receipt_for_change(repo / "specs/changes/s1-wt", proposal_sha256=p1_sha))
+            self.assertIsNotNone(spec_check.get_archive_receipt(repo / "specs/changes/s1-wt", p1_sha))
+            self.assertTrue(spec_check.is_verified_spec_index(repo))
+
+            # 2) Opus P1-3: S2 modifies comparison to v2 -> rolling back to S1's old SHA h_v1 MUST FAIL!
+            ch_s2 = repo / "specs/changes/s2-upd"
+            (ch_s2 / "specs/comparison").mkdir(parents=True)
+            (ch_s2 / "proposal.md").write_text(
+                "# S2 Update\n\n## Why\nUpgrade comparison spec from v1 to v2 cleanly so rollback detection can be verified.\n\n"
+                "## What changes\n- Modify comparison.\n\n## Non-goals\n- None\n\n## Decisions needing sign-off\nNone\n",
+                encoding="utf-8",
+            )
+            (ch_s2 / "specs/comparison/spec.md").write_text(
+                "# Comparison (Delta)\n\n## MODIFIED Requirements\n\n"
+                "### Requirement: [REQ-CMP-001] Compare\nThe system SHALL compare v2.\n\n"
+                "#### Scenario: s\n- **WHEN** compared\n- **THEN** returns v2\n",
+                encoding="utf-8",
+            )
+            (ch_s2 / "tasks.md").write_text("## File Plan\n- [Modify] `src/cmp.py`\n\n## 1. Impl\n- [x] 1.1 Compare [REQ-CMP-001] — verify: pytest\n", encoding="utf-8")
+            spec_check.merge_change(ch_s2, repo / "specs", write=True, retire=set())
+            h_v2 = hashlib.sha256(main_liv.read_bytes()).hexdigest()
+            self.assertNotEqual(h_v1, h_v2)
+            self.assertTrue(spec_check.is_verified_merged_living_spec(main_liv, h_v2))
+            self.assertFalse(spec_check.is_verified_merged_living_spec(main_liv, h_v1), "Rollback to superseded S1 SHA escaped!")
+
+            # 3) Carbon P2-2 / Opus P2-6: 12 concurrent locked audit writes preserve all 12 entries (0 lost updates)
+            cap_files: list[Path] = []
+            for idx_c in range(12):
+                cf = repo / f"specs/cap-{idx_c:02d}/spec.md"
+                cf.parent.mkdir(parents=True, exist_ok=True)
+                cf.write_text(
+                    f"# Cap {idx_c}\n\n## Purpose\nCap {idx_c}.\n\n## Requirements\n\n"
+                    f"### Requirement: [REQ-C{idx_c:02d}-001] Rule\nThe system SHALL run {idx_c}.\n\n"
+                    f"#### Scenario: ok\n- **WHEN** ok\n- **THEN** ok\n",
+                    encoding="utf-8",
+                )
+                cap_files.append(cf)
+            with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
+                list(ex.map(lambda p: spec_check._record_audit_receipts([p]), cap_files))
+            for cf in cap_files:
+                h_cf = hashlib.sha256(cf.read_bytes()).hexdigest()
+                self.assertTrue(spec_check.is_verified_audited_living_spec(cf, h_cf), f"Lost concurrent audit receipt for {cf}")
 
 
 if __name__ == "__main__":

@@ -40,6 +40,7 @@ _CORE_DIGEST_FILES = (
     "install.sh",
     "toolkit/rules/core.md",
     "toolkit/engineering/skills/spec/scripts/spec_check.py",
+    "toolkit/engineering/skills/spec/scripts/check_indexes.py",
     "toolkit/hooks/_harness_common.py",
     "toolkit/hooks/_harness_git.py",
     "toolkit/hooks/_harness_shell.py",
@@ -211,6 +212,17 @@ def _git_in_progress_op(repo_root: Path) -> str | None:
 
 
 def _git_toplevel_prefix(repo_root: Path) -> str:
+    """Return `repo_root` relative to its Git worktree root with 0 subprocesses when `.git` is reachable."""
+    wt = _find_git_worktree_root(repo_root)
+    if wt is not None:
+        top = _safe_resolve(wt)
+        rr = _safe_resolve(repo_root)
+        if top is not None and rr is not None:
+            try:
+                rel = rr.relative_to(top).as_posix()
+                return "" if rel == "." else rel
+            except ValueError:
+                pass
     try:
         r = subprocess.run(["git", "rev-parse", "--show-toplevel"], cwd=repo_root, capture_output=True, text=True, check=False, timeout=2)
         if r.returncode != 0 or not r.stdout.strip():
@@ -429,6 +441,79 @@ def _git_path_existed_in_range(repo_root: Path, base_ref: str, rel_path: str) ->
         return r.returncode == 0 and bool(r.stdout.strip())
     except (OSError, subprocess.SubprocessError):
         return False
+
+
+def _git_archive_commits_in_range(
+    repo_root: Path,
+    base_ref: str,
+    arch_rels: list[str],
+) -> dict[str, str]:
+    """Return `{arch_rel: latest_commit_sha}` for all `arch_rels` in O(1) `git log` calls (batched by archive parent)."""
+    if not arch_rels:
+        return {}
+    prefix = _git_toplevel_prefix(repo_root)
+    prefix_slash = f"{prefix}/" if prefix else ""
+    wanted = {a.rstrip("/") for a in arch_rels if a}
+    parent_dirs = sorted({posixpath.dirname(a) for a in wanted if posixpath.dirname(a)})
+    if not parent_dirs:
+        return {}
+    git_dirs = [f"{prefix_slash}{d}" for d in parent_dirs]
+    rev = f"{base_ref}..HEAD" if base_ref else "HEAD"
+    out: dict[str, str] = {}
+    try:
+        r = subprocess.run(
+            ["git", "-c", "core.quotepath=false", "log", "--format=COMMIT:%H", "--name-only", rev, "--", *git_dirs],
+            cwd=repo_root, capture_output=True, text=True, check=False, timeout=4,
+        )
+        if r.returncode != 0:
+            return out
+        cur_sha = ""
+        for raw_ln in r.stdout.splitlines():
+            ln = raw_ln.strip()
+            if not ln:
+                continue
+            if ln.startswith("COMMIT:"):
+                cur_sha = ln[7:].strip()
+                continue
+            if not cur_sha:
+                continue
+            rel = ln[len(prefix_slash):] if (prefix_slash and ln.startswith(prefix_slash)) else ln
+            for a_rel in wanted:
+                if a_rel in out:
+                    continue
+                if rel == a_rel or rel.startswith(a_rel + "/"):
+                    out[a_rel] = cur_sha
+            if len(out) == len(wanted):
+                break
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return out
+
+
+def _git_commit_blob_oids(repo_root: Path, commit_path_pairs: list[tuple[str, str]]) -> dict[tuple[str, str], str]:
+    """Batch-resolve `(commit_sha, rel_path) -> blob_oid` via ONE `git cat-file --batch-check` call."""
+    if not commit_path_pairs:
+        return {}
+    prefix = _git_toplevel_prefix(repo_root)
+    prefix_slash = f"{prefix}/" if prefix else ""
+    uniq = list(dict.fromkeys(commit_path_pairs))
+    stdin_lines = "".join(f"{sha}:{prefix_slash}{rel}\n" for sha, rel in uniq)
+    out: dict[tuple[str, str], str] = {}
+    try:
+        r = subprocess.run(
+            ["git", "cat-file", "--batch-check"],
+            cwd=repo_root, input=stdin_lines, capture_output=True, text=True, check=False, timeout=4,
+        )
+        if r.returncode != 0:
+            return out
+        lines = r.stdout.splitlines()
+        for pair, ln in zip(uniq, lines):
+            parts = ln.split()
+            if len(parts) >= 2 and parts[1] == "blob":
+                out[pair] = parts[0]
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return out
 
 
 def _emergency_active(repo_root: Path | None, blocked: set[str]) -> bool:

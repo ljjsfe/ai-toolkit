@@ -44,14 +44,47 @@ class ExportChatBundlesTests(unittest.TestCase):
             # Ensure local preference files are NOT leaked by default
             self.assertNotIn("Personal Preferences (`personal.local.md`)", all_bundle_text)
 
-            # Verify zip structure for Claude.ai Skills upload
-            zpath = out_dir / "claude-skills-zips" / "leadership-and-leverage.zip"
-            self.assertTrue(zpath.is_file())
-            with zipfile.ZipFile(zpath) as zf:
-                znames = set(zf.namelist())
-                self.assertIn("leadership-and-leverage/SKILL.md", znames)
-                self.assertIn("leadership-and-leverage/references/campaign-loop.md", znames)
-                self.assertFalse(any(n.endswith(".local.md") or n.endswith(".pyc") for n in znames))
+            # Verify ALL exported zips conform to Claude.ai upload frontmatter schema and exclude test/stray/local files
+            zips_dir = out_dir / "claude-skills-zips"
+            for sk in skills:
+                zp = zips_dir / f"{sk.name}.zip"
+                self.assertTrue(zp.is_file(), f"Missing zip for {sk.name}")
+                with zipfile.ZipFile(zp) as zf:
+                    znames = set(zf.namelist())
+                    self.assertIn(f"{sk.name}/SKILL.md", znames)
+                    self.assertFalse(
+                        any(
+                            Path(n).name.startswith("test_") and n.endswith(".py")
+                            or Path(n).name == ".DS_Store"
+                            or ".local." in Path(n).name
+                            or "__pycache__" in Path(n).parts
+                            or ".pytest_cache" in Path(n).parts
+                            or n.endswith((".pyc", ".pyo"))
+                            for n in znames
+                        ),
+                        f"Stray/test/local file bundled in {sk.name}.zip: {sorted(znames)}",
+                    )
+                    smd_txt = zf.read(f"{sk.name}/SKILL.md").decode("utf-8")
+                    m_fm = ecb._FM_RE.match(smd_txt)
+                    self.assertIsNotNone(m_fm, f"Missing frontmatter in {sk.name}.zip")
+                    top_keys = [
+                        ln.split(":", 1)[0].strip()
+                        for ln in m_fm.group(1).splitlines()  # type: ignore[union-attr]
+                        if ln and not ln[0].isspace() and ":" in ln and not ln.lstrip().startswith("#")
+                    ]
+                    self.assertTrue(
+                        set(top_keys).issubset(ecb._CLAUDE_ALLOWED_FM_KEYS),
+                        f"Disallowed Claude.ai frontmatter keys in {sk.name}.zip: {top_keys}",
+                    )
+                    self.assertIn("name", top_keys)
+                    self.assertIn("description", top_keys)
+                    if not sk.vendored:
+                        self.assertIn("metadata", top_keys)
+
+            # Re-running with include_zips=False MUST clear stale claude-skills-zips/ directory
+            summary_no_zips = ecb.export_bundles(out_dir, include_zips=False, include_local=False)
+            self.assertEqual(summary_no_zips["zips_exported"], 0)
+            self.assertFalse(zips_dir.exists(), "Stale claude-skills-zips/ survived --no-zips")
 
 
 if __name__ == "__main__":

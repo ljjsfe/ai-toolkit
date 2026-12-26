@@ -96,6 +96,9 @@ from _harness_git import (  # noqa: E402
     _emergency_active,
     _filter_external_working_tree_files,
     _git_all_refs,
+    _git_archive_commits_in_range,
+    _git_blob_sha1,
+    _git_commit_blob_oids,
     _git_committed_files_since,
     _git_common_dir_path,
     _git_current_branch,
@@ -770,7 +773,7 @@ def _is_run_tool(name: str) -> bool:
 
 # ---- Positive-evidence shell verification & shared-IR write analysis -----------------------
 
-def _archive_segment_kind(seg: str) -> str:
+def _archive_segment_kind(seg: str, cwd: Path | None = None) -> str:
     """Return 'mv' for `mv`/`git mv` into `changes/archive/`, 'mkdir' for `mkdir -p .../changes/archive`, else ''."""
     if "archive" not in seg:
         return ""
@@ -778,21 +781,29 @@ def _archive_segment_kind(seg: str) -> str:
     if not toks:
         return ""
     prog = Path(toks[0]).name
+    eff_cwd = cwd
     if prog == "git":
-        sub = _git_subcommand_with_cwd(toks, None)
+        sub = _git_subcommand_with_cwd(toks, cwd)
         if not sub or sub[0] != "mv":
             return ""
-        args = sub[1]
+        args, eff_cwd = sub[1], sub[2]
     elif prog in ("mv", "mkdir"):
         args = toks[1:]
     else:
         return ""
     pos = _non_flag_args(args)
+
+    def _norm_arch_arg(raw_p: str) -> str:
+        exp = _expand_tilde(raw_p)
+        if eff_cwd is not None and not Path(exp).is_absolute():
+            return posixpath.normpath((eff_cwd / exp).as_posix())
+        return posixpath.normpath(exp)
+
     if prog == "mkdir":
-        return "mkdir" if pos and all(re.search(r"(?:^|/)(?:openspec/|specs/)?changes/archive(?:/|$)", p) for p in pos) else ""
+        return "mkdir" if pos and all(re.search(r"(?:^|/)(?:openspec/|specs/)?changes/archive(?:/|$)", _norm_arch_arg(p)) for p in pos) else ""
     if len(pos) < 2:
         return ""
-    src, dst = pos[-2], pos[-1]
+    src, dst = _norm_arch_arg(pos[-2]), _norm_arch_arg(pos[-1])
     if re.search(r"(?:^|/)(?:openspec/|specs/)?changes/(?!archive(?:/|$))[^/\s]+/?$", src) and re.search(
         r"(?:^|/)(?:openspec/|specs/)?changes/archive(?:/|$)", dst
     ):
@@ -1010,7 +1021,7 @@ def _is_verification_segment(
         return False
     if seg_writes and any(m != "archive" for m, _ in seg_writes):
         return False
-    if "archive" in clean and _archive_segment_kind(clean):
+    if "archive" in clean and _archive_segment_kind(clean, Path(cwd_s) if cwd_s else None):
         return False
     if ("spec_check.py" in clean or "check_indexes.py" in clean) and _match_spec_tool_segment(clean) is not None:
         return False
@@ -1411,7 +1422,8 @@ def _is_doc_only_write_entry(entry: dict[str, object]) -> bool:
 
 def _entry_writes(entry: dict[str, object]) -> bool:
     seg_c = str(entry.get("seg_clean") or "")
-    if "archive" in seg_c and _archive_segment_kind(seg_c):
+    ent_cwd = entry.get("cwd") if isinstance(entry.get("cwd"), Path) else None
+    if "archive" in seg_c and _archive_segment_kind(seg_c, ent_cwd):
         return False
     fw = _entry_filtered_writes(entry)
     if fw and any(
@@ -2169,7 +2181,8 @@ def _cmd_verifier_kind(cmd: str, cwd: Path | None, repo_root: Path | None, _dept
             strong_tail = True
             script_tail = False
             continue
-        if _archive_segment_kind(seg_c) or _match_spec_tool_segment(seg_c) is not None:
+        ent_cwd_v = ent.get("cwd") if isinstance(ent.get("cwd"), Path) else (Path(cwd_s) if cwd_s else None)
+        if _archive_segment_kind(seg_c, ent_cwd_v) or _match_spec_tool_segment(seg_c) is not None:
             continue
         if prog in _PURE_PREFIX_SHELL_BUILTINS or _is_strictly_readonly_shell_cmd(seg_s) or _is_doc_only_write_entry(ent):
             continue
@@ -2839,7 +2852,8 @@ def _eval_verification_state(
                                 continue
                             sc_c = str(e_c.get("seg_clean") or "").strip()
                             ss_c = str(e_c.get("seg") or "")
-                            if _archive_segment_kind(sc_c) or _match_spec_tool_segment(sc_c) is not None:
+                            ec_cwd = e_c.get("cwd") if isinstance(e_c.get("cwd"), Path) else c_p
+                            if _archive_segment_kind(sc_c, ec_cwd) or _match_spec_tool_segment(sc_c) is not None:
                                 continue
                             toks_c = _unwrap_transparent_runners([str(t) for t in (e_c.get("tokens") or [])])
                             prog_c = Path(toks_c[0]).name if toks_c else ""
@@ -3522,9 +3536,21 @@ def _parse_spec_tool_segment(seg: str) -> tuple[str, list[str], list[str], list[
     pos_paths: list[str] = []
     specs_paths: list[str] = []
     opt_paths: list[str] = []
+    collections: list[str] = []
     i = 0
     while i < len(rest):
         t = rest[i]
+        if script_name == "check_indexes.py" and t == "--collection":
+            if i + 1 < len(rest):
+                collections.append(rest[i + 1])
+                i += 2
+                continue
+            i += 1
+            continue
+        if script_name == "check_indexes.py" and t.startswith("--collection="):
+            collections.append(t.split("=", 1)[1])
+            i += 1
+            continue
         if t in _SPEC_PATH_VALUE_FLAGS:
             if i + 1 < len(rest):
                 (specs_paths if t == "--specs" else opt_paths).append(rest[i + 1])
@@ -3549,6 +3575,8 @@ def _parse_spec_tool_segment(seg: str) -> tuple[str, list[str], list[str], list[
             pos_paths.append(t)
         i += 1
     if script_name == "check_indexes.py":
+        if collections and not any(c.strip().strip("/") in ("specs", "openspec/specs") for c in collections):
+            return None
         return "check_indexes", pos_paths, specs_paths, opt_paths
     if subcmd in ("validate", "drift", "audit", "status", "overlap", "init"):
         return subcmd, pos_paths, specs_paths, opt_paths
@@ -3664,31 +3692,41 @@ def _verified_archived_change_info(
     reconciled_archives: dict[str, str] | None = None,
     same_turn_created_proposals: set[str] | None = None,
     guard_archived_proposals: set[str] | None = None,
-) -> tuple[bool, set[str], bool]:
+    baseline_changes_tree: set[str] | None = None,
+    baseline_archive_dirs: set[str] | None = None,
+) -> tuple[bool, set[str], bool, dict[str, str]]:
     rr = _safe_resolve(repo_root)
     ra = _safe_resolve(arch_ch) if arch_ch.exists() else arch_ch
     if rr is None or ra is None:
-        return False, set(), False
+        return False, set(), False, {}
     try:
         arch_rel = ra.relative_to(rr).as_posix() if arch_ch.exists() else arch_ch.relative_to(repo_root).as_posix()
     except ValueError:
-        return False, set(), False
+        return False, set(), False, {}
     m_ar = re.match(r"^((?:openspec/|specs/)?changes)/archive/([^/]+)$", arch_rel, re.I)
     if not m_ar or not arch_ch.is_dir():
-        return False, set(), False
+        return False, set(), False, {}
     ch_root, arch_name = m_ar.group(1), m_ar.group(2)
-    if baseline_head and _git_ls_tree_ref(repo_root, baseline_head, arch_rel):
-        return False, set(), False
+    # Fast path: previously reconciled archive verified by directory digest (0 git calls).
+    # When not archived in this turn, return empty FP so prior archived files cannot be mutated freely in later turns!
     if reconciled_archives and arch_rel in reconciled_archives:
         cur_dig = _archive_dir_digest(arch_ch)
         if cur_dig and cur_dig == reconciled_archives.get(arch_rel):
-            return True, _change_declared_files(arch_ch), False
-        return False, set(), False
+            return True, (_change_declared_files(arch_ch) if from_turn_mv else set()), False, {}
+        return False, set(), False, {}
+    if baseline_head:
+        in_base_arch = (
+            (arch_rel in baseline_archive_dirs)
+            if baseline_archive_dirs is not None
+            else bool(_git_ls_tree_ref(repo_root, baseline_head, arch_rel))
+        )
+        if in_base_arch:
+            return False, set(), False, {}
     prop = arch_ch / "proposal.md"
     if not prop.is_file() or _proposal_has_open_decisions(prop):
-        return False, set(), False
+        return False, set(), False, {}
     if _check_archived_change_completeness([arch_ch], repo_root):
-        return False, set(), False
+        return False, set(), False, {}
 
     stripped_slug = re.sub(r"^\d{4}-\d{2}-\d{2}-", "", arch_name)
     cand_slugs = [stripped_slug] + ([arch_name] if arch_name != stripped_slug else [])
@@ -3698,7 +3736,10 @@ def _verified_archived_change_info(
             orig_rel = f"{ch_root}/{slug}"
             if (repo_root / orig_rel).exists():
                 continue
-            if _git_show_ref(repo_root, baseline_head, f"{orig_rel}/proposal.md") is None:
+            prop_rel = f"{orig_rel}/proposal.md"
+            if baseline_changes_tree is not None and prop_rel not in baseline_changes_tree:
+                continue
+            if _git_show_ref(repo_root, baseline_head, prop_rel) is None:
                 continue
             with tempfile.TemporaryDirectory() as td:
                 tmp_ch = Path(td) / slug
@@ -3716,11 +3757,11 @@ def _verified_archived_change_info(
                             dst_t.write_text(txt, encoding="utf-8")
                 declared = _change_declared_files(tmp_ch)
             if declared:
-                return True, declared, False
+                return True, declared, False, {}
             meta_txt = _git_show_ref(repo_root, baseline_head, f"{orig_rel}/.openspec.yaml") or ""
             meta = _parse_yaml_simple_exact(meta_txt)
             if meta.get("legacy_unscoped") is True:
-                return True, set(), True
+                return True, set(), True, {}
             max_lim = 24
             try:
                 if meta.get("max_deltas") is not None:
@@ -3732,7 +3773,7 @@ def _verified_archived_change_info(
                 len(re.findall(r"(?m)^\s*###\s+Requirement\s*:", _strip_markdown_fences(_git_show_ref(repo_root, baseline_head, sf) or "")))
                 for sf in spec_files
             )
-            return True, set(), (base_reqs > max_lim or len(spec_files) > 4)
+            return True, set(), (base_reqs > max_lim or len(spec_files) > 4), {}
 
     for slug in cand_slugs:
         orig_rel = f"{ch_root}/{slug}"
@@ -3741,9 +3782,9 @@ def _verified_archived_change_info(
         if (f"{orig_rel}/proposal.md" in baseline_dirty) or (from_turn_mv and not baseline_head):
             declared = _change_declared_files(arch_ch)
             if declared:
-                return True, declared, False
+                return True, declared, False, {}
             fp_mode = mod.file_plan_status(arch_ch, repo_root=repo_root) if (mod and hasattr(mod, "file_plan_status")) else "degraded_single_file"
-            return True, set(), fp_mode == "disabled_legacy"
+            return True, set(), fp_mode == "disabled_legacy", {}
 
     same_turn_set = same_turn_created_proposals or set()
     guard_arch = guard_archived_proposals or set()
@@ -3753,7 +3794,18 @@ def _verified_archived_change_info(
         if (repo_root / orig_rel).exists() or orig_rel in same_turn_set or slug in same_turn_set:
             continue
         has_delta = (arch_ch / "specs").is_dir() and any((arch_ch / "specs").rglob("spec.md"))
+        mv_file_hashes: dict[str, str] = {}
         prior_active = from_turn_mv
+        if not prior_active and arch_prop_sha and mod is not None and hasattr(mod, "get_archive_receipt"):
+            try:
+                arec = mod.get_archive_receipt(repo_root / orig_rel, arch_prop_sha)
+            except Exception:
+                arec = None
+            if isinstance(arec, dict):
+                prior_active = True
+                fhs = arec.get("file_hashes")
+                if isinstance(fhs, dict):
+                    mv_file_hashes = {str(k): str(v) for k, v in fhs.items() if isinstance(k, str) and isinstance(v, str)}
         if not prior_active and arch_prop_sha and guard_arch:
             prior_active = (f"{orig_rel}:{arch_prop_sha}" in guard_arch) or (f"{slug}:{arch_prop_sha}" in guard_arch)
         if not prior_active and has_delta and mod is not None and hasattr(mod, "has_merge_receipt_for_change"):
@@ -3776,8 +3828,8 @@ def _verified_archived_change_info(
             except OSError:
                 has_done_task = False
         if has_delta or (meta.get("skip_specs") is True and has_done_task):
-            return True, _change_declared_files(arch_ch), False
-    return False, set(), False
+            return True, _change_declared_files(arch_ch), False, mv_file_hashes
+    return False, set(), False, {}
 
 
 def _archived_meta_matches(repo_root: Path, rel: str, before: dict[str, object]) -> bool:
@@ -3860,11 +3912,12 @@ def _check_reconciled_file_plan_and_tier0(
     active_changes: list[Path],
     baseline_head: str,
     reconciled_prod: dict[str, str],
-    archived_approved_fp: set[str],
+    turn_archived_fp: set[str],
     archived_brownfield_ok: bool,
     archive_mv_dests: list[Path] | None,
     mod: object | None,
     same_turn_created_proposals: set[str] | None = None,
+    hist_archived_verified_rels: set[str] | None = None,
 ) -> str | None:
     approved_fp_union: set[str] = set()
     in_progress_fp_slugs: list[str] = []
@@ -3926,11 +3979,15 @@ def _check_reconciled_file_plan_and_tier0(
             elif has_open_tasks:
                 degraded_undeclared_slugs.append(ch.name)
 
+    hist_ok = hist_archived_verified_rels or set()
+
     def _is_already_reconciled(rel: str) -> bool:
+        if rel in hist_ok:
+            return True
         h = _file_sha256(repo_root / rel)
         return bool(reconciled_prod.get(rel) and h == reconciled_prod.get(rel))
 
-    effective_approved_fp = approved_fp_union | archived_approved_fp
+    effective_approved_fp = approved_fp_union | (turn_archived_fp if archive_mv_dests else set())
     if locked_fp_by_slug:
         for slug_u, dec_u, is_st, reason_u in locked_fp_by_slug:
             hit_u = sorted(
@@ -3953,7 +4010,7 @@ def _check_reconciled_file_plan_and_tier0(
                 continue
             if not (_is_prod_source_path(rel, repo_root=repo_root) or _is_structural_boundary(rel)):
                 continue
-            if archived_approved_fp and _file_plan_matches(rel, archived_approved_fp):
+            if turn_archived_fp and _file_plan_matches(rel, turn_archived_fp):
                 continue
             if not _file_plan_matches(rel, approved_fp_union):
                 unlisted.append(rel)
@@ -3970,7 +4027,7 @@ def _check_reconciled_file_plan_and_tier0(
         for rel in sorted(newly_dirty):
             if _is_already_reconciled(rel):
                 continue
-            if archived_approved_fp and _file_plan_matches(rel, archived_approved_fp):
+            if turn_archived_fp and _file_plan_matches(rel, turn_archived_fp):
                 continue
             if approved_fp_union and _file_plan_matches(rel, approved_fp_union):
                 continue
@@ -3995,7 +4052,7 @@ def _check_reconciled_file_plan_and_tier0(
                     new_txt = None
                 if old_txt is not None and new_txt is not None and old_txt == new_txt:
                     eff_count = 1
-        max_unreconciled = 0 if (open_dec_slugs or (archive_mv_dests and archived_approved_fp and not archived_brownfield_ok)) else 1
+        max_unreconciled = 0 if (open_dec_slugs or (archive_mv_dests and turn_archived_fp and not archived_brownfield_ok)) else 1
         if eff_count > max_unreconciled and not (archived_brownfield_ok and not active_changes):
             ctx_lbl = (
                 f"active {', '.join(f'`changes/{s}/`' for s in open_dec_slugs)} still has unchecked `[DEC-NN]` sign-off item(s)"
@@ -4075,6 +4132,76 @@ def _unchanged_baseline_dirty(
     }
 
 
+def _path_covered_by_targets(target_file: Path, targets: list[Path]) -> bool:
+    tf = _safe_resolve(target_file) or target_file
+    for t in targets:
+        rt = _safe_resolve(t) or t
+        if tf == rt:
+            return True
+        try:
+            tf.relative_to(rt)
+            return True
+        except ValueError:
+            pass
+    return False
+
+
+def _living_audit_and_index_ok(
+    repo_root: Path,
+    living_rels: list[str],
+    mod: object | None,
+    *,
+    last_audit: float,
+    last_index_check: float,
+    audit_targets: list[Path] | None = None,
+) -> tuple[bool, bool]:
+    """Authoritatively verify audit & spec-index coverage via SHA-256 receipts (with target-checked fallback for simulated transcripts)."""
+    has_audit_store = bool(mod is not None and hasattr(mod, "has_audit_receipts_store") and mod.has_audit_receipts_store(repo_root))
+    targets = audit_targets or []
+    audit_ok = True
+    for r in living_rels:
+        liv_p = repo_root / r
+        cur_h = _file_sha256(liv_p) or "__DELETED__"
+        if cur_h == "__DELETED__":
+            if last_audit < 0:
+                audit_ok = False
+                break
+            continue
+        if mod is not None and hasattr(mod, "is_verified_audited_living_spec"):
+            try:
+                if mod.is_verified_audited_living_spec(liv_p, cur_h):
+                    continue
+            except Exception:
+                pass
+        if last_audit < 0:
+            audit_ok = False
+            break
+        if targets and not _path_covered_by_targets(liv_p, targets):
+            audit_ok = False
+            break
+        if has_audit_store:
+            audit_ok = False
+            break
+        if mod is not None and hasattr(mod, "audit_living") and liv_p.is_file():
+            try:
+                if mod.audit_living(liv_p):
+                    audit_ok = False
+                    break
+            except Exception:
+                pass
+
+    index_ok = True
+    if _has_spec_index(repo_root):
+        has_idx_store = bool(mod is not None and hasattr(mod, "has_index_receipts_store") and mod.has_index_receipts_store(repo_root))
+        if mod is not None and hasattr(mod, "is_verified_spec_index") and bool(mod.is_verified_spec_index(repo_root)):
+            index_ok = True
+        elif last_index_check >= 0 and not has_idx_store:
+            index_ok = True
+        else:
+            index_ok = False
+    return audit_ok, index_ok
+
+
 def _git_reconcile_block_reason(
     repo_root: Path,
     session_id: str,
@@ -4090,6 +4217,7 @@ def _git_reconcile_block_reason(
     require_living_audit: bool = True,
     turn_ran_any_tool: bool = True,
     cur_turn_fp: str = "",
+    audit_targets: list[Path] | None = None,
     state_sink: dict[str, object] | None = None,
 ) -> tuple[str | None, bool, dict[str, str]]:
     """Stop-time ground-truth git reconciliation against guard_check's session baseline."""
@@ -4191,6 +4319,13 @@ def _git_reconcile_block_reason(
         if LIVING_SPEC_PATH_RE.match(r)
         and (not reconciled_living.get(r) or (_file_sha256(repo_root / r) or "__DELETED__") != reconciled_living.get(r))
     ]
+    if dirty_living:
+        a_ok_all, i_ok_all = _living_audit_and_index_ok(
+            repo_root, dirty_living, mod,
+            last_audit=last_audit, last_index_check=last_index_check, audit_targets=audit_targets,
+        )
+        if state_sink is not None:
+            state_sink["living_audit_verified"] = bool(a_ok_all and i_ok_all)
     if dirty_living and last_merge_write < 0:
         merged_living = srec.get("merged_living_hashes") if isinstance(srec.get("merged_living_hashes"), dict) else {}
 
@@ -4216,9 +4351,6 @@ def _git_reconcile_block_reason(
                             continue
                         if mrec.get("merged_sha256") == cur_h:
                             return True
-                        known_m = mrec.get("known_merged_shas")
-                        if isinstance(known_m, list) and cur_h in known_m:
-                            return True
             return False
 
         unmerged_dirty_living = [r for r in dirty_living if not _is_prior_merged_living(r)]
@@ -4228,31 +4360,12 @@ def _git_reconcile_block_reason(
                 f"Ground-truth git check blocked: living spec(s) {', '.join(f'`{x}`' for x in unmerged_dirty_living)} "
                 f"were modified directly while active change(s) ({slugs}) are in flight without `spec_check.py merge --write`."
             )
-        if require_living_audit:
-            def _is_prior_audited_living(rel_liv: str) -> bool:
-                cur_h = _file_sha256(repo_root / rel_liv) or "__DELETED__"
-                if mod is not None and hasattr(mod, "is_verified_audited_living_spec") and cur_h != "__DELETED__":
-                    try:
-                        return bool(mod.is_verified_audited_living_spec(repo_root / rel_liv, cur_h))
-                    except Exception:
-                        return False
-                return False
+        if require_living_audit and not (a_ok_all and i_ok_all):
+            return _block(ARCHIVE_AUDIT_REASON if (dirty_living and not unmerged_dirty_living) else LIVING_SPEC_AUDIT_REASON)
 
-            need_audit = last_audit < 0 and any(not _is_prior_audited_living(r) for r in dirty_living)
-            need_index = False
-            if _has_spec_index(repo_root) and last_index_check < 0:
-                idx_verified = (
-                    not need_audit
-                    and mod is not None
-                    and hasattr(mod, "is_verified_spec_index")
-                    and bool(mod.is_verified_spec_index(repo_root))
-                )
-                need_index = not idx_verified
-            if need_audit or need_index:
-                return _block(ARCHIVE_AUDIT_REASON if (dirty_living and not unmerged_dirty_living) else LIVING_SPEC_AUDIT_REASON)
-
-    # Verify any newly created archive directories
-    archived_approved_fp: set[str] = set()
+    # Verify any newly created archive directories (O(1) batched baseline tree + commit blob lookup)
+    turn_archived_fp: set[str] = set()
+    hist_archive_candidates: list[tuple[str, set[str], dict[str, str]]] = []
     archived_brownfield_ok = False
     verified_archive_digests: dict[str, str] = {}
     seen_arch: set[Path] = set()
@@ -4274,18 +4387,45 @@ def _git_reconcile_block_reason(
         str(x) for x in (srec.get("guard_archived_proposals") or []) if isinstance(x, str)
     }
     rr_res = _safe_resolve(repo_root)
+    baseline_changes_tree: set[str] | None = None
+    baseline_archive_dirs: set[str] | None = None
+    if baseline_head and recently_archived:
+        need_base_tree = False
+        ch_roots_seen: set[str] = set()
+        for arch_ch_q, _ in recently_archived:
+            ra_q = _safe_resolve(arch_ch_q) if arch_ch_q.exists() else arch_ch_q
+            try:
+                arel_q = ra_q.relative_to(rr_res).as_posix() if (ra_q and rr_res) else arch_ch_q.relative_to(repo_root).as_posix()
+            except ValueError:
+                continue
+            m_q = re.match(r"^((?:openspec/|specs/)?changes)/archive/[^/]+$", arel_q, re.I)
+            if m_q and arel_q not in reconciled_archives:
+                need_base_tree = True
+                ch_roots_seen.add(m_q.group(1))
+        if need_base_tree:
+            baseline_changes_tree = set()
+            baseline_archive_dirs = set()
+            for cr_s in sorted(ch_roots_seen):
+                for p_b in _git_ls_tree_ref(repo_root, baseline_head, cr_s):
+                    baseline_changes_tree.add(p_b)
+                    m_ba = re.match(r"^((?:openspec/|specs/)?changes/archive/[^/]+)/", p_b, re.I)
+                    if m_ba:
+                        baseline_archive_dirs.add(m_ba.group(1))
+
     for arch_ch, from_mv in recently_archived:
-        v_ok, v_fp, v_bf = _verified_archived_change_info(
+        v_ok, v_fp, v_bf, mv_fhs = _verified_archived_change_info(
             repo_root, baseline_head, baseline, arch_ch, mod,
             from_turn_mv=from_mv,
             reconciled_archives=reconciled_archives,
             same_turn_created_proposals=same_turn_created_proposals,
             guard_archived_proposals=guard_archived_proposals,
+            baseline_changes_tree=baseline_changes_tree,
+            baseline_archive_dirs=baseline_archive_dirs,
         )
         if v_ok:
-            archived_approved_fp.update(v_fp)
             archived_brownfield_ok = archived_brownfield_ok or v_bf
             ra = _safe_resolve(arch_ch)
+            arch_rel_s = ""
             if ra is not None and rr_res is not None:
                 try:
                     arch_rel_s = ra.relative_to(rr_res).as_posix()
@@ -4294,6 +4434,10 @@ def _git_reconcile_block_reason(
                         verified_archive_digests[arch_rel_s] = dig
                 except ValueError:
                     pass
+            if from_mv:
+                turn_archived_fp.update(v_fp)
+            elif v_fp and arch_rel_s:
+                hist_archive_candidates.append((arch_rel_s, v_fp, mv_fhs))
         elif baseline_head and not from_mv:
             ra = _safe_resolve(arch_ch) if arch_ch.exists() else None
             try:
@@ -4305,10 +4449,66 @@ def _git_reconcile_block_reason(
                 "directly without archiving an active change. Revert archive tampering."
             )
 
+    # Bind historical (non-current-turn) archived File Plans strictly to the exact file bytes at archive time!
+    hist_archived_verified_rels: set[str] = set()
+    if hist_archive_candidates:
+        unrec_prod_rels = [
+            rel for rel in sorted(newly_dirty)
+            if (_is_prod_source_path(rel, repo_root=repo_root) or _is_structural_boundary(rel) or _is_high_signal_sync_path(rel))
+            and not (reconciled_prod.get(rel) and _file_sha256(repo_root / rel) == reconciled_prod.get(rel))
+        ]
+        if unrec_prod_rels:
+            arch_commits = _git_archive_commits_in_range(
+                repo_root, baseline_head, [a_rel for a_rel, _, _ in hist_archive_candidates]
+            )
+            commit_pairs: list[tuple[str, str]] = []
+            cand_matches: list[tuple[str, str, dict[str, str], list[str]]] = []
+            for a_rel, decl_fp, mv_fhs in hist_archive_candidates:
+                matched = [r for r in unrec_prod_rels if _file_plan_matches(r, decl_fp)]
+                if not matched:
+                    continue
+                a_sha = arch_commits.get(a_rel, "")
+                cand_matches.append((a_rel, a_sha, mv_fhs, matched))
+                if a_sha:
+                    for r in matched:
+                        commit_pairs.append((a_sha, r))
+            blob_map = _git_commit_blob_oids(repo_root, commit_pairs) if commit_pairs else {}
+            cur_blob_cache: dict[str, str] = {}
+            cur_sha_cache: dict[str, str] = {}
+            for _, a_sha, mv_fhs, matched in cand_matches:
+                for r in matched:
+                    if r in hist_archived_verified_rels:
+                        continue
+                    p_r = repo_root / r
+                    if a_sha:
+                        exp_blob = blob_map.get((a_sha, r))
+                        if exp_blob is not None:
+                            cb = cur_blob_cache.get(r)
+                            if cb is None:
+                                cb = _git_blob_sha1(p_r)
+                                cur_blob_cache[r] = cb
+                            if cb and cb == exp_blob:
+                                hist_archived_verified_rels.add(r)
+                                continue
+                        elif not p_r.exists():
+                            hist_archived_verified_rels.add(r)
+                            continue
+                    elif mv_fhs.get(r):
+                        cs = cur_sha_cache.get(r)
+                        if cs is None:
+                            cs = _file_sha256(p_r)
+                            cur_sha_cache[r] = cs
+                        if cs and cs == mv_fhs.get(r):
+                            hist_archived_verified_rels.add(r)
+                            continue
+    if state_sink is not None and hist_archived_verified_rels:
+        state_sink["verified_hist_prod"] = set(hist_archived_verified_rels)
+
     fp_err = _check_reconciled_file_plan_and_tier0(
         repo_root, newly_dirty, active_changes, baseline_head,
-        reconciled_prod, archived_approved_fp, archived_brownfield_ok, archive_mv_dests, mod,
+        reconciled_prod, turn_archived_fp, archived_brownfield_ok, archive_mv_dests, mod,
         same_turn_created_proposals=same_turn_created_proposals,
+        hist_archived_verified_rels=hist_archived_verified_rels,
     )
     if fp_err:
         return _block(fp_err)
@@ -4320,9 +4520,7 @@ def _git_reconcile_block_reason(
         if reconciled_prod.get(rel) and h == reconciled_prod.get(rel):
             continue
         if (
-            archived_approved_fp
-            and rel not in cur_dirty
-            and _file_plan_matches(rel, archived_approved_fp)
+            rel in hist_archived_verified_rels
             and not (active_fp_union and _file_plan_matches(rel, active_fp_union))
         ):
             continue
@@ -4355,7 +4553,13 @@ def _living_spec_hashes_on_disk(repo_root: Path) -> dict[str, str]:
     return out
 
 
-def _living_specs_already_reconciled(repo_root: Path | None, session_id: str) -> bool:
+def _living_specs_already_reconciled(
+    repo_root: Path | None,
+    session_id: str,
+    *,
+    newly_dirty_hint: object = None,
+    archive_mv_dests: list[Path] | None = None,
+) -> bool:
     if repo_root is None or not session_id:
         return False
     srec = _read_guard_session_receipt(repo_root, session_id)
@@ -4368,16 +4572,40 @@ def _living_specs_already_reconciled(repo_root: Path | None, session_id: str) ->
             return _living_spec_hashes_on_disk(repo_root) == rec_liv
         return False
     baseline = {str(x) for x in (srec.get("baseline_dirty") or []) if isinstance(x, str)}
-    dirty_liv = [rel for rel in (cur_dirty - baseline) if LIVING_SPEC_PATH_RE.match(rel)]
-    if dirty_liv:
-        mod = _load_spec_check()
-        if (
-            mod is not None
-            and hasattr(mod, "is_verified_audited_living_spec")
-            and all(
-                (h := _file_sha256(repo_root / rel)) and mod.is_verified_audited_living_spec(repo_root / rel, h)
-                for rel in dirty_liv
+    if isinstance(newly_dirty_hint, set):
+        session_paths = newly_dirty_hint
+    else:
+        baseline_head = str(srec.get("baseline_head") or "").strip()
+        committed_since: set[str] = set()
+        if baseline_head:
+            committed_since, _ = _git_committed_files_since(
+                repo_root, baseline_head,
+                baseline_refs=srec.get("baseline_refs") if isinstance(srec.get("baseline_refs"), dict) else None,
+                external_commit_shas=srec.get("external_commit_shas") if isinstance(srec.get("external_commit_shas"), list) else None,
+                baseline_ts=int(srec.get("baseline_ts") or 0),
             )
+        session_paths = (cur_dirty - baseline) | committed_since
+    dirty_liv = [rel for rel in sorted(session_paths) if LIVING_SPEC_PATH_RE.match(rel)]
+    mod = _load_spec_check()
+    check_liv_paths: list[Path] = [repo_root / rel for rel in dirty_liv]
+    seen_lp: set[Path] = {_safe_resolve(p) or p for p in check_liv_paths}
+    if archive_mv_dests and mod is not None and hasattr(mod, "find_deltas") and hasattr(mod, "_find_living_spec_for_change"):
+        for ad in archive_mv_dests:
+            if not ad.is_dir():
+                continue
+            try:
+                for cap_name, _ in mod.find_deltas(ad, []):
+                    lp = mod._find_living_spec_for_change(ad, cap_name, repo_root)
+                    if lp is not None and lp.is_file():
+                        rlp = _safe_resolve(lp) or lp
+                        if rlp not in seen_lp:
+                            seen_lp.add(rlp)
+                            check_liv_paths.append(lp)
+            except Exception:
+                continue
+    if check_liv_paths and mod is not None and hasattr(mod, "is_verified_audited_living_spec"):
+        if (
+            all((h := _file_sha256(lp)) and mod.is_verified_audited_living_spec(lp, h) for lp in check_liv_paths)
             and (
                 not _has_spec_index(repo_root)
                 or (hasattr(mod, "is_verified_spec_index") and bool(mod.is_verified_spec_index(repo_root)))
@@ -4476,6 +4704,8 @@ def _persist_reconciled_git_state(
     if persist_paths:
         _prime_git_ignored_cache(repo_root, persist_paths)
     rec_liv_prev = srec.get("reconciled_living_hashes") if isinstance(srec.get("reconciled_living_hashes"), dict) else {}
+    verified_hist_prod = reconciled_state.get("verified_hist_prod") if isinstance(reconciled_state, dict) else None
+    hist_prod_set = verified_hist_prod if isinstance(verified_hist_prod, set) else set()
     for rel in persist_paths:
         h = _file_sha256(repo_root / rel)
         if LIVING_SPEC_PATH_RE.match(rel):
@@ -4486,7 +4716,7 @@ def _persist_reconciled_git_state(
                 liv_updates[rel] = liv_h
             elif rec_liv_prev.get(rel) != liv_h:
                 clear_liv_ok = True
-        elif h and include_prod and (_is_prod_source_path(rel, repo_root=repo_root) or _is_high_signal_sync_path(rel)):
+        elif h and (include_prod or rel in hist_prod_set) and (_is_prod_source_path(rel, repo_root=repo_root) or _is_high_signal_sync_path(rel) or _is_structural_boundary(rel)):
             prod_updates[rel] = h
     if verified_archives:
         for arch_rel, dig in verified_archives.items():
@@ -4907,6 +5137,7 @@ def _scan_turn_harness_events(entries: list[dict], cwd: str | None) -> dict[str,
         "last_archive_mv": -1.0,
         "archive_mv_dests": [],
         "last_audit": -1.0,
+        "audit_targets": [],
         "last_index_check": -1.0,
         "last_spec_drift": -1.0,
         "last_sync_edit": -1.0,
@@ -5092,7 +5323,7 @@ def _scan_turn_harness_events(entries: list[dict], cwd: str | None) -> dict[str,
                 prev_sep, prev_was_false = sep_after, False
                 continue
 
-            arch_kind = _archive_segment_kind(seg_clean)
+            arch_kind = _archive_segment_kind(seg_clean, cur_cwd)
             if arch_kind == "mv":
                 dest_p: Path | None = None
                 for cand_cwd in (cur_cwd, cwd_path, repo_root):
@@ -5159,6 +5390,12 @@ def _scan_turn_harness_events(entries: list[dict], cwd: str | None) -> dict[str,
                     if spec_kind in key_map:
                         k = key_map[spec_kind]
                         st[k] = max(st[k], seg_step)
+                        if spec_kind == "audit":
+                            a_ps = _resolve_spec_paths(pos_ps)
+                            if a_ps:
+                                st["audit_targets"].extend(a_ps)
+                            elif cur_cwd is not None:
+                                st["audit_targets"].append(cur_cwd)
                 prev_sep, prev_was_false = sep_after, False
                 continue
 
@@ -5290,6 +5527,7 @@ def active_harness_block_reason(
     last_archive_mv = float(st["last_archive_mv"])
     archive_mv_dests: list[Path] = st["archive_mv_dests"]
     last_audit = float(st["last_audit"])
+    audit_targets: list[Path] = st["audit_targets"]
     last_index_check = float(st["last_index_check"])
     last_spec_drift = float(st["last_spec_drift"])
     last_sync_edit = float(st["last_sync_edit"])
@@ -5371,8 +5609,11 @@ def active_harness_block_reason(
             require_living_audit=claiming,
             turn_ran_any_tool=bool(st["had_any_tool"]),
             cur_turn_fp=cur_turn_fp,
+            audit_targets=audit_targets,
             state_sink=recon_state,
         )
+    if recon_state.get("living_audit_verified") is False:
+        audited_living = False
 
     is_pure_merge_or_archive = (last_merge_write >= 0 or last_archive_mv >= 0) and not turn_had_sync_edits
     synced_this_turn = edited_delta_spec or is_pure_merge_or_archive or (last_spec_drift >= last_sync_edit and last_spec_drift >= 0)
@@ -5473,7 +5714,11 @@ def active_harness_block_reason(
             return SPEC_VALIDATE_REASON
 
     if last_living_spec_edit >= 0:
-        if last_audit < last_living_spec_edit or (_has_spec_index(repo_root) and last_index_check < last_living_spec_edit):
+        if (
+            last_audit < last_living_spec_edit
+            or (_has_spec_index(repo_root) and last_index_check < last_living_spec_edit)
+            or recon_state.get("living_audit_verified") is False
+        ):
             return LIVING_SPEC_AUDIT_REASON
 
     if (last_code_edit >= 0 or added_dirty_prod) and repo_root is not None and _has_open_active_decisions(
@@ -5482,11 +5727,26 @@ def active_harness_block_reason(
         return OPEN_DEC_REASON
 
     if last_merge_write >= 0:
-        if last_audit < last_merge_write or (_has_spec_index(repo_root) and last_index_check < last_merge_write):
+        if (
+            last_audit < last_merge_write
+            or (_has_spec_index(repo_root) and last_index_check < last_merge_write)
+            or recon_state.get("living_audit_verified") is False
+        ):
             return ARCHIVE_AUDIT_REASON
-    elif last_archive_mv >= 0 and not _living_specs_already_reconciled(repo_root, session_id):
-        if last_audit < 0 or (_has_spec_index(repo_root) and last_index_check < 0):
-            return ARCHIVE_AUDIT_REASON
+    elif last_archive_mv >= 0:
+        archived_has_delta = (not archive_mv_dests) or any(
+            (ad / "specs").is_dir() and any((ad / "specs").rglob("spec.md"))
+            for ad in archive_mv_dests
+        )
+        if archived_has_delta and not _living_specs_already_reconciled(
+            repo_root, session_id, newly_dirty_hint=recon_state.get("newly_dirty"), archive_mv_dests=archive_mv_dests
+        ):
+            if (
+                last_audit < 0
+                or (_has_spec_index(repo_root) and last_index_check < 0)
+                or recon_state.get("living_audit_verified") is False
+            ):
+                return ARCHIVE_AUDIT_REASON
 
     # Cross-turn cumulative Vibe Spec sync gate
     srec_sync = _read_guard_session_receipt(repo_root, session_id) if (repo_root is not None and session_id) else None

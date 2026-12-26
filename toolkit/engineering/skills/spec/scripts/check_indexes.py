@@ -18,10 +18,14 @@ import json
 import os
 import posixpath
 import re
-import subprocess
 import sys
 from pathlib import Path, PurePosixPath
 from typing import NamedTuple
+
+try:
+    import fcntl
+except ImportError:  # Windows
+    fcntl = None  # type: ignore[assignment]
 
 INDEX_FILENAME = "index.md"
 FORBIDDEN_README = "README.md"
@@ -249,24 +253,58 @@ def sync_indexes(
     return updated, protected
 
 
-def _receipts_dir(probe_path: Path) -> Path:
-    probe = probe_path
-    while not probe.exists() and probe != probe.parent:
-        probe = probe.parent
-    if probe.exists():
+def _git_worktree_and_common_dir(probe_path: Path) -> tuple[Path | None, Path | None]:
+    cur = probe_path
+    while not cur.exists() and cur != cur.parent:
+        cur = cur.parent
+    if cur.is_file():
+        cur = cur.parent
+    cur = cur.resolve()
+    while True:
+        dot_git = cur / ".git"
+        if dot_git.is_dir():
+            return cur, dot_git
+        if dot_git.is_file():
+            try:
+                raw = dot_git.read_text(encoding="utf-8", errors="replace").strip()
+            except OSError:
+                raw = ""
+            if raw.startswith("gitdir:"):
+                gd_raw = raw.split(":", 1)[1].strip()
+                gd = Path(gd_raw)
+                if not gd.is_absolute():
+                    gd = (cur / gd).resolve()
+                cd_f = gd / "commondir"
+                if cd_f.is_file():
+                    try:
+                        cd_raw = cd_f.read_text(encoding="utf-8", errors="replace").strip()
+                        if cd_raw:
+                            cd = Path(cd_raw)
+                            if not cd.is_absolute():
+                                cd = (gd / cd).resolve()
+                            if cd.is_dir():
+                                return cur, cd
+                    except OSError:
+                        pass
+                if gd.is_dir():
+                    return cur, gd
+        if cur == cur.parent:
+            return None, None
+        cur = cur.parent
+
+
+def _receipts_dir_and_key(index_file: Path) -> tuple[Path, str]:
+    wt_root, cdir = _git_worktree_and_common_dir(index_file.parent)
+    res = index_file.resolve()
+    if cdir is not None and wt_root is not None:
         try:
-            r = subprocess.run(
-                ["git", "rev-parse", "--git-common-dir"],
-                cwd=probe, capture_output=True, text=True, check=False, timeout=2,
-            )
-            if r.returncode == 0 and r.stdout.strip():
-                gp = Path(r.stdout.strip())
-                if not gp.is_absolute():
-                    gp = (probe / gp).resolve()
-                return gp / "spec-merge-receipts"
-        except (OSError, subprocess.SubprocessError):
-            pass
-    return Path(f"/tmp/toolkit-spec-merge-{os.getuid()}")
+            key = res.relative_to(wt_root.resolve()).as_posix()
+        except ValueError:
+            key = str(res)
+        return cdir / "spec-merge-receipts", key
+    env_dir = os.environ.get("TOOLKIT_SPEC_RECEIPTS_DIR", "").strip()
+    rdir = Path(env_dir) if env_dir else Path(f"/tmp/toolkit-spec-merge-{os.getuid()}")
+    return rdir, str(res)
 
 
 def _record_index_receipts(root: Path, only_dirs: set[str] | None = None) -> None:
@@ -287,31 +325,50 @@ def _record_index_receipts(root: Path, only_dirs: set[str] | None = None) -> Non
                 for rel in _scan_records(root, spec)
             ]
             sp_dig = hashlib.sha256("".join(f"{r}:{h}\n" for r, h in rows).encode("utf-8")).hexdigest()
-            rec_path = _receipts_dir(folder) / "_index_receipts.json"
-            grouped.setdefault(rec_path, {})[str(index_file.resolve())] = {
+            rdir, idx_key = _receipts_dir_and_key(index_file)
+            rec_path = rdir / "_index_receipts.json"
+            grouped.setdefault(rec_path, {})[idx_key] = {
                 "index_sha256": idx_sha,
                 "specs_digest": sp_dig,
             }
         except OSError:
             continue
     for rec_path, updates in grouped.items():
-        cur: dict[str, object] = {}
-        if rec_path.is_file():
-            try:
-                loaded = json.loads(rec_path.read_text(encoding="utf-8"))
-                if isinstance(loaded, dict):
-                    cur = loaded
-            except (OSError, json.JSONDecodeError):
-                cur = {}
-        cur.update(updates)
         try:
             rec_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        except OSError:
+            continue
+        lock_fd: int | None = None
+        try:
+            if fcntl is not None:
+                lock_fd = os.open(str(rec_path.with_suffix(".lock")), os.O_CREAT | os.O_RDWR, 0o600)
+                fcntl.flock(lock_fd, fcntl.LOCK_EX)
+            cur: dict[str, object] = {}
+            if rec_path.is_file():
+                try:
+                    loaded = json.loads(rec_path.read_text(encoding="utf-8"))
+                    if isinstance(loaded, dict):
+                        cur = loaded
+                except (OSError, json.JSONDecodeError):
+                    cur = {}
+            cur.update(updates)
             tmp = rec_path.with_name(f".{rec_path.name}.{os.getpid()}.tmp")
             tmp.write_text(json.dumps(cur, ensure_ascii=False), encoding="utf-8")
             os.chmod(tmp, 0o600)
             os.replace(tmp, rec_path)
         except OSError:
             pass
+        finally:
+            if lock_fd is not None:
+                try:
+                    if fcntl is not None:
+                        fcntl.flock(lock_fd, fcntl.LOCK_UN)
+                except OSError:
+                    pass
+                try:
+                    os.close(lock_fd)
+                except OSError:
+                    pass
 
 
 def main(argv: list[str] | None = None) -> int:
