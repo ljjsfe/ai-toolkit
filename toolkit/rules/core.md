@@ -10,6 +10,9 @@ Always loaded. Keep this file short; detail lives in skills.
   a bare `git commit -a` in a tree that may hold the user's unrelated work.
 - **Check the installed version before using a library API** you have not used in this session
   (lockfile, `npm view`, `pip show`, docs). Training data lags releases.
+- **Look before building** a new tool, script, skill or workflow: check the repo, the agent's
+  built-in commands and installed skills, then maintained open source, and say what you found.
+  (Costly or hard to reverse: `adopt-or-build` skill.)
 - **No secrets in code, logs, commits or prompts.** Read them from the environment.
 - **Never describe code you have not opened.** A call site does not tell you what the callee
   does; read it or say it is unknown.
