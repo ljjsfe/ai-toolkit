@@ -779,6 +779,116 @@ class ClaimCheckV2Tests(unittest.TestCase):
             self.assertFalse((repo / "specs/newcap/spec.md").exists(), "Orphan living spec was not removed on rollback!")
             subprocess.run([sys.executable, str(SPEC_SCRIPT), "validate", str(c5)], cwd=repo, env=env, check=True, capture_output=True)
 
+    def test_v2_round3_claims_verifiers_slash_review_heredoc_commit_and_manual_readd_backstop(self) -> None:
+        # Opus P1-4: common completion claims caught
+        for pos in (
+            "All tests pass, with no type errors.",
+            "Fixed the broken pagination.",
+            "Fixed the bug where login failed.",
+            "Implementation complete.",
+            "Feature is completed.",
+        ):
+            self.assertTrue(claims_success(pos), f"Round-3 missed claim: `{pos}`")
+        self.assertFalse(claims_success("I fixed the bug, but tests still fail."))
+        self.assertFalse(claims_success("I did not fix the bug yet."))
+
+        # Carbon P2-1: slash/comma negated review summaries allowed
+        for rev_txt in (
+            "## Code Review Findings\nNo P0/P1 issues found.",
+            "## Code Review Findings\nNo P0, P1, or P2 issues found.",
+        ):
+            self.assertFalse(review_needs_refutation([
+                {"type": "user", "uuid": "rv1", "message": {"content": "review"}},
+                {"type": "assistant", "message": {"content": [{"type": "text", "text": rev_txt}]}},
+            ]), f"Negated review falsely blocked: {rev_txt}")
+
+        # Opus P1-6 & P2: extended verifier list & tightened non-verifiers
+        for ok_cmd in (
+            "npx nx test api",
+            "bazel test //...",
+            "lerna run test",
+            "vue-tsc --noEmit",
+            "svelte-check",
+            "next build",
+            "vite build",
+            "hatch test",
+            "rails test",
+            "rake test",
+            "composer test",
+            "sbt test",
+            "pre-commit run --all-files",
+            "black --check src/",
+            "prettier --check .",
+            "pnpm next build",
+        ):
+            self.assertTrue(claim_check._is_verification_cmd(ok_cmd), f"Round-3 valid verifier rejected: `{ok_cmd}`")
+        for bad_cmd in (
+            "npm audit",
+            "npm run build:clean",
+            "npm run lint-staged-install",
+            "black src/",
+            "prettier --write .",
+        ):
+            self.assertFalse(claim_check._is_verification_cmd(bad_cmd), f"Round-3 non-verifier accepted: `{bad_cmd}`")
+
+        with tempfile.TemporaryDirectory() as td_s:
+            td = Path(td_s)
+            env = {k: v for k, v in self._base_env(td).items() if k != "TOOLKIT_SPEC_RECEIPTS_DIR"}
+            repo = td / "r3_claim"
+            _init_spec_repo(repo, env)
+            ut_cmd = f"{sys.executable} -m unittest discover -s tests"
+            tp = td / "tp_r3.jsonl"
+
+            # Opus P1-1: edit -> pass tests -> heredoc commit message containing `>` -> Stop MUST ALLOW!
+            (repo / "src/app.py").write_text("X = 2\n", encoding="utf-8")
+            hd_cm = 'git add src/app.py && git commit -m "$(cat <<\'EOF\'\nfix(ui): show "score > threshold" label\nEOF\n)"'
+            _run_hook(GUARD_HOOK, {"hook_event_name": "PreToolUse", "cwd": str(repo), "session_id": "shdc", "turn_id": "u1", "tool_use_id": "t1", "tool_name": "Bash", "tool_input": {"command": ut_cmd}}, repo, env)
+            _run_hook(GUARD_HOOK, {"hook_event_name": "PreToolUse", "cwd": str(repo), "session_id": "shdc", "turn_id": "u1", "tool_use_id": "c1", "tool_name": "Bash", "tool_input": {"command": hd_cm}}, repo, env)
+            subprocess.run(["git", "add", "src/app.py"], cwd=repo, env=env, check=True)
+            subprocess.run(["git", "commit", "-qm", 'fix(ui): show "score > threshold" label'], cwd=repo, env=env, check=True)
+            _write_claude_tp(tp, "u1", [
+                ("e1", "Edit", {"file_path": "src/app.py"}, "ok", False),
+                ("t1", "Bash", {"command": ut_cmd}, "OK", False),
+                ("c1", "Bash", {"command": hd_cm}, "ok", False),
+            ], "All tests pass.")
+            r_hd = _run_hook(HOOK, {"hook_event_name": "Stop", "cwd": str(repo), "session_id": "shdc", "transcript_path": str(tp), "last_assistant_message": "All tests pass."}, repo, env)
+            self.assertNotEqual(r_hd.get("decision"), "block", f"Heredoc commit msg with `>` blocked Stop: {r_hd}")
+
+            # Carbon P1-2 / Opus P2: retire -> commit -> manual re-add & commit -> scripted delete -> Stop MUST BLOCK (same & fresh session)!
+            (repo / "specs/auth").mkdir(parents=True)
+            (repo / "specs/auth/spec.md").write_text(
+                "# Auth\n\n## Purpose\nAuth.\n\n## Requirements\n\n### Requirement: [REQ-A-001] Base\nThe system SHALL auth.\n\n#### Scenario: ok\n- **WHEN** ok\n- **THEN** ok\n",
+                encoding="utf-8",
+            )
+            subprocess.run([sys.executable, str(IDX_SCRIPT), "--root", str(repo), "--sync"], cwd=repo, env=env, check=True, capture_output=True)
+            subprocess.run(["git", "add", "specs"], cwd=repo, env=env, check=True)
+            subprocess.run(["git", "commit", "-qm", "add auth"], cwd=repo, env=env, check=True)
+            ch_ret = repo / "specs/changes/ret-auth"; (ch_ret / "specs/auth").mkdir(parents=True)
+            (ch_ret / "proposal.md").write_text("# Retire\n\n## Why\nRetire auth capability cleanly to test manual re-add backstop.\n\n## What changes\n- retire auth\n\n## Non-goals\n- None\n\n## Decisions needing sign-off\nNone\n", encoding="utf-8")
+            (ch_ret / "specs/auth/spec.md").write_text("# Auth (Delta)\n\n## REMOVED Requirements\n\n### Requirement: [REQ-A-001] Base\n**Reason**: Replaced.\n**Migration**: None.\n", encoding="utf-8")
+            (ch_ret / "tasks.md").write_text("## 1. Impl\n- [x] 1.1 Retire [REQ-A-001]\n", encoding="utf-8")
+            subprocess.run([sys.executable, str(SPEC_SCRIPT), "merge", str(ch_ret), "--specs", str(repo / "specs"), "--retire", "auth", "--write"], cwd=repo, env=env, check=True, capture_output=True)
+            subprocess.run([sys.executable, str(IDX_SCRIPT), "--root", str(repo), "--sync"], cwd=repo, env=env, check=True, capture_output=True)
+            _write_claude_tp(tp, "ur_m1", [("m1", "Bash", {"command": f"python3 {SPEC_SCRIPT} merge specs/changes/ret-auth --specs specs --retire auth --write"}, "OK", False)], "Retired.")
+            _run_hook(HOOK, {"hook_event_name": "Stop", "cwd": str(repo), "session_id": "sret_man", "transcript_path": str(tp), "last_assistant_message": "Retired."}, repo, env)
+            subprocess.run(["git", "add", "-u", "specs"], cwd=repo, env=env, check=True)
+            subprocess.run(["git", "commit", "-qm", "commit retire"], cwd=repo, env=env, check=True)
+            # Manual re-add & commit (NO `merge --write`!)
+            (repo / "specs/auth").mkdir(parents=True, exist_ok=True)
+            (repo / "specs/auth/spec.md").write_text(
+                "# Auth\n\n## Purpose\nAuth restored.\n\n## Requirements\n\n### Requirement: [REQ-A-002] Restored\nThe system SHALL auth.\n\n#### Scenario: ok\n- **WHEN** ok\n- **THEN** ok\n",
+                encoding="utf-8",
+            )
+            subprocess.run(["git", "add", "specs/auth/spec.md"], cwd=repo, env=env, check=True)
+            subprocess.run(["git", "commit", "-qm", "manual readd"], cwd=repo, env=env, check=True)
+            # Now delete outside guarded tools -> BOTH same session AND fresh session MUST BLOCK at Stop!
+            (repo / "specs/auth/spec.md").unlink()
+            _write_claude_tp(tp, "ur_m2", [], "Deleted auth spec.")
+            r_same = _run_hook(HOOK, {"hook_event_name": "Stop", "cwd": str(repo), "session_id": "sret_man", "transcript_path": str(tp), "last_assistant_message": "Deleted auth spec."}, repo, env)
+            self.assertEqual(r_same.get("decision"), "block", f"Same-session retire->manual-readd->rm bypassed Stop: {r_same}")
+            r_fresh = _run_hook(HOOK, {"hook_event_name": "Stop", "cwd": str(repo), "session_id": "sret_fresh", "transcript_path": str(tp), "last_assistant_message": "Deleted auth spec."}, repo, env)
+            self.assertEqual(r_fresh.get("decision"), "block", f"Fresh-session retire->manual-readd->rm bypassed Stop: {r_fresh}")
+
 
 if __name__ == "__main__":
     unittest.main()

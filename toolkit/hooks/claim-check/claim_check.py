@@ -124,8 +124,8 @@ _SUBORDINATE_COND_RE = re.compile(
     re.I,
 )
 _BENIGN_FAIL_PHRASE_RE = re.compile(
-    r"\b(?:0|zero|no)\s+(?:failed|failures?|errors?|issues?|warnings?|regressions?)\b|"
-    r"\b(?:the|this|that|a|an)\s+(?:failing|broken|flaky)\s+(?:tests?|specs?|checks?|builds?|suites?)\b",
+    r"\b(?:0|zero|no)\s+(?:[a-z0-9_-]+\s+){0,2}(?:failed|failures?|errors?|issues?|warnings?|regressions?|bugs?|problems?)\b|"
+    r"\b(?:the|this|that|a|an|any|all)\s+(?:failing|broken|flaky|buggy|crashing)\s+[a-z0-9_-]+\b",
     re.I,
 )
 _NEGATED_CLAIM_RE = re.compile(
@@ -156,6 +156,8 @@ _GENERAL_CLAIM_RE = re.compile(
     r"^\s*(?:done|all\s+set)\s*[.!]?\s*$|"
     r"\b(?:(?:i(?:'ve|\s+have)\s+)?(?:fixed|resolved|completed|finished|implemented|shipped|deployed)\b|"
     r"\b(?:it(?:'s|\s+is)\s+)?(?:all\s+done|fixed\s+now|working\s+now|bug\s+is\s+fixed)\b|"
+    r"\b(?:implementation|feature|fix|refactor|migration|change|task|work|setup|integration|update|patch|build)\s+(?:is\s+)?complete(?:d)?\b|"
+    r"\b(?:ready\s+for\s+review|good\s+to\s+go|all\s+good)\b|"
     r"\b(?:everything|it|that|this)\s+works\s+(?:now|again|properly|correctly|as\s+expected)\b|"
     r"\bworks\s+now\b)|"
     r"(?:已(?:经)?(?:修复|解决|完成|搞定|实现|上线|部署)|全部完成|修好了)",
@@ -164,7 +166,8 @@ _GENERAL_CLAIM_RE = re.compile(
 _REVIEW_REPORT_RE = re.compile(r"(?:^|\n)\s*(?:#{1,4}\s*)?(?:code\s+review|review\s+findings|audit\s+findings|findings)\b", re.I)
 _SEVERE_FINDING_RE = re.compile(r"\b(?:P0|P1|critical|blocker)\b", re.I)
 _NEGATED_SEVERITY_RE = re.compile(
-    r"\b(?:no|zero|0|without|none\s+of)\s+(?:[a-z0-9/_-]+\s+){0,3}(?:P0|P1|critical|blocker)\b|"
+    r"\b(?:no|zero|0|without|none\s+of)\s+(?:[a-z0-9/_-]+\s+){0,3}"
+    r"(?:P[0-3]|critical|blocker)(?:\s*(?:,|/|\bor\b|\band\b)\s*(?:P[0-3]|critical|blocker))*\b|"
     r"\b(?:P0|P1|critical|blocker)\s*[:=]\s*(?:0|none)\b",
     re.I,
 )
@@ -201,7 +204,8 @@ def _has_claim(text: str, pattern: re.Pattern[str]) -> bool:
             prefix = ncl[: m.start()]
             if _ADVISORY_OR_COND_RE.match(cl) or _SUBORDINATE_COND_RE.search(prefix):
                 continue
-            if _NEGATED_CLAIM_RE.search(ncl):
+            # Only count negation before/inside the claim verb (so "Fixed the bug where login failed." still catches "Fixed"!)
+            if _NEGATED_CLAIM_RE.search(ncl[: m.end()]):
                 continue
             # If a later clause in the same sentence reports a failure ("tests pass, except lint failed"), don't count as success!
             if last_fail_idx > idx:
@@ -262,16 +266,22 @@ def review_needs_refutation(entries: list[dict], final_text: str | None = None) 
 _DIRECT_VERIFIERS = frozenset({
     "pytest", "py.test", "unittest", "jest", "vitest", "mocha", "ava", "tap",
     "cypress", "maestro", "rspec", "phpunit", "mypy", "pyright", "basedpyright", "tsc",
+    "vue-tsc", "svelte-check",
     "eslint", "biome", "oxlint", "flake8", "pylint", "bandit", "shellcheck",
     "hadolint", "tflint", "golangci-lint", "staticcheck", "gotestsum", "nextest",
     "ctest", "xcodebuild", "tox", "nox",
 })
 _PKG_VERIFY_SUBCMDS = frozenset({
-    "test", "tests", "lint", "typecheck", "types", "check", "build", "compile",
-    "e2e", "verify", "vet", "clippy", "analyze", "audit",
+    "test", "tests", "spec", "lint", "typecheck", "types", "check", "build", "compile",
+    "e2e", "verify", "vet", "clippy", "analyze",
 })
+_SCRIPT_NON_VERIFY_SUFFIXES = frozenset({"clean", "install", "uninstall", "reset", "setup", "init", "purge", "remove"})
 _MAKE_EXTRA_VERIFY = frozenset({"ci"})
 _JVM_EXTRA_VERIFY = frozenset({"install", "package"})
+_DELEGABLE_CLI_TOOLS = frozenset({
+    "playwright", "turbo", "nx", "lerna", "next", "vite", "astro", "nuxt", "webpack",
+    "esbuild", "rollup", "tsup", "ruff", "deno", "black", "isort", "prettier", "pre-commit",
+})
 _PKG_NON_VERIFY_LEADS = frozenset({
     "install", "i", "ci", "add", "remove", "rm", "uninstall", "init", "create", "publish",
     "pack", "login", "logout", "whoami", "config", "info", "view", "show", "ls", "list",
@@ -333,7 +343,11 @@ def _is_spec_check_verify_cmd(cmd: str) -> bool:
 
 def _token_matches_verify_word(arg: str, allowed: frozenset[str]) -> bool:
     parts = [p for seg in arg.lower().split(":") for p in seg.split("-") if p]
-    return any(p in allowed for p in parts)
+    if not parts:
+        return False
+    if len(parts) > 1 and any(p in _SCRIPT_NON_VERIFY_SUFFIXES for p in parts):
+        return False
+    return parts[0] in allowed or any(p in allowed for p in parts)
 
 
 def _is_verification_segment(seg: str) -> bool:
@@ -351,6 +365,11 @@ def _is_verification_segment(seg: str) -> bool:
         return False
     if prog in _DIRECT_VERIFIERS:
         return True
+    if prog in ("black", "isort", "prettier"):
+        return "--check" in rest or "--diff" in rest
+    if prog == "pre-commit":
+        pos = _extract_pos_skip_flags(rest, _PKG_VALUE_FLAGS)
+        return bool(pos) and pos[0] == "run"
     if prog == "ruff":
         pos = _extract_pos_skip_flags(rest, _PKG_VALUE_FLAGS)
         if not pos:
@@ -361,6 +380,35 @@ def _is_verification_segment(seg: str) -> bool:
     if prog == "playwright":
         pos = _extract_pos_skip_flags(rest, _PKG_VALUE_FLAGS)
         return bool(pos) and pos[0] == "test"
+    if prog in ("next", "vite", "astro", "nuxt", "webpack", "esbuild", "rollup", "tsup"):
+        pos = _extract_pos_skip_flags(rest, _PKG_VALUE_FLAGS)
+        return bool(pos) and pos[0] in ("build", "typecheck", "lint", "check")
+    if prog in ("bazel", "buck", "buck2"):
+        pos = _extract_pos_skip_flags(rest, _PKG_VALUE_FLAGS)
+        return bool(pos) and pos[0] in ("test", "build")
+    if prog == "nx":
+        pos = _extract_pos_skip_flags(rest, _PKG_VALUE_FLAGS)
+        if not pos:
+            return False
+        if pos[0] in ("test", "lint", "build", "typecheck", "e2e", "check"):
+            return True
+        if pos[0] in ("affected", "run", "run-many"):
+            return any(_token_matches_verify_word(a, _PKG_VERIFY_SUBCMDS) for a in pos[1:]) or any(
+                a.startswith(("--target=", "-t=")) and _token_matches_verify_word(a.split("=", 1)[1], _PKG_VERIFY_SUBCMDS)
+                for a in rest
+            )
+        return False
+    if prog == "lerna":
+        pos = _extract_pos_skip_flags(rest, _PKG_VALUE_FLAGS)
+        return len(pos) >= 2 and pos[0] == "run" and _token_matches_verify_word(pos[1], _PKG_VERIFY_SUBCMDS)
+    if prog == "hatch":
+        pos = _extract_pos_skip_flags(rest, _PKG_VALUE_FLAGS)
+        return bool(pos) and pos[0] in ("test", "build")
+    if prog in ("rails", "rake", "composer", "sbt", "lein", "ant"):
+        pos = [a.lower() for a in _extract_pos_skip_flags(rest, _PKG_VALUE_FLAGS)]
+        if not pos or pos[0] in _PKG_NON_VERIFY_LEADS:
+            return False
+        return any(_token_matches_verify_word(a, _PKG_VERIFY_SUBCMDS) for a in pos)
     if prog in ("dotnet", "swift", "zig", "cabal", "stack"):
         pos = _extract_pos_skip_flags(rest, _PKG_VALUE_FLAGS)
         if not pos:
@@ -404,9 +452,9 @@ def _is_verification_segment(seg: str) -> bool:
         if low_pos[0] == "run" and len(pos) >= 2:
             pos = pos[1:]
             low_pos = low_pos[1:]
-        # Delegate `pnpm tsc --noEmit`, `yarn jest`, `pnpm turbo run test`, `pnpm playwright test`
+        # Delegate `pnpm tsc --noEmit`, `yarn jest`, `pnpm nx test api`, `pnpm next build`, `pnpm prettier --check`
         if prog in ("pnpm", "yarn", "bun") and (
-            low_pos[0] in _DIRECT_VERIFIERS or low_pos[0] in ("playwright", "turbo", "ruff", "deno")
+            low_pos[0] in _DIRECT_VERIFIERS or low_pos[0] in _DELEGABLE_CLI_TOOLS
         ):
             idx_t = rest.index(pos[0]) if pos[0] in rest else 0
             return _is_verification_segment(" ".join(shlex.quote(a) for a in rest[idx_t:]))
@@ -966,12 +1014,14 @@ def _spec_completion_block_reason(
     orig_retired = set(srec.get("retired_living_specs") or ())
     ret_heads = srec.get("retired_living_heads") if isinstance(srec.get("retired_living_heads"), dict) else {}
     sess_retired: set[str] = set()
+    readded_in_head: set[str] = set()
     for r in orig_retired:
         if safe_is_file(managed_root / r):
             continue
         # If a newer commit after `--retire` restored `r` into HEAD (manual re-add), evict it!
         prev_h = str(ret_heads.get(r) or "")
         if prev_h and cur_head_mr and cur_head_mr != prev_h and git_file_exists_in_head(managed_root, r):
+            readded_in_head.add(r)
             continue
         sess_retired.add(r)
     if ran_merge_write and not ran_merge_retire:
@@ -988,7 +1038,7 @@ def _spec_completion_block_reason(
                 continue
             if revert_in_progress or rel in sess_retired:
                 continue
-            if mod_sc is not None and hasattr(mod_sc, "is_verified_retired_living_spec"):
+            if rel not in readded_in_head and mod_sc is not None and hasattr(mod_sc, "is_verified_retired_living_spec"):
                 try:
                     if mod_sc.is_verified_retired_living_spec(p):
                         continue

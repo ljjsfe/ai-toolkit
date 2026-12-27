@@ -51,16 +51,17 @@ _SAFE_POST_VERIFY_GIT_SUBS = _READONLY_GIT_SUBS | frozenset({"add", "stage", "co
 
 # ---- Linear shell segment splitter, heredoc capture & quote-aware redirects ----------------
 
-def _find_unquoted_heredocs(line: str) -> list[str]:
-    """Extract unquoted heredoc delimiters (`<<EOF`, `<<-'SQL'`) from `line`, ignoring quotes, `<<<`, and `#` comments."""
+def _scan_heredoc_line(line: str, quote_stack: list[str]) -> list[str]:
+    """Scan `line` updating cross-line `quote_stack` (pushing a fresh unquoted context inside `\"$(...)\"`) and return unquoted heredoc delimiters."""
     delims: list[str] = []
-    in_sq = False
-    in_dq = False
     esc = False
     i = 0
     n = len(line)
     while i < n:
         ch = line[i]
+        top = quote_stack[-1] if quote_stack else ""
+        in_sq = top == "'"
+        in_dq = top == '"'
         if esc:
             esc = False
             i += 1
@@ -69,73 +70,130 @@ def _find_unquoted_heredocs(line: str) -> list[str]:
             esc = True
             i += 1
             continue
-        if ch == "'" and not in_dq:
-            in_sq = not in_sq
+        if in_sq:
+            if ch == "'":
+                quote_stack.pop()
             i += 1
             continue
-        if ch == '"' and not in_sq:
-            in_dq = not in_dq
+        if in_dq:
+            if ch == '"':
+                quote_stack.pop()
+                i += 1
+                continue
+            if ch == "$" and i + 1 < n and line[i + 1] == "(":
+                quote_stack.append("$(")
+                i += 2
+                continue
             i += 1
             continue
-        if not in_sq and not in_dq:
-            if ch == "#" and (i == 0 or line[i - 1] in " \t;"):
-                break
-            if ch == "<" and i + 1 < n and line[i + 1] == "<":
-                if i + 2 < n and line[i + 2] == "<":
-                    i += 3
-                    continue
-                j = i + 2
-                if j < n and line[j] == "-":
-                    j += 1
-                while j < n and line[j] in (" ", "\t"):
-                    j += 1
-                q = ""
-                if j < n and line[j] in ("'", '"'):
-                    q = line[j]
-                    j += 1
-                start_d = j
-                while j < n and (line[j].isalnum() or line[j] in ("_", "-")):
-                    j += 1
-                delim = line[start_d:j]
-                if q and j < n and line[j] == q:
-                    j += 1
-                if delim:
-                    delims.append(delim)
-                    i = j
-                    continue
+        # Unquoted context (top-level or inside `$(...)`)
+        if ch == "'":
+            quote_stack.append("'")
+            i += 1
+            continue
+        if ch == '"':
+            quote_stack.append('"')
+            i += 1
+            continue
+        if ch == "$" and i + 1 < n and line[i + 1] == "(":
+            quote_stack.append("$(")
+            i += 2
+            continue
+        if ch == "(":
+            quote_stack.append("(")
+            i += 1
+            continue
+        if ch == ")" and top in ("$(", "("):
+            quote_stack.pop()
+            i += 1
+            continue
+        if ch == "#" and (i == 0 or line[i - 1] in " \t;"):
+            break
+        if ch == "<" and i + 1 < n and line[i + 1] == "<":
+            if i + 2 < n and line[i + 2] == "<":
+                i += 3
+                continue
+            j = i + 2
+            if j < n and line[j] == "-":
+                j += 1
+            while j < n and line[j] in (" ", "\t"):
+                j += 1
+            q = ""
+            if j < n and line[j] in ("'", '"'):
+                q = line[j]
+                j += 1
+            start_d = j
+            while j < n and (line[j].isalnum() or line[j] in ("_", "-")):
+                j += 1
+            delim = line[start_d:j]
+            if q and j < n and line[j] == q:
+                j += 1
+            if delim:
+                delims.append(delim)
+                i = j
+                continue
         i += 1
     return delims
 
 
-def _line_ends_with_unquoted_continuation(line: str) -> bool:
-    in_sq = False
-    in_dq = False
+def _find_unquoted_heredocs(line: str) -> list[str]:
+    """Extract unquoted heredoc delimiters (`<<EOF`, `\"$(cat <<'EOF')\"`) from `line`, ignoring quotes, `<<<`, and `#` comments."""
+    return _scan_heredoc_line(line, [])
+
+
+def _line_ends_with_unquoted_continuation(line: str, quote_stack: list[str] | None = None) -> bool:
+    st = list(quote_stack) if quote_stack is not None else []
     esc = False
-    for ch in line:
+    i = 0
+    n = len(line)
+    while i < n:
+        ch = line[i]
+        top = st[-1] if st else ""
+        in_sq = top == "'"
+        in_dq = top == '"'
         if esc:
             esc = False
+            i += 1
             continue
         if ch == "\\" and not in_sq:
             esc = True
+            i += 1
             continue
-        if ch == "'" and not in_dq:
-            in_sq = not in_sq
-        elif ch == '"' and not in_sq:
-            in_dq = not in_dq
-    return esc and not in_sq
+        if in_sq:
+            if ch == "'":
+                st.pop()
+        elif in_dq:
+            if ch == '"':
+                st.pop()
+            elif ch == "$" and i + 1 < n and line[i + 1] == "(":
+                st.append("$(")
+                i += 2
+                continue
+        else:
+            if ch in ("'", '"', "("):
+                st.append(ch)
+            elif ch == "$" and i + 1 < n and line[i + 1] == "(":
+                st.append("$(")
+                i += 2
+                continue
+            elif ch == ")" and top in ("$(", "("):
+                st.pop()
+        i += 1
+    return esc and (not st or st[-1] != "'")
 
 
 def _split_with_heredocs(cmd: str) -> list[tuple[str, str, str]]:
-    """Split shell command into `(segment, sep_after, heredoc_body)` handling quotes, continuations, `&`, and heredocs."""
+    """Split shell command into `(segment, sep_after, heredoc_body)` handling quotes, `\"$(...)\"`, continuations, `&`, and heredocs."""
     if not cmd or not cmd.strip():
         return []
     raw_lines = cmd.splitlines()
-    # First join unquoted `\` line continuations on command lines while collecting heredoc bodies in FIFO order
+    # Join unquoted `\` line continuations & collect heredoc bodies in FIFO order while tracking cross-line quotes!
     cmd_lines: list[str] = []
     hd_bodies: list[str] = []
     pending_delims: list[str] = []
     cur_body: list[str] = []
     continuing = False
+    quote_stack: list[str] = []
     for ln in raw_lines:
         if pending_delims:
             if ln.strip() == pending_delims[0]:
@@ -149,11 +207,11 @@ def _split_with_heredocs(cmd: str) -> list[tuple[str, str, str]]:
             cmd_lines[-1] = cmd_lines[-1][:-1] + ln
         else:
             cmd_lines.append(ln)
-        if _line_ends_with_unquoted_continuation(cmd_lines[-1]):
+        if _line_ends_with_unquoted_continuation(cmd_lines[-1], quote_stack):
             continuing = True
             continue
         continuing = False
-        found = _find_unquoted_heredocs(cmd_lines[-1])
+        found = _scan_heredoc_line(cmd_lines[-1], quote_stack)
         if found:
             pending_delims.extend(found)
             cur_body = []
@@ -655,6 +713,10 @@ def _sql_args_destructive(args: list[str], hd_body: str, pipe_in: str) -> bool:
         if not a:
             continue
         if a.startswith("--"):
+            if "=" in a:
+                opt, val = a.split("=", 1)
+                if opt.lower() in ("--command", "--execute", "--query", "--eval", "--sql") and _has_destructive_sql(val):
+                    return True
             continue
         if a.startswith("-"):
             # Handle attached inline SQL flags like `-c"DROP TABLE x"` or `-e"DROP TABLE x"`
@@ -670,10 +732,52 @@ def _sql_args_destructive(args: list[str], hd_body: str, pipe_in: str) -> bool:
     return False
 
 
+def _extract_output_flag_targets(prog: str, rest: list[str]) -> list[str]:
+    """Extract output file paths from `curl`/`wget` supporting `-o f`, `-of`, `-sSLo f`, `-qO f`, `--output=f`, `--output-document=f`."""
+    short_ch = "o" if prog == "curl" else "O"
+    long_opts = ("--output",) if prog == "curl" else ("--output-document",)
+    out: list[str] = []
+    i = 0
+    n = len(rest)
+    while i < n:
+        a = rest[i]
+        if a == "--":
+            break
+        if a in long_opts and i + 1 < n:
+            out.append(rest[i + 1])
+            i += 2
+            continue
+        matched_eq = False
+        for lo in long_opts:
+            if a.startswith(lo + "="):
+                val = a.split("=", 1)[1]
+                if val:
+                    out.append(val)
+                matched_eq = True
+                break
+        if matched_eq:
+            i += 1
+            continue
+        if a.startswith("-") and not a.startswith("--") and len(a) >= 2:
+            idx_c = a.find(short_ch, 1)
+            if idx_c >= 1:
+                tail = a[idx_c + 1 :]
+                if tail:
+                    out.append(tail)
+                    i += 1
+                    continue
+                if i + 1 < n:
+                    out.append(rest[i + 1])
+                    i += 2
+                    continue
+        i += 1
+    return out
+
+
 def _extract_sed_perl_targets(prog: str, rest: list[str]) -> list[str]:
-    """Extract target file paths for in-place `sed -i` (GNU & macOS `-i ''` / `-e`) and `perl -pi -e`."""
+    """Extract target file paths for in-place `sed -i` / `-Ei` (GNU & macOS `-i ''` / `-e`) and `perl -pi -e`."""
     if prog == "sed":
-        if not any(a == "-i" or a.startswith("-i") or a == "--in-place" or a.startswith("--in-place=") for a in rest):
+        if not any(_short_flag_has(a, "i", value_flags="ef") or a == "--in-place" or a.startswith("--in-place=") for a in rest):
             return []
     else:
         if not any(_short_flag_has(a, "i", value_flags="eE") or a == "-i" or a.startswith("-i") for a in rest):
@@ -687,7 +791,7 @@ def _extract_sed_perl_targets(prog: str, rest: list[str]) -> list[str]:
         if a == "--":
             pos.extend(rest[i + 1 :])
             break
-        if prog == "sed" and a == "-i":
+        if prog == "sed" and a.startswith("-") and not a.startswith("--") and _short_flag_has(a, "i", value_flags="ef") and a.endswith("i"):
             if i + 1 < n and (
                 rest[i + 1] == ""
                 or (rest[i + 1].startswith(".") and (n - (i + 2)) >= (1 if has_expr else 2))
@@ -813,13 +917,12 @@ def check_rule1_shell(cmd: str, cwd: Path | None = None, *, _inherited_hd: str =
                     return "Blocked: bulk `git add`/`stage` (`-A`, `--all`, `-u`, `--update`) is forbidden; stage explicit files for this task only."
                 if any(p in (".", "..", "./", ":/", "*") for p in pos):
                     return "Blocked: bulk `git add`/`stage` (`.`, `..`, `:/`, `*`) is forbidden; stage explicit files for this task only."
-                if any(f in ("-f", "--force") for f in flags) and any(is_secret_path(p) for p in pos):
+                if any(f in ("-f", "--force") or _short_flag_has(f, "f") for f in flags) and any(is_secret_path(p) for p in pos):
                     return "Blocked: `git add -f` on secret/credential file is forbidden."
             elif sub == "commit":
                 _cm_val_flags = frozenset({
                     "-m", "--message", "-F", "--file", "-C", "--reuse-message", "-c", "--reedit-message",
-                    "-t", "--template", "-u", "--untracked-files", "--author", "--date", "-S", "--gpg-sign",
-                    "--fixup", "--squash", "--cleanup", "--trailer",
+                    "-t", "--template", "--author", "--date", "--fixup", "--squash", "--cleanup", "--trailer",
                 })
                 ci = 0
                 while ci < len(grest):
@@ -952,10 +1055,9 @@ def check_rule1_shell(cmd: str, cwd: Path | None = None, *, _inherited_hd: str =
                 if is_secret_path(t):
                     return f"Blocked: direct modification of secret/credential file `{t}`."
         elif prog in ("curl", "wget"):
-            for idx_a, a in enumerate(rest):
-                if a in ("-o", "-O", "--output", "--output-document") and idx_a + 1 < len(rest):
-                    if is_secret_path(rest[idx_a + 1]):
-                        return f"Blocked: `{prog}` writing to secret/credential file `{rest[idx_a + 1]}`."
+            for out_t in _extract_output_flag_targets(prog, rest):
+                if is_secret_path(out_t):
+                    return f"Blocked: `{prog}` writing to secret/credential file `{out_t}`."
         elif prog in ("cp", "mv"):
             pos = [a for a in rest if not a.startswith("-")]
             if len(pos) >= 2:
@@ -1097,9 +1199,8 @@ def extract_shell_write_targets(cmd: str, cwd: Path | None = None, *, _inherited
                 for a in pos:
                     _emit("delete", a, gcwd)
         elif prog in ("curl", "wget"):
-            for idx_a, a in enumerate(rest):
-                if a in ("-o", "-O", "--output", "--output-document") and idx_a + 1 < len(rest):
-                    _emit("write", rest[idx_a + 1], cur_cwd)
+            for out_t in _extract_output_flag_targets(prog, rest):
+                _emit("write", out_t, cur_cwd)
     return out
 
 

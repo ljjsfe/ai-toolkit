@@ -85,7 +85,7 @@ SECRET_BASENAME_RE = re.compile(
     r"^(?:\.env(?:\..+)?|id_rsa(?:\.pub)?|id_ed25519(?:\.pub)?|id_ecdsa(?:\.pub)?|.*\.pem|.*\.key|.*\.p12|.*\.pfx)$",
     re.I,
 )
-SAFE_ENV_BASENAME_RE = re.compile(r"^\.env\.(?:example|sample|template|dist|schema|bak|backup)$", re.I)
+SAFE_ENV_BASENAME_RE = re.compile(r"^\.env(?:\.[^/]+)*\.(?:example|sample|template|dist|schema|bak|backup)$", re.I)
 
 NON_PROD_PREFIXES = (
     "specs/", "openspec/", "changes/", "docs/", ".harness/", "tests/", "test/", "__tests__/",
@@ -401,7 +401,8 @@ def is_prod_source_path(rel: str) -> bool:
     low = r.lower()
     if low in ("specs", "openspec", "changes", "docs", ".harness", "tests", "test", "__tests__") or low.startswith(NON_PROD_PREFIXES):
         return False
-    if posixpath.basename(low) in COMPANION_CONFIG_BASENAMES:
+    base = posixpath.basename(low)
+    if base in COMPANION_CONFIG_BASENAMES or SAFE_ENV_BASENAME_RE.match(base) or SECRET_BASENAME_RE.match(base):
         return False
     return True
 

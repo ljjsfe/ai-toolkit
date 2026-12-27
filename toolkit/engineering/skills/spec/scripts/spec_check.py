@@ -1480,15 +1480,6 @@ def _legacy_merge_receipt_filename(change: Path, living_path: Path) -> str:
     return f"{key}.json"
 
 
-def _merge_receipt_path(change: Path, living_path: Path) -> Path:
-    """Locate private merge receipt keyed by worktree-relative POSIX path (portable across linked worktrees)."""
-    return _merge_receipts_dir(living_path.parent) / _merge_receipt_filename(change, living_path)
-
-
-def _legacy_merge_receipt_path(change: Path, living_path: Path) -> Path:
-    return _merge_receipts_dir(living_path.parent) / _legacy_merge_receipt_filename(change, living_path)
-
-
 def _archive_dir_names_for_change(change: Path) -> list[str]:
     arch = change.parent / "archive"
     if not arch.is_dir():
@@ -1597,12 +1588,12 @@ def _atomic_write_json(path: Path, data: object) -> bool:
 
 
 def is_verified_retired_living_spec(living_path: Path) -> bool:
-    """True when `living_path` does not exist on disk and its latest merge receipt recorded `--retire` (`__RETIRED__`)."""
+    """True when `living_path` is absent on disk, its latest merge receipt recorded `--retire`, and no newer commit re-added it."""
     if living_path.exists():
         return False
     rel_key = _canonical_receipt_key(living_path)
     abs_key = str(living_path.resolve())
-    latest: tuple[tuple[int, int], str] | None = None
+    latest: tuple[tuple[int, int], str, str] | None = None
     for rdir in _all_merge_receipts_dirs(living_path.parent):
         if not rdir.is_dir():
             continue
@@ -1622,10 +1613,17 @@ def is_verified_retired_living_spec(living_path: Path) -> bool:
                 w_ns = data.get("written_at_ns")
                 ord_k = (int(w_ns) if isinstance(w_ns, int) else 0, mtime_ns)
                 if latest is None or ord_k > latest[0]:
-                    latest = (ord_k, str(data.get("merged_sha256") or ""))
+                    latest = (ord_k, str(data.get("merged_sha256") or ""), str(data.get("head_sha") or ""))
         except OSError:
             continue
-    return latest is not None and latest[1] == "__RETIRED__"
+    if latest is None or latest[1] != "__RETIRED__":
+        return False
+    # If a commit AFTER `--retire` manually re-added `living_path` into `HEAD`, the old retirement receipt is stale!
+    probe = _existing_ancestor(living_path.parent)
+    cur_head = (_git_output(probe if probe.is_dir() else probe.parent, ["rev-parse", "HEAD"]) or "").strip()
+    if cur_head and cur_head != latest[2] and _git_show_head_file(living_path) is not None:
+        return False
+    return True
 
 
 def _living_spec_candidates_for_change(change: Path, cap: str, repo_root: Path | None = None) -> list[Path]:
@@ -2424,7 +2422,7 @@ def _plan_capability_with_base(
 
 
 def plan_capability(delta: Delta, living_path: Path, retire: set[str], change: Path | None = None) -> str | None:
-    """Return the new living-spec text, or None when the capability is retired."""
+    """Public helper: return the planned living-spec text, or None when the capability is retired."""
     text, _, _ = _plan_capability_with_base(delta, living_path, retire, change=change)
     return text
 
@@ -2566,6 +2564,8 @@ def merge_change(change: Path, specs_root: Path, write: bool, retire: set[str], 
                         pass
                     _delete_merge_receipt(change, living)
                 elif delta is not None:
+                    probe_r = _existing_ancestor(living.parent)
+                    ret_head = (_git_output(probe_r if probe_r.is_dir() else probe_r.parent, ["rev-parse", "HEAD"]) or "").strip()
                     _write_merge_receipt(change, living, {
                         "change_dir": str(change.resolve()),
                         "living_path": str(living.resolve()),
@@ -2573,6 +2573,7 @@ def merge_change(change: Path, specs_root: Path, write: bool, retire: set[str], 
                         "base_exists": base_ex,
                         "base_text": base_txt,
                         "merged_sha256": "__RETIRED__",
+                        "head_sha": ret_head,
                     })
                 else:
                     _delete_merge_receipt(change, living)

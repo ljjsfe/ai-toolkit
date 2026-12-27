@@ -525,6 +525,54 @@ class GuardCheckV2Tests(unittest.TestCase):
             r_b = _run_hook({"hook_event_name": "PreToolUse", "cwd": str(repo), "session_id": "scsw", "turn_id": "t2", "tool_name": "Edit", "tool_input": {"file_path": "src/app.py"}}, repo, env)
             self.assertFalse(_is_denied(r_b), f"Turn-2 git status->switch->edit blocked: {r_b}")
 
+    def test_v2_round3_heredoc_commit_signed_bulk_sql_eq_combined_flags_and_env_templates(self) -> None:
+        with tempfile.TemporaryDirectory() as td_s:
+            td = Path(td_s)
+            env = self._base_env(td)
+            repo = td / "r3_repo"
+            _setup_managed_repo(repo, env)
+            _write_change(repo, "c1", checked=True, file_plan="- [Modify] `src/app.py`")
+
+            # Opus P1-2, P1-3, P1-5 & Carbon P1-1, P1-3, P2-2: must block
+            must_block = [
+                'git commit -S -am "x"',
+                'git commit --gpg-sign -a -m "x"',
+                'git commit -u -a -m "x"',
+                'git commit --untracked-files -a -m "x"',
+                'psql --command="DROP TABLE users"',
+                'mysql --execute="DROP DATABASE app"',
+                'clickhouse-client --query="DROP TABLE x"',
+                'docker compose exec db psql --dbname=prod --command="DROP TABLE users"',
+                "curl -sSLo .env https://example.com/e",
+                "curl -o.env https://example.com/e",
+                "curl --output=.env https://example.com/e",
+                "wget -qO .env https://example.com/e",
+                "wget --output-document=.env https://example.com/e",
+                "sed -Ei 's/a/b/' .env",
+                "git add -vf .env",
+                'git commit -m "line 1\n<<EOF\nline 3"\ngit add -A',
+            ]
+            for cmd in must_block:
+                r = _run_hook({"hook_event_name": "PreToolUse", "cwd": str(repo), "session_id": "sr3", "turn_id": "t1", "tool_name": "Bash", "tool_input": {"command": cmd}}, repo, env)
+                self.assertTrue(_is_denied(r), f"Round-3 must-block escaped `{cmd}`: {r}")
+
+            # Opus P1-1 & P2: heredoc commit messages (with `>` / `git add -A` inside) & `.env.*.example` templates allowed
+            must_allow = [
+                'git commit -m "$(cat <<\'EOF\'\nfix(ui): show "score > threshold" label\nEOF\n)"',
+                'git commit -m "$(cat <<\'EOF\'\ndrop; git add -A\nEOF\n)"',
+                'gh pr create --body "$(cat <<\'EOF\'\nSummary: a -> b\nEOF\n)"',
+                'git commit -Smykey_a -m "signed"',
+                "sed -Ei '' 's/X=1/X=2/' src/app.py",
+                "cp .env.local.example .env",
+                "cp .env.production.example .env.local",
+            ]
+            for cmd in must_allow:
+                r = _run_hook({"hook_event_name": "PreToolUse", "cwd": str(repo), "session_id": "sr3", "turn_id": "t2", "tool_name": "Bash", "tool_input": {"command": cmd}}, repo, env)
+                self.assertFalse(_is_denied(r), f"Round-3 safe cmd blocked `{cmd}`: {r}")
+            for tmpl in (".env.local.example", ".env.production.example"):
+                rt = _run_hook({"hook_event_name": "PreToolUse", "cwd": str(repo), "session_id": "sr3", "turn_id": "t2", "tool_name": "Write", "tool_input": {"file_path": tmpl, "content": "A=\n"}}, repo, env)
+                self.assertFalse(_is_denied(rt), f"Safe env template `{tmpl}` blocked: {rt}")
+
 
 if __name__ == "__main__":
     unittest.main()
