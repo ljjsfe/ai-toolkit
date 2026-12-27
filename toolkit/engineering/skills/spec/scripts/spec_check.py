@@ -1417,34 +1417,76 @@ def _prune_old_tmp_receipts(rdir: Path, max_age_sec: int = 7 * 86400) -> None:
         pass
 
 
-def _merge_receipts_dir(probe_path: Path) -> Path:
-    probe = _existing_ancestor(probe_path)
-    probe_dir = probe if probe.is_dir() else probe.parent
-    if probe_dir.exists():
-        _, cdir = _git_worktree_and_common_dir(str(probe_dir.resolve()))
-        if cdir is not None:
-            return cdir / "spec-merge-receipts"
+def _dir_writable(target_dir: Path) -> bool:
+    if target_dir.exists():
+        return target_dir.is_dir() and os.access(target_dir, os.W_OK | os.X_OK)
+    parent = _existing_ancestor(target_dir)
+    return parent.is_dir() and os.access(parent, os.W_OK | os.X_OK)
+
+
+def _fallback_merge_receipts_dir(cdir: Path | None) -> Path:
     env_dir = os.environ.get("TOOLKIT_SPEC_RECEIPTS_DIR", "").strip()
     if env_dir:
         return Path(env_dir)
+    sub = hashlib.sha256(str(cdir.resolve()).encode("utf-8")).hexdigest()[:16] if cdir is not None else "nongit"
+    home_dir = Path.home() / ".cache" / "ai-toolkit" / "spec-merge-receipts" / sub
+    if _dir_writable(home_dir):
+        _prune_old_tmp_receipts(home_dir)
+        return home_dir
     rdir = Path(f"/tmp/toolkit-spec-merge-{os.getuid()}")
     _prune_old_tmp_receipts(rdir)
     return rdir
 
 
-def _merge_receipt_path(change: Path, living_path: Path) -> Path:
-    """Locate private merge receipt keyed by worktree-relative POSIX path (portable across linked worktrees)."""
+def _all_merge_receipts_dirs(probe_path: Path) -> list[Path]:
+    probe = _existing_ancestor(probe_path)
+    probe_dir = probe if probe.is_dir() else probe.parent
+    cdir: Path | None = None
+    if probe_dir.exists():
+        _, cdir = _git_worktree_and_common_dir(str(probe_dir.resolve()))
+    dirs: list[Path] = []
+    if cdir is not None:
+        dirs.append(cdir / "spec-merge-receipts")
+    fb = _fallback_merge_receipts_dir(cdir)
+    if fb not in dirs:
+        dirs.append(fb)
+    return dirs
+
+
+def _merge_receipts_dir(probe_path: Path) -> Path:
+    probe = _existing_ancestor(probe_path)
+    probe_dir = probe if probe.is_dir() else probe.parent
+    cdir: Path | None = None
+    if probe_dir.exists():
+        _, cdir = _git_worktree_and_common_dir(str(probe_dir.resolve()))
+        if cdir is not None:
+            primary = cdir / "spec-merge-receipts"
+            if _dir_writable(primary):
+                return primary
+    return _fallback_merge_receipts_dir(cdir)
+
+
+def _merge_receipt_filename(change: Path, living_path: Path) -> str:
     ch_key = _canonical_receipt_key(change)
     liv_key = _canonical_receipt_key(living_path)
     key = hashlib.sha256(f"{ch_key}|{liv_key}".encode("utf-8")).hexdigest()[:24]
-    return _merge_receipts_dir(living_path.parent) / f"{key}.json"
+    return f"{key}.json"
 
 
-def _legacy_merge_receipt_path(change: Path, living_path: Path) -> Path:
+def _legacy_merge_receipt_filename(change: Path, living_path: Path) -> str:
     ch_res = str(change.resolve())
     liv_res = str(living_path.resolve())
     key = hashlib.sha256(f"{ch_res}|{liv_res}".encode("utf-8")).hexdigest()[:24]
-    return _merge_receipts_dir(living_path.parent) / f"{key}.json"
+    return f"{key}.json"
+
+
+def _merge_receipt_path(change: Path, living_path: Path) -> Path:
+    """Locate private merge receipt keyed by worktree-relative POSIX path (portable across linked worktrees)."""
+    return _merge_receipts_dir(living_path.parent) / _merge_receipt_filename(change, living_path)
+
+
+def _legacy_merge_receipt_path(change: Path, living_path: Path) -> Path:
+    return _merge_receipts_dir(living_path.parent) / _legacy_merge_receipt_filename(change, living_path)
 
 
 def _archive_dir_names_for_change(change: Path) -> list[str]:
@@ -1479,73 +1521,77 @@ def _is_stale_slug_receipt(change: Path, data: dict[str, object]) -> bool:
 
 
 def _list_change_receipts(change: Path, specs_root: Path | None = None) -> list[tuple[Path, dict[str, object]]]:
-    """Return all active merge receipts belonging to `change` (worktree-portable; skips archived same-slug receipts)."""
+    """Return all active merge receipts belonging to `change` (worktree-portable; checks both `.git` and HOME fallback)."""
     ch_res = str(change.resolve())
     ch_rel = _canonical_receipt_key(change)
     probe = specs_root if specs_root is not None else change
-    rdir = _merge_receipts_dir(probe)
-    if not rdir.is_dir():
-        return []
     out: list[tuple[Path, dict[str, object]]] = []
-    try:
-        for fp in sorted(rdir.glob("*.json")):
-            if fp.name.startswith("_"):
-                continue
-            try:
-                data = json.loads(fp.read_text(encoding="utf-8"))
-            except (OSError, json.JSONDecodeError):
-                continue
-            if not isinstance(data, dict):
-                continue
-            if str(data.get("change_rel") or "") == ch_rel or str(data.get("change_dir") or "") == ch_res:
-                if _is_stale_slug_receipt(change, data):
+    seen_names: set[str] = set()
+    for rdir in _all_merge_receipts_dirs(probe):
+        if not rdir.is_dir():
+            continue
+        try:
+            for fp in sorted(rdir.glob("*.json")):
+                if fp.name.startswith("_") or fp.name in seen_names:
                     continue
-                out.append((fp, data))
-    except OSError:
-        return []
+                try:
+                    data = json.loads(fp.read_text(encoding="utf-8"))
+                except (OSError, json.JSONDecodeError):
+                    continue
+                if not isinstance(data, dict):
+                    continue
+                if str(data.get("change_rel") or "") == ch_rel or str(data.get("change_dir") or "") == ch_res:
+                    if _is_stale_slug_receipt(change, data):
+                        continue
+                    seen_names.add(fp.name)
+                    out.append((fp, data))
+        except OSError:
+            continue
     return out
 
 
-def _atomic_write_json(path: Path, data: object) -> None:
+def _atomic_write_json(path: Path, data: object) -> bool:
     try:
         path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
         tmp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
         os.chmod(tmp, 0o600)
         os.replace(tmp, path)
+        return True
     except OSError as exc:
         print(f"spec_check: warning: could not write receipt {path}: {exc}", file=sys.stderr)
+        return False
 
 
 def is_verified_retired_living_spec(living_path: Path) -> bool:
     """True when `living_path` does not exist on disk and its latest merge receipt recorded `--retire` (`__RETIRED__`)."""
     if living_path.exists():
         return False
-    rdir = _merge_receipts_dir(living_path.parent)
-    if not rdir.is_dir():
-        return False
     rel_key = _canonical_receipt_key(living_path)
     abs_key = str(living_path.resolve())
     latest: tuple[tuple[int, int], str] | None = None
-    try:
-        for fp in rdir.iterdir():
-            if not fp.is_file() or fp.suffix != ".json" or fp.name.startswith("_"):
-                continue
-            try:
-                mtime_ns = fp.stat().st_mtime_ns
-                data = json.loads(fp.read_text(encoding="utf-8"))
-            except (OSError, json.JSONDecodeError):
-                continue
-            if not isinstance(data, dict):
-                continue
-            if str(data.get("living_rel") or "") not in (rel_key, abs_key) and str(data.get("living_path") or "") not in (rel_key, abs_key):
-                continue
-            w_ns = data.get("written_at_ns")
-            ord_k = (int(w_ns) if isinstance(w_ns, int) else 0, mtime_ns)
-            if latest is None or ord_k > latest[0]:
-                latest = (ord_k, str(data.get("merged_sha256") or ""))
-    except OSError:
-        return False
+    for rdir in _all_merge_receipts_dirs(living_path.parent):
+        if not rdir.is_dir():
+            continue
+        try:
+            for fp in rdir.iterdir():
+                if not fp.is_file() or fp.suffix != ".json" or fp.name.startswith("_"):
+                    continue
+                try:
+                    mtime_ns = fp.stat().st_mtime_ns
+                    data = json.loads(fp.read_text(encoding="utf-8"))
+                except (OSError, json.JSONDecodeError):
+                    continue
+                if not isinstance(data, dict):
+                    continue
+                if str(data.get("living_rel") or "") not in (rel_key, abs_key) and str(data.get("living_path") or "") not in (rel_key, abs_key):
+                    continue
+                w_ns = data.get("written_at_ns")
+                ord_k = (int(w_ns) if isinstance(w_ns, int) else 0, mtime_ns)
+                if latest is None or ord_k > latest[0]:
+                    latest = (ord_k, str(data.get("merged_sha256") or ""))
+        except OSError:
+            continue
     return latest is not None and latest[1] == "__RETIRED__"
 
 
@@ -1606,37 +1652,55 @@ def change_deltas_merged(
 
 
 def _read_merge_receipt(change: Path, living_path: Path, *, check_stale: bool = True) -> dict[str, object] | None:
-    p = _merge_receipt_path(change, living_path)
-    if not p.is_file():
-        p = _legacy_merge_receipt_path(change, living_path)
-        if not p.is_file():
-            return None
-    try:
-        data = json.loads(p.read_text(encoding="utf-8"))
-        if not isinstance(data, dict):
-            return None
-        if check_stale and _is_stale_slug_receipt(change, data):
-            return None
-        return data
-    except (OSError, json.JSONDecodeError):
-        return None
+    fn = _merge_receipt_filename(change, living_path)
+    leg_fn = _legacy_merge_receipt_filename(change, living_path)
+    best: tuple[tuple[int, int], dict[str, object]] | None = None
+    for rdir in _all_merge_receipts_dirs(living_path.parent):
+        for cand_fn in (fn, leg_fn):
+            p = rdir / cand_fn
+            if not p.is_file():
+                continue
+            try:
+                mtime_ns = p.stat().st_mtime_ns
+                data = json.loads(p.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                continue
+            if not isinstance(data, dict):
+                continue
+            if check_stale and _is_stale_slug_receipt(change, data):
+                continue
+            w_ns = data.get("written_at_ns")
+            ord_k = (int(w_ns) if isinstance(w_ns, int) else 0, mtime_ns)
+            if best is None or ord_k > best[0]:
+                best = (ord_k, data)
+    return best[1] if best is not None else None
 
 
 def _write_merge_receipt(change: Path, living_path: Path, data: dict[str, object]) -> None:
-    p = _merge_receipt_path(change, living_path)
     payload = dict(data)
     payload["written_at_ns"] = time.time_ns()
     payload.setdefault("change_rel", _canonical_receipt_key(change))
     payload.setdefault("living_rel", _canonical_receipt_key(living_path))
-    _atomic_write_json(p, payload)
+    fn = _merge_receipt_filename(change, living_path)
+    primary = _merge_receipts_dir(living_path.parent) / fn
+    if not _atomic_write_json(primary, payload):
+        probe = _existing_ancestor(living_path.parent)
+        probe_dir = probe if probe.is_dir() else probe.parent
+        _, cdir = _git_worktree_and_common_dir(str(probe_dir.resolve())) if probe_dir.exists() else (None, None)
+        fb = _fallback_merge_receipts_dir(cdir) / fn
+        if fb != primary:
+            _atomic_write_json(fb, payload)
 
 
 def _delete_merge_receipt(change: Path, living_path: Path) -> None:
-    for p in (_merge_receipt_path(change, living_path), _legacy_merge_receipt_path(change, living_path)):
-        try:
-            p.unlink(missing_ok=True)
-        except OSError:
-            pass
+    fn = _merge_receipt_filename(change, living_path)
+    leg_fn = _legacy_merge_receipt_filename(change, living_path)
+    for rdir in _all_merge_receipts_dirs(living_path.parent):
+        for cand_fn in (fn, leg_fn):
+            try:
+                (rdir / cand_fn).unlink(missing_ok=True)
+            except OSError:
+                pass
 
 
 def _receipt_matches_known_base(

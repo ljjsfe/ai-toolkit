@@ -13,11 +13,13 @@ from __future__ import annotations
 
 import hashlib
 import os
+import re
 import subprocess
 from datetime import datetime, timezone
 from pathlib import Path
 
 from _harness_common import (
+    DEC_LINE_RE,
     EMERGENCY_MAX_TTL_SECONDS,
     EPHEMERAL_CLEANUP_DIRS,
     file_sha256,
@@ -43,7 +45,7 @@ _CORE_DIGEST_FILES = (
 )
 
 
-def _resolve_git_dir(git_root: Path) -> Path | None:
+def resolve_git_dir(git_root: Path) -> Path | None:
     entry = git_root / ".git"
     if safe_is_file(entry):
         txt = safe_read_text(entry).strip()
@@ -71,7 +73,7 @@ def read_git_head_fast(repo_dir: Path) -> str:
     git_root = find_git_worktree_root(repo_dir)
     if git_root is None:
         return ""
-    gdir = _resolve_git_dir(git_root)
+    gdir = resolve_git_dir(git_root)
     if gdir is None:
         return ""
     head = safe_read_text(gdir / "HEAD").strip()
@@ -258,34 +260,94 @@ def git_file_exists_in_head(repo_root: Path, rel: str) -> bool:
         return False
 
 
+def git_show_text(repo_root: Path, ref: str, rel: str) -> str | None:
+    """Read UTF-8 text of `<ref>:<rel>` from Git, or None if absent/unreadable."""
+    git_top, prefix_slash = git_top_and_prefix(repo_root)
+    if find_git_worktree_root(repo_root) is None:
+        return None
+    try:
+        r = subprocess.run(
+            ["git", "show", f"{ref}:{prefix_slash}{norm_rel(rel)}"],
+            cwd=git_top, capture_output=True, text=True, check=False, timeout=2,
+        )
+        return r.stdout if r.returncode == 0 else None
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def _checked_decs_in_text(txt: str) -> set[str]:
+    out: set[str] = set()
+    in_fence = False
+    for ln in txt.splitlines():
+        if re.match(r"^\s*(?:```|~~~)", ln):
+            in_fence = not in_fence
+            continue
+        if in_fence:
+            continue
+        m = DEC_LINE_RE.match(ln)
+        if m and m.group(1).strip() in ("x", "X"):
+            out.add(m.group(2))
+    return out
+
+
+def proposal_approved_by_prior_git_commit(
+    repo_root: Path,
+    rel: str,
+    added_decs: set[str],
+    *,
+    turn_ran_commit: bool,
+) -> bool:
+    """True when `added_decs` in `rel` came from an existing branch/merge commit rather than a same-turn edit/commit."""
+    if not added_decs or find_git_worktree_root(repo_root) is None:
+        return False
+    disk_txt = safe_read_text(repo_root / rel)
+    if not disk_txt:
+        return False
+    # 1. `git switch` / `git merge --ff-only`: file matches HEAD and no commit was created this turn
+    if not turn_ran_commit:
+        head_txt = git_show_text(repo_root, "HEAD", rel)
+        if head_txt is not None and head_txt == disk_txt and added_decs.issubset(_checked_decs_in_text(head_txt)):
+            return True
+    # 2. 2-parent merge commit (`HEAD^2`) or in-progress merge (`MERGE_HEAD`): merged branch already had `[x]`
+    for merge_ref in ("HEAD^2", "MERGE_HEAD"):
+        m_txt = git_show_text(repo_root, merge_ref, rel)
+        if m_txt is not None and added_decs.issubset(_checked_decs_in_text(m_txt)):
+            return True
+    return False
+
+
 def emergency_active(repo_root: Path | None, agent_emergencies: set[str] | None = None) -> bool:
-    """True when an unexpired `.harness/emergency*.md` is committed in `HEAD` (never created by the agent this turn)."""
+    """True when an unexpired, `status: active` `.harness/emergency/*.md` ledger is committed in `HEAD` (AP-0010)."""
     if repo_root is None:
         return False
-    hdir = repo_root / ".harness"
-    if not safe_is_dir(hdir):
+    em_dir = repo_root / ".harness" / "emergency"
+    if not safe_is_dir(em_dir):
         return False
     blocked = agent_emergencies or set()
+    has_git = find_git_worktree_root(repo_root) is not None
     now_ts = datetime.now(timezone.utc).timestamp()
-    for f in sorted(hdir.glob("emergency*.md")):
+    for f in sorted(em_dir.glob("*.md")):
         if not safe_is_file(f):
             continue
-        rel = norm_rel(f".harness/{f.name}")
+        rel = norm_rel(f".harness/emergency/{f.name}")
         if rel in blocked:
             continue
-        if find_git_worktree_root(repo_root) is not None and not git_file_exists_in_head(repo_root, rel):
+        if has_git and not git_file_exists_in_head(repo_root, rel):
             continue
         txt = safe_read_text(f)
-        for ln in txt.splitlines():
-            if ln.lower().startswith("expires:"):
-                raw_ts = ln.split(":", 1)[1].strip()
-                try:
-                    dt = datetime.fromisoformat(raw_ts.replace("Z", "+00:00"))
-                    if dt.tzinfo is None:
-                        dt = dt.replace(tzinfo=timezone.utc)
-                    exp = dt.timestamp()
-                    if now_ts < exp <= now_ts + EMERGENCY_MAX_TTL_SECONDS:
-                        return True
-                except ValueError:
-                    pass
+        if not re.search(r"^\s*status\s*:\s*['\"]?active['\"]?\s*$", txt, re.I | re.M):
+            continue
+        m_exp = re.search(r"^\s*expires_at\s*:\s*(.+?)\s*$", txt, re.I | re.M)
+        if not m_exp:
+            continue
+        raw_ts = m_exp.group(1).strip().strip("\"'")
+        try:
+            dt = datetime.fromisoformat(raw_ts.replace("Z", "+00:00"))
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            exp = dt.timestamp()
+            if now_ts < exp <= now_ts + EMERGENCY_MAX_TTL_SECONDS:
+                return True
+        except ValueError:
+            pass
     return False

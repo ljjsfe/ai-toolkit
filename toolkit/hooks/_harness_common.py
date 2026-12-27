@@ -20,7 +20,6 @@ import re
 import sys
 import time
 import unicodedata
-from functools import lru_cache
 from pathlib import Path
 from typing import Callable, Iterator
 
@@ -113,8 +112,9 @@ EPHEMERAL_CLEANUP_DIRS = frozenset({
     ".pytest_cache", "__pycache__", ".mypy_cache", ".ruff_cache", ".tox", ".nox",
     ".venv", "venv", "node_modules", ".cache", ".nyc_output",
     ".next", ".nuxt", ".svelte-kit", ".parcel-cache", ".turbo",
-    "htmlcov", ".eggs",
+    "htmlcov", ".eggs", "playwright-report", "test-results", "coverage",
 })
+BUILD_ARTIFACT_DIRS = frozenset({"build", "dist", "out", "target", "coverage", "playwright-report", "test-results"})
 UNTRACKED_NOISE_SUFFIXES = (
     ".sqlite", ".sqlite3", ".db", ".db-wal", ".db-shm",
     ".pyc", ".pyo", ".class", ".o", ".obj", ".so", ".dylib", ".dll",
@@ -131,7 +131,7 @@ LIVING_SPEC_DIR_RE = re.compile(r"^(?:openspec/)?specs/(?!changes(?:/|$))[^/]+(?
 ARCHIVE_ANY_PATH_RE = re.compile(r"(?:^|/)(?:openspec/|specs/)?changes/archive(?:/|$)")
 CHANGE_PROPOSAL_RE = re.compile(r"(?:^|/)(?:openspec/|specs/)?changes/(?!archive(?:/|$))([^/]+)/proposal\.md$")
 CHANGE_DIR_PREFIX_RE = re.compile(r"^((?:openspec/|specs/)?changes/(?!archive(?:/|$))([^/]+))(?:/|$)")
-EMERGENCY_FILE_RE = re.compile(r"(?:^|/)\.harness/emergency[^/]*\.md$", re.I)
+EMERGENCY_FILE_RE = re.compile(r"(?:^|/)\.harness/emergency(?:/[^/]+|[^/]*)\.md$", re.I)
 
 _FP_PATH_CHARS = r"\w./@()+\[\]*$-"
 FILE_OP_PREFIX_RE = re.compile(
@@ -312,15 +312,19 @@ def is_managed_repo_dir(d: Path) -> bool:
     """True when `d` is a spec-managed root (contains `openspec/`, `specs/changes/`, `specs/index.md`, or root `changes/`)."""
     if not safe_is_dir(d):
         return False
+    # Never misclassify `<repo>/specs/`, `<repo>/openspec/`, or a `changes/<slug>` / `changes/archive/<slug>` dir as a repo root!
+    if (
+        d.name in ("specs", "openspec")
+        or d.parent.name == "changes"
+        or (d.parent.name == "archive" and d.parent.parent.name == "changes")
+    ):
+        return False
     if safe_is_dir(d / "openspec" / "changes") or safe_is_dir(d / "openspec" / "specs"):
         return True
     if safe_is_dir(d / "specs" / "changes") or safe_is_file(d / "specs" / "index.md"):
         return True
     if safe_is_dir(d / "specs") and any(safe_is_file(p) for p in (d / "specs").glob("*/spec.md")):
         return True
-    # Root-level `changes/` layout — never misclassify `<repo>/specs/` or `<repo>/openspec/` itself as a repo root!
-    if d.name in ("specs", "openspec"):
-        return False
     if safe_is_dir(d / "changes") and (safe_is_dir(d / "specs") or any(safe_is_file(p) for p in (d / "changes").glob("*/proposal.md"))):
         return True
     return False
@@ -357,9 +361,11 @@ def is_doc_or_non_code_path(rel: str) -> bool:
     if base in (
         ".openspec.yaml", "readme", "readme.md", "changelog", "changelog.md",
         "license", "license.md", "credits.md", ".ds_store", ".gitignore",
-        "coverage.json", "coverage-summary.json", "coverage.xml", "junit.xml",
+        ".coverage", "coverage.json", "coverage-summary.json", "coverage.xml", "junit.xml",
         "test-results.json", "test-results.xml", "build-info.json",
-    ):
+    ) or base.startswith(".coverage."):
+        return True
+    if low in BUILD_ARTIFACT_DIRS or low.startswith(("build/", "dist/", "out/", "target/", "coverage/", "playwright-report/", "test-results/")):
         return True
     if low.endswith(DOC_SUFFIXES) or low.endswith(UNTRACKED_NOISE_SUFFIXES):
         return True
@@ -387,7 +393,7 @@ def is_prod_source_path(rel: str) -> bool:
     if is_doc_or_non_code_path(r) or is_test_path(r):
         return False
     low = r.lower()
-    if low.startswith(NON_PROD_PREFIXES):
+    if low in ("specs", "openspec", "changes", "docs", ".harness", "tests", "test", "__tests__") or low.startswith(NON_PROD_PREFIXES):
         return False
     if posixpath.basename(low) in COMPANION_CONFIG_BASENAMES:
         return False
@@ -405,7 +411,7 @@ def is_verifiable_code_path(rel: str) -> bool:
     base = posixpath.basename(low)
     if base in LOCKFILE_BASENAMES:
         return False
-    if low.startswith(("build/", "dist/", "out/", "target/", ".cache/", "coverage/")):
+    if low in BUILD_ARTIFACT_DIRS or low.startswith(("build/", "dist/", "out/", "target/", ".cache/", "coverage/")):
         return False
     return True
 
@@ -651,7 +657,12 @@ def snapshot_active_proposals(repo_root: Path) -> dict[str, dict[str, list[str]]
     return snap
 
 
-def check_turn_dec_invariant(repo_root: Path, turn_snap: dict[str, dict[str, list[str]]]) -> str | None:
+def check_turn_dec_invariant(
+    repo_root: Path,
+    turn_snap: dict[str, dict[str, list[str]]] | None,
+    *,
+    approved_from_git: Callable[[str, set[str]], bool] | None = None,
+) -> str | None:
     """Block if any active `proposal.md` gained a checked `[x] [DEC-NN]` since the start of this turn."""
     if not isinstance(turn_snap, dict):
         return None
@@ -667,7 +678,10 @@ def check_turn_dec_invariant(repo_root: Path, turn_snap: dict[str, dict[str, lis
             continue
         prev_entry = turn_snap.get(rel) or {}
         prev_known = set(prev_entry.get("checked") or ()) | set(prev_entry.get("unchecked") or ())
-        added_chk = sorted(cur_chk - prev_known)
+        added_set = cur_chk - prev_known
+        if added_set and approved_from_git is not None and approved_from_git(rel, added_set):
+            continue
+        added_chk = sorted(added_set)
         if added_chk:
             return (
                 f"Blocked: `{rel}` has decision(s) {', '.join(added_chk)} checked `[x]` in the same turn they were "
@@ -827,6 +841,8 @@ def is_user_prompt(entry: dict) -> bool:
                             return True
         return False
     if t == "user":
+        if entry.get("isMeta") or entry.get("isCompactSummary"):
+            return False
         msg = entry.get("message")
         content = msg.get("content") if isinstance(msg, dict) else entry.get("content")
         if isinstance(content, str):
@@ -880,7 +896,7 @@ def iter_turn_events(entries: list[dict]) -> Iterator[tuple[str, object, object,
     - `("text", assistant_text, None, None)`
     """
     pending_agy: list[str] = []
-    for e in entries:
+    for row_idx, e in enumerate(entries):
         t = e.get("type")
         if t == "assistant":
             content = (e.get("message") or {}).get("content", [])
@@ -904,20 +920,30 @@ def iter_turn_events(entries: list[dict]) -> Iterator[tuple[str, object, object,
         elif t == "PLANNER_RESPONSE":
             if isinstance(e.get("content"), str) and e["content"]:
                 yield ("text", e["content"], None, None)
-            for tc in (e.get("tool_calls") or []):
+            for tc_idx, tc in enumerate(e.get("tool_calls") or []):
                 if isinstance(tc, dict):
-                    cid = str(tc.get("id") or "")
-                    if cid:
-                        pending_agy.append(cid)
-                    yield ("tool", str(tc.get("name") or ""), tc.get("args"), cid or None)
-        elif t in ("TOOL_RESULT", "TOOL_RESPONSE"):
-            cid = str(e.get("tool_call_id") or e.get("call_id") or e.get("id") or "")
-            if not cid and pending_agy:
+                    cid = str(tc.get("id") or tc.get("call_id") or f"agy:{row_idx}:{tc_idx}")
+                    pending_agy.append(cid)
+                    yield ("tool", str(tc.get("name") or ""), tc.get("args"), cid)
+        elif t in ("TOOL_RESULT", "TOOL_RESPONSE", "tool_result", "GENERIC"):
+            res_obj = e.get("toolResult") if isinstance(e.get("toolResult"), dict) else e
+            cid = str(e.get("tool_call_id") or e.get("call_id") or e.get("id") or res_obj.get("tool_call_id") or res_obj.get("call_id") or "")
+            if cid:
+                if cid in pending_agy:
+                    pending_agy.remove(cid)
+            elif pending_agy:
                 cid = pending_agy.pop(0)
-            txt = result_text(e)
-            ec = e.get("exit_code")
+            txt = result_text(res_obj)
+            ec = res_obj.get("exit_code")
+            if ec is None:
+                ec = e.get("exit_code")
+            st_u = str(res_obj.get("status") or e.get("status") or "").upper()
             failed = bool(
                 e.get("is_error")
+                or res_obj.get("is_error")
+                or e.get("error")
+                or res_obj.get("error")
+                or st_u in ("ERROR", "FAILED", "RUNNING")
                 or (isinstance(ec, int) and ec != 0)
                 or FAILED_OUTPUT_RE.search(txt)
             )
@@ -940,18 +966,3 @@ def iter_turn_events(entries: list[dict]) -> Iterator[tuple[str, object, object,
                     txt = "".join(str(c.get("text") or "") for c in parts if isinstance(c, dict) and c.get("type") in ("output_text", "text"))
                     if txt:
                         yield ("text", txt, None, None)
-
-
-@lru_cache(maxsize=64)
-def _cached_case_insensitive(path_str: str) -> bool:
-    p = Path(path_str)
-    try:
-        upper = p / ".AI_TOOLKIT_CASE_PROBE"
-        lower = p / ".ai_toolkit_case_probe"
-        return os.path.normcase("A") == os.path.normcase("a") or (upper.exists() and lower.exists())
-    except OSError:
-        return sys.platform in ("darwin", "win32")
-
-
-def is_case_insensitive_fs(root: Path) -> bool:
-    return sys.platform in ("darwin", "win32") or _cached_case_insensitive(str(root))

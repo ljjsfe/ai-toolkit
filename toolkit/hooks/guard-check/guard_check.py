@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Layer 2 minimal PreToolUse & SessionStart guard hook (Claude Code, Codex, Antigravity).
 
-Turn-scoped deterministic enforcement (~400 lines, Python 3.9+ stdlib only):
+Turn-scoped deterministic enforcement (Python 3.9+ stdlib only):
   - Rule 1 (hard, always enforced): bulk git add/commit-a, force-push/delete main, reset --hard /
     clean -fd / stash drop, rm -rf /|~|.git, secret/.env writes, destructive SQL, docker down -v.
   - Rules 2 & 3 (spec-managed repos only; `--guard-mode warn` downgrades to warning):
@@ -14,6 +14,7 @@ Turn-scoped deterministic enforcement (~400 lines, Python 3.9+ stdlib only):
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import sys
@@ -77,9 +78,11 @@ from _harness_git import (  # noqa: E402
     emergency_active,
     git_code_state,
     git_file_exists_in_head,
+    proposal_approved_by_prior_git_commit,
 )
 from _harness_shell import (  # noqa: E402
     check_rule1_shell,
+    cmd_runs_git_commit,
     extract_shell_write_targets,
     is_pure_git_restore,
     is_readonly_shell_cmd,
@@ -229,9 +232,14 @@ def _extract_targets(tool_name: str, tool_input: object, base_cwd: Path) -> list
         )
         if isinstance(pt, str):
             for op, mv, raw_p in PATCH_FILE_RE.findall(pt):
-                mode = "delete" if op == "Delete" else "write"
                 p = Path(expand_tilde(raw_p.strip()))
-                out.append((mode, str(p if p.is_absolute() else (eff / p))))
+                full_p = str(p if p.is_absolute() else (eff / p))
+                if mv == "Move" and out and out[-1][0] == "write":
+                    out[-1] = ("delete", out[-1][1])
+                    out.append(("write", full_p))
+                else:
+                    mode = "delete" if op == "Delete" else "write"
+                    out.append((mode, full_p))
         return out
 
     if is_mcp_apply_edits(tool_name) and isinstance(parsed, dict):
@@ -287,6 +295,7 @@ def _check_spec_managed(
             d["turn_fp"] = turn_fp
             d["turn_dec_snap"] = new_dec_snap
             d["turn_tier0_file"] = ""
+            d["turn_ran_commit"] = False
             d["agent_emergencies"] = []
             return True
         srec = update_state(skey, _init_turn)
@@ -301,8 +310,27 @@ def _check_spec_managed(
         if rel_e and EMERGENCY_FILE_RE.search(rel_e) and skey:
             update_state(skey, lambda d, r=rel_e: (d.setdefault("agent_emergencies", []).append(r) or True) if r not in d.get("agent_emergencies", []) else False)
 
-    # 1. Turn-Start `[DEC-NN]` anti-self-sign-off disk invariant
-    dec_err = check_turn_dec_invariant(repo_root, srec.get("turn_dec_snap") or {})
+    # 1. Turn-Start `[DEC-NN]` anti-self-sign-off disk invariant (allows `[x]` brought in by `git switch`/`git merge`)
+    absorbed_proposals: list[tuple[str, set[str]]] = []
+    turn_ran_commit = bool(srec.get("turn_ran_commit"))
+
+    def _approved_from_git(rel_p: str, added_decs: set[str]) -> bool:
+        if proposal_approved_by_prior_git_commit(repo_root, rel_p, added_decs, turn_ran_commit=turn_ran_commit):
+            absorbed_proposals.append((rel_p, added_decs))
+            return True
+        return False
+
+    dec_err = check_turn_dec_invariant(repo_root, srec.get("turn_dec_snap"), approved_from_git=_approved_from_git)
+    if absorbed_proposals and skey:
+        def _absorb(d: dict) -> bool:
+            snap_d = d.setdefault("turn_dec_snap", {})
+            if not isinstance(snap_d, dict):
+                return False
+            for rel_p, decs in absorbed_proposals:
+                entry = snap_d.setdefault(rel_p, {"unchecked": [], "checked": []})
+                entry["checked"] = sorted(set(entry.get("checked") or ()) | decs)
+            return True
+        srec = update_state(skey, _absorb)
     if dec_err:
         only_props = bool(targets) and all(
             (r := resolve_rel(rt, cwd, repo_root)) and CHANGE_PROPOSAL_RE.search(r)
@@ -310,6 +338,10 @@ def _check_spec_managed(
         )
         if not only_props:
             return _deny(is_agy, dec_err)
+
+    # Track whether this command executes `git commit` (so same-turn self-signed commits aren't treated as branch switches)
+    if skey and any(cmd_runs_git_commit(c) for c, _ in cmds):
+        update_state(skey, lambda d: (d.update({"turn_ran_commit": True}) or True))
 
     # Determine pure `git restore` paths (allowed to restore tracked living specs back to HEAD)
     pure_restore_paths: set[str] = set()
@@ -385,6 +417,25 @@ def _check_spec_managed(
                     f"Blocked: `{rel}` is a structural boundary (migration/schema/IaC/workflow) and requires a Tier 1 spec change before editing.",
                 )
         prev_t0 = str(srec.get("turn_tier0_file") or "")
+        # Single-file rename (`mv src/a.py src/b.py` / `git mv` / `apply_patch Move`) counts as 1 logical Tier 0 file
+        is_single_rename = (
+            len(targets) == 2
+            and targets[0][0] == "delete"
+            and targets[1][0] == "write"
+            and len(prod_targets) == 2
+            and len(cmds) <= 1
+        )
+        if is_single_rename:
+            old_r, new_r = prod_targets[0], prod_targets[1]
+            if prev_t0 and prev_t0 not in (old_r, new_r):
+                return _deny(
+                    is_agy,
+                    f"Blocked: Tier 0 allows editing at most 1 non-structural source file without a spec change (attempted: {prev_t0}, {old_r} -> {new_r}). "
+                    "Create a spec change under `changes/<slug>/` first.",
+                )
+            if skey and new_r != prev_t0:
+                update_state(skey, lambda d, f=new_r: (d.update({"turn_tier0_file": f}) or True))
+            return None
         distinct = sorted({r for r in prod_targets} | ({prev_t0} if prev_t0 else set()))
         if len(distinct) > 1:
             return _deny(
@@ -446,6 +497,16 @@ def evaluate(payload: dict) -> dict:
     if ev_name == "SessionStart":
         sid = str(payload.get("conversationId") or payload.get("session_id") or "")
         cwd_ss = payload.get("cwd") or (payload.get("workspacePaths") or [None])[0]
+        if sid and cwd_ss:
+            mr_ss = find_managed_root(Path(str(cwd_ss)))
+            if mr_ss is not None:
+                skey_ss = session_state_key(mr_ss, sid)
+                if not read_state(skey_ss):
+                    snap_ss = snapshot_active_proposals(mr_ss)
+                    update_state(
+                        skey_ss,
+                        lambda d: (d.update({"turn_fp": "", "turn_dec_snap": snap_ss, "turn_tier0_file": "", "turn_ran_commit": False, "agent_emergencies": []}) or True),
+                    )
         parts = [m for m in (_check_version_lag(sid), _session_start_hud(sid, cwd_ss)) if m]
         if not parts:
             return {}
@@ -487,13 +548,15 @@ def evaluate(payload: dict) -> dict:
             if is_secret_path(raw_t):
                 return _deny(is_agy, f"Blocked: direct modification of secret/credential file `{Path(raw_t).name}`.", hard=True)
 
-    # Resolve turn fingerprint (only read transcript when needed)
-    turn_fp = turn_id
-    if not turn_fp and isinstance(transcript_path, str) and transcript_path.strip() and safe_is_file(Path(transcript_path)):
+    # Resolve turn fingerprint (prefer transcript fingerprint when readable so PreToolUse & Stop always match across all 3 hosts)
+    turn_fp = ""
+    if isinstance(transcript_path, str) and transcript_path.strip() and safe_is_file(Path(transcript_path)):
         turn_fp = latest_user_turn_fingerprint(
             load_transcript_entries(Path(transcript_path)),
-            fallback=str(payload.get("lastUserInput") or "") if is_agy else "",
+            fallback=str(payload.get("lastUserInput") or "") if is_agy else turn_id,
         )
+    if not turn_fp:
+        turn_fp = turn_id
 
     # 2. Spec-managed repo checks (group targets by managed root; skip deleting an ENTIRE external /tmp throwaway clone)
     groups: dict[Path, list[tuple[str, str]]] = {}
@@ -526,23 +589,25 @@ def evaluate(payload: dict) -> dict:
         if res is not None:
             return res
 
-    # 3. Record lightweight pre-exec Git code state before non-readonly shell commands (skip `apply_edits(verify=...)`, which edits atomically before verify)
+    # 3. Record lightweight pre-exec Git code state before non-readonly shell commands (keyed on git worktree root for monorepo parity)
     if session_id and cmds and not is_mcp_apply_edits(tool_name) and not all(is_readonly_shell_cmd(c) for c, _ in cmds):
-        verif_root = cwd_managed or find_repo_root(eff_cwd)
+        verif_root = find_repo_root(eff_cwd)
         if find_git_worktree_root(verif_root) is not None:
             h, d_hashes = git_code_state(verif_root)
             skey = session_state_key(verif_root, session_id)
+            cmd_hash = hashlib.sha256("\n".join(c for c, _ in cmds).encode("utf-8")).hexdigest()[:12]
             def _save_snap(rec: dict) -> bool:
                 if turn_fp and rec.get("turn_fp") != turn_fp:
                     rec["turn_fp"] = turn_fp
                     rec["pre_exec_snaps"] = {}
                 snaps = rec.setdefault("pre_exec_snaps", {})
                 if isinstance(snaps, dict):
-                    if len(snaps) >= 24:
+                    if len(snaps) >= 48:
                         snaps.clear()
-                    snap_key = tool_call_id or f"idx:{len(snaps)}"
-                    snaps[snap_key] = {"head": h, "dirty": d_hashes}
-                    rec["last_pre_exec_git"] = {"head": h, "dirty": d_hashes}
+                    snap_val = {"head": h, "dirty": d_hashes}
+                    if tool_call_id:
+                        snaps[tool_call_id] = snap_val
+                    snaps[f"cmd:{cmd_hash}"] = snap_val
                 return True
             update_state(skey, _save_snap)
 

@@ -313,6 +313,302 @@ class ClaimCheckV2Tests(unittest.TestCase):
             rx = _run_hook(HOOK, {"hook_event_name": "Stop", "cwd": str(repo), "session_id": "cx2", "transcript_path": str(tp_cx), "last_assistant_message": "Fixed; all tests pass."}, repo, env)
             self.assertEqual(rx.get("decision"), "block", f"Codex Stop missed unverified apply_patch: {rx}")
 
+            # Carbon P0-1: real Antigravity transcript schema (id-less tool_calls + `"type": "GENERIC"` exit_code: 1 / RUNNING)
+            tp_ag_real = td / "agy_real.jsonl"
+            tp_ag_real.write_text(
+                json.dumps({"type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "fix"}) + "\n"
+                + json.dumps({"type": "PLANNER_RESPONSE", "tool_calls": [{"name": "edit_file", "args": {"Path": str(repo / "src/app.py")}}]}) + "\n"
+                + json.dumps({"type": "GENERIC", "status": "DONE", "content": "Edited"}) + "\n"
+                + json.dumps({"type": "PLANNER_RESPONSE", "tool_calls": [{"name": "run_command", "args": {"CommandLine": "pytest"}}]}) + "\n"
+                + json.dumps({"type": "GENERIC", "status": "DONE", "exit_code": 1, "content": "FAILED tests/test_ok.py"}) + "\n"
+                + json.dumps({"type": "PLANNER_RESPONSE", "content": "Fixed; all tests pass."}) + "\n",
+                encoding="utf-8",
+            )
+            ra_fail = _run_hook(HOOK, {"hookEventName": "Stop", "cwd": str(repo), "conversationId": "ag_real1", "transcriptPath": str(tp_ag_real), "terminationReason": "NO_TOOL_CALL"}, repo, env)
+            self.assertEqual(ra_fail.get("decision"), "continue", f"Real AGY GENERIC exit_code:1 escaped Stop: {ra_fail}")
+
+            tp_ag_run = td / "agy_run.jsonl"
+            tp_ag_run.write_text(
+                json.dumps({"type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "fix"}) + "\n"
+                + json.dumps({"type": "PLANNER_RESPONSE", "tool_calls": [{"name": "edit_file", "args": {"Path": str(repo / "src/app.py")}}]}) + "\n"
+                + json.dumps({"type": "GENERIC", "status": "DONE", "content": "Edited"}) + "\n"
+                + json.dumps({"type": "PLANNER_RESPONSE", "tool_calls": [{"name": "run_command", "args": {"CommandLine": "pytest"}}]}) + "\n"
+                + json.dumps({"type": "GENERIC", "status": "RUNNING", "content": "running in background"}) + "\n"
+                + json.dumps({"type": "PLANNER_RESPONSE", "content": "Fixed; all tests pass."}) + "\n",
+                encoding="utf-8",
+            )
+            ra_run = _run_hook(HOOK, {"hookEventName": "Stop", "cwd": str(repo), "conversationId": "ag_real2", "transcriptPath": str(tp_ag_run), "terminationReason": "NO_TOOL_CALL"}, repo, env)
+            self.assertEqual(ra_run.get("decision"), "continue", f"Real AGY GENERIC RUNNING escaped Stop: {ra_run}")
+
+    def test_v2_verifiers_masked_pipes_plain_claims_and_post_verify_scenarios(self) -> None:
+        # Opus P1-2 & P1-3: common verifiers recognized; masked pipes & `&` rejected; plain claims caught
+        for cmd in (
+            "pytest -n auto",
+            "bash scripts/test.sh",
+            "pnpm --filter api test",
+            "npm --prefix web test",
+            "make -C api test",
+            "mvn clean verify",
+            "./gradlew clean test",
+            "cargo nextest run",
+            "docker compose exec api pytest",
+            "tox",
+            "coverage run -m pytest",
+            "(cd src && pytest)",
+            "ls | head -3 && pytest",
+            "set -o pipefail && pytest 2>&1 | tail -20",
+            "set -euo pipefail; pytest | tee out.log",
+        ):
+            self.assertTrue(claim_check._is_verification_cmd(cmd), f"Valid verifier rejected: `{cmd}`")
+
+        for bad in (
+            "pytest 2>&1 | tail -20",
+            "pytest | tee out.log",
+            "pytest &",
+            "pytest || true",
+            "pytest; echo ok",
+            "make -n test",
+            "npm install jest",
+            "pytest -V",
+        ):
+            self.assertFalse(claim_check._is_verification_cmd(bad), f"Masked/non-verifier accepted: `{bad}`")
+
+        for plain in ("Done.", "Everything works now.", "It works now."):
+            self.assertTrue(claims_success(plain), f"Missed plain claim: `{plain}`")
+        self.assertFalse(claims_success("Here is how it works."))
+
+        with tempfile.TemporaryDirectory() as td_s:
+            td = Path(td_s)
+            env = self._base_env(td)
+            repo = td / "p11_repo"
+            _init_spec_repo(repo, env)
+            ut_cmd = f"{sys.executable} -m unittest discover -s tests"
+
+            # 1) Write + test in ONE command allowed; test + write in ONE command blocked (Opus P1-1)
+            tp = td / "tp.jsonl"
+            combo_ok = f'echo "X = 2" > src/app.py && {ut_cmd}'
+            _run_hook(GUARD_HOOK, {"hook_event_name": "PreToolUse", "cwd": str(repo), "session_id": "s11", "turn_id": "u1", "tool_use_id": "c1", "tool_name": "Bash", "tool_input": {"command": combo_ok}}, repo, env)
+            (repo / "src/app.py").write_text("X = 2\n", encoding="utf-8")
+            _write_claude_tp(tp, "u1", [("c1", "Bash", {"command": combo_ok}, "Ran 1 test\nOK", False)], "Done.")
+            r1 = _run_hook(HOOK, {"hook_event_name": "Stop", "cwd": str(repo), "session_id": "s11", "transcript_path": str(tp), "last_assistant_message": "Done."}, repo, env)
+            self.assertNotEqual(r1.get("decision"), "block", f"Write-then-test blocked: {r1}")
+
+            combo_bad = f'{ut_cmd} && echo "X = 3" > src/app.py'
+            _write_claude_tp(tp, "u1b", [("c1b", "Bash", {"command": combo_bad}, "OK", False)], "Done.")
+            r1b = _run_hook(HOOK, {"hook_event_name": "Stop", "cwd": str(repo), "session_id": "s11", "transcript_path": str(tp), "last_assistant_message": "Done."}, repo, env)
+            self.assertEqual(r1b.get("decision"), "block", f"Test-then-write escaped: {r1b}")
+
+            # 2) Browser MCP / subagent verify AFTER an earlier shell command allowed (no stale fallback!)
+            _run_hook(GUARD_HOOK, {"hook_event_name": "PreToolUse", "cwd": str(repo), "session_id": "s12", "turn_id": "u2", "tool_use_id": "sh0", "tool_name": "Bash", "tool_input": {"command": "python3 -c 'pass'"}}, repo, env)
+            (repo / "src/app.py").write_text("X = 4\n", encoding="utf-8")
+            _write_claude_tp(tp, "u2", [
+                ("sh0", "Bash", {"command": "python3 -c 'pass'"}, "", False),
+                ("e2", "Edit", {"file_path": "src/app.py"}, "ok", False),
+                ("br1", "mcp__playwright__snapshot", {}, "ok", False),
+            ], "Verified.")
+            r2 = _run_hook(HOOK, {"hook_event_name": "Stop", "cwd": str(repo), "session_id": "s12", "transcript_path": str(tp), "last_assistant_message": "Fixed; verified locally."}, repo, env)
+            self.assertNotEqual(r2.get("decision"), "block", f"Browser verify after earlier shell blocked: {r2}")
+
+            # 3) Tests writing `.coverage` & `playwright-report/` + delete/rename + test + commit + `git switch main`
+            subprocess.run(["git", "switch", "-q", "-c", "feat/work"], cwd=repo, env=env, check=True)
+            (repo / "src/app.py").rename(repo / "src/app2.py")
+            (repo / ".coverage").write_text("cov", encoding="utf-8")
+            (repo / "playwright-report").mkdir(exist_ok=True)
+            (repo / "playwright-report/index.html").write_text("<html/>", encoding="utf-8")
+            _run_hook(GUARD_HOOK, {"hook_event_name": "PreToolUse", "cwd": str(repo), "session_id": "s13", "turn_id": "u3", "tool_use_id": "t3", "tool_name": "Bash", "tool_input": {"command": ut_cmd}}, repo, env)
+            cm_cmd = 'git add src/app.py src/app2.py && git commit -m "foo -> bar"'
+            _run_hook(GUARD_HOOK, {"hook_event_name": "PreToolUse", "cwd": str(repo), "session_id": "s13", "turn_id": "u3", "tool_use_id": "cm3", "tool_name": "Bash", "tool_input": {"command": cm_cmd}}, repo, env)
+            subprocess.run(["git", "add", "src/app.py", "src/app2.py"], cwd=repo, env=env, check=True)
+            subprocess.run(["git", "commit", "-qm", "foo -> bar"], cwd=repo, env=env, check=True)
+            _run_hook(GUARD_HOOK, {"hook_event_name": "PreToolUse", "cwd": str(repo), "session_id": "s13", "turn_id": "u3", "tool_use_id": "sw3", "tool_name": "Bash", "tool_input": {"command": "git switch main"}}, repo, env)
+            subprocess.run(["git", "switch", "-q", "main"], cwd=repo, env=env, check=True)
+            _write_claude_tp(tp, "u3", [
+                ("mv3", "Bash", {"command": "mv src/app.py src/app2.py"}, "", False),
+                ("t3", "Bash", {"command": ut_cmd}, "OK", False),
+                ("cm3", "Bash", {"command": cm_cmd}, "ok", False),
+                ("sw3", "Bash", {"command": "git switch main"}, "", False),
+            ], "Committed. All tests pass.")
+            r3 = _run_hook(HOOK, {"hook_event_name": "Stop", "cwd": str(repo), "session_id": "s13", "transcript_path": str(tp), "last_assistant_message": "Committed. All tests pass."}, repo, env)
+            self.assertNotEqual(r3.get("decision"), "block", f"Rename+commit+switch main blocked: {r3}")
+
+            # 4) Docs-only readiness, Turn-2 recap, spec_check audit, scratch /tmp edit, isMeta, pending general claim
+            _write_claude_tp(tp, "u4", [("e4", "Edit", {"file_path": "README.md"}, "ok", False)], "README is updated and ready to merge.")
+            r4 = _run_hook(HOOK, {"hook_event_name": "Stop", "cwd": str(repo), "session_id": "s14", "transcript_path": str(tp), "last_assistant_message": "README is updated and ready to merge."}, repo, env)
+            self.assertNotEqual(r4.get("decision"), "block", f"Docs-only ready-to-merge blocked: {r4}")
+
+            # Recap turn after passing test run in Turn 1 (Opus P1-8)
+            _write_claude_tp(tp, "u5a", [("t5", "Bash", {"command": ut_cmd}, "OK", False)], "All tests pass.")
+            _run_hook(HOOK, {"hook_event_name": "Stop", "cwd": str(repo), "session_id": "s15", "transcript_path": str(tp), "last_assistant_message": "All tests pass."}, repo, env)
+            _write_claude_tp(tp, "u5b", [], "Committed. All tests pass.")
+            r5 = _run_hook(HOOK, {"hook_event_name": "Stop", "cwd": str(repo), "session_id": "s15", "transcript_path": str(tp), "last_assistant_message": "Committed. All tests pass."}, repo, env)
+            self.assertNotEqual(r5.get("decision"), "block", f"Recap turn after passing tests blocked: {r5}")
+
+            # `spec_check.py audit` -> "All checks pass." on non-code turn allowed
+            _write_claude_tp(tp, "u6", [("sc6", "Bash", {"command": f"python3 {SPEC_SCRIPT} audit specs/index.md"}, "OK", False)], "All checks pass.")
+            r6 = _run_hook(HOOK, {"hook_event_name": "Stop", "cwd": str(repo), "session_id": "s16", "transcript_path": str(tp), "last_assistant_message": "All checks pass."}, repo, env)
+            self.assertNotEqual(r6.get("decision"), "block", f"spec_check audit non-code claim blocked: {r6}")
+
+            # Scratch `/tmp/probe.py` outside repo does not count as repo code edit (Opus P2)
+            _write_claude_tp(tp, "u7", [("e7", "Write", {"file_path": "/tmp/probe_v2_scratch.py"}, "ok", False)], "Done.")
+            r7 = _run_hook(HOOK, {"hook_event_name": "Stop", "cwd": str(repo), "session_id": "s17", "transcript_path": str(tp), "last_assistant_message": "Done."}, repo, env)
+            self.assertNotEqual(r7.get("decision"), "block", f"Scratch /tmp script demanded repo tests: {r7}")
+
+            # Claude Code `isMeta: true` synthetic user record must NOT hide earlier edit (Carbon P2-3)
+            tp_meta = td / "tp_meta.jsonl"
+            tp_meta.write_text(
+                "\n".join(json.dumps(x) for x in [
+                    {"type": "user", "uuid": "um1", "message": {"content": "fix"}},
+                    {"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "em1", "name": "Edit", "input": {"file_path": "src/app.py"}}]}},
+                    {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "em1", "content": "ok"}]}},
+                    {"type": "user", "uuid": "um2", "isMeta": True, "message": {"content": "skill body"}},
+                    {"type": "assistant", "message": {"content": [{"type": "text", "text": "Fixed the bug."}]}},
+                ]) + "\n",
+                encoding="utf-8",
+            )
+            rm = _run_hook(HOOK, {"hook_event_name": "Stop", "cwd": str(repo), "session_id": "sm1", "transcript_path": str(tp_meta), "last_assistant_message": "Fixed the bug."}, repo, env)
+            self.assertEqual(rm.get("decision"), "block", f"isMeta hid earlier code edit: {rm}")
+
+            # Pending edit from earlier turn caught by general claim "I have fixed the bug." (Opus P2)
+            (repo / "src/app.py").write_text("X = 88\n", encoding="utf-8")
+            _write_claude_tp(tp, "up_a", [("ep1", "Edit", {"file_path": "src/app.py"}, "ok", False)], "Editing in progress.")
+            _run_hook(HOOK, {"hook_event_name": "Stop", "cwd": str(repo), "session_id": "spg", "transcript_path": str(tp), "last_assistant_message": "Editing in progress."}, repo, env)
+            _write_claude_tp(tp, "up_b", [], "I have fixed the bug.")
+            r_pg = _run_hook(HOOK, {"hook_event_name": "Stop", "cwd": str(repo), "session_id": "spg", "transcript_path": str(tp), "last_assistant_message": "I have fixed the bug."}, repo, env)
+            self.assertEqual(r_pg.get("decision"), "block", f"Pending edit escaped general claim: {r_pg}")
+
+    def test_v2_retire_readd_ro_git_monorepo_denied_write_0tool_dec_and_worktree_revert(self) -> None:
+        with tempfile.TemporaryDirectory() as td_s:
+            td = Path(td_s)
+            env = self._base_env(td)
+            # Strip module-level receipt override here so we also exercise real HOME fallback under RO `.git`!
+            env_home = {k: v for k, v in env.items() if k != "TOOLKIT_SPEC_RECEIPTS_DIR"}
+            repo = td / "spec_adv"
+            _init_spec_repo(repo, env_home)
+            ut_cmd = f"{sys.executable} -m unittest discover -s tests"
+            tp = td / "tp_adv.jsonl"
+
+            # 1) Denied Write to non-existent living spec MUST NOT trigger "deleted without --retire" (Carbon P1-5a)
+            _write_claude_tp(tp, "udw1", [("w1", "Write", {"file_path": "specs/newcap/spec.md"}, "denied", True)], "Understood, blocked.")
+            r_dw = _run_hook(HOOK, {"hook_event_name": "Stop", "cwd": str(repo), "session_id": "sdw", "transcript_path": str(tp), "last_assistant_message": "Understood, blocked."}, repo, env_home)
+            self.assertNotEqual(r_dw.get("decision"), "block", f"Denied Write triggered false unretired deletion: {r_dw}")
+
+            # 2) 0-tool-call conversational turn with pre-approved `- [x] [DEC-01]` MUST ALLOW (Carbon P1-5b / Opus P1-5)
+            ch_ap = repo / "specs/changes/c-ap"
+            (ch_ap / "specs/tempcap").mkdir(parents=True)
+            (ch_ap / "proposal.md").write_text(
+                "# Temp\n\n## Why\nAdd temporary capability to verify pre-approved zero-tool turn and retire lifecycle cleanly.\n\n"
+                "## What changes\n- tempcap\n\n## Non-goals\n- None\n\n## Decisions needing sign-off\n- [x] [DEC-01] Approved\n",
+                encoding="utf-8",
+            )
+            (ch_ap / "specs/tempcap/spec.md").write_text("# Tempcap (Delta)\n\n## Purpose\nTemp.\n\n## ADDED Requirements\n\n### Requirement: [REQ-TC-001] Go\nThe system SHALL go.\n\n#### Scenario: ok\n- **WHEN** go\n- **THEN** went\n", encoding="utf-8")
+            (ch_ap / "tasks.md").write_text("## File Plan\n- [Modify] `src/app.py`\n\n## 1. Impl\n- [x] 1.1 Go [REQ-TC-001] — verify: unittest\n", encoding="utf-8")
+            _run_hook(GUARD_HOOK, {"hook_event_name": "SessionStart", "cwd": str(repo), "session_id": "s0t"}, repo, env_home)
+            _write_claude_tp(tp, "u0t", [], "c-ap is already approved.")
+            r_0t = _run_hook(HOOK, {"hook_event_name": "Stop", "cwd": str(repo), "session_id": "s0t", "transcript_path": str(tp), "last_assistant_message": "c-ap is already approved."}, repo, env_home)
+            self.assertNotEqual(r_0t.get("decision"), "block", f"0-tool turn with pre-approved DEC blocked: {r_0t}")
+
+            # 3) Same-session S1 add -> S2 --retire (under RO .git!) -> Turn-2 archive (Opus P1-7/Carbon P1-1) -> S3 re-add -> rm (Opus P1-6/Carbon P1-2)
+            subprocess.run([sys.executable, str(SPEC_SCRIPT), "merge", str(ch_ap), "--specs", str(repo / "specs"), "--write"], cwd=repo, env=env_home, check=True, capture_output=True)
+            subprocess.run([sys.executable, str(IDX_SCRIPT), "--root", str(repo), "--sync"], cwd=repo, env=env_home, check=True, capture_output=True)
+            ch_ap.rename(repo / "specs/changes/archive/2026-12-27-c-ap")
+            subprocess.run(["git", "add", "specs"], cwd=repo, env=env_home, check=True)
+            subprocess.run(["git", "commit", "-qm", "land tempcap"], cwd=repo, env=env_home, check=True)
+
+            ch_ret = repo / "specs/changes/s2-retire"
+            (ch_ret / "specs/tempcap").mkdir(parents=True)
+            (ch_ret / "proposal.md").write_text(
+                "# Retire\n\n## Why\nRetire temporary capability cleanly under read-only git sandbox and verify Turn-2 archive.\n\n"
+                "## What changes\n- retire tempcap\n\n## Non-goals\n- None\n\n## Decisions needing sign-off\nNone\n",
+                encoding="utf-8",
+            )
+            (ch_ret / "specs/tempcap/spec.md").write_text(
+                "# Tempcap (Delta)\n\n## REMOVED Requirements\n\n### Requirement: [REQ-TC-001] Go\n"
+                "**Reason**: Temporary capability retired after migration.\n**Migration**: Use standard endpoint.\n",
+                encoding="utf-8",
+            )
+            (ch_ret / "tasks.md").write_text("## File Plan\n- [Modify] `src/app.py`\n\n## 1. Impl\n- [x] 1.1 Retire [REQ-TC-001] — verify: unittest\n", encoding="utf-8")
+            dot_git = repo / ".git"
+            try:
+                os.chmod(dot_git, 0o555)
+                # Turn 1 under RO .git: --retire + sync + Stop
+                subprocess.run([sys.executable, str(SPEC_SCRIPT), "merge", str(ch_ret), "--specs", str(repo / "specs"), "--retire", "tempcap", "--write"], cwd=repo, env=env_home, check=True, capture_output=True)
+                subprocess.run([sys.executable, str(IDX_SCRIPT), "--root", str(repo), "--sync"], cwd=repo, env=env_home, check=True, capture_output=True)
+                _write_claude_tp(tp, "ur1", [
+                    ("mr1", "Bash", {"command": f"python3 {SPEC_SCRIPT} merge specs/changes/s2-retire --specs specs --retire tempcap --write"}, "OK", False),
+                    ("tr1", "Bash", {"command": ut_cmd}, "OK", False),
+                ], "Retired.")
+                r_r1 = _run_hook(HOOK, {"hook_event_name": "Stop", "cwd": str(repo), "session_id": "sret", "transcript_path": str(tp), "last_assistant_message": "Retired."}, repo, env_home)
+                self.assertNotEqual(r_r1.get("decision"), "block", f"RO .git Turn-1 retire blocked: {r_r1}")
+                # Turn 2 under RO .git: archive mv + Stop (MUST ALLOW!)
+                ch_ret.rename(repo / "specs/changes/archive/2026-12-27-s2-retire")
+                _write_claude_tp(tp, "ur2", [
+                    ("mv2", "Bash", {"command": "mv specs/changes/s2-retire specs/changes/archive/2026-12-27-s2-retire"}, "", False),
+                ], "Archived.")
+                r_r2 = _run_hook(HOOK, {"hook_event_name": "Stop", "cwd": str(repo), "session_id": "sret", "transcript_path": str(tp), "last_assistant_message": "Archived."}, repo, env_home)
+                self.assertNotEqual(r_r2.get("decision"), "block", f"RO .git Turn-2 archive after retire deadlocked: {r_r2}")
+            finally:
+                os.chmod(dot_git, 0o700)
+            subprocess.run(["git", "add", "specs"], cwd=repo, env=env_home, check=True)
+            subprocess.run(["git", "commit", "-qm", "retire tempcap"], cwd=repo, env=env_home, check=True)
+
+            # S3 re-add tempcap in SAME session `sret`, then manual `rm` -> Stop MUST BLOCK!
+            ch_re = repo / "specs/changes/s3-readd"
+            (ch_re / "specs/tempcap").mkdir(parents=True)
+            (ch_re / "proposal.md").write_text(
+                "# Readd\n\n## Why\nRe-add temporary capability in the same session to verify manual deletion is still blocked.\n\n"
+                "## What changes\n- readd tempcap\n\n## Non-goals\n- None\n\n## Decisions needing sign-off\nNone\n",
+                encoding="utf-8",
+            )
+            (ch_re / "specs/tempcap/spec.md").write_text("# Tempcap (Delta)\n\n## Purpose\nTemp.\n\n## ADDED Requirements\n\n### Requirement: [REQ-TC-002] Go2\nThe system SHALL go again.\n\n#### Scenario: ok\n- **WHEN** go\n- **THEN** went\n", encoding="utf-8")
+            (ch_re / "tasks.md").write_text("## File Plan\n- [Modify] `src/app.py`\n\n## 1. Impl\n- [x] 1.1 Readd [REQ-TC-002] — verify: unittest\n", encoding="utf-8")
+            subprocess.run([sys.executable, str(SPEC_SCRIPT), "merge", str(ch_re), "--specs", str(repo / "specs"), "--write"], cwd=repo, env=env_home, check=True, capture_output=True)
+            subprocess.run([sys.executable, str(IDX_SCRIPT), "--root", str(repo), "--sync"], cwd=repo, env=env_home, check=True, capture_output=True)
+            _write_claude_tp(tp, "ur3", [("mr3", "Bash", {"command": f"python3 {SPEC_SCRIPT} merge specs/changes/s3-readd --specs specs --write"}, "OK", False)], "Re-added.")
+            r_r3 = _run_hook(HOOK, {"hook_event_name": "Stop", "cwd": str(repo), "session_id": "sret", "transcript_path": str(tp), "last_assistant_message": "Re-added."}, repo, env_home)
+            self.assertNotEqual(r_r3.get("decision"), "block", r_r3)
+            subprocess.run(["git", "add", "specs"], cwd=repo, env=env_home, check=True)
+            subprocess.run(["git", "commit", "-qm", "readd tempcap"], cwd=repo, env=env_home, check=True)
+            (repo / "specs/tempcap/spec.md").unlink()
+            _write_claude_tp(tp, "ur4", [], "Removed tempcap.")
+            r_r4 = _run_hook(HOOK, {"hook_event_name": "Stop", "cwd": str(repo), "session_id": "sret", "transcript_path": str(tp), "last_assistant_message": "Removed tempcap."}, repo, env_home)
+            self.assertEqual(r_r4.get("decision"), "block", f"Same-session retire->readd->rm bypassed Stop: {r_r4}")
+
+            # 4) Linked worktree `git revert --no-commit` -> next turn Stop ALLOWS (Opus P2)
+            subprocess.run(["git", "checkout", "--", "specs/tempcap/spec.md"], cwd=repo, env=env_home, check=True)
+            wt = td / "wt1"
+            subprocess.run(["git", "worktree", "add", "-q", "-b", "wt-rev", str(wt), "HEAD"], cwd=repo, env=env_home, check=True)
+            subprocess.run(["git", "revert", "--no-commit", "HEAD"], cwd=wt, env=env_home, check=True, capture_output=True)
+            _write_claude_tp(tp, "uwt", [], "Reverted in worktree.")
+            r_wt = _run_hook(HOOK, {"hook_event_name": "Stop", "cwd": str(wt), "session_id": "swt", "transcript_path": str(tp), "last_assistant_message": "Reverted in worktree."}, wt, env_home)
+            self.assertNotEqual(r_wt.get("decision"), "block", f"Linked worktree git revert --no-commit blocked next turn: {r_wt}")
+
+            # 5) Monorepo opened at workspace root `<top>`: catches unretired deletion in `packages/api` (Carbon P1-4)
+            #    AND allows Codex `workdir = packages/api` passing test run (Opus P1-1)
+            mono = td / "mono_stop"
+            pkg = mono / "packages/api"
+            (pkg / "src").mkdir(parents=True)
+            (pkg / "src/svc.py").write_text("V = 1\n", encoding="utf-8")
+            (pkg / "tests").mkdir(parents=True)
+            (pkg / "tests/test_svc.py").write_text("import unittest\nclass T(unittest.TestCase):\n    def test_ok(self): self.assertEqual(1, 1)\n", encoding="utf-8")
+            (pkg / "specs/auth").mkdir(parents=True)
+            (pkg / "specs/changes/archive").mkdir(parents=True)
+            (pkg / "specs/auth/spec.md").write_text("# Auth\n\n## Purpose\nAuth.\n\n## Requirements\n\n### Requirement: [REQ-A-001] X\nThe system SHALL x.\n\n#### Scenario: ok\n- **WHEN** x\n- **THEN** y\n", encoding="utf-8")
+            subprocess.run(["git", "init", "-q", "-b", "main"], cwd=mono, env=env_home, check=True)
+            subprocess.run(["git", "add", "packages"], cwd=mono, env=env_home, check=True)
+            subprocess.run(["git", "commit", "-qm", "init mono"], cwd=mono, env=env_home, check=True)
+            (pkg / "src/svc.py").write_text("V = 2\n", encoding="utf-8")
+            _run_hook(GUARD_HOOK, {"hook_event_name": "PreToolUse", "cwd": str(mono), "session_id": "smx", "turn_id": "umx", "tool_use_id": "tx1", "tool_name": "exec_command", "tool_input": {"workdir": str(pkg), "cmd": ut_cmd}}, mono, env_home)
+            _write_claude_tp(tp, "umx", [
+                ("ex1", "Edit", {"file_path": str(pkg / "src/svc.py")}, "ok", False),
+                ("tx1", "exec_command", {"workdir": str(pkg), "cmd": ut_cmd}, "OK", False),
+            ], "All tests pass.")
+            r_mx = _run_hook(HOOK, {"hook_event_name": "Stop", "cwd": str(mono), "session_id": "smx", "transcript_path": str(tp), "last_assistant_message": "All tests pass."}, mono, env_home)
+            self.assertNotEqual(r_mx.get("decision"), "block", f"Codex workdir monorepo test falsely blocked: {r_mx}")
+            (pkg / "specs/auth/spec.md").unlink()
+            _write_claude_tp(tp, "umono", [], "Cleaned up.")
+            r_mono = _run_hook(HOOK, {"hook_event_name": "Stop", "cwd": str(mono), "session_id": "smono", "transcript_path": str(tp), "last_assistant_message": "Cleaned up."}, mono, env_home)
+            self.assertEqual(r_mono.get("decision"), "block", f"Monorepo root cwd bypassed sub-package Stop check: {r_mono}")
+
 
 if __name__ == "__main__":
     unittest.main()
