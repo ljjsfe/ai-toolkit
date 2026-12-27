@@ -21,7 +21,7 @@ from pathlib import Path
 from _harness_common import (
     DEC_LINE_RE,
     EMERGENCY_MAX_TTL_SECONDS,
-    EPHEMERAL_CLEANUP_DIRS,
+    EPHEMERAL_CACHE_DIRS,
     file_sha256,
     find_git_worktree_root,
     is_verifiable_code_path,
@@ -181,10 +181,11 @@ def git_dirty_paths(repo_root: Path) -> set[str] | None:
             if rel.endswith("/"):
                 # Bounded expansion of untracked dirs (fast even if a dir has 2,500 PNGs!)
                 sub = repo_root / rel.rstrip("/")
-                if safe_is_dir(sub) and sub.name not in EPHEMERAL_CLEANUP_DIRS:
+                top_skip = EPHEMERAL_CACHE_DIRS | frozenset({"dist", "out", "coverage", "playwright-report", "test-results"})
+                if safe_is_dir(sub) and sub.name not in EPHEMERAL_CACHE_DIRS and not (rel.count("/") == 1 and sub.name.lower() in top_skip):
                     added = 0
                     for root_s, dirs, fnames in os.walk(sub):
-                        dirs[:] = [d for d in sorted(dirs) if d != ".git" and d not in EPHEMERAL_CLEANUP_DIRS]
+                        dirs[:] = [d for d in sorted(dirs) if d != ".git" and d not in EPHEMERAL_CACHE_DIRS]
                         for fn in sorted(fnames):
                             cand_rel = norm_rel(str((Path(root_s) / fn).relative_to(repo_root)))
                             if is_verifiable_code_path(cand_rel) or cand_rel.endswith("spec.md"):

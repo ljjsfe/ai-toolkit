@@ -38,6 +38,7 @@ from _harness_common import (  # noqa: E402
     EXEC_TOOLS,
     LIVING_SPEC_PATH_RE,
     PATCH_FILE_RE,
+    POLL_FAIL_XML_RE,
     RUN_TOOL_PREFIXES,
     SUBAGENT_TOOLS,
     UNCHECKED_TASK_RE,
@@ -137,8 +138,8 @@ _BENIGN_ADJ_NOUN_RE = re.compile(
 )
 _ZERO_FAIL_RE = re.compile(
     r"\b(?:0|zero|no)\s+(?:[a-z0-9_-]+\s+){0,2}(?:failed|failures?|errors?|issues?|warnings?|regressions?|bugs?|problems?)\b|"
-    r"\b(?:the\s+)?(?:[a-z0-9_-]+\s+)?(?:error|errors|failure|failures|issue|timeout)\s+(?:was|were)\s+"
-    r"(?:just\s+)?(?:a\s+)?(?:flake|flaky|transient|cached|fixed|resolved|unrelated)\b",
+    r"\b(?:the\s+)?(?:[a-z0-9_-]+\s+){0,2}(?:error|errors|failure|failures|issue|timeout)\s+(?:is|are|was|were)\s+"
+    r"(?:now\s+)?(?:just\s+)?(?:a\s+)?(?:flake|flaky|transient|cached|fixed|resolved)\b",
     re.I,
 )
 _NEGATED_CLAIM_RE = re.compile(
@@ -162,7 +163,7 @@ _ANY_FAILURE_SIGNAL_RE = re.compile(
 )
 _SCOPED_PASS_PREFIX_RE = re.compile(
     r"^\s*(?:[-*•✅✓✔]\s*)*(?:(?:all|the|\d+)\s+){0,2}"
-    r"(?:backend|frontend|unit|integration|e2e|smoke|lint(?:er|ing)?|typecheck|mypy|ruff|tsc|build|compile)\b",
+    r"(?:backend|frontend|unit|integration|e2e|smoke|api|ui|cli|db|auth|web|server|client|lint(?:er|ing)?|typecheck|mypy|ruff|tsc|build|compile)\b",
     re.I,
 )
 _BLANKET_PASS_CLAIM_RE = re.compile(
@@ -793,7 +794,7 @@ def _extract_tool_code_edits(name: str, args: object, cwd: Path, repo_root: Path
 # ---- Turn scan (verification + spec events) ------------------------------------------------
 
 _STILL_RUNNING_POLL_RE = re.compile(
-    r"(?:(?:^|\n)\s*Status\s*:\s*running\b|"
+    r"(?:(?:^|\n)\s*Status\s*:\s*(?:running|pending|in_progress)\b|"
     r"<status>\s*(?:running|pending|in_progress)\s*</status>|"
     r"<retrieval_status>\s*(?:not_ready|timeout)\s*</retrieval_status>)",
     re.I,
@@ -808,18 +809,26 @@ def _scan_turn(entries: list[dict], cwd: Path, repo_root: Path) -> dict[str, obj
     denied_ids: set[str] = set()
     bg_ids: dict[str, str] = {}
     still_running_poll_ids: set[str] = set()
+    res_text_by_cid: dict[str, str] = {}
     for kind, txt, is_fail, cid in turn_events:
         if kind == "result" and cid:
             res_s = str(txt or "")
+            res_text_by_cid[cid] = res_s
             if is_fail:
                 failed_ids.add(cid)
                 if DENIED_OUTPUT_RE.search(res_s):
                     denied_ids.add(cid)
                 m_bg = BG_OUTPUT_RE.search(res_s)
                 if m_bg:
-                    bg_tok = m_bg.group("codex_id") or m_bg.group("claude_id") or m_bg.group("agy_id") or ""
+                    bg_tok = (
+                        m_bg.group("codex_id")
+                        or m_bg.group("claude_id")
+                        or m_bg.group("moved_id")
+                        or m_bg.group("agy_id")
+                        or ""
+                    )
                     bg_ids[cid] = bg_tok.rstrip(".,;:)")
-            elif _STILL_RUNNING_POLL_RE.search(res_s) and not re.search(
+            elif _STILL_RUNNING_POLL_RE.search(res_s) and not POLL_FAIL_XML_RE.search(res_s) and not re.search(
                 r"(?:exited\s+with\s+code\s+0\b|<status>\s*completed\s*</status>)", res_s, re.I
             ):
                 still_running_poll_ids.add(cid)
@@ -882,7 +891,7 @@ def _scan_turn(entries: list[dict], cwd: Path, repo_root: Path) -> dict[str, obj
         touched_paths.add(eff)
 
         # Link background poll completions (`write_stdin`, `TaskOutput`, `BashOutput`, `command_status`, `manage_task`) by exact ID only!
-        if tname in _BG_POLL_TOOLS and isinstance(parsed, dict) and not (cid and (cid in bg_ids or cid in still_running_poll_ids)):
+        if tname in _BG_POLL_TOOLS and isinstance(parsed, dict):
             poll_id = str(
                 parsed.get("session_id")
                 or parsed.get("task_id")
@@ -893,18 +902,31 @@ def _scan_turn(entries: list[dict], cwd: Path, repo_root: Path) -> dict[str, obj
                 or ""
             ).strip()
             launch = bg_verif_launches.get(poll_id) if poll_id else None
+            if tname == "manage_task":
+                m_act = str(parsed.get("Action") or parsed.get("action") or "").strip().lower()
+                if m_act == "kill":
+                    if launch is not None:
+                        last_failing_verif_idx = max(last_failing_verif_idx, launch[0])
+                    continue
+                if m_act != "status":
+                    continue
             if launch is not None:
                 l_idx, l_pre, l_hash, l_cid = launch
-                if failed:
-                    last_failing_verif_idx = max(last_failing_verif_idx, l_idx)
-                else:
-                    last_passing_verif_idx = max(last_passing_verif_idx, l_idx)
-                    last_passing_verif_cid = l_cid
-                    last_passing_verif_cmd_hash = l_hash
-                    last_verif_had_pre_mutator = l_pre
-                    last_verif_was_shell = True
-                    post_verif_tools = []
-                continue
+                poll_res = res_text_by_cid.get(cid or "", "")
+                poll_failed = bool(failed or POLL_FAIL_XML_RE.search(poll_res))
+                if poll_failed:
+                    if not (cid and cid in bg_ids):
+                        last_failing_verif_idx = max(last_failing_verif_idx, l_idx)
+                    continue
+                if cid and cid in still_running_poll_ids:
+                    continue
+                last_passing_verif_idx = max(last_passing_verif_idx, l_idx)
+                last_passing_verif_cid = l_cid
+                last_passing_verif_cmd_hash = l_hash
+                last_verif_had_pre_mutator = l_pre
+                last_verif_was_shell = True
+                post_verif_tools = []
+            continue
 
         # 1. Track verifiable code edits (EVEN on failed shell commands like `sed -i ... a.py && <failing test>`!)
         raw_ps, _ = _extract_tool_paths(tname, targs, cwd)

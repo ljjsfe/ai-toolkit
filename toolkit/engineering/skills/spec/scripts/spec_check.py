@@ -107,7 +107,10 @@ EPHEMERAL_CACHE_DIRS = frozenset({
     ".venv", "venv", "node_modules",
     ".next", ".nuxt", ".svelte-kit", ".parcel-cache", ".turbo", ".eggs",
 })
-ROOT_BUILD_ARTIFACT_DIRS = frozenset({"dist", "build", "out", "target", "coverage"})
+ROOT_BUILD_ARTIFACT_DIRS = frozenset({"dist", "build", "out", "target", "coverage", "playwright-report", "test-results"})
+_STRUCT_OUTPUT_DIRS = frozenset({"dist", "out", "playwright-report", "test-results"})
+_MONOREPO_ROOT_PARENTS = frozenset({"packages", "apps", "services", "modules", "libs"})
+SAFE_ENV_BASENAME_RE = re.compile(r"^\.env(?:\.[^/]+)*\.(?:example|sample|template|dist|schema|bak|backup)$", re.I)
 EPHEMERAL_ARTIFACT_BASENAME_RE = re.compile(
     r"^(?:\.coverage(?:\..+)?|coverage\.xml|cobertura\.xml|junit[^/]*\.xml|test-results[^/]*\.xml|report\.xml|\.ds_store|thumbs\.db)$",
     re.I,
@@ -527,7 +530,9 @@ def is_structural_boundary(rel_path: str) -> bool:
     parts = [p for p in low.split("/")[:-1] if p]
     if low.startswith(("docs/", "specs/", "openspec/", "changes/", ".harness/")):
         return False
-    if parts and parts[0] in ("dist", "playwright-report", "test-results"):
+    if (parts and parts[0] in _STRUCT_OUTPUT_DIRS) or (
+        len(parts) >= 3 and parts[0] in _MONOREPO_ROOT_PARENTS and parts[2] in _STRUCT_OUTPUT_DIRS
+    ):
         return False
     if low.endswith(DOC_SUFFIXES) or low.endswith(_UNTRACKED_MEDIA_TEST_SUFFIXES):
         return False
@@ -661,9 +666,14 @@ def is_production_source(rel_path: str, allow_companion_configs: bool = True, re
     norm_p = _norm_repo_rel(rel_path)
     if norm_p.startswith(("/tmp/", "/private/tmp/")):
         return False
+    if is_structural_boundary(norm_p):
+        return True
     low = norm_p.lower()
+    dir_parts = [p for p in low.split("/")[:-1] if p]
     parts0 = low.split("/", 1)[0]
-    if parts0 in ("dist", "playwright-report", "test-results"):
+    if (dir_parts and dir_parts[0] in _STRUCT_OUTPUT_DIRS) or (
+        len(dir_parts) >= 3 and dir_parts[0] in _MONOREPO_ROOT_PARENTS and dir_parts[2] in _STRUCT_OUTPUT_DIRS
+    ):
         return False
     if low.startswith(NON_PROD_PREFIXES) or f"{low}/".startswith(NON_PROD_PREFIXES):
         if parts0 not in ROOT_BUILD_ARTIFACT_DIRS or not _is_git_tracked_rel(repo_root, norm_p):
@@ -682,7 +692,11 @@ def is_production_source(rel_path: str, allow_companion_configs: bool = True, re
         and not base_low.startswith("requirements")
     ):
         return False
-    if allow_companion_configs and (low.endswith(".lock") or base.lower() in COMPANION_CONFIG_BASENAMES):
+    if allow_companion_configs and (
+        low.endswith(".lock")
+        or base_low in COMPANION_CONFIG_BASENAMES
+        or SAFE_ENV_BASENAME_RE.match(base)
+    ):
         return False
     return not TEST_FILE_RE.search(norm_p)
 

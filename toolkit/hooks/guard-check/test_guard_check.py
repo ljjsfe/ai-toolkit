@@ -663,6 +663,12 @@ class GuardCheckV2Tests(unittest.TestCase):
                 "notes/schema.txt",
                 "assets/schema.png",
                 "dist/schema.json",
+                "out/schema.json",
+                "packages/api/dist/schema.json",
+                "apps/web/out/schema.json",
+                "deno.lock",
+                "Chart.lock",
+                ".env.schema",
             ):
                 r_dt = _run_hook({"hook_event_name": "PreToolUse", "cwd": str(repo_t0), "session_id": "sdt", "turn_id": "t1", "tool_name": "Write", "tool_input": {"file_path": ok_doc_or_test, "content": "x"}}, repo_t0, env)
                 self.assertFalse(_is_denied(r_dt), f"Doc/test `{ok_doc_or_test}` denied as structural: {r_dt}")
@@ -678,6 +684,13 @@ class GuardCheckV2Tests(unittest.TestCase):
             ):
                 r_st = _run_hook({"hook_event_name": "PreToolUse", "cwd": str(repo_t0), "session_id": "sdt", "turn_id": "t1", "tool_name": "Write", "tool_input": {"file_path": bad_struct, "content": "x"}}, repo_t0, env)
                 self.assertTrue(_is_denied(r_st), f"Real structural `{bad_struct}` bypassed Tier 0: {r_st}")
+            # Carbon P1-2: `src/build/compiler.py` + `services/coverage/service.py` are BOTH prod source (2nd edit triggers Tier 0!)
+            r_p1 = _run_hook({"hook_event_name": "PreToolUse", "cwd": str(repo_t0), "session_id": "sp12", "turn_id": "t1", "tool_name": "Write", "tool_input": {"file_path": "src/build/compiler.py", "content": "a = 1\n"}}, repo_t0, env)
+            self.assertFalse(_is_denied(r_p1), f"1st Tier 0 edit `src/build/compiler.py` denied: {r_p1}")
+            (repo_t0 / "src" / "build").mkdir(parents=True, exist_ok=True)
+            (repo_t0 / "src" / "build" / "compiler.py").write_text("a = 1\n", encoding="utf-8")
+            r_p2 = _run_hook({"hook_event_name": "PreToolUse", "cwd": str(repo_t0), "session_id": "sp12", "turn_id": "t1", "tool_name": "Write", "tool_input": {"file_path": "services/coverage/service.py", "content": "b = 1\n"}}, repo_t0, env)
+            self.assertTrue(_is_denied(r_p2), f"2nd Tier 0 edit `services/coverage/service.py` bypassed Tier 0: {r_p2}")
 
             # Opus P2 #2 + P2-3: uncommitted `legacy_unscoped: true` denied; committed `legacy_unscoped: true` alone allows non-structural edits,
             # while a normal scoped change beside it STILL enforces its File Plan!

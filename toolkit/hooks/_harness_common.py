@@ -75,15 +75,20 @@ DENIED_OUTPUT_RE = re.compile(
 FAILED_OUTPUT_RE = re.compile(
     r"(?:^|\n)\s*(?:Exit code|Command exited with code|Process exited with code|VERIFY FAIL \(exit)\s*:?\s*[1-9]\d*|"
     r'"exit_code"\s*:\s*[1-9]\d*|exec_command failed:|'
-    r"<exit[-_]code>\s*(?!0\s*</exit[-_]code>)-?\d+\s*</exit[-_]code>|"
-    r"<status>\s*(?:failed|error|killed|timed_out|stopped|cancelled|canceled|aborted)\s*</status>|"
     r'"permissionDecision"\s*:\s*"deny"|"decision"\s*:\s*"deny"|'
     r"apply_patch verification failed|Failed to (?:read file|find expected lines)|Atomic edit aborted",
+    re.I,
+)
+POLL_FAIL_XML_RE = re.compile(
+    r"<exit[-_]code>\s*(?!0\s*</exit[-_]code>)-?\d+\s*</exit[-_]code>|"
+    r"<status>\s*(?:failed|error|killed|timed_out|stopped|cancelled|canceled|aborted)\s*</status>|"
+    r"(?:^|\n)\s*Status\s*:\s*(?:failed|error|killed|timed_out|stopped|cancelled|canceled|aborted)\b",
     re.I,
 )
 BG_OUTPUT_RE = re.compile(
     r"Process running with session ID\s+(?P<codex_id>\S+)|"
     r"Command running in background(?:\s+with\s+ID:\s*(?P<claude_id>\S+))?|"
+    r"(?:was\s+)?moved to the background\s*\(\s*ID:\s*(?P<moved_id>[^)\s]+)\s*\)|"
     r"Tool is running as a background task with task id:\s*(?P<agy_id>\S+)",
     re.I,
 )
@@ -124,13 +129,15 @@ COMPANION_CONFIG_BASENAMES = LOCKFILE_BASENAMES | frozenset({
     "license", "changelog", "credits.md", "readme", "conftest.py",
     ".env.example", ".env.sample", ".env.template", ".openspec.yaml",
 })
-EPHEMERAL_CLEANUP_DIRS = frozenset({
+EPHEMERAL_CACHE_DIRS = frozenset({
     ".pytest_cache", "__pycache__", ".mypy_cache", ".ruff_cache", ".tox", ".nox",
     ".venv", "venv", "node_modules", ".cache", ".nyc_output",
     ".next", ".nuxt", ".svelte-kit", ".parcel-cache", ".turbo",
-    "htmlcov", ".eggs", "playwright-report", "test-results", "coverage",
+    "htmlcov", ".eggs",
 })
 BUILD_ARTIFACT_DIRS = frozenset({"build", "dist", "out", "target", "coverage", "playwright-report", "test-results"})
+EPHEMERAL_CLEANUP_DIRS = EPHEMERAL_CACHE_DIRS | frozenset({"playwright-report", "test-results", "coverage"})
+_MONOREPO_ROOT_PARENTS = frozenset({"packages", "apps", "services", "modules", "libs"})
 UNTRACKED_NOISE_SUFFIXES = (
     ".sqlite", ".sqlite3", ".db", ".db-wal", ".db-shm",
     ".pyc", ".pyo", ".class", ".o", ".obj", ".so", ".dylib", ".dll",
@@ -367,6 +374,13 @@ def find_managed_root(start: Path) -> Path | None:
 
 # ---- Path classification (Code vs Docs vs Tests vs Structural) -----------------------------
 
+def _is_root_or_pkg_dir(dir_parts: list[str], target_dirs: frozenset[str]) -> bool:
+    return bool(
+        (dir_parts and dir_parts[0] in target_dirs)
+        or (len(dir_parts) >= 3 and dir_parts[0] in _MONOREPO_ROOT_PARENTS and dir_parts[2] in target_dirs)
+    )
+
+
 def is_doc_or_non_code_path(rel: str) -> bool:
     """True for docs, markdown, specs, plain notes, and ephemeral/noise files (NEVER triggers test-run demands)."""
     r = norm_rel(rel)
@@ -374,8 +388,9 @@ def is_doc_or_non_code_path(rel: str) -> bool:
         return True
     low = r.lower()
     base = posixpath.basename(low)
-    parts = low.split("/")
-    if any(p in (EPHEMERAL_CLEANUP_DIRS | {"dist", "build"}) for p in parts):
+    parts = [p for p in low.split("/") if p]
+    dir_parts = parts[:-1]
+    if any(p in EPHEMERAL_CACHE_DIRS or p.endswith(".egg-info") for p in parts):
         return True
     if low.startswith(("docs/", "specs/", "openspec/", "changes/", ".harness/")):
         return True
@@ -386,7 +401,7 @@ def is_doc_or_non_code_path(rel: str) -> bool:
         "test-results.json", "test-results.xml", "build-info.json",
     ) or base.startswith(".coverage."):
         return True
-    if low in BUILD_ARTIFACT_DIRS or low.startswith(("build/", "dist/", "out/", "target/", "coverage/", "playwright-report/", "test-results/")):
+    if low in BUILD_ARTIFACT_DIRS or _is_root_or_pkg_dir(dir_parts, BUILD_ARTIFACT_DIRS):
         return True
     if low.endswith(DOC_SUFFIXES) or low.endswith(UNTRACKED_NOISE_SUFFIXES):
         return True
@@ -412,7 +427,7 @@ _COLOCATED_SCHEMA_TEST_RE = re.compile(
     r"(?:^|/)(?:schema\.(?:test|spec)\.[^/]+|test_schema\.[^/]+|schema_test\.[^/]+)$",
     re.I,
 )
-_STRUCT_ROOT_OUTPUT_DIRS = frozenset({"dist", "playwright-report", "test-results"})
+_STRUCT_ROOT_OUTPUT_DIRS = frozenset({"dist", "out", "playwright-report", "test-results"})
 _STRUCT_SOURCE_TREE_DIRS = frozenset({
     "src", "lib", "app", "pkg", "internal", "cmd", "components", "locales", "i18n", "schemas", "config",
 })
@@ -425,7 +440,7 @@ def is_structural_boundary(rel: str) -> bool:
     parts = [p for p in low.split("/")[:-1] if p]
     if low.startswith(("docs/", "specs/", "openspec/", "changes/", ".harness/")):
         return False
-    if parts and parts[0] in _STRUCT_ROOT_OUTPUT_DIRS:
+    if _is_root_or_pkg_dir(parts, _STRUCT_ROOT_OUTPUT_DIRS):
         return False
     if low.endswith(DOC_SUFFIXES) or low.endswith(UNTRACKED_NOISE_SUFFIXES):
         return False
@@ -453,7 +468,7 @@ def is_prod_source_path(rel: str) -> bool:
     if low in ("specs", "openspec", "changes", "docs", ".harness", "tests", "test", "__tests__") or low.startswith(NON_PROD_PREFIXES):
         return False
     base = posixpath.basename(low)
-    if base in COMPANION_CONFIG_BASENAMES or SAFE_ENV_BASENAME_RE.match(base) or SECRET_BASENAME_RE.match(base):
+    if low.endswith(".lock") or base in COMPANION_CONFIG_BASENAMES or SAFE_ENV_BASENAME_RE.match(base) or SECRET_BASENAME_RE.match(base):
         return False
     return True
 
@@ -463,13 +478,13 @@ def is_verifiable_code_path(rel: str) -> bool:
     r = norm_rel(rel)
     if not r or r == ".":
         return False
+    if is_structural_boundary(r):
+        return True
     if is_doc_or_non_code_path(r):
         return False
     low = r.lower()
     base = posixpath.basename(low)
-    if base in LOCKFILE_BASENAMES:
-        return False
-    if low in BUILD_ARTIFACT_DIRS or low.startswith(("build/", "dist/", "out/", "target/", ".cache/", "coverage/")):
+    if low.endswith(".lock") or base in LOCKFILE_BASENAMES or SAFE_ENV_BASENAME_RE.match(base):
         return False
     return True
 
@@ -987,13 +1002,21 @@ def iter_turn_events(entries: list[dict]) -> Iterator[tuple[str, object, object,
                     not explicit_ok
                     or st_val in ("failed", "error", "killed", "timed_out", "stopped", "cancelled", "canceled", "aborted")
                     or (ec_val is not None and ec_val != 0)
+                    or POLL_FAIL_XML_RE.search(raw_n)
                     or FAILED_OUTPUT_RE.search(raw_n)
                 )
                 return m_tid.group(1), is_fail
+
+            def _iter_task_notifs(raw_s: str):
+                for blk in re.split(r"(?=<task-notification>)", raw_s):
+                    if "<task-notification>" not in blk:
+                        continue
+                    parsed_n = _parse_task_notif(blk)
+                    if parsed_n is not None:
+                        yield ("bg_done", blk, parsed_n[1], parsed_n[0])
+
             if isinstance(content, str) and "<task-notification>" in content:
-                parsed_n = _parse_task_notif(content)
-                if parsed_n is not None:
-                    yield ("bg_done", content, parsed_n[1], parsed_n[0])
+                yield from _iter_task_notifs(content)
             elif isinstance(content, list):
                 for b in content:
                     if isinstance(b, dict) and b.get("type") == "tool_result":
@@ -1003,9 +1026,18 @@ def iter_turn_events(entries: list[dict]) -> Iterator[tuple[str, object, object,
                         failed = bool(b.get("is_error") or is_bg or FAILED_OUTPUT_RE.search(txt))
                         yield ("result", txt, failed, tid)
                     elif isinstance(b, dict) and b.get("type") == "text" and isinstance(b.get("text"), str) and "<task-notification>" in b["text"]:
-                        parsed_n = _parse_task_notif(b["text"])
-                        if parsed_n is not None:
-                            yield ("bg_done", b["text"], parsed_n[1], parsed_n[0])
+                        yield from _iter_task_notifs(b["text"])
+        elif t == "SYSTEM_MESSAGE" or (t == "USER_INPUT" and str(e.get("source") or "") != "USER_EXPLICIT"):
+            raw_s = e.get("content") if isinstance(e.get("content"), str) else result_text(e)
+            if raw_s and "finished with result:" in raw_s and (t == "SYSTEM_MESSAGE" or "<SYSTEM_MESSAGE>" in raw_s):
+                for blk in re.split(r'(?=Task id "[^"\s]+" finished with result:)', raw_s):
+                    m_agy = re.search(r'Task id "([^"\s]+)" finished with result:', blk)
+                    if not m_agy:
+                        continue
+                    m_ec = re.search(r"(?:^|\n)\s*(?:Command|Process) exited with code\s+(-?\d+)\b", blk, re.I)
+                    ec_val = int(m_ec.group(1)) if m_ec else None
+                    is_fail = bool(ec_val is None or ec_val != 0)
+                    yield ("bg_done", blk, is_fail, m_agy.group(1))
         elif t == "PLANNER_RESPONSE":
             if isinstance(e.get("content"), str) and e["content"]:
                 yield ("text", e["content"], None, None)
@@ -1034,7 +1066,7 @@ def iter_turn_events(entries: list[dict]) -> Iterator[tuple[str, object, object,
                 or res_obj.get("is_error")
                 or e.get("error")
                 or res_obj.get("error")
-                or st_u in ("ERROR", "FAILED", "RUNNING")
+                or st_u in ("ERROR", "FAILED", "RUNNING", "KILLED", "CANCELLED", "CANCELED", "TIMED_OUT", "ABORTED")
                 or (isinstance(ec, int) and ec != 0)
                 or FAILED_OUTPUT_RE.search(txt)
             )

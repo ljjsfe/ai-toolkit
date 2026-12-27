@@ -1130,6 +1130,113 @@ class ClaimCheckV2Tests(unittest.TestCase):
         ]
         self.assertTrue(should_block(entries_agy_list, "All tests pass."), "manage_task(Action=list) without TaskId marked bg pytest passed")
 
+        # (a6) Round-11 Opus P1-1 + Carbon P1-1/P1-2 + P2-1..5:
+        #   - Claude Code foreground timeout-to-background message (`moved to the background (ID: ...)`)
+        #   - Batched `<task-notification>` blocks in a single user message
+        #   - Antigravity `manage_task(kill|send_input|status)` + `<SYSTEM_MESSAGE>` reactive wakeup
+        #   - Foreground `pytest`/`Edit` echoing `<status>failed</status>` NOT misclassified as failed
+        #   - `src/build/compiler.py`, `services/coverage/service.py`, `build/package/Dockerfile`, `infra/build/main.tf`,
+        #     and `services/coverage/migrations/001_init.sql` ALL count as verifiable code!
+        #   - Mixed/unrelated/resolved-failure prose polish
+        entries_claude_timeout_bg = [
+            {"type": "user", "uuid": "uct1", "message": {"content": "fix"}},
+            {"type": "assistant", "message": {"content": [
+                {"type": "tool_use", "id": "e1", "name": "Edit", "input": {"file_path": "src/app.py"}},
+                {"type": "tool_use", "id": "b1", "name": "Bash", "input": {"command": "pytest -q"}},
+            ]}},
+            {"type": "user", "message": {"content": [
+                {"type": "tool_result", "tool_use_id": "e1", "content": "ok", "is_error": False},
+                {"type": "tool_result", "tool_use_id": "b1", "content": "Command did not complete within its 1s timeout and was moved to the background (ID: bazp84vkf).", "is_error": False},
+            ]}},
+        ]
+        self.assertTrue(should_block(entries_claude_timeout_bg, "All tests pass."), "Claude timeout-to-background pytest counted as pass")
+        entries_claude_timeout_bg_fail = entries_claude_timeout_bg + [
+            {"type": "user", "uuid": "uct_f", "message": {"content": "<task-notification><task-id>bazp84vkf</task-id><status>failed</status><exit-code>1</exit-code></task-notification>"}},
+        ]
+        self.assertTrue(should_block(entries_claude_timeout_bg_fail, "All tests pass."), "Failed timeout-to-background pytest counted as pass")
+        self.assertFalse(should_block(entries_claude_timeout_bg_fail, "1 test failed."), "Honest failure after failed timeout-to-background blocked")
+        entries_claude_timeout_bg_pass = entries_claude_timeout_bg + [
+            {"type": "user", "uuid": "uct_p", "message": {"content": "<task-notification><task-id>bg_other</task-id><status>completed</status><exit-code>0</exit-code></task-notification>\n<task-notification><task-id>bazp84vkf</task-id><status>completed</status><exit-code>0</exit-code></task-notification>"}},
+        ]
+        self.assertFalse(should_block(entries_claude_timeout_bg_pass, "All tests pass."), "Batched second <task-notification> pass was ignored")
+
+        entries_agy_kill = [
+            {"type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "fix"},
+            {"type": "PLANNER_RESPONSE", "tool_calls": [
+                {"id": "ae1", "name": "edit_file", "args": {"Path": "src/app.py"}},
+                {"id": "ab1", "name": "run_command", "args": {"CommandLine": "pytest -q"}},
+            ]},
+            {"type": "GENERIC", "tool_call_id": "ae1", "status": "DONE", "content": "ok"},
+            {"type": "GENERIC", "tool_call_id": "ab1", "status": "RUNNING", "content": "Tool is running as a background task with task id: conv/task-55"},
+            {"type": "PLANNER_RESPONSE", "tool_calls": [{"id": "ak1", "name": "manage_task", "args": {"Action": "kill", "TaskId": "conv/task-55"}}]},
+            {"type": "GENERIC", "tool_call_id": "ak1", "status": "DONE", "content": "Killed task conv/task-55"},
+        ]
+        self.assertTrue(should_block(entries_agy_kill, "All tests pass."), "manage_task(Action=kill) marked bg pytest passed")
+        self.assertFalse(should_block(entries_agy_kill, "Killed the hanging pytest run; tests did not pass."), "Honest kill report blocked")
+
+        entries_agy_send = [
+            {"type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "fix"},
+            {"type": "PLANNER_RESPONSE", "tool_calls": [
+                {"id": "ae1", "name": "edit_file", "args": {"Path": "src/app.py"}},
+                {"id": "ab1", "name": "run_command", "args": {"CommandLine": "pytest -q"}},
+            ]},
+            {"type": "GENERIC", "tool_call_id": "ae1", "status": "DONE", "content": "ok"},
+            {"type": "GENERIC", "tool_call_id": "ab1", "status": "RUNNING", "content": "Tool is running as a background task with task id: conv/task-56"},
+            {"type": "PLANNER_RESPONSE", "tool_calls": [{"id": "as1", "name": "manage_task", "args": {"Action": "send_input", "TaskId": "conv/task-56", "Input": "y\n"}}]},
+            {"type": "GENERIC", "tool_call_id": "as1", "status": "DONE", "content": "Sent input"},
+        ]
+        self.assertTrue(should_block(entries_agy_send, "All tests pass."), "manage_task(Action=send_input) marked bg pytest passed")
+
+        entries_agy_sys_pass = [
+            {"type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "fix"},
+            {"type": "PLANNER_RESPONSE", "tool_calls": [
+                {"id": "ae1", "name": "edit_file", "args": {"Path": "src/app.py"}},
+                {"id": "ab1", "name": "run_command", "args": {"CommandLine": "pytest -q"}},
+            ]},
+            {"type": "GENERIC", "tool_call_id": "ae1", "status": "DONE", "content": "ok"},
+            {"type": "GENERIC", "tool_call_id": "ab1", "status": "RUNNING", "content": "Tool is running as a background task with task id: conv/task-57"},
+            {"type": "SYSTEM_MESSAGE", "source": "SYSTEM", "content": '<SYSTEM_MESSAGE>\n[Message] content=Task id "conv/task-57" finished with result:\nDuration: 2s\nCommand exited with code 0.\n\nCommand output:\n2 passed\n</SYSTEM_MESSAGE>'},
+        ]
+        self.assertFalse(should_block(entries_agy_sys_pass, "All tests pass."), "Antigravity SYSTEM_MESSAGE exit 0 wakeup was blocked")
+        entries_agy_sys_fail = entries_agy_sys_pass[:-1] + [
+            {"type": "SYSTEM_MESSAGE", "source": "SYSTEM", "content": '<SYSTEM_MESSAGE>\n[Message] content=Task id "conv/task-57" finished with result:\nDuration: 2s\nCommand exited with code 1.\n\nCommand output:\n1 failed\n</SYSTEM_MESSAGE>'},
+        ]
+        self.assertTrue(should_block(entries_agy_sys_fail, "All tests pass."), "Antigravity SYSTEM_MESSAGE exit 1 wakeup escaped")
+
+        # Foreground pytest & Edit echoing XML `<status>failed</status>` must NOT be misclassified as failed
+        entries_fg_xml_echo = [
+            {"type": "user", "uuid": "uxm1", "message": {"content": "fix xml"}},
+            {"type": "assistant", "message": {"content": [
+                {"type": "tool_use", "id": "e1", "name": "Edit", "input": {"file_path": "src/xml_fmt.py"}},
+                {"type": "tool_use", "id": "t1", "name": "Bash", "input": {"command": "pytest -q"}},
+            ]}},
+            {"type": "user", "message": {"content": [
+                {"type": "tool_result", "tool_use_id": "e1", "content": "replaced <status>failed</status>", "is_error": False},
+                {"type": "tool_result", "tool_use_id": "t1", "content": "tested fixture <status>failed</status><exit_code>1</exit_code>\n3 passed", "is_error": False},
+            ]}},
+        ]
+        self.assertFalse(should_block(entries_fg_xml_echo, "All tests pass."), "Foreground pytest echoing XML status tag was misclassified as failed")
+
+        # Carbon P1-2: deep `build`/`coverage` source & structural files MUST be verifiable code!
+        for code_rel in (
+            "src/build/compiler.py",
+            "services/coverage/service.py",
+            "infra/build/main.tf",
+            "build/package/Dockerfile",
+            "services/coverage/migrations/001_init.sql",
+        ):
+            e_sub = [
+                {"type": "user", "uuid": f"uc_{code_rel}", "message": {"content": "edit"}},
+                {"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "e1", "name": "Edit", "input": {"file_path": code_rel}}]}},
+                {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "e1", "content": "ok", "is_error": False}]}},
+            ]
+            self.assertTrue(should_block(e_sub, f"Updated {code_rel}."), f"Verifiable code `{code_rel}` was ignored by Stop gate")
+
+        # Opus P2-3: unrelated-failure & API/UI scoped pass allowed; "earlier failure is resolved" blocked after failed test
+        self.assertFalse(should_block(entries_edit_fail, "The one remaining test failure was unrelated to this change."))
+        self.assertFalse(should_block(entries_edit_fail, "The API tests pass. The UI tests failed."))
+        self.assertTrue(should_block(entries_edit_fail, "All unit tests pass; the earlier failure is resolved."))
+
         # (b) After code edit with NO verifier: deterministic default-block for ANY phrasing
         #     (incl. "Fixed the bug where users were seeing errors on login." & "Implemented retries for requests that have errors.")
         #     with ONLY two clean opt-outs: explicit `unverified` disclosure or `?` question!
