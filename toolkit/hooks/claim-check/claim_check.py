@@ -645,6 +645,7 @@ _LINT_ONLY_PROGS = frozenset({
 })
 _LINT_ONLY_SUBCMDS = frozenset({"lint", "typecheck", "types", "format", "fmt", "clippy", "vet", "validate"})
 _GENERIC_RUNNERS = ("python", "node", "ruby", "perl", "php", "bash", "sh", "zsh")
+_SERVER_STEMS = frozenset({"server", "srv", "app", "index", "main", "dev", "serve", "start", "worker", "daemon", "mock"})
 _TESTISH_RE = re.compile(
     r"(?:^|[/_.:-])(?:tests?|specs?|checks?|verify|e2e|smoke|ci|qa|build|eval|lint|unittest|pytest)(?:[/_.:-]|$)",
     re.I,
@@ -667,23 +668,51 @@ def _is_lint_only_segment(seg: str) -> bool:
         "npm", "npx", "pnpm", "yarn", "bun", "cargo", "go", "uv", "poetry",
         "pdm", "pipenv", "turbo", "nx", "lerna", "deno", "terraform", "tofu", "make", "just",
     ):
-        pos = _extract_pos_skip_flags(rest, _PKG_VALUE_FLAGS)
-        if prog in ("nx", "turbo", "lerna"):
-            for i_f, tok_f in enumerate(rest):
-                if tok_f.startswith(("--target=", "-t=")):
-                    if tok_f.split("=", 1)[1].lower() in _LINT_ONLY_SUBCMDS:
-                        return True
-                elif tok_f in ("--target", "-t") and i_f + 1 < len(rest):
-                    if rest[i_f + 1].lower() in _LINT_ONLY_SUBCMDS:
-                        return True
+        eff_prog, eff_rest = prog, rest
+        if eff_prog in ("npm", "npx", "pnpm", "yarn", "bun"):
+            r_i = 0
+            while r_i < len(eff_rest):
+                tk = eff_rest[r_i]
+                if tk in _PKG_VALUE_FLAGS and r_i + 1 < len(eff_rest):
+                    r_i += 2
+                    continue
+                if tk.startswith("-"):
+                    r_i += 1
+                    continue
+                if tk in ("run", "exec", "dlx") and r_i + 1 < len(eff_rest):
+                    r_i += 1
+                    continue
+                break
+            if r_i < len(eff_rest) and eff_rest[r_i].lower() in ("nx", "turbo", "lerna"):
+                eff_prog = eff_rest[r_i].lower()
+                eff_rest = eff_rest[r_i + 1 :]
+        if eff_prog in ("nx", "turbo", "lerna"):
+            nx_targets: list[str] = []
+            i_f = 0
+            while i_f < len(eff_rest):
+                tok_f = eff_rest[i_f]
+                if tok_f.startswith(("--target=", "--targets=", "-t=")):
+                    nx_targets.extend(t.strip().lower() for t in tok_f.split("=", 1)[1].split(",") if t.strip())
+                    i_f += 1
+                elif tok_f in ("--target", "--targets", "-t"):
+                    i_f += 1
+                    while i_f < len(eff_rest) and not eff_rest[i_f].startswith("-"):
+                        nx_targets.extend(t.strip().lower() for t in eff_rest[i_f].split(",") if t.strip())
+                        i_f += 1
+                else:
+                    i_f += 1
+            if nx_targets:
+                return all(t in _LINT_ONLY_SUBCMDS for t in nx_targets)
+        pos = _extract_pos_skip_flags(eff_rest, _PKG_VALUE_FLAGS)
         while len(pos) >= 2 and pos[0] in ("run", "exec", "dlx", "turbo", "nx", "lerna"):
             pos = pos[1:]
         if pos:
-            if any(p.lower() in ("test", "tests", "e2e", "spec", "unit", "integration") for p in pos[1:]):
-                return False
             lead = pos[0].lower()
             if lead in _LINT_ONLY_PROGS:
                 return True
+            if eff_prog in ("turbo", "nx", "lerna", "make", "just"):
+                if any(p.lower() in ("test", "tests", "e2e", "spec", "unit", "integration", "build") for p in pos[1:]):
+                    return False
             parts = [p for s in lead.split(":") for p in s.split("-") if p]
             if parts and not any(p in ("test", "tests", "e2e", "spec") for p in parts):
                 if parts[0] in _LINT_ONLY_SUBCMDS or parts[-1] in _LINT_ONLY_SUBCMDS or ("check" in parts and ("type" in parts or "types" in parts)):
@@ -715,11 +744,16 @@ def _is_generic_script_cmd(cmd: str) -> bool:
         if not generic:
             return False
         for t in toks:
-            tname = Path(t).name.lower()
+            pt = Path(t)
+            tname = pt.name.lower()
             if tname in _DIRECT_VERIFIERS or tname.split(".")[0] in _DIRECT_VERIFIERS:
                 return False
-            if _TESTISH_RE.search(Path(t).name if Path(t).is_absolute() else t):
+            if _TESTISH_RE.search(tname):
                 return False
+            if not pt.is_absolute() and len(pt.parts) >= 2 and any(p.lower() in ("test", "tests") for p in pt.parts[:-1]):
+                stem_parts = [p for p in re.split(r"[._-]+", pt.stem.lower()) if p]
+                if not any(p in _SERVER_STEMS for p in stem_parts):
+                    return False
     return saw
 
 

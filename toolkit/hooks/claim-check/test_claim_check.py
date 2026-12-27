@@ -1300,7 +1300,16 @@ class ClaimCheckV2Tests(unittest.TestCase):
         # (a8) Round-13 Opus P1-1 + Carbon P1-1 + Opus P2-4 + Carbon P2-1/Opus P2-2:
         #   - Background dev server (`python3 server.py`, `node server.js`, `python3 -m uvicorn`, `./scripts/dev.sh`)
         #     started AFTER passing tests MUST allow across ALL 3 hosts (Claude, Codex, AGY), even if stopped later!
-        for srv_cmd in ("python3 server.py", "node server.js", "python3 -m uvicorn main:app", "python3 -m flask run", "./scripts/dev.sh"):
+        for srv_cmd in (
+            "python3 server.py",
+            "node server.js",
+            "node build/index.js",
+            "node e2e/server.js",
+            "node tests/server.js",
+            "python3 -m uvicorn main:app",
+            "python3 -m flask run",
+            "./scripts/dev.sh",
+        ):
             e_cl_srv = [
                 {"type": "user", "uuid": f"ucs_{srv_cmd}", "message": {"content": "fix and start server"}},
                 {"type": "assistant", "message": {"content": [
@@ -1378,7 +1387,9 @@ class ClaimCheckV2Tests(unittest.TestCase):
 
         # Carbon P2-1 + Opus P2-2: pnpm/yarn/bun/nx/deno/terraform/py_compile lint/typecheck MUST NOT erase failed test!
         for lint_cmd in (
-            "pnpm tsc --noEmit", "pnpm eslint .", "pnpm turbo run lint", "yarn eslint .",
+            "pnpm tsc --noEmit", "pnpm eslint .", "pnpm eslint src tests", "yarn eslint src test",
+            "pnpm prettier --check src test", "bun biome check src test", "npm run lint -- test",
+            "pnpm turbo run lint", "yarn eslint .",
             "bun biome check .", "nx lint", "nx run api:lint", "nx affected --target=lint",
             "nx run-many -t lint", "deno lint", "npm run type-check",
             "npm run check:types", "terraform validate", "tofu validate", "python3 -m py_compile src/app.py",
@@ -1388,9 +1399,29 @@ class ClaimCheckV2Tests(unittest.TestCase):
                 {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "l1", "content": "OK", "is_error": False}]}},
             ]
             self.assertTrue(should_block(e_fail_lint, "All tests pass."), f"Lint/typecheck `{lint_cmd}` erased earlier failed test")
-        # Opus P2-1: multi-task `turbo run lint test` & `make lint test` are NOT lint-only!
-        self.assertFalse(claim_check._is_lint_only_cmd("turbo run lint test"))
-        self.assertFalse(claim_check._is_lint_only_cmd("make lint test"))
+        # Opus P2-1 & Round-15 P1-1: multi-target `turbo`/`make`/`nx` commands including `test`/`build` are NOT lint-only!
+        for multi_cmd in (
+            "turbo run lint test",
+            "pnpm turbo run lint test",
+            "make lint test",
+            "npx nx affected -t lint test build",
+            "nx run-many -t lint,test",
+        ):
+            self.assertFalse(claim_check._is_lint_only_cmd(multi_cmd), f"Multi-target `{multi_cmd}` misclassified as lint-only")
+        e_nx_fail_then_eslint = [
+            {"type": "user", "uuid": "unx1", "message": {"content": "fix"}},
+            {"type": "assistant", "message": {"content": [
+                {"type": "tool_use", "id": "e1", "name": "Edit", "input": {"file_path": "src/app.ts"}},
+                {"type": "tool_use", "id": "t1", "name": "Bash", "input": {"command": "npx nx affected -t lint test build"}},
+                {"type": "tool_use", "id": "l1", "name": "Bash", "input": {"command": "npx eslint ."}},
+            ]}},
+            {"type": "user", "message": {"content": [
+                {"type": "tool_result", "tool_use_id": "e1", "content": "ok", "is_error": False},
+                {"type": "tool_result", "tool_use_id": "t1", "content": "FAIL", "is_error": True},
+                {"type": "tool_result", "tool_use_id": "l1", "content": "ok", "is_error": False},
+            ]}},
+        ]
+        self.assertTrue(should_block(e_nx_fail_then_eslint, "All tests pass."), "Passing eslint erased failed `npx nx affected -t lint test build`")
 
         # Round-14 Opus P1-2 + Carbon P2-3 + Opus P2-3:
         #   - Path-invoked & `python -m` direct verifiers (`./node_modules/.bin/jest`, `./vendor/bin/phpunit`,
