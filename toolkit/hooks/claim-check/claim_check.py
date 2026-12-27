@@ -870,15 +870,17 @@ def _is_lint_only_segment(seg: str) -> bool:
         pos = _strip_yarn_workspace_pos(eff_prog, _extract_pos_skip_flags(eff_rest, _PKG_VALUE_FLAGS))
         if eff_prog == "deno" and len(pos) >= 2 and pos[0] == "task":
             pos = pos[1:]
+        had_nx_run = eff_prog == "nx" and len(pos) >= 2 and pos[0] == "run"
         while len(pos) >= 2 and pos[0] in ("run", "exec", "dlx", "turbo", "nx", "lerna", "ng"):
             pos = pos[1:]
-        if eff_prog == "nx" and pos:
-            pos = [sub_p.strip() for p in pos for sub_p in p.split(",") if sub_p.strip()]
         if pos:
             lead = pos[0]
+            if eff_prog == "nx" and not had_nx_run and "," in lead:
+                sub_ts = [t.strip() for t in lead.split(",") if t.strip()]
+                return bool(sub_ts) and all(_is_lint_task_name(t) for t in sub_ts)
             if lead.lower() in _LINT_ONLY_PROGS:
                 return True
-            lead_task = lead.split(":", 1)[1] if (eff_prog == "nx" and ":" in lead) else lead
+            lead_task = lead.split(":", 1)[1] if (had_nx_run and ":" in lead) else lead
             if _is_lint_task_name(lead_task):
                 return True
     return False

@@ -1415,6 +1415,7 @@ class ClaimCheckV2Tests(unittest.TestCase):
             "detekt", "./gradlew detekt", "./gradlew :app:detekt", "./gradlew detektMain", "./gradlew detektTest",
             "npm run lint:server", "npm run typecheck:server", "task lint", "make clean lint",
             "deno task lint", "ng lint", "npx ng lint", "nx type-check web", "nx detekt app",
+            "npx nx format:check", "npx nx lint:fix web", "nx run e2e:format:check", "nx run e2e:lint:fix", "nx lint,type-check web-e2e",
             "bun biome check .", "nx lint", "nx lint web-e2e", "nx lint e2e", "nx run api:lint", "nx run e2e:lint",
             "nx affected --target=lint", "nx affected -t lint type-check", "nx run-many -t lint", "nx run-many --targets=lint",
             "deno lint", "npm run type-check", "npm run check:types", "terraform validate",
@@ -1444,6 +1445,7 @@ class ClaimCheckV2Tests(unittest.TestCase):
             "turbo run lint check",
             "turbo run lint test:server",
             "task lint test",
+            "nx lint,test web-e2e",
         ):
             self.assertTrue(claim_check._is_verification_cmd(multi_cmd), f"Multi-target `{multi_cmd}` not recognized as verifier")
             self.assertFalse(claim_check._is_lint_only_cmd(multi_cmd), f"Multi-target `{multi_cmd}` misclassified as lint-only")
