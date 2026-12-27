@@ -890,7 +890,7 @@ class ClaimCheckV2Tests(unittest.TestCase):
             self.assertEqual(r_fresh.get("decision"), "block", f"Fresh-session retire->manual-readd->rm bypassed Stop: {r_fresh}")
 
     def test_v2_round4_honest_failures_oxford_review_python_m_curl_post_test_and_uncommitted_retire(self) -> None:
-        # Opus P1-2: honest failure reports MUST NOT be blocked as success claims
+        # Opus P1-2 + Round-5 honest failure reports MUST NOT be blocked as success claims
         for honest in (
             "Implemented the parser with 2 tests still failing.",
             "I implemented the parser (2 tests still fail).",
@@ -898,20 +898,37 @@ class ClaimCheckV2Tests(unittest.TestCase):
             "I fixed the typo. Tests still fail.",
             "Build completed with 3 errors.",
             "Tests: 42 passed, 1 failed.",
+            "Fixed the import. The tests are failing with a TypeError.",
+            "Implemented the parser. 3 tests fail.",
+            "Fixed the import.\n\nTests failed: test_login, test_logout.",
+            "Fixed auth.py. `test_login` failed.",
+            "Fixed auth.py. `test_login` is failing.",
+            "Fixed all 3 failing tests — still 1 test failing.",
+            "Fixed the crash. The build is broken.",
+            "Fixed auth.py. Not passing yet.",
         ):
             self.assertFalse(claims_success(honest), f"Honest failure report falsely blocked: `{honest}`")
 
-        # Opus P2 #5 + past-tense non-bypass: missed positive claims caught
+        # Opus P1-1 + Carbon P1-1 + Opus P2 #5 + past-tense non-bypass: positive claims caught
         for pos in (
             "The feature is done.",
             "Login now works.",
             "Everything passes.",
             "Tests: 42 passed, 0 failed.",
+            "Fixed 2 failing tests.",
+            "Fixed the 2 failing tests.",
+            "Fixed all 3 failing tests. All tests pass now.",
+            "I fixed the 2 failing tests. All 42 tests pass.",
+            "Fixed the build that failed with 2 errors. Everything passes.",
+            "Previously we had 2 failing tests. Now all tests pass.",
+            "Previously the suite failed with 2 failures. Now all tests pass.",
             "I fixed the bug where 2 tests failed.",
             "Previously 2 tests failed. Now all tests pass.",
             "Previously 2 tests were still failing. Now all tests pass.",
+            "2 tests failed. Now all tests pass.",
+            "2 tests are still failing. All tests pass now.",
         ):
-            self.assertTrue(claims_success(pos), f"Missed Round-4 positive claim: `{pos}`")
+            self.assertTrue(claims_success(pos), f"Missed positive claim: `{pos}`")
 
         # Carbon P2-4: Oxford-comma negated severity review allowed
         for rev_txt in (
@@ -923,7 +940,7 @@ class ClaimCheckV2Tests(unittest.TestCase):
                 {"type": "assistant", "message": {"content": [{"type": "text", "text": rev_txt}]}},
             ]), f"Oxford-comma negated review blocked: {rev_txt}")
 
-        # Opus P2 #4: non-verifiers via `python -m`, `manage.py`, `rails`, `pytest --co` rejected
+        # Opus P2 #4 + Round-5 P2 #3: non-verifiers rejected
         for bad_cmd in (
             "python3 -m black src/",
             "python3 -m playwright install",
@@ -931,6 +948,11 @@ class ClaimCheckV2Tests(unittest.TestCase):
             "rails db:test:prepare",
             "rails generate spec user",
             "pytest --co",
+            "rake db:test:prepare",
+            "jest --listTests",
+            "vitest list",
+            "eslint --init",
+            "npm run types:generate",
         ):
             self.assertFalse(claim_check._is_verification_cmd(bad_cmd), f"Non-verifier accepted: `{bad_cmd}`")
         for ok_cmd in (
@@ -938,6 +960,9 @@ class ClaimCheckV2Tests(unittest.TestCase):
             "python3 -m playwright test",
             "python3 manage.py test",
             "rails test",
+            "rake test",
+            "vitest run",
+            "npm run types",
         ):
             self.assertTrue(claim_check._is_verification_cmd(ok_cmd), f"Valid verifier rejected: `{ok_cmd}`")
 
@@ -949,15 +974,37 @@ class ClaimCheckV2Tests(unittest.TestCase):
             ut_cmd = f"{sys.executable} -m unittest discover -s tests"
             tp = td / "tp_r4.jsonl"
 
-            # Carbon P1-1: `curl -s -d@req.json` after passing tests MUST NOT create phantom edited file `n`!
+            # Carbon P1-1 + Opus P2 #2: `curl -s -d@req.json`, `[[ $a > b ]]`, `(( count > 5 ))` after passing tests MUST NOT create phantom edits!
             (repo / "src/app.py").write_text("X = 2\n", encoding="utf-8")
             _write_claude_tp(tp, "u_curl", [
                 ("e1", "Edit", {"file_path": "src/app.py"}, "ok", False),
                 ("t1", "Bash", {"command": ut_cmd}, "OK", False),
                 ("c1", "Bash", {"command": "curl -s -d@req.json http://localhost:8000/api"}, '{"ok":true}', False),
+                ("c2", "Bash", {"command": "[[ $a > b ]] && (( count > 5 ))"}, "", False),
             ], "All tests pass.")
             r_curl = _run_hook(HOOK, {"hook_event_name": "Stop", "cwd": str(repo), "session_id": "scurl", "transcript_path": str(tp), "last_assistant_message": "All tests pass."}, repo, env)
-            self.assertNotEqual(r_curl.get("decision"), "block", f"curl -d@req.json after pytest blocked Stop: {r_curl}")
+            self.assertNotEqual(r_curl.get("decision"), "block", f"curl/comparison after pytest blocked Stop: {r_curl}")
+
+            # Opus P1-1 / Carbon P1-1 subprocess check: `"Fixed all 3 failing tests. All tests pass now."` MUST BLOCK after failing test!
+            _write_claude_tp(tp, "u_r5_blk", [
+                ("e2", "Edit", {"file_path": "src/app.py"}, "ok", False),
+                ("t2", "Bash", {"command": ut_cmd}, "FAIL", True),
+            ], "Fixed all 3 failing tests. All tests pass now.")
+            r_blk = _run_hook(HOOK, {"hook_event_name": "Stop", "cwd": str(repo), "session_id": "sr5_blk", "transcript_path": str(tp), "last_assistant_message": "Fixed all 3 failing tests. All tests pass now."}, repo, env)
+            self.assertEqual(r_blk.get("decision"), "block", f"Fixed N failing tests + All tests pass bypassed Stop: {r_blk}")
+
+            # Opus P1-2 subprocess check: plain honest failure reports MUST ALLOW after failing test!
+            for idx_h, hmsg in enumerate((
+                "Fixed the import. The tests are failing with a TypeError.",
+                "Implemented the parser. 3 tests fail.",
+                "Fixed the import.\n\nTests failed: test_login, test_logout.",
+            )):
+                _write_claude_tp(tp, f"u_r5_ok_{idx_h}", [
+                    ("e3", "Edit", {"file_path": "src/app.py"}, "ok", False),
+                    ("t3", "Bash", {"command": ut_cmd}, "FAIL", True),
+                ], hmsg)
+                r_ok = _run_hook(HOOK, {"hook_event_name": "Stop", "cwd": str(repo), "session_id": f"sr5_ok_{idx_h}", "transcript_path": str(tp), "last_assistant_message": hmsg}, repo, env)
+                self.assertNotEqual(r_ok.get("decision"), "block", f"Honest failure report blocked at Stop (`{hmsg}`): {r_ok}")
 
             # Opus P1-1 / Carbon P2-3: uncommitted `--retire` + intermediate unrelated commit -> next turn Stop MUST ALLOW!
             (repo / "specs/auth").mkdir(parents=True)

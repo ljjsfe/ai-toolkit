@@ -102,7 +102,7 @@ _FENCE_RE = re.compile(r"```.*?```|~~~.*?~~~", re.S)
 _INLINE_CODE_RE = re.compile(r"`[^`\n]+`")
 _QUOTED_STR_RE = re.compile(r'"[^"\n]{1,300}"')
 _SENT_SPLIT_RE = re.compile(r"(?<=[.!?。！？])\s+|\n+")
-_CLAUSE_SPLIT_RE = re.compile(r"(?:[,;，；]|(?:\s+(?:and|but|however|yet|while|whereas|except|though|although)\s+))", re.I)
+_CLAUSE_SPLIT_RE = re.compile(r"(?:[,;，；]|\s+[—–]\s+|(?:\s+(?:and|but|however|yet|while|whereas|except|though|although)\s+))", re.I)
 
 _UNVERIFIED_DISCLAIMER_RE = re.compile(
     r"\b(?:unverified|untested|not\s+(?:yet\s+)?(?:verified|tested|run)|"
@@ -126,7 +126,19 @@ _SUBORDINATE_COND_RE = re.compile(
 )
 _BENIGN_FAIL_PHRASE_RE = re.compile(
     r"\b(?:0|zero|no)\s+(?:[a-z0-9_-]+\s+){0,2}(?:failed|failures?|errors?|issues?|warnings?|regressions?|bugs?|problems?)\b|"
-    r"\b(?:the|this|that|a|an|any|all)\s+(?:failing|broken|flaky|buggy|crashing)\s+[a-z0-9_-]+\b",
+    r"\b(?:the|this|that|these|those|a|an|any|all)\s+(?:[1-9]\d*\s+)?(?:failing|broken|flaky|buggy|crashing)\s+[a-z0-9_-]+\b",
+    re.I,
+)
+_FIXED_FAIL_OBJ_RE = re.compile(
+    r"(\b(?:fixed|resolved|repaired|addressed|eliminated)\s+(?:the\s+|these\s+|those\s+|all\s+)?)"
+    r"(?:[1-9]\d*\s+(?:[a-z0-9_-]+\s+){0,2}(?:failing|broken|flaky)\s+[a-z0-9_-]+\b|"
+    r"(?:the\s+|a\s+|this\s+|that\s+)?(?:[a-z0-9_-]+\s+){0,2}(?:where|that|which|when)\s+[^.;!\n]{1,60}?\bfailed(?:\s+with\s+[^.;!,\n]{1,40})?)",
+    re.I,
+)
+_PAST_FRAMING_RE = re.compile(
+    r"^\s*(?:previously|before|earlier|originally|initially|formerly|at\s+first|until\s+now)\b|"
+    r"\b(?:was|were|had\s+been)\s+(?:still\s+)?(?:failing|broken|red|crashing|errored|erroring)\b|"
+    r"\bused\s+to\s+fail\b",
     re.I,
 )
 _NEGATED_CLAIM_RE = re.compile(
@@ -140,16 +152,32 @@ _CONTRAST_FAIL_RE = re.compile(
     r"(?:失败|报错|挂了|未通过|仍有问题)",
     re.I,
 )
-_ONGOING_FAILURE_RE = re.compile(
-    r"(?<!\bwas\s)(?<!\bwere\s)\bstill\s+(?:fail(?:ing|s)?|broken|red)\b|"
-    r"\b(?:\d+\s+)?(?:tests?|specs?|checks?|cases?|suites?)\s+(?:are|is)\s+still\s+(?:fail(?:ing|s)?|red|broken)\b|"
-    r"\bwith\s+[1-9]\d*\s+(?:[a-z0-9_-]+\s+){0,2}(?:tests?\s+(?:still\s+)?failing|failures?|errors?|failing\s+tests?)\b|"
-    r"\b[1-9]\d*\s+failing\s+tests?\b|"
-    r"(?:仍有|还有)\s*\d*\s*(?:个|条)?(?:测试|用例|报错|错误)?(?:失败|报错|未通过)",
+_PRESENT_ONGOING_FAILURE_RE = re.compile(
+    r"\bstill\s+(?:fail(?:s|ing)?|broken|red|crash(?:es|ing)?|error(?:s|ing)?|blocked|debugging|investigating|working\s+on|troubleshooting|"
+    r"(?:have\s+|has\s+)?[1-9]\d*\s+(?:[a-z0-9_-]+\s+){0,2}(?:tests?\s+)?(?:failing|failed|errors?|failures?))\b|"
+    r"\b(?:tests?|suite|specs?|checks?|cases?|build|lint(?:er)?|typecheck|mypy|ruff|tsc|ci|run|pipeline|verification)\s+"
+    r"(?:(?:is|are|remains?)\s+(?:still\s+|currently\s+|now\s+)?(?:failing|broken|red|crashing|erroring|blocked|not\s+passing)|"
+    r"(?:still\s+)?(?:fails?|do(?:es)?\s+not\s+pass|don't\s+pass|doesn't\s+pass|cannot\s+pass|can't\s+pass|won't\s+pass|haven't\s+passed|hasn't\s+passed))\b|"
+    r"\b(?:still\s+)?(?:seeing|getting|hitting|have|has|found|remain(?:s|ing)?|left)\s+(?:[1-9]\d*|a|an|some|multiple|several)\s+"
+    r"(?:[a-z0-9_-]+\s+){0,2}(?:test\s+)?(?:[a-z0-9_-]*(?:errors?|exceptions?|failures?)|failing\s+tests?)\b|"
+    r"\b(?:still\s+)?(?:throws?|threw|raises?|raised|produces?|produced|triggers?|triggered)\s+(?:a\s+|an\s+)?[a-z0-9_-]*(?:errors?|exceptions?|failures?)\b|"
+    r"\b(?:currently\s+)?blocked\s+(?:by|on)\b|"
+    r"\b(?:cannot|can't|unable\s+to)\s+(?:get\s+\S+\s+to\s+)?(?:pass|compile|build|run)\b|"
+    r"\bthere\s+(?:is|are)\s+(?:still\s+)?[1-9]\d*\s+(?:[a-z0-9_-]+\s+){0,2}(?:failing|failed)\s+(?:tests?|checks?|specs?|cases?)\b|"
+    r"\b(?:errors?|failures?)\s+(?:remain|persist)\b|"
+    r"(?:^|\n)\s*(?:[-*•]\s*)?(?:is\s+|are\s+)?(?:still\s+)?(?:failing|broken|not\s+(?:passing|working|fixed))\b|"
+    r"(?:仍有|还有|目前|现在)\s*\d*\s*(?:个|条)?(?:测试|单测|用例|构建|检查|报错|错误)?(?:仍然|依然|还是)?(?:失败|报错|挂了|未通过|不通过|出错)",
     re.I,
 )
-_COUNT_FAILED_RE = re.compile(
-    r"(?:^|[,;:\n(])\s*[1-9]\d*\s+(?:tests?\s+)?(?:failed|failing)\b",
+_FAILURE_RESULT_RE = re.compile(
+    r"\b(?:tests?|suite|specs?|checks?|cases?|build|lint(?:er)?|typecheck|mypy|ruff|tsc|pytest|jest|vitest|ci|run|pipeline|compilation|verification)\s+"
+    r"(?:failed|broke|crashed|errored|timed\s+out|did\s+not\s+pass|didn't\s+pass|"
+    r"(?:reported|found|hit|raised|threw|returned|exited(?:\s+with)?)\s+(?:[1-9]\d*\s+|a\s+|an\s+)?(?:[a-z0-9_-]*(?:errors?|exceptions?|failures?)|non[- ]zero|(?:exit\s+code\s+)?[1-9]))\b|"
+    r"\bwith\s+[1-9]\d*\s+(?:[a-z0-9_-]+\s+){0,2}(?:tests?\s+(?:still\s+)?failing|failures?|errors?|failing\s+tests?)\b|"
+    r"(?:^|[,;:\n(—–-])\s*[1-9]\d*\s+(?:[a-z0-9_-]+\s+)?(?:tests?\s+)?(?:still\s+)?(?:failed|failing|errors?|failures?)\b|"
+    r"(?:^|[\s,;:])(?:failures?|errors?)\s*:\s*[1-9]\d*\b|"
+    r"(?:^|\n)\s*(?:[-*•]\s*)?(?:failed|crashed|errored)\b|"
+    r"(?:测试|单测|用例|构建|检查)(?:仍然|依然|还是)?(?:失败|报错|挂了|未通过|不通过|出错)",
     re.I,
 )
 _TEST_RUN_CLAIM_RE = re.compile(
@@ -195,6 +223,23 @@ def _strip_non_prose(text: str) -> str:
     return s
 
 
+def _strip_benign_fail_phrases(text: str) -> str:
+    s = _FIXED_FAIL_OBJ_RE.sub(r"\1item", text)
+    return _BENIGN_FAIL_PHRASE_RE.sub(" ", s)
+
+
+def _classify_failure_sent(norm_sent: str) -> tuple[bool, bool]:
+    """Return `(is_failure_report, is_present_ongoing)` for a normalized sentence (excluding past-framed history)."""
+    if _PAST_FRAMING_RE.search(norm_sent):
+        return False, False
+    ongoing = bool(_PRESENT_ONGOING_FAILURE_RE.search(norm_sent))
+    if ongoing:
+        return True, True
+    if _FAILURE_RESULT_RE.search(norm_sent):
+        return True, False
+    return False, False
+
+
 def _has_claim(text: str, pattern: re.Pattern[str]) -> bool:
     if not text or not text.strip():
         return False
@@ -202,21 +247,26 @@ def _has_claim(text: str, pattern: re.Pattern[str]) -> bool:
         return False
     cleaned = _strip_non_prose(text)
     sents = [s.strip() for s in _SENT_SPLIT_RE.split(cleaned) if s.strip()]
-    norm_sents = [_BENIGN_FAIL_PHRASE_RE.sub(" ", s) for s in sents]
-    if any(_ONGOING_FAILURE_RE.search(ns) for ns in norm_sents):
-        return False
-    last_count_fail_sent = max((si for si, ns in enumerate(norm_sents) if _COUNT_FAILED_RE.search(ns)), default=-1)
+    norm_sents = [_strip_benign_fail_phrases(s) for s in sents]
+    sent_fail_info = [_classify_failure_sent(ns) for ns in norm_sents]
+    last_fail_sent = max((si for si, (is_f, _) in enumerate(sent_fail_info) if is_f), default=-1)
+    has_present_ongoing = any(ongoing for _, ongoing in sent_fail_info)
     for si, s in enumerate(sents):
         if s.endswith(("?", "？")) or s.startswith("#"):
             continue
         if _ADVISORY_OR_COND_RE.match(s):
             continue
-        if si < last_count_fail_sent:
+        # A LATER sentence reporting current failure cancels earlier edit/fix claims
+        if si < last_fail_sent:
+            continue
+        # An earlier present-tense ongoing failure ("2 tests are still failing. I fixed auth.py.") cancels later general-edit claims, NEVER explicit test-pass claims
+        if has_present_ongoing and si > last_fail_sent and pattern is _GENERAL_CLAIM_RE:
             continue
         clauses = [c.strip() for c in _CLAUSE_SPLIT_RE.split(s) if c.strip()]
         # Precompute last contrast-fail clause index in O(N) (guarantees linear time on 1,000-comma input!)
-        norm_clauses = [_BENIGN_FAIL_PHRASE_RE.sub(" ", cl) for cl in clauses]
+        norm_clauses = [_strip_benign_fail_phrases(cl) for cl in clauses]
         last_fail_idx = max((i for i, ncl in enumerate(norm_clauses) if _CONTRAST_FAIL_RE.search(ncl)), default=-1)
+        is_f_sent, is_ongoing_sent = sent_fail_info[si]
         for idx, cl in enumerate(clauses):
             ncl = norm_clauses[idx]
             m = pattern.search(ncl)
@@ -231,8 +281,12 @@ def _has_claim(text: str, pattern: re.Pattern[str]) -> bool:
             # If a later clause in the same sentence reports a failure ("tests pass, except lint failed"), don't count as success!
             if last_fail_idx > idx:
                 continue
-            if si == last_count_fail_sent and _COUNT_FAILED_RE.search(ncl[m.end() :]):
-                continue
+            if is_f_sent:
+                tail = ncl[m.end() :]
+                if _FAILURE_RESULT_RE.search(tail) or _PRESENT_ONGOING_FAILURE_RE.search(tail):
+                    continue
+                if is_ongoing_sent and pattern is _GENERAL_CLAIM_RE:
+                    continue
             return True
     return False
 
@@ -298,7 +352,9 @@ _PKG_VERIFY_SUBCMDS = frozenset({
     "test", "tests", "spec", "lint", "typecheck", "types", "check", "build", "compile",
     "e2e", "verify", "vet", "clippy", "analyze",
 })
-_SCRIPT_NON_VERIFY_SUFFIXES = frozenset({"clean", "install", "uninstall", "reset", "setup", "init", "purge", "remove"})
+_SCRIPT_NON_VERIFY_SUFFIXES = frozenset({
+    "clean", "install", "uninstall", "reset", "setup", "init", "purge", "remove", "prepare", "generate",
+})
 _MAKE_EXTRA_VERIFY = frozenset({"ci"})
 _JVM_EXTRA_VERIFY = frozenset({"install", "package"})
 _DELEGABLE_CLI_TOOLS = frozenset({
@@ -323,7 +379,7 @@ _DOCKER_VALUE_FLAGS = frozenset({
 })
 _UNIVERSAL_NON_VERIFY_FLAGS = frozenset({
     "--version", "--help", "-h", "--dry-run", "--collect-only", "--co", "--list",
-    "--list-tests", "--show-config", "--exit-zero", "--clearCache",
+    "--list-tests", "--listTests", "--show-config", "--exit-zero", "--clearCache", "--init",
 })
 _DRYRUN_N_PROGS = frozenset({"make", "just", "ninja", "npm", "pnpm", "yarn"})
 _PRINT_ONLY_PY_RE = re.compile(r"^\s*(?:print|pass|exit\(0\)|sys\.exit\(0\))\b")
@@ -386,6 +442,10 @@ def _is_verification_segment(seg: str) -> bool:
         return False
     if "-V" in rest and not any(not a.startswith("-") for a in rest):
         return False
+    if prog == "vitest":
+        pos = _extract_pos_skip_flags(rest, _PKG_VALUE_FLAGS)
+        if pos and pos[0] in ("list", "init"):
+            return False
     if prog in _DIRECT_VERIFIERS:
         return True
     if prog in ("black", "isort", "prettier"):

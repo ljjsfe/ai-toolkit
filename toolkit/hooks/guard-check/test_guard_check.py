@@ -591,6 +591,11 @@ class GuardCheckV2Tests(unittest.TestCase):
                 'echo "$(echo "a > .env")"',
                 "echo {a,b}",
                 '{ echo "${HOME}"; }',
+                "git push --all origin",
+                "[[ $a > b ]]",
+                "(( count > 5 ))",
+                "echo 'Literal `git add -A`'",
+                "echo $'it\\'s safe'",
             ):
                 r = _run_hook({"hook_event_name": "PreToolUse", "cwd": str(repo), "session_id": "sr4", "turn_id": "t1", "tool_name": "Bash", "tool_input": {"command": ok_cmd}}, repo, env)
                 self.assertFalse(_is_denied(r), f"Round-4 safe cmd blocked `{ok_cmd}`: {r}")
@@ -610,6 +615,17 @@ class GuardCheckV2Tests(unittest.TestCase):
                 "echo $((1<<2)) && git add -A",
                 "case x in a) git add -A;; esac",
                 "f() { git add -A; }",
+                "git push --force --all",
+                "git push --force --branches origin",
+                "git push --force-with-lease --all",
+                "echo x >| .env",
+                "echo `git add -A`",
+                "while git add -A; do break; done",
+                "until git add -A; do break; done",
+                "if (git add -A); then true; fi",
+                "echo $'it\\'s' && git add -A",
+                "(( x = 1 << 3 )) && git add -A",
+                "[[ $a > b ]] && git add -A",
             ):
                 r = _run_hook({"hook_event_name": "PreToolUse", "cwd": str(repo), "session_id": "sr4", "turn_id": "t1", "tool_name": "Bash", "tool_input": {"command": bad_cmd}}, repo, env)
                 self.assertTrue(_is_denied(r), f"Round-4 must-block escaped `{bad_cmd}`: {r}")

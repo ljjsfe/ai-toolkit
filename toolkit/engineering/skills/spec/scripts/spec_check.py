@@ -2148,8 +2148,8 @@ def validate_change(change: Path, require_signoff: bool = False,
     fp_mode = file_plan_status(change, repo_root=repo_root, cap_status=cap_status)
     if fp_mode == "degraded_single_file":
         warnings.append(
-            "[NO-FILE-PLAN] scope check degraded to 1 non-structural production file; "
-            "declare `## File Plan` (`- [Create|Modify|Delete] <path>`) in `design.md` or `tasks.md` before multi-file edits"
+            "[NO-FILE-PLAN] no `## File Plan` declared; "
+            "`guard-check` (enforce mode) blocks production edits until `## File Plan` (`- [Create|Modify|Delete] <path>`) is declared in `design.md` or `tasks.md`"
         )
     elif fp_mode == "disabled_legacy":
         warnings.append(
@@ -3131,8 +3131,8 @@ def drift_report(change: Path, specs_root: Path | None = None, git_base: str | N
         lines.append(f"- Git base: `{eff_base}`{note_s}")
     if fp_mode == "degraded_single_file":
         lines.append(
-            "- Scope check: DEGRADED (`[NO-FILE-PLAN]` — no `## File Plan` declared; "
-            "guard enforces 1-file boundary, `UNASKED` whitelist inactive)"
+            "- Scope check: MISSING FILE PLAN (`[NO-FILE-PLAN]` — no `## File Plan` declared; "
+            "`guard-check` blocks production edits in enforce mode, `UNASKED` whitelist inactive)"
         )
     elif fp_mode == "disabled_legacy":
         lines.append(
@@ -3545,7 +3545,7 @@ def main(argv: list[str] | None = None) -> int:
                     ready_s = " [READY]" if ch["ready_to_archive"] else ""
                     hint_s = f" ({ch['split_hint']})" if ch["split_hint"] else ""
                     fpm = ch.get("file_plan_mode")
-                    fp_tag = " [NO-FILE-PLAN:1-file-cap]" if fpm == "degraded_single_file" else (" [NO-FILE-PLAN:UNBOUNDED]" if fpm == "disabled_legacy" else "")
+                    fp_tag = " [NO-FILE-PLAN]" if fpm == "degraded_single_file" else (" [NO-FILE-PLAN:UNBOUNDED]" if fpm == "disabled_legacy" else "")
                     ho_tag = f" [HANDOFF:{ch['handoff_path']}]" if ch.get("has_handoff") else ""
                     print(
                         f"  - {wt}{ch['slug']} [{ch['phase']}] reqs={ch['reqs']} caps={ch['caps']} "

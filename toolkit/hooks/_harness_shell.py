@@ -38,6 +38,7 @@ _SQL_CLI_PROGS = frozenset({"psql", "mysql", "mariadb", "sqlite3", "duckdb", "cl
 _DELETE_FROM_RE = re.compile(r"\bdelete\s+from\s+([^\s;]+)(.*)", re.I | re.S)
 _READONLY_PROGS = frozenset({
     "ls", "ll", "cat", "head", "tail", "wc", "pwd", "echo", "printf", "true", "false",
+    "test", "[", "[[",
     "rg", "grep", "egrep", "fgrep", "ag", "fd", "which", "whereis", "type", "file", "stat",
     "du", "df", "ps", "uname", "id", "whoami", "date", "env", "printenv", "tree", "diff",
 })
@@ -77,7 +78,7 @@ def _is_group_open_brace(src: str, i: int) -> bool:
     while j >= 0 and prefix[j] not in " \t\n;|&({":
         j -= 1
     word = prefix[j + 1 :]
-    if word in ("do", "then", "else", "elif", "!"):
+    if word in ("do", "then", "else", "elif", "if", "while", "until", "!"):
         return True
     if word and (word[0].isalpha() or word[0] == "_") and all(c.isalnum() or c == "_" for c in word):
         prev_prefix = prefix[: j + 1].rstrip(" \t")
@@ -90,7 +91,7 @@ def _is_group_open_brace(src: str, i: int) -> bool:
 
 
 def _advance_quote_stack(src: str, i: int, quote_stack: list[str]) -> int:
-    """Advance `quote_stack` at `src[i]` (handling `'`, `"`, `$(`, `$((`, `${`, `(`, `{`, `)`, `}`); return chars consumed (0 if ordinary)."""
+    """Advance `quote_stack` at `src[i]` (handling `'`, `$'`, `"`, `` ` ``, `$(`, `$((`, `((`, `[[`, `${`, `(`, `{`, `)`, `}`, `]]`); return chars consumed (0 if ordinary)."""
     n = len(src)
     ch = src[i]
     top = quote_stack[-1] if quote_stack else ""
@@ -99,9 +100,22 @@ def _advance_quote_stack(src: str, i: int, quote_stack: list[str]) -> int:
             quote_stack.pop()
             return 1
         return 0
+    if top == "$'":
+        if ch == "'":
+            quote_stack.pop()
+            return 1
+        return 0
+    if top == "`":
+        if ch == "`":
+            quote_stack.pop()
+            return 1
+        return 0
     if top == '"':
         if ch == '"':
             quote_stack.pop()
+            return 1
+        if ch == "`":
+            quote_stack.append("`")
             return 1
         if ch == "$" and i + 2 < n and src[i + 1 : i + 3] == "((":
             quote_stack.append("$((")
@@ -110,7 +124,7 @@ def _advance_quote_stack(src: str, i: int, quote_stack: list[str]) -> int:
             quote_stack.append("$(")
             return 2
         return 0
-    if top == "$((":
+    if top in ("$((", "(("):
         if ch == ")" and i + 1 < n and src[i + 1] == ")":
             quote_stack.pop()
             return 2
@@ -135,12 +149,24 @@ def _advance_quote_stack(src: str, i: int, quote_stack: list[str]) -> int:
             quote_stack.append("$(")
             return 2
         return 0
-    # Unquoted context (top-level, inside `$(...)`, inside `(...)`, or inside `{ ...; }`)
+    # Unquoted context (top-level, inside `$(...)`, `(...)`, `{ ...; }`, or `[[ ... ]]`)
+    if top == "[[" and ch == "]" and i + 1 < n and src[i + 1] == "]":
+        prev_ch = src[i - 1] if i > 0 else ""
+        next_ch = src[i + 2] if i + 2 < n else ""
+        if prev_ch in " \t\n" and (not next_ch or next_ch in " \t\n;|&)"):
+            quote_stack.pop()
+            return 2
     if ch == "'":
         quote_stack.append("'")
         return 1
+    if ch == "$" and i + 1 < n and src[i + 1] == "'":
+        quote_stack.append("$'")
+        return 2
     if ch == '"':
         quote_stack.append('"')
+        return 1
+    if ch == "`":
+        quote_stack.append("`")
         return 1
     if ch == "$" and i + 2 < n and src[i + 1 : i + 3] == "((":
         quote_stack.append("$((")
@@ -150,6 +176,12 @@ def _advance_quote_stack(src: str, i: int, quote_stack: list[str]) -> int:
         return 2
     if ch == "$" and i + 1 < n and src[i + 1] == "{":
         quote_stack.append("${")
+        return 2
+    if ch == "(" and i + 1 < n and src[i + 1] == "(" and (i == 0 or src[i - 1] in " \t\n;|&({"):
+        quote_stack.append("((")
+        return 2
+    if ch == "[" and i + 1 < n and src[i + 1] == "[" and (i == 0 or src[i - 1] in " \t\n;|&({") and i + 2 < n and src[i + 2] in " \t\n":
+        quote_stack.append("[[")
         return 2
     if ch == "(":
         quote_stack.append("(")
@@ -178,9 +210,9 @@ def _scan_heredoc_line(line: str, quote_stack: list[str]) -> list[str]:
     while i < n:
         ch = line[i]
         top = quote_stack[-1] if quote_stack else ""
-        in_sq = top == "'"
+        in_sq = top in ("'", "$'")
         in_dq = top == '"'
-        in_arith = top == "$(("
+        in_arith = top in ("$((", "((")
         if esc:
             esc = False
             i += 1
@@ -341,13 +373,17 @@ def _split_with_heredocs(cmd: str) -> list[tuple[str, str, str]]:
                 _flush("|")
                 i += 2
                 continue
+            prev_ch = src[i - 1] if i > 0 else ""
+            next_ch = src[i + 1] if i + 1 < n else ""
+            if ch == "|" and prev_ch == ">":
+                buf.append(ch)
+                i += 1
+                continue
             if ch in (";", "|", "\n"):
                 _flush(ch)
                 i += 1
                 continue
             # Background `&` (NOT `>&`, `<&`, `&>`, or `&&`)
-            prev_ch = src[i - 1] if i > 0 else ""
-            next_ch = src[i + 1] if i + 1 < n else ""
             if ch == "&" and prev_ch not in (">", "<") and next_ch not in (">", "&"):
                 _flush("&")
                 i += 1
@@ -359,9 +395,10 @@ def _split_with_heredocs(cmd: str) -> list[tuple[str, str, str]]:
 
 
 def _extract_cmd_substs(seg: str) -> list[str]:
-    """Extract inner commands from unquoted or double-quoted `$(...)` command substitutions inside `seg`."""
+    """Extract inner commands from unquoted or double-quoted `$(...)` and backtick substitutions inside `seg`."""
     out: list[str] = []
     in_sq = False
+    in_ansi_sq = False
     in_dq = False
     esc = False
     i = 0
@@ -376,6 +413,15 @@ def _extract_cmd_substs(seg: str) -> list[str]:
             esc = True
             i += 1
             continue
+        if in_ansi_sq:
+            if ch == "'":
+                in_ansi_sq = False
+            i += 1
+            continue
+        if not in_sq and not in_dq and ch == "$" and i + 1 < n and seg[i + 1] == "'":
+            in_ansi_sq = True
+            i += 2
+            continue
         if ch == "'" and not in_dq:
             in_sq = not in_sq
             i += 1
@@ -383,6 +429,28 @@ def _extract_cmd_substs(seg: str) -> list[str]:
         if ch == '"' and not in_sq:
             in_dq = not in_dq
             i += 1
+            continue
+        if not in_sq and ch == "`":
+            j = i + 1
+            b_esc = False
+            while j < n:
+                c = seg[j]
+                if b_esc:
+                    b_esc = False
+                    j += 1
+                    continue
+                if c == "\\":
+                    b_esc = True
+                    j += 1
+                    continue
+                if c == "`":
+                    inner = seg[i + 1 : j].strip()
+                    if inner:
+                        out.append(inner)
+                    j += 1
+                    break
+                j += 1
+            i = j
             continue
         if not in_sq and ch == "$" and i + 1 < n and seg[i + 1] == "(":
             if i + 2 < n and seg[i + 2] == "(":
@@ -414,10 +482,10 @@ def _extract_cmd_substs(seg: str) -> list[str]:
 
 
 def _strip_leading_shell_keyword(seg: str) -> str:
-    """Strip leading control-flow prefixes (`do`, `then`, `else`, `!`, `case` arms, function headers) before subshell unwrapping."""
+    """Strip leading control-flow prefixes (`do`, `then`, `else`, `if`, `while`, `until`, `!`, `case` arms, function headers) before subshell unwrapping."""
     s = seg.strip()
     while True:
-        m = re.match(r"^(?:do|then|else|elif|!)\s+(.*)$", s, re.S)
+        m = re.match(r"^(?:do|then|else|elif|if|while|until|!)\s+(.*)$", s, re.S)
         if m:
             s = m.group(1).strip()
             continue
@@ -440,7 +508,7 @@ def split_shell_segments(cmd: str) -> list[tuple[str, str]]:
 def unwrap_subshell(seg: str) -> tuple[str | None, str]:
     """If `seg` is a subshell `(...)` or group `{ ...; }`, return `(inner_cmd, trailing_text)` else `(None, '')`."""
     s = seg.strip()
-    if len(s) < 2 or s[0] not in ("(", "{"):
+    if len(s) < 2 or s[0] not in ("(", "{") or s.startswith("(("):
         return None, ""
     if s[0] == "{" and s[1] not in (" ", "\t", "\n"):
         return None, ""
@@ -1005,6 +1073,7 @@ def check_rule1_shell(cmd: str, cwd: Path | None = None, *, _inherited_hd: str =
                     ci += 1
             elif sub == "push":
                 is_mirror = any(a == "--mirror" for a in grest)
+                is_all_refs = is_mirror or any(a in ("--all", "--branches") for a in grest)
                 is_force = is_mirror or any(
                     a in ("-f", "--force", "--force-with-lease")
                     or a.startswith("--force-with-lease=")
@@ -1024,7 +1093,7 @@ def check_rule1_shell(cmd: str, cwd: Path | None = None, *, _inherited_hd: str =
                         pos.append(g)
                     idx_g += 1
                 cur_branch = _current_git_branch(gcwd)
-                targets_protected = is_mirror
+                targets_protected = is_all_refs
                 if len(pos) >= 2:
                     for p in pos[1:]:
                         dst_ref = p.lstrip("+").split(":")[-1]
@@ -1314,6 +1383,9 @@ def is_readonly_shell_cmd(cmd: str) -> bool:
             continue
         if extract_unquoted_redirects(seg):
             return False
+        s_strip = seg.strip()
+        if s_strip.startswith("((") and s_strip.endswith("))"):
+            continue
         toks = unwrap_command_tokens(shlex_tokens(seg))
         if not toks:
             continue
