@@ -188,7 +188,7 @@ def git_dirty_paths(repo_root: Path) -> set[str] | None:
                         dirs[:] = [d for d in sorted(dirs) if d != ".git" and d not in EPHEMERAL_CACHE_DIRS]
                         for fn in sorted(fnames):
                             cand_rel = norm_rel(str((Path(root_s) / fn).relative_to(repo_root)))
-                            if is_verifiable_code_path(cand_rel) or cand_rel.endswith("spec.md"):
+                            if is_verifiable_code_path(cand_rel) or cand_rel.endswith(("spec.md", "proposal.md")):
                                 out.add(cand_rel)
                                 added += 1
                                 if added >= 200:

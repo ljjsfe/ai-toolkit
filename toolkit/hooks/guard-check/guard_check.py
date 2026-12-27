@@ -629,6 +629,17 @@ def evaluate(payload: dict) -> dict:
             if mode == "delete" and mr != cwd_managed and is_scratch_temp_path(str(mr), None) and (safe_resolve(p) == safe_resolve(mr)):
                 continue
             groups.setdefault(mr, []).append((mode, raw_t))
+    # `git commit` has no write targets: also gate every managed root with dirty proposals (monorepo opened at `<top>`)
+    if any(cmd_runs_git_commit(c) for c, _ in cmds):
+        commit_tops: set[Path] = {find_repo_root(eff_cwd)}
+        for _c, c_cwd in cmds:
+            commit_tops.add(find_repo_root(c_cwd))
+        for top in sorted(commit_tops, key=str):
+            for r_d in sorted(git_dirty_paths(top) or ()):
+                if CHANGE_PROPOSAL_RE.search(r_d):
+                    mr_d = find_managed_root(top / r_d)
+                    if mr_d is not None:
+                        groups.setdefault(mr_d, [])
     if not groups and cwd_managed is not None:
         if session_id and (not cmds or not all(is_readonly_shell_cmd(c) for c, _ in cmds)):
             groups[cwd_managed] = []

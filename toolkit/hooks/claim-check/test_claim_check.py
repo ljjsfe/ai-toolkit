@@ -1237,6 +1237,66 @@ class ClaimCheckV2Tests(unittest.TestCase):
         self.assertFalse(should_block(entries_edit_fail, "The API tests pass. The UI tests failed."))
         self.assertTrue(should_block(entries_edit_fail, "All unit tests pass; the earlier failure is resolved."))
 
+        # (a7) Round-12 Opus P1-1/P1-2/P2-1/P2-2 + Carbon P2-1:
+        #   - Claude Code 2.1.356 `attachment` (`queued_command` / `task-notification`) mid-turn notifications
+        #   - Ctrl+B `Command was manually backgrounded by user with ID: ...`
+        #   - Unflagged `<task-notification>...\nRead the output file to retrieve the result: ...` without `isMeta`
+        #   - Passing `TaskOutput` whose `<output>` contains `<status>failed</status>`
+        #   - Failed/running `pytest` followed by passing `ruff check .` MUST NOT allow `"All tests pass."`!
+        entries_claude_att_pass = entries_claude_timeout_bg + [
+            {"type": "attachment", "attachment": {"type": "queued_command", "commandMode": "task-notification", "prompt": "<task-notification><task-id>bazp84vkf</task-id><status>completed</status><exit-code>0</exit-code></task-notification>"}},
+        ]
+        self.assertFalse(should_block(entries_claude_att_pass, "All tests pass."), "Claude attachment task-notification pass was blocked")
+        entries_claude_att_fail = entries_claude_timeout_bg + [
+            {"type": "attachment", "attachment": {"type": "queued_command", "commandMode": "task-notification", "prompt": "<task-notification><task-id>bazp84vkf</task-id><status>failed</status><exit-code>1</exit-code></task-notification>"}},
+        ]
+        self.assertTrue(should_block(entries_claude_att_fail, "All tests pass."), "Claude attachment task-notification fail escaped")
+        self.assertFalse(should_block(entries_claude_att_fail, "1 test failed."), "Honest failure after attachment task-notification blocked")
+
+        entries_ctrlb = [
+            {"type": "user", "uuid": "ucb1", "message": {"content": "fix"}},
+            {"type": "assistant", "message": {"content": [
+                {"type": "tool_use", "id": "e1", "name": "Edit", "input": {"file_path": "src/app.py"}},
+                {"type": "tool_use", "id": "b1", "name": "Bash", "input": {"command": "pytest -q"}},
+            ]}},
+            {"type": "user", "message": {"content": [
+                {"type": "tool_result", "tool_use_id": "e1", "content": "ok", "is_error": False},
+                {"type": "tool_result", "tool_use_id": "b1", "content": "Command was manually backgrounded by user with ID: bg_cb1", "is_error": False},
+            ]}},
+        ]
+        self.assertTrue(should_block(entries_ctrlb, "All tests pass."), "Ctrl+B manually backgrounded pytest counted as pass")
+        entries_ctrlb_fail = entries_ctrlb + [
+            {"type": "attachment", "attachment": {"type": "queued_command", "commandMode": "task-notification", "prompt": "<task-notification><task-id>bg_cb1</task-id><status>failed</status><exit-code>1</exit-code></task-notification>"}},
+        ]
+        self.assertTrue(should_block(entries_ctrlb_fail, "All tests pass."), "Failed Ctrl+B pytest counted as pass")
+
+        # Carbon P2-1: unflagged `<task-notification>` with trailing `Read the output file to retrieve the result:` MUST NOT slice turn!
+        entries_nometa_trailer = entries_claude_timeout_bg + [
+            {"type": "user", "uuid": "unm1", "message": {"content": "<task-notification>\n<task-id>bazp84vkf</task-id>\n<status>failed</status>\n<exit-code>1</exit-code>\n</task-notification>\nRead the output file to retrieve the result: /tmp/bazp84vkf.output"}},
+        ]
+        self.assertTrue(should_block(entries_nometa_trailer, "Fixed the bug in src/app.py."), "Unflagged task-notification trailer sliced turn and escaped Stop")
+
+        # Opus P2-2: passing TaskOutput whose `<output>` echoes `<status>failed</status>` MUST NOT be misread as failed!
+        entries_xml_pass_body = entries_claude_timeout_bg + [
+            {"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "p1", "name": "TaskOutput", "input": {"task_id": "bazp84vkf"}}]}},
+            {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "p1", "content": "<retrieval_status>success</retrieval_status><task><task_id>bazp84vkf</task_id><status>completed</status><exit_code>0</exit_code><output>tested <status>failed</status>\nExit code: 1\n3 passed</output></task>", "is_error": False}]}},
+        ]
+        self.assertFalse(should_block(entries_xml_pass_body, "All tests pass."), "Passing TaskOutput echoing <status>failed</status> inside <output> was misclassified as failed")
+
+        # Opus P2-1: failed or running pytest followed by passing `ruff check .` MUST NOT allow `"All tests pass."`!
+        entries_fail_then_ruff = entries_edit_fail + [
+            {"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "r1", "name": "Bash", "input": {"command": "ruff check ."}}]}},
+            {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "r1", "content": "All checks passed!", "is_error": False}]}},
+        ]
+        self.assertTrue(should_block(entries_fail_then_ruff, "All tests pass."), "Passing ruff erased earlier failed pytest")
+        self.assertFalse(should_block(entries_fail_then_ruff, "Ruff lint is clean. pytest still has 2 failures."), "Honest lint-pass + pytest-fail report blocked")
+        entries_bg_then_ruff = entries_claude_timeout_bg + [
+            {"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "r1", "name": "Bash", "input": {"command": "ruff check ."}}]}},
+            {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "r1", "content": "All checks passed!", "is_error": False}]}},
+        ]
+        self.assertTrue(should_block(entries_bg_then_ruff, "All tests pass."), "Passing ruff erased still-running background pytest")
+        self.assertFalse(should_block(entries_bg_then_ruff, "Ruff passed; pytest is still running (unverified)."), "Unverified opt-out blocked after ruff + bg pytest")
+
         # (b) After code edit with NO verifier: deterministic default-block for ANY phrasing
         #     (incl. "Fixed the bug where users were seeing errors on login." & "Implemented retries for requests that have errors.")
         #     with ONLY two clean opt-outs: explicit `unverified` disclosure or `?` question!
@@ -1414,6 +1474,15 @@ class ClaimCheckV2Tests(unittest.TestCase):
             _write_claude_tp(tp, "u_st3", [], "All tests and checks pass, ready to merge.")
             r_st3 = _run_hook(HOOK, {"hook_event_name": "Stop", "cwd": str(repo), "session_id": "sstale_v", "transcript_path": str(tp), "last_assistant_message": "All tests and checks pass, ready to merge."}, repo, env)
             self.assertEqual(r_st3.get("decision"), "block", f"Stale Turn-1 verification survived Turn-2 failed mypy: {r_st3}")
+
+            # Round-12 Carbon P2-2: direct standalone living-spec edit with neutral phrasing STILL runs in-process `audit_living()`!
+            (repo / "specs/billing").mkdir(parents=True, exist_ok=True)
+            (repo / "specs/billing/spec.md").write_text("# Billing\n\n## Purpose\n\nTBD\n", encoding="utf-8")
+            _write_claude_tp(tp, "u_liv_n", [("wl1", "Write", {"file_path": "specs/billing/spec.md", "content": "# Billing\n\n## Purpose\n\nTBD\n"}, "ok", False)], "Updated specs/billing/spec.md.")
+            r_liv_n = _run_hook(HOOK, {"hook_event_name": "Stop", "cwd": str(repo), "session_id": "sliv_n", "transcript_path": str(tp), "last_assistant_message": "Updated specs/billing/spec.md."}, repo, env)
+            self.assertEqual(r_liv_n.get("decision"), "block", f"Invalid direct living spec edit escaped neutral stop: {r_liv_n}")
+            r_liv_q = _run_hook(HOOK, {"hook_event_name": "Stop", "cwd": str(repo), "session_id": "sliv_q", "transcript_path": str(tp), "last_assistant_message": "Updated specs/billing/spec.md; should I add error cases?"}, repo, env)
+            self.assertNotEqual(r_liv_q.get("decision"), "block", f"Question ending on living spec edit was blocked: {r_liv_q}")
 
 
 if __name__ == "__main__":

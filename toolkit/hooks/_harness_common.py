@@ -64,7 +64,8 @@ INJECTED_PREFIXES = (
 )
 INJECTED_BLOCK_RE = re.compile(
     r"<(?:INSTRUCTIONS|environment_context|hook_prompt\b[^>]*|ADDITIONAL_METADATA|USER_SETTINGS_CHANGE|SYSTEM_MESSAGE|task-notification)>.*?"
-    r"</(?:INSTRUCTIONS|environment_context|hook_prompt|ADDITIONAL_METADATA|USER_SETTINGS_CHANGE|SYSTEM_MESSAGE|task-notification)>",
+    r"</(?:INSTRUCTIONS|environment_context|hook_prompt|ADDITIONAL_METADATA|USER_SETTINGS_CHANGE|SYSTEM_MESSAGE|task-notification)>"
+    r"(?:\s*Read the output file to retrieve the result:[^\r\n]*)?",
     re.S,
 )
 DENIED_OUTPUT_RE = re.compile(
@@ -88,7 +89,7 @@ POLL_FAIL_XML_RE = re.compile(
 BG_OUTPUT_RE = re.compile(
     r"Process running with session ID\s+(?P<codex_id>\S+)|"
     r"Command running in background(?:\s+with\s+ID:\s*(?P<claude_id>\S+))?|"
-    r"(?:was\s+)?moved to the background\s*\(\s*ID:\s*(?P<moved_id>[^)\s]+)\s*\)|"
+    r"(?:moved to the background|manually backgrounded by user)\s*(?:\(\s*|with\s+)ID:\s*(?P<moved_id>[^)\s]+)|"
     r"Tool is running as a background task with task id:\s*(?P<agy_id>\S+)",
     re.I,
 )
@@ -916,6 +917,9 @@ def is_user_prompt(entry: dict) -> bool:
     if t == "user":
         if entry.get("isMeta") or entry.get("isCompactSummary"):
             return False
+        origin = entry.get("origin")
+        if isinstance(origin, dict) and origin.get("kind") == "task-notification":
+            return False
         msg = entry.get("message")
         content = msg.get("content") if isinstance(msg, dict) else entry.get("content")
         if isinstance(content, str):
@@ -961,6 +965,42 @@ def result_text(obj: dict) -> str:
     return "\n".join(parts)
 
 
+def strip_xml_output_body(text: str) -> str:
+    """Strip `<output>...</output>` / `<result>...</result>` body so stdout literals don't spoof envelope status tags."""
+    if "<output>" not in text and "<result>" not in text:
+        return text
+    return re.sub(r"<(output|result)>.*?</\1>", "", text, flags=re.I | re.S)
+
+
+def _parse_task_notif(raw_n: str) -> tuple[str, bool] | None:
+    env = strip_xml_output_body(raw_n)
+    m_tid = re.search(r"<task-id>\s*([^<\s]+)\s*</task-id>", env)
+    if not m_tid:
+        return None
+    m_st = re.search(r"<status>\s*([^<\s]+)\s*</status>", env, re.I)
+    m_ec = re.search(r"<exit[-_]code>\s*(-?\d+)\s*</exit[-_]code>", env, re.I)
+    st_val = m_st.group(1).lower() if m_st else ""
+    ec_val = int(m_ec.group(1)) if m_ec else None
+    explicit_ok = (st_val == "completed" and (ec_val is None or ec_val == 0)) or (not st_val and ec_val == 0)
+    is_fail = bool(
+        not explicit_ok
+        or st_val in ("failed", "error", "killed", "timed_out", "stopped", "cancelled", "canceled", "aborted")
+        or (ec_val is not None and ec_val != 0)
+        or POLL_FAIL_XML_RE.search(env)
+        or FAILED_OUTPUT_RE.search(env)
+    )
+    return m_tid.group(1), is_fail
+
+
+def _iter_task_notifs(raw_s: str):
+    for blk in re.split(r"(?=<task-notification>)", raw_s):
+        if "<task-notification>" not in blk:
+            continue
+        parsed_n = _parse_task_notif(blk)
+        if parsed_n is not None:
+            yield ("bg_done", blk, parsed_n[1], parsed_n[0])
+
+
 def iter_turn_events(entries: list[dict]) -> Iterator[tuple[str, object, object, str | None]]:
     """Yield unified `(kind, a, b, call_id)` events for Claude Code, Codex, and Antigravity.
 
@@ -989,32 +1029,6 @@ def iter_turn_events(entries: list[dict]) -> Iterator[tuple[str, object, object,
                         yield ("text", b["text"], None, None)
         elif t == "user":
             content = (e.get("message") or {}).get("content", [])
-            def _parse_task_notif(raw_n: str) -> tuple[str, bool] | None:
-                m_tid = re.search(r"<task-id>\s*([^<\s]+)\s*</task-id>", raw_n)
-                if not m_tid:
-                    return None
-                m_st = re.search(r"<status>\s*([^<\s]+)\s*</status>", raw_n, re.I)
-                m_ec = re.search(r"<exit[-_]code>\s*(-?\d+)\s*</exit[-_]code>", raw_n, re.I)
-                st_val = m_st.group(1).lower() if m_st else ""
-                ec_val = int(m_ec.group(1)) if m_ec else None
-                explicit_ok = (st_val == "completed" and (ec_val is None or ec_val == 0)) or (not st_val and ec_val == 0)
-                is_fail = bool(
-                    not explicit_ok
-                    or st_val in ("failed", "error", "killed", "timed_out", "stopped", "cancelled", "canceled", "aborted")
-                    or (ec_val is not None and ec_val != 0)
-                    or POLL_FAIL_XML_RE.search(raw_n)
-                    or FAILED_OUTPUT_RE.search(raw_n)
-                )
-                return m_tid.group(1), is_fail
-
-            def _iter_task_notifs(raw_s: str):
-                for blk in re.split(r"(?=<task-notification>)", raw_s):
-                    if "<task-notification>" not in blk:
-                        continue
-                    parsed_n = _parse_task_notif(blk)
-                    if parsed_n is not None:
-                        yield ("bg_done", blk, parsed_n[1], parsed_n[0])
-
             if isinstance(content, str) and "<task-notification>" in content:
                 yield from _iter_task_notifs(content)
             elif isinstance(content, list):
@@ -1023,10 +1037,17 @@ def iter_turn_events(entries: list[dict]) -> Iterator[tuple[str, object, object,
                         txt = result_text(b)
                         tid = str(b.get("tool_use_id") or "") or None
                         is_bg = bool((tid and tid in bg_tool_ids) or (_BG_OUTPUT_RE.search(txt) and not _BG_EXIT0_RE.search(txt)))
-                        failed = bool(b.get("is_error") or is_bg or FAILED_OUTPUT_RE.search(txt))
+                        chk_txt = strip_xml_output_body(txt) if "<retrieval_status>" in txt else txt
+                        failed = bool(b.get("is_error") or is_bg or FAILED_OUTPUT_RE.search(chk_txt))
                         yield ("result", txt, failed, tid)
                     elif isinstance(b, dict) and b.get("type") == "text" and isinstance(b.get("text"), str) and "<task-notification>" in b["text"]:
                         yield from _iter_task_notifs(b["text"])
+        elif t == "attachment":
+            att = e.get("attachment")
+            if isinstance(att, dict) and att.get("type") == "queued_command" and att.get("commandMode") == "task-notification":
+                raw_att = att.get("prompt") if isinstance(att.get("prompt"), str) else att.get("content")
+                if isinstance(raw_att, str) and "<task-notification>" in raw_att:
+                    yield from _iter_task_notifs(raw_att)
         elif t == "SYSTEM_MESSAGE" or (t == "USER_INPUT" and str(e.get("source") or "") != "USER_EXPLICIT"):
             raw_s = e.get("content") if isinstance(e.get("content"), str) else result_text(e)
             if raw_s and "finished with result:" in raw_s and (t == "SYSTEM_MESSAGE" or "<SYSTEM_MESSAGE>" in raw_s):

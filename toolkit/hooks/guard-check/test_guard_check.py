@@ -719,6 +719,25 @@ class GuardCheckV2Tests(unittest.TestCase):
             r_sp = _run_hook({"hook_event_name": "PreToolUse", "cwd": str(named_specs), "session_id": "ssp_dir", "turn_id": "t1", "tool_name": "Edit", "tool_input": {"file_path": "src/app.py"}}, named_specs, env)
             self.assertTrue(_is_denied(r_sp), f"Checkout named `specs` bypassed spec enforcement: {r_sp}")
 
+            # Round-12 Opus P1-3: monorepo opened at `<top>` MUST deny same-turn `[DEC-NN]` self-sign-off commit!
+            mono_top = td / "r12_mono_top"
+            pkg_api = mono_top / "packages" / "api"
+            (pkg_api / "specs" / "auth").mkdir(parents=True)
+            (pkg_api / "src").mkdir(parents=True)
+            (pkg_api / "specs" / "auth" / "spec.md").write_text("# Auth\n\n## Purpose\nAuth.\n\n## Requirements\n\n### Requirement: [REQ-A-001] Login\nThe system SHALL login.\n\n#### Scenario: ok\n- **WHEN** ok\n- **THEN** ok\n", encoding="utf-8")
+            (pkg_api / "src" / "app.py").write_text("X = 1\n", encoding="utf-8")
+            subprocess.run(["git", "init", "-qb", "main"], cwd=mono_top, env=env, check=True)
+            subprocess.run(["git", "config", "user.email", "t@e.com"], cwd=mono_top, env=env, check=True)
+            subprocess.run(["git", "config", "user.name", "T"], cwd=mono_top, env=env, check=True)
+            subprocess.run(["git", "add", "packages/api"], cwd=mono_top, env=env, check=True)
+            subprocess.run(["git", "commit", "-qm", "init mono"], cwd=mono_top, env=env, check=True)
+            # Same turn: Write `[x] [DEC-01]` proposal in `packages/api`, then try `git add && git commit` from `<top>`
+            r_m_w = _run_hook({"hook_event_name": "PreToolUse", "cwd": str(mono_top), "session_id": "smono12", "turn_id": "t1", "tool_name": "Write", "tool_input": {"file_path": "packages/api/specs/changes/c1/proposal.md", "content": "# C1\n\n## Decisions needing sign-off\n- [x] [DEC-01] ok\n"}}, mono_top, env)
+            self.assertFalse(_is_denied(r_m_w), f"Proposal write unexpectedly denied: {r_m_w}")
+            _write_change(pkg_api, "c1", checked=True)
+            r_m_commit = _run_hook({"hook_event_name": "PreToolUse", "cwd": str(mono_top), "session_id": "smono12", "turn_id": "t1", "tool_name": "Bash", "tool_input": {"command": "git add packages/api/specs/changes/c1 && git commit -m plan"}}, mono_top, env)
+            self.assertTrue(_is_denied(r_m_commit), f"Monorepo top-level same-turn [DEC-NN] commit bypassed guard: {r_m_commit}")
+
 
 if __name__ == "__main__":
     unittest.main()
