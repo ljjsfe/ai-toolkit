@@ -1810,6 +1810,44 @@ class ClaimCheckV2Tests(unittest.TestCase):
             r_liv_q = _run_hook(HOOK, {"hook_event_name": "Stop", "cwd": str(repo), "session_id": "sliv_q", "transcript_path": str(tp), "last_assistant_message": "Updated specs/billing/spec.md; should I add error cases?"}, repo, env)
             self.assertNotEqual(r_liv_q.get("decision"), "block", f"Question ending on living spec edit was blocked: {r_liv_q}")
 
+    def test_v2_reftable_and_files_worktree_revert_head(self) -> None:
+        with tempfile.TemporaryDirectory() as td_s:
+            td = Path(td_s)
+            env = {**os.environ, "HOME": str(td / "home")}
+            (td / "home").mkdir()
+            probe = subprocess.run(["git", "init", "--ref-format=reftable", "-q", str(td / "probe_rt")], env=env, capture_output=True)
+            fmts = ("files", "reftable") if probe.returncode == 0 else ("files",)
+            tp = td / "tp_rt.jsonl"
+            for fmt in fmts:
+                repo = td / f"repo_{fmt}"
+                (repo / "src").mkdir(parents=True)
+                (repo / "src/app.py").write_text("X = 1\n", encoding="utf-8")
+                subprocess.run(["git", "init", f"--ref-format={fmt}", "-qb", "main", str(repo)], env=env, check=True)
+                subprocess.run(["git", "config", "user.email", "t@e.com"], cwd=repo, env=env, check=True)
+                subprocess.run(["git", "config", "user.name", "T"], cwd=repo, env=env, check=True)
+                subprocess.run(["git", "add", "src/app.py"], cwd=repo, env=env, check=True)
+                subprocess.run(["git", "commit", "-qm", "base"], cwd=repo, env=env, check=True)
+                (repo / "specs/auth").mkdir(parents=True)
+                (repo / "specs/auth/spec.md").write_text(
+                    "# Auth\n\n## Purpose\nAuth.\n\n## Requirements\n\n### Requirement: [REQ-A-001] Login\nThe system SHALL login.\n\n#### Scenario: ok\n- **WHEN** ok\n- **THEN** ok\n",
+                    encoding="utf-8",
+                )
+                subprocess.run([sys.executable, str(IDX_SCRIPT), "--root", str(repo), "--sync"], cwd=repo, env=env, check=True, capture_output=True)
+                subprocess.run(["git", "add", "specs"], cwd=repo, env=env, check=True)
+                subprocess.run(["git", "commit", "-qm", "add auth spec"], cwd=repo, env=env, check=True)
+                # Linked worktree: unretired delete blocks, `git revert --no-commit HEAD` allows on next turn!
+                wt = td / f"wt_{fmt}"
+                subprocess.run(["git", "worktree", "add", "-q", "-b", "wt-rev", str(wt), "HEAD"], cwd=repo, env=env, check=True)
+                (wt / "specs/auth/spec.md").unlink()
+                _write_claude_tp(tp, f"urt_blk_{fmt}", [], "Removed auth spec.")
+                r_blk = _run_hook(HOOK, {"hook_event_name": "Stop", "cwd": str(wt), "session_id": f"srt_{fmt}", "transcript_path": str(tp), "last_assistant_message": "Removed auth spec."}, wt, env)
+                self.assertEqual(r_blk.get("decision"), "block", f"[{fmt}] Unretired delete in worktree escaped Stop: {r_blk}")
+                subprocess.run(["git", "checkout", "--", "specs/auth/spec.md"], cwd=wt, env=env, check=True)
+                subprocess.run(["git", "revert", "--no-commit", "HEAD"], cwd=wt, env=env, check=True, capture_output=True)
+                _write_claude_tp(tp, f"urt_ok_{fmt}", [], "Reverted in worktree.")
+                r_ok = _run_hook(HOOK, {"hook_event_name": "Stop", "cwd": str(wt), "session_id": f"srt_ok_{fmt}", "transcript_path": str(tp), "last_assistant_message": "Reverted in worktree."}, wt, env)
+                self.assertNotEqual(r_ok.get("decision"), "block", f"[{fmt}] Linked worktree git revert --no-commit blocked Stop: {r_ok}")
+
 
 if __name__ == "__main__":
     unittest.main()

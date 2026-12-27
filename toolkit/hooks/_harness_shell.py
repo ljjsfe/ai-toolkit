@@ -16,6 +16,7 @@ from __future__ import annotations
 import posixpath
 import re
 import shlex
+import subprocess
 from pathlib import Path
 
 from _harness_common import (
@@ -794,7 +795,7 @@ def _short_flag_has(tok: str, chars: str, value_flags: str = "") -> bool:
 
 
 def _current_git_branch(cwd: Path) -> str:
-    """Read current branch name directly from `.git/HEAD` (0 subprocesses, stays acyclic in Layer 1)."""
+    """Read current branch name directly from `.git/HEAD` (0 subprocesses on `files`; `reftable` falls back to git)."""
     git_root = find_git_worktree_root(cwd)
     if git_root is None:
         return ""
@@ -809,7 +810,26 @@ def _current_git_branch(cwd: Path) -> str:
     head = safe_read_text(entry / "HEAD").strip()
     if head.startswith("ref:"):
         ref = head.split(":", 1)[1].strip()
-        return ref[len("refs/heads/"):] if ref.startswith("refs/heads/") else ref
+        branch = ref[len("refs/heads/"):] if ref.startswith("refs/heads/") else ref
+        if branch and branch != ".invalid":
+            return branch
+    is_reftable = safe_is_dir(entry / "reftable")
+    if not is_reftable:
+        cd = safe_read_text(entry / "commondir").strip()
+        if cd:
+            cdp = Path(cd)
+            if not cdp.is_absolute():
+                cdp = entry / cdp
+            is_reftable = safe_is_dir(cdp / "reftable")
+    if is_reftable or head == "ref: refs/heads/.invalid":
+        try:
+            r = subprocess.run(
+                ["git", "symbolic-ref", "--quiet", "--short", "HEAD"],
+                cwd=git_root, capture_output=True, text=True, check=False, timeout=2,
+            )
+            return r.stdout.strip() if r.returncode == 0 else ""
+        except (OSError, subprocess.SubprocessError):
+            return ""
     return ""
 
 

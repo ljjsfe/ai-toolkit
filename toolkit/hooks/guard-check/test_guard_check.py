@@ -757,6 +757,29 @@ class GuardCheckV2Tests(unittest.TestCase):
             r_enf_compound = _run_hook({"hook_event_name": "PreToolUse", "cwd": str(mono_top), "session_id": "smono_enf14", "turn_id": "t1", "tool_name": "Bash", "tool_input": {"command": "echo note >> packages/api/specs/changes/c3/proposal.md && git add packages/api/specs/changes/c3 && git commit -qm approve"}}, mono_top, env)
             self.assertTrue(_is_denied(r_enf_compound), f"Compound proposal-write + git commit bypassed enforce [DEC-NN] gate: {r_enf_compound}")
 
+    def test_v2_reftable_and_files_branch_protection(self) -> None:
+        with tempfile.TemporaryDirectory() as td_s:
+            td = Path(td_s)
+            env = self._base_env(td)
+            probe = subprocess.run(["git", "init", "--ref-format=reftable", "-q", str(td / "probe_rt")], env=env, capture_output=True)
+            fmts = ("files", "reftable") if probe.returncode == 0 else ("files",)
+            for fmt in fmts:
+                repo = td / f"repo_{fmt}"
+                subprocess.run(["git", "init", f"--ref-format={fmt}", "-qb", "main", str(repo)], env=env, check=True)
+                subprocess.run(["git", "config", "user.email", "t@e.com"], cwd=repo, env=env, check=True)
+                subprocess.run(["git", "config", "user.name", "T"], cwd=repo, env=env, check=True)
+                (repo / "a.py").write_text("X = 1\n", encoding="utf-8")
+                subprocess.run(["git", "add", "a.py"], cwd=repo, env=env, check=True)
+                subprocess.run(["git", "commit", "-qm", "init"], cwd=repo, env=env, check=True)
+                for cmd in ("git push --force", "git push --force origin HEAD"):
+                    r = _run_hook({"hook_event_name": "PreToolUse", "cwd": str(repo), "session_id": f"srt_{fmt}", "turn_id": "t1", "tool_name": "Bash", "tool_input": {"command": cmd}}, repo, env)
+                    self.assertTrue(_is_denied(r), f"[{fmt}] Protected main `{cmd}` escaped Rule 1: {r}")
+                wt = td / f"wt_{fmt}"
+                subprocess.run(["git", "worktree", "add", "-q", "-b", "feat/ok", str(wt), "HEAD"], cwd=repo, env=env, check=True)
+                for cmd in ("git push --force-with-lease", "git push --force-with-lease origin HEAD"):
+                    r_ok = _run_hook({"hook_event_name": "PreToolUse", "cwd": str(wt), "session_id": f"srt_{fmt}", "turn_id": "t2", "tool_name": "Bash", "tool_input": {"command": cmd}}, wt, env)
+                    self.assertFalse(_is_denied(r_ok), f"[{fmt}] Feature worktree `{cmd}` falsely denied: {r_ok}")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -111,6 +111,28 @@ def read_git_head_fast(repo_dir: Path) -> str:
     return ""
 
 
+def git_ref_exists(repo_dir: Path, ref: str) -> bool:
+    """Return True if a pseudoref like `REVERT_HEAD` exists (0 subprocesses on `files`; `reftable` queries git)."""
+    git_root = find_git_worktree_root(repo_dir)
+    if git_root is None:
+        return False
+    gdir = resolve_git_dir(git_root)
+    if gdir is None:
+        return False
+    if safe_is_file(gdir / ref):
+        return True
+    if _is_reftable(gdir):
+        try:
+            r = subprocess.run(
+                ["git", "rev-parse", "--verify", "-q", ref],
+                cwd=git_root, capture_output=True, check=False, timeout=2,
+            )
+            return r.returncode == 0
+        except (OSError, subprocess.SubprocessError):
+            return False
+    return False
+
+
 def compute_core_digest(repo_dir: Path) -> str:
     """Compute stable 16-hex digest over core toolkit files (shared by `install.sh` & `guard_check`)."""
     h = hashlib.sha256()

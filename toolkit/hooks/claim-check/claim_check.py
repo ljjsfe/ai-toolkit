@@ -85,9 +85,9 @@ from _harness_git import (  # noqa: E402
     git_file_exists_in_head,
     git_head_diff_code_paths,
     git_path_touched_since,
+    git_ref_exists,
     proposal_approved_by_prior_git_commit,
     read_git_head_fast,
-    resolve_git_dir,
 )
 from _harness_shell import (  # noqa: E402
     extract_shell_write_targets,
@@ -1634,10 +1634,8 @@ def _spec_completion_block_reason(
     touched_living = edited_living | dirty_living
 
     # 2. Unretired deletion check (evict re-added specs from session retired list so `retire -> re-add -> rm` blocks!)
-    wt_root = find_git_worktree_root(managed_root)
-    gdir = resolve_git_dir(wt_root) if wt_root is not None else None
     cur_head_mr = read_git_head_fast(managed_root)
-    revert_in_progress = bool(ran_git_revert or (gdir is not None and safe_is_file(gdir / "REVERT_HEAD")))
+    revert_in_progress = bool(ran_git_revert or git_ref_exists(managed_root, "REVERT_HEAD"))
     orig_retired = set(srec.get("retired_living_specs") or ())
     ret_heads = srec.get("retired_living_heads") if isinstance(srec.get("retired_living_heads"), dict) else {}
     sess_retired: set[str] = set()
