@@ -1307,6 +1307,8 @@ class ClaimCheckV2Tests(unittest.TestCase):
             "node e2e/server.js",
             "node tests/server.js",
             "python3 -m uvicorn main:app",
+            "python3 -m uvicorn main:app --env-file e2e/.env",
+            "python3 server.py --env-file e2e/.env",
             "python3 -m flask run",
             "./scripts/dev.sh",
         ):
@@ -1390,8 +1392,8 @@ class ClaimCheckV2Tests(unittest.TestCase):
             "pnpm tsc --noEmit", "pnpm eslint .", "pnpm eslint src tests", "yarn eslint src test",
             "pnpm prettier --check src test", "bun biome check src test", "npm run lint -- test",
             "pnpm turbo run lint", "yarn eslint .",
-            "bun biome check .", "nx lint", "nx run api:lint", "nx affected --target=lint",
-            "nx affected -t lint type-check", "nx run-many -t lint", "nx run-many --targets=lint",
+            "bun biome check .", "nx lint", "nx lint web-e2e", "nx lint e2e", "nx run api:lint", "nx run e2e:lint",
+            "nx affected --target=lint", "nx affected -t lint type-check", "nx run-many -t lint", "nx run-many --targets=lint",
             "deno lint", "npm run type-check", "npm run check:types", "terraform validate",
             "tofu validate", "python3 -m py_compile src/app.py",
         ):
@@ -1447,6 +1449,7 @@ class ClaimCheckV2Tests(unittest.TestCase):
             "python3 tests/run.py",
             "./e2e/run.sh",
             "bash -c 'pytest && mypy .'",
+            "bash -lc 'pytest && mypy .'",
         ):
             e_pr_pass = [
                 {"type": "user", "uuid": f"uprp_{path_runner}", "message": {"content": "fix"}},

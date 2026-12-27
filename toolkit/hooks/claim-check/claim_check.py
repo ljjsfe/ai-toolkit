@@ -748,7 +748,7 @@ def _is_lint_only_segment(seg: str) -> bool:
             lead = pos[0].lower()
             if lead in _LINT_ONLY_PROGS:
                 return True
-            if eff_prog in ("turbo", "nx", "lerna", "make", "just"):
+            if eff_prog in ("turbo", "lerna", "make", "just"):
                 if any(
                     part in _NON_LINT_TASK_WORDS
                     for p in pos[1:]
@@ -757,7 +757,8 @@ def _is_lint_only_segment(seg: str) -> bool:
                     if part
                 ):
                     return False
-            if _is_lint_task_name(lead):
+            lead_task = lead.split(":", 1)[1] if (eff_prog == "nx" and ":" in lead) else lead
+            if _is_lint_task_name(lead_task):
                 return True
     return False
 
@@ -778,15 +779,46 @@ def _is_generic_script_cmd(cmd: str) -> bool:
         if not toks:
             return False
         head = Path(toks[0]).name
-        if head in ("bash", "sh", "zsh") and "-c" in toks[1:]:
-            ci = toks.index("-c", 1)
-            if ci + 1 < len(toks) and not _is_generic_script_cmd(toks[ci + 1]):
-                return False
+        if head in ("bash", "sh", "zsh"):
+            ci = next(
+                (i for i in range(1, len(toks) - 1) if toks[i] == "-c" or (toks[i].startswith("-") and not toks[i].startswith("--") and "c" in toks[i][1:])),
+                -1,
+            )
+            if ci >= 1:
+                if not _is_generic_script_cmd(toks[ci + 1]):
+                    return False
+                continue
+        head_low = head.lower()
+        if head_low in _DIRECT_VERIFIERS or head_low.split(".")[0] in _DIRECT_VERIFIERS:
+            return False
         generic = head.startswith(_GENERIC_RUNNERS) or "/" in toks[0]
         if not generic:
             return False
-        for t in toks:
-            pt = Path(t)
+        if head == "node" and any(a == "--test" or a.startswith("--test-") for a in toks[1:]):
+            return False
+        if head.startswith("python") and "-m" in toks[1:]:
+            mi = toks.index("-m", 1)
+            if mi + 1 < len(toks):
+                mod = toks[mi + 1].lower()
+                mod_base = mod.split(".")[0].replace("_", "-")
+                if mod_base in _DIRECT_VERIFIERS or _TESTISH_RE.search(mod):
+                    return False
+            continue
+        script_tok = toks[0] if "/" in toks[0] else ""
+        if not script_tok:
+            i_s = 1
+            while i_s < len(toks):
+                tk = toks[i_s]
+                if tk in ("-c", "-e", "-r", "--require", "--import", "--loader", "--env-file", "--config") and i_s + 1 < len(toks):
+                    i_s += 2
+                    continue
+                if tk.startswith("-"):
+                    i_s += 1
+                    continue
+                script_tok = tk
+                break
+        if script_tok:
+            pt = Path(script_tok)
             tname = pt.name.lower()
             if tname in _DIRECT_VERIFIERS or tname.split(".")[0] in _DIRECT_VERIFIERS:
                 return False
