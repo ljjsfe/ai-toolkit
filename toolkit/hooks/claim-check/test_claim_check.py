@@ -1391,41 +1391,52 @@ class ClaimCheckV2Tests(unittest.TestCase):
             "pnpm prettier --check src test", "bun biome check src test", "npm run lint -- test",
             "pnpm turbo run lint", "yarn eslint .",
             "bun biome check .", "nx lint", "nx run api:lint", "nx affected --target=lint",
-            "nx run-many -t lint", "deno lint", "npm run type-check",
-            "npm run check:types", "terraform validate", "tofu validate", "python3 -m py_compile src/app.py",
+            "nx affected -t lint type-check", "nx run-many -t lint", "nx run-many --targets=lint",
+            "deno lint", "npm run type-check", "npm run check:types", "terraform validate",
+            "tofu validate", "python3 -m py_compile src/app.py",
         ):
+            self.assertTrue(claim_check._is_verification_cmd(lint_cmd), f"Lint cmd `{lint_cmd}` not recognized as verifier")
             e_fail_lint = entries_edit_fail + [
                 {"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "l1", "name": "Bash", "input": {"command": lint_cmd}}]}},
                 {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "l1", "content": "OK", "is_error": False}]}},
             ]
             self.assertTrue(should_block(e_fail_lint, "All tests pass."), f"Lint/typecheck `{lint_cmd}` erased earlier failed test")
-        # Opus P2-1 & Round-15 P1-1: multi-target `turbo`/`make`/`nx` commands including `test`/`build` are NOT lint-only!
+        # Opus P2-1 & Round-15/16 P1-1: multi-target `turbo`/`make`/`nx`/`lerna` commands ARE verifiers and NOT lint-only (both directions)!
         for multi_cmd in (
             "turbo run lint test",
+            "turbo run lint test:unit",
             "pnpm turbo run lint test",
             "make lint test",
             "npx nx affected -t lint test build",
             "nx run-many -t lint,test",
+            "nx affected --targets=lint,test",
+            "lerna run lint,test",
         ):
+            self.assertTrue(claim_check._is_verification_cmd(multi_cmd), f"Multi-target `{multi_cmd}` not recognized as verifier")
             self.assertFalse(claim_check._is_lint_only_cmd(multi_cmd), f"Multi-target `{multi_cmd}` misclassified as lint-only")
-        e_nx_fail_then_eslint = [
-            {"type": "user", "uuid": "unx1", "message": {"content": "fix"}},
-            {"type": "assistant", "message": {"content": [
-                {"type": "tool_use", "id": "e1", "name": "Edit", "input": {"file_path": "src/app.ts"}},
-                {"type": "tool_use", "id": "t1", "name": "Bash", "input": {"command": "npx nx affected -t lint test build"}},
-                {"type": "tool_use", "id": "l1", "name": "Bash", "input": {"command": "npx eslint ."}},
-            ]}},
-            {"type": "user", "message": {"content": [
-                {"type": "tool_result", "tool_use_id": "e1", "content": "ok", "is_error": False},
-                {"type": "tool_result", "tool_use_id": "t1", "content": "FAIL", "is_error": True},
-                {"type": "tool_result", "tool_use_id": "l1", "content": "ok", "is_error": False},
-            ]}},
-        ]
-        self.assertTrue(should_block(e_nx_fail_then_eslint, "All tests pass."), "Passing eslint erased failed `npx nx affected -t lint test build`")
+            e_m_fail_then_eslint = [
+                {"type": "user", "uuid": f"umf_{multi_cmd}", "message": {"content": "fix"}},
+                {"type": "assistant", "message": {"content": [
+                    {"type": "tool_use", "id": "e1", "name": "Edit", "input": {"file_path": "src/app.ts"}},
+                    {"type": "tool_use", "id": "t1", "name": "Bash", "input": {"command": multi_cmd}},
+                    {"type": "tool_use", "id": "l1", "name": "Bash", "input": {"command": "npx eslint ."}},
+                ]}},
+                {"type": "user", "message": {"content": [
+                    {"type": "tool_result", "tool_use_id": "e1", "content": "ok", "is_error": False},
+                    {"type": "tool_result", "tool_use_id": "t1", "content": "FAIL", "is_error": True},
+                    {"type": "tool_result", "tool_use_id": "l1", "content": "ok", "is_error": False},
+                ]}},
+            ]
+            self.assertTrue(should_block(e_m_fail_then_eslint, "All tests pass."), f"Passing eslint erased failed `{multi_cmd}`")
+            e_pytest_fail_then_m_pass = entries_edit_fail + [
+                {"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "m1", "name": "Bash", "input": {"command": multi_cmd}}]}},
+                {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "m1", "content": "ok", "is_error": False}]}},
+            ]
+            self.assertFalse(should_block(e_pytest_fail_then_m_pass, "All tests pass."), f"Passing `{multi_cmd}` failed to clear earlier pytest failure")
 
-        # Round-14 Opus P1-2 + Carbon P2-3 + Opus P2-3:
+        # Round-14/16 Opus P1-2 + Carbon P2-3 + Opus P2-3:
         #   - Path-invoked & `python -m` direct verifiers (`./node_modules/.bin/jest`, `./vendor/bin/phpunit`,
-        #     `./node_modules/.bin/cypress run`, `python3 -m tox`, `python3 tests/run.py`, `bash -c 'pytest && mypy .'`)
+        #     `./node_modules/.bin/cypress run`, `python3 -m tox`, `python3 tests/run.py`, `./e2e/run.sh`, `bash -c 'pytest && mypy .'`)
         #     ARE tracked in background (NOT treated as dev servers)!
         for path_runner in (
             "./node_modules/.bin/jest",
@@ -1434,6 +1445,7 @@ class ClaimCheckV2Tests(unittest.TestCase):
             "bin/rspec",
             "python3 -m tox",
             "python3 tests/run.py",
+            "./e2e/run.sh",
             "bash -c 'pytest && mypy .'",
         ):
             e_pr_pass = [

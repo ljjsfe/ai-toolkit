@@ -452,17 +452,29 @@ def _is_verification_segment(seg: str) -> bool:
         pos = _extract_pos_skip_flags(rest, _PKG_VALUE_FLAGS)
         if not pos:
             return False
-        if pos[0] in ("test", "lint", "build", "typecheck", "e2e", "check"):
+        if any(t in ("test", "lint", "build", "typecheck", "e2e", "check") for t in pos[0].split(",") if t.strip()):
             return True
         if pos[0] in ("affected", "run", "run-many"):
-            return any(_token_matches_verify_word(a, _PKG_VERIFY_SUBCMDS) for a in pos[1:]) or any(
-                a.startswith(("--target=", "-t=")) and _token_matches_verify_word(a.split("=", 1)[1], _PKG_VERIFY_SUBCMDS)
+            return any(
+                _token_matches_verify_word(sub_t.strip(), _PKG_VERIFY_SUBCMDS)
+                for a in pos[1:]
+                for sub_t in a.split(",")
+                if sub_t.strip()
+            ) or any(
+                a.startswith(("--target=", "--targets=", "-t="))
+                and any(
+                    _token_matches_verify_word(sub_t.strip(), _PKG_VERIFY_SUBCMDS)
+                    for sub_t in a.split("=", 1)[1].split(",")
+                    if sub_t.strip()
+                )
                 for a in rest
             )
         return False
     if prog == "lerna":
         pos = _extract_pos_skip_flags(rest, _PKG_VALUE_FLAGS)
-        return len(pos) >= 2 and pos[0] == "run" and _token_matches_verify_word(pos[1], _PKG_VERIFY_SUBCMDS)
+        return len(pos) >= 2 and pos[0] == "run" and any(
+            _token_matches_verify_word(sub_t.strip(), _PKG_VERIFY_SUBCMDS) for sub_t in pos[1].split(",") if sub_t.strip()
+        )
     if prog == "hatch":
         pos = _extract_pos_skip_flags(rest, _PKG_VALUE_FLAGS)
         return bool(pos) and pos[0] in ("test", "build")
@@ -499,7 +511,12 @@ def _is_verification_segment(seg: str) -> bool:
         pos = _extract_pos_skip_flags(rest, _PKG_VALUE_FLAGS)
         if pos and pos[0] == "run":
             pos = pos[1:]
-        return any(_token_matches_verify_word(a, _PKG_VERIFY_SUBCMDS) for a in pos)
+        return any(
+            _token_matches_verify_word(sub_t.strip(), _PKG_VERIFY_SUBCMDS)
+            for a in pos
+            for sub_t in a.split(",")
+            if sub_t.strip()
+        )
     if prog in ("go", "cargo", "flutter", "dart", "deno"):
         if prog == "go" and any(a == "-list" or a.startswith("-list=") for a in rest):
             return False
@@ -652,6 +669,25 @@ _TESTISH_RE = re.compile(
 )
 
 
+_NON_LINT_TASK_WORDS = frozenset({"test", "tests", "e2e", "spec", "unit", "integration", "build", "compile", "verify"})
+
+
+def _is_lint_task_name(tok: str) -> bool:
+    low = tok.strip().lower()
+    if not low:
+        return False
+    if low in _LINT_ONLY_PROGS:
+        return True
+    parts = [p for s in low.split(":") for p in s.split("-") if p]
+    if not parts or any(p in _NON_LINT_TASK_WORDS for p in parts):
+        return False
+    return (
+        parts[0] in _LINT_ONLY_SUBCMDS
+        or parts[-1] in _LINT_ONLY_SUBCMDS
+        or ("check" in parts and ("type" in parts or "types" in parts))
+    )
+
+
 def _is_lint_only_segment(seg: str) -> bool:
     toks = unwrap_command_tokens(shlex_tokens(seg))
     if not toks:
@@ -702,21 +738,27 @@ def _is_lint_only_segment(seg: str) -> bool:
                 else:
                     i_f += 1
             if nx_targets:
-                return all(t in _LINT_ONLY_SUBCMDS for t in nx_targets)
+                return all(_is_lint_task_name(t) for t in nx_targets)
         pos = _extract_pos_skip_flags(eff_rest, _PKG_VALUE_FLAGS)
         while len(pos) >= 2 and pos[0] in ("run", "exec", "dlx", "turbo", "nx", "lerna"):
             pos = pos[1:]
+        if eff_prog in ("turbo", "nx", "lerna") and pos:
+            pos = [sub_p.strip() for p in pos for sub_p in p.split(",") if sub_p.strip()]
         if pos:
             lead = pos[0].lower()
             if lead in _LINT_ONLY_PROGS:
                 return True
             if eff_prog in ("turbo", "nx", "lerna", "make", "just"):
-                if any(p.lower() in ("test", "tests", "e2e", "spec", "unit", "integration", "build") for p in pos[1:]):
+                if any(
+                    part in _NON_LINT_TASK_WORDS
+                    for p in pos[1:]
+                    for s in p.lower().split(":")
+                    for part in s.split("-")
+                    if part
+                ):
                     return False
-            parts = [p for s in lead.split(":") for p in s.split("-") if p]
-            if parts and not any(p in ("test", "tests", "e2e", "spec") for p in parts):
-                if parts[0] in _LINT_ONLY_SUBCMDS or parts[-1] in _LINT_ONLY_SUBCMDS or ("check" in parts and ("type" in parts or "types" in parts)):
-                    return True
+            if _is_lint_task_name(lead):
+                return True
     return False
 
 
@@ -750,7 +792,7 @@ def _is_generic_script_cmd(cmd: str) -> bool:
                 return False
             if _TESTISH_RE.search(tname):
                 return False
-            if not pt.is_absolute() and len(pt.parts) >= 2 and any(p.lower() in ("test", "tests") for p in pt.parts[:-1]):
+            if not pt.is_absolute() and len(pt.parts) >= 2 and any(p.lower() in ("test", "tests", "e2e") for p in pt.parts[:-1]):
                 stem_parts = [p for p in re.split(r"[._-]+", pt.stem.lower()) if p]
                 if not any(p in _SERVER_STEMS for p in stem_parts):
                     return False
