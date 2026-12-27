@@ -3,7 +3,7 @@ name: app-security
 description: >-
   Security-review a web, mobile, or backend application: map trust and tenant boundaries first,
   test authorisation with a second identity/tenant, and report only findings with a concrete
-  attack path. Use before shipping auth, tenancy, payments, or webhooks (diff review: code-review;
+  attack path. Use before shipping auth, tenancy, payments, or webhooks (diff review: review-gates;
   LLM/tool agents: agent-security).
 version: 1.3.2
 sources:

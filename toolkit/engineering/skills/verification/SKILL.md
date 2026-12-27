@@ -106,7 +106,7 @@ harvest step in `agent-instructions` §5.
 Use this only when the change is hard to undo, or asserts something the compiler cannot check
 (concurrency, security, data integrity), or the user asks for it.
 
-1. Give a fresh reviewer — a subagent or another model, briefed as in `code-review` — **only
+1. Give a fresh reviewer — a subagent or another model, briefed as in `review-gates` — **only
    the artifact and the requirement**, never your reasoning or your claim that it works.
 2. Ask it to find what is wrong, not whether it is good.
 3. Dispose of each finding with an explicit four-state tag (`CONTEST | PROPOSE FIX | DECLINE | ESCALATE`):

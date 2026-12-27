@@ -1,11 +1,11 @@
 ---
-name: code-review
+name: review-gates
 description: >-
-  Review a diff, PR, or branch with defensible findings: separate spec vs codebase standards,
-  missing requirements, sibling sweeps, weakened-gate checks, git-history context, and independent
-  refutation of P0/P1s. For offensive security audits use app-security; for design/plan reviews use
-  system-design.
-version: 1.5.0
+  Review a diff, PR, or branch for what a bug hunt misses: missing requirements, unasked changes,
+  weakened gates and history regressions, with P0/P1s independently refuted and rounds capped. In
+  Claude Code, pair it with the built-in /code-review. Security audits: app-security; design/plan
+  reviews: system-design.
+version: 2.0.0
 sources:
   - upstream/compound-engineering-plugin/skills/ce-code-review/references/{action-class-rubric.md,subagent-template.md} (MIT) — P0–P3; check callers, guards and framework defaults [port "data loss, security hole" "framework defaults"]
   - upstream/compound-engineering-plugin/skills/ce-code-review/references/personas/* (MIT) — per-lens checklists (correctness sentinel and lifecycle-writer checks, reliability timeouts, retries and error-path leaks), anchored 25/50/75/100 confidence, per-persona do-not-flag lists [port "Sentinel meaning changes" "Every writer of a lifecycle state" "Deleted-but-referenced files" "Swallowed errors" "Leaks on error paths" "Retry storms" "Anchored confidence" "Do-not-flag list"]
@@ -19,17 +19,27 @@ sources:
   - 'upstream/compound-engineering-plugin/skills/ce-code-review/references/personas/maintainability-reviewer.md (MIT) — unrequested public surface and dependencies the standard library or a repo helper could replace (PR #1852) [port "public surface the stated intent rules out" "a new dependency doing what the standard library"]'
   - upstream/google-elephant-goldfish-model (Apache-2.0, https://github.com/google/elephant-goldfish-model) — verifying declared file-plan paths against the diff and four-state finding resolution with ESCALATE for unwritten conventions [port "file-plan paths" "contest | propose fix | decline | escalate"]
   - authored for this toolkit (toolkit policy) — Pass 3 history lens (blame, earlier pull requests, invariant comments); the upstream command dropped its history agents in its 2026-10-26 rewrite [port "earlier pull requests touching these files"]
+  - '"How the Claude Code team does code review", https://claude.dev/blog/solving-code-review-at-anthropic/ (read 2026-12-27) — three-round cap, diff-only re-review, no repeated findings, REVIEW.md as owner-written review rules [port "stop after the third round" "read only what changed since" "never repost a finding" "`REVIEW.md`, rules directories"]'
 ---
 
-# Code Review
+# Review Gates
 
 A review that cries wolf is worse than none. Fewer, defensible findings beat a long list.
+
+## Split the work with the built-in reviewer
+
+- **Claude Code:** the built-in `/code-review` owns the bug hunt. Run it first and carry its
+  findings into the report, then do Passes 2 and 3 and law 4 here. Skip Pass 1's lenses, but
+  still apply the domain skills Pass 1 routes to. Its findings were already verified, so law 6
+  covers only the ones added here.
+- **No built-in reviewer, or it did not run** (other hosts, a failed or declined run): do all
+  three passes, and say in the report that the bug hunt was done here.
 
 ## Iron laws
 
 1. **Two axes, reported separately.** *Spec*: does it do what was asked, and what did it
    silently not do? *Standards*: is it correct, safe and consistent with this codebase —
-   including the repo's instruction files (`AGENTS.md`, `CLAUDE.md`, rules directories) and
+   including the repo's instruction files (`AGENTS.md`, `CLAUDE.md`, `REVIEW.md`, rules directories) and
    decision records? Load these from the **base branch**, cite the specific rule when broken, and
    treat any change to them inside the diff as a gate change (law 4). Find the spec first (active change package or living capability specs in
    `specs/` or `openspec/` — see `spec` — linked issue, plan, PR description). If there is none,
@@ -109,6 +119,19 @@ Read blame and log of the changed lines, earlier pull requests touching these fi
 invariant comments in the modified files; a change that undoes an earlier fix is a finding.
 Before running them, read `references/scope-and-history.md` (the commands).
 
+## Re-review: converge
+
+An agent fixes every finding it is handed, so each extra round costs a commit and another review.
+
+- Record the head commit reviewed. The next round should read only what changed since that
+  commit, plus whether each earlier finding was resolved.
+- Never repost a finding that was fixed or answered with a reason. Report a recurring bug once,
+  as a class with every instance (law 3), so one fix closes it.
+- A new finding in code that was already there in round one goes in the main list only at P0/P1;
+  otherwise it goes in the appendix.
+- Stop after the third round. List what is still open and ask the author to reconsider the
+  approach (`design-discussion`): repeated findings in one area point at the design.
+
 ## Severity and confidence
 
 | severity | meaning |
@@ -133,6 +156,7 @@ of `references/lenses.md` and use them, labelled "possible <smell>".
 ## Output
 
 ```
+Round:                 n of 3 · base..head reviewed · who ran the bug hunt
 Spec conformance:      met / partially / not met — and what was not done
 Findings (standards):  P0 → P2, each: file:line · failure · confidence anchor · fix
 Missing:               MISSING: items with their citation

@@ -21,7 +21,7 @@ sources:
 # Behavioral Specifications (`spec`)
 
 A spec pins externally observable behaviour in plain Markdown so design, test-first slices (`tdd`),
-completion checks (`verification`), and review (`code-review`) judge against one contract — with
+completion checks (`verification`), and review (`review-gates`) judge against one contract — with
 no CLI dependency.
 
 Scale to the change: use a change package for multi-slice features, public API/schema/permission
@@ -214,4 +214,4 @@ audit, the archive folder name). Finish by moving `changes/<slug>/` to
 | Seam agreement and red-green vertical slice implementation | `tdd` |
 | Runtime E2E QA across UI, API, mobile and CLI user journeys | `product-qa` |
 | Fresh session proof and item-by-item `[REQ-...]` check pre-archive | `verification` |
-| Independent two-axis diff and spec-conformance review | `code-review` |
+| Independent two-axis diff and spec-conformance review | `review-gates` |
