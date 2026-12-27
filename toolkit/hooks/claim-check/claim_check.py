@@ -340,7 +340,11 @@ _PKG_NON_VERIFY_LEADS = frozenset({
 _PKG_VALUE_FLAGS = frozenset({
     "--filter", "-F", "--prefix", "-C", "--dir", "--directory", "-f", "--file",
     "-p", "--package", "--manifest-path", "-w", "--workspace", "--project", "-P",
-    "--cwd", "--config", "-c", "--profile",
+    "--cwd", "--config", "-c", "--profile", "--from", "--include", "--exclude",
+    "--jobs", "--project-dir", "-pl", "--projects",
+})
+_GRADLE_VALUE_FLAGS = _PKG_VALUE_FLAGS | frozenset({
+    "-x", "--exclude-task", "--configuration", "--dependency", "--tests", "--task",
 })
 _DOCKER_VALUE_FLAGS = frozenset({
     "-e", "--env", "--env-file", "-u", "--user", "-w", "--workdir", "-v", "--volume",
@@ -397,11 +401,21 @@ def _split_task_words(tok: str) -> list[str]:
     return [p for seg in s.lower().split(":") for p in re.split(r"[-_]+", seg) if p]
 
 
+def _task_positionals(prog: str, rest: list[str]) -> list[str]:
+    """Task names only: Gradle leaf tasks (no module path / option values), make/just/task without `VAR=value`."""
+    if prog in ("gradle", "gradlew"):
+        return [a.rsplit(":", 1)[-1] for a in _extract_pos_skip_flags(rest, _GRADLE_VALUE_FLAGS)]
+    pos = _strip_yarn_workspace_pos(prog, _extract_pos_skip_flags(rest, _PKG_VALUE_FLAGS))
+    return [a for a in pos if "=" not in a] if prog in ("make", "just", "task") else pos
+
+
 def _token_matches_verify_word(arg: str, allowed: frozenset[str]) -> bool:
     parts = _split_task_words(arg)
     if not parts:
         return False
     if len(parts) > 1 and any(p in _SCRIPT_NON_VERIFY_SUFFIXES for p in parts):
+        return False
+    if parts[0] in ("dev", "serve", "start") or parts[-1] in ("server", "serve", "environment"):
         return False
     return parts[0] in allowed or any(p in allowed for p in parts)
 
@@ -580,7 +594,7 @@ def _is_verification_segment(seg: str, *, strict_bg: bool = False) -> bool:
             return True
         return False
     if prog in ("npm", "pnpm", "yarn", "bun", "make", "just", "task", "mvn", "mvnw", "gradle", "gradlew"):
-        pos = _strip_yarn_workspace_pos(prog, _extract_pos_skip_flags(rest, _PKG_VALUE_FLAGS))
+        pos = _task_positionals(prog, rest)
         if not pos:
             return False
         low_pos = [a.lower() for a in pos]
@@ -743,7 +757,7 @@ def _is_bg_test_script(script: str, subcmd: str = "") -> bool:
     return not pt.is_absolute() and len(pt.parts) >= 2 and any(p.lower() in ("test", "tests", "e2e") for p in pt.parts[:-1])
 
 
-_NON_LINT_TASK_WORDS = frozenset({"test", "tests", "e2e", "spec", "unit", "integration", "build", "compile", "verify"})
+_NON_LINT_TASK_WORDS = frozenset({"test", "tests", "e2e", "spec", "unit", "integration", "build", "compile", "verify", "assemble"})
 
 
 def _is_lint_task_name(tok: str) -> bool:
@@ -802,24 +816,31 @@ def _is_lint_only_segment(seg: str) -> bool:
                     i_f += 1
             if nx_targets:
                 return all(_is_lint_task_name(t) for t in nx_targets)
+        if eff_prog in ("turbo", "lerna", "make", "just", "gradle", "gradlew"):
+            if eff_prog in ("turbo", "lerna"):
+                pre_dd = eff_rest[:eff_rest.index("--")] if "--" in eff_rest else eff_rest
+                raw_t = _extract_pos_skip_flags(pre_dd, _PKG_VALUE_FLAGS)
+                while len(raw_t) >= 2 and raw_t[0] in ("run", "exec", "dlx", "turbo", "lerna"):
+                    raw_t = raw_t[1:]
+                tasks = [sub_p.strip() for p in raw_t for sub_p in p.split(",") if sub_p.strip()]
+            else:
+                tasks = _task_positionals(eff_prog, eff_rest)
+            allowed = _PKG_VERIFY_SUBCMDS | (
+                _JVM_EXTRA_VERIFY if eff_prog in ("gradle", "gradlew")
+                else (_MAKE_EXTRA_VERIFY if eff_prog in ("make", "just") else frozenset())
+            )
+            ver = [t for t in tasks if _token_matches_verify_word(t, allowed) or t.lower() in _LINT_ONLY_PROGS]
+            return bool(ver) and all(_is_lint_task_name(t) for t in ver)
         pos = _strip_yarn_workspace_pos(eff_prog, _extract_pos_skip_flags(eff_rest, _PKG_VALUE_FLAGS))
         while len(pos) >= 2 and pos[0] in ("run", "exec", "dlx", "turbo", "nx", "lerna"):
             pos = pos[1:]
-        if eff_prog in ("turbo", "nx", "lerna") and pos:
+        if eff_prog == "nx" and pos:
             pos = [sub_p.strip() for p in pos for sub_p in p.split(",") if sub_p.strip()]
         if pos:
             lead = pos[0]
             if lead.lower() in _LINT_ONLY_PROGS:
                 return True
-            if eff_prog in ("turbo", "lerna", "make", "just", "gradle", "gradlew"):
-                if any(part in _NON_LINT_TASK_WORDS for p in pos[1:] for part in _split_task_words(p)):
-                    return False
-            if eff_prog in ("gradle", "gradlew") and ":" in lead:
-                lead_task = lead.rsplit(":", 1)[-1]
-            elif eff_prog == "nx" and ":" in lead:
-                lead_task = lead.split(":", 1)[1]
-            else:
-                lead_task = lead
+            lead_task = lead.split(":", 1)[1] if (eff_prog == "nx" and ":" in lead) else lead
             if _is_lint_task_name(lead_task):
                 return True
     return False
