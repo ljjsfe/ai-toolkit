@@ -2603,178 +2603,12 @@ class ActiveHarnessKernelTests(unittest.TestCase):
             self.assertEqual(errs, [], f"Opus P2-2 [DRAIN-ONLY] short Why errored: {errs}")
             self.assertTrue(any("## Why is 6 chars" in w for w in warns), warns)
 
-    def test_verified_merge_audit_and_index_receipts_survive_archive_and_reject_tamper(self) -> None:
-        """Merged+audited+indexed living specs remain verified after archiving, while any 1-byte tamper invalidates."""
-        import hashlib
-        idx_script = Path(__file__).resolve().with_name("check_indexes.py")
-        with tempfile.TemporaryDirectory() as td:
-            repo = Path(td)
-            (repo / "specs").mkdir(parents=True)
-            (repo / "specs/index.md").write_text("# Specs Index\n\n<!-- check-indexes:start -->\n| Capability | Spec |\n|---|---|\n<!-- check-indexes:end -->\n", encoding="utf-8")
-            ch = repo / "specs/changes/s1-core"
-            (ch / "specs/comparison").mkdir(parents=True)
-            (ch / "proposal.md").write_text(
-                "# S1 Core\n\n## Why\nDeliver core comparison engine for real-world multi-slice lifecycle.\n\n"
-                "## What changes\n- Add comparison capability.\n\n## Non-goals\n- None\n\n## Decisions needing sign-off\nNone\n",
-                encoding="utf-8",
-            )
-            (ch / "specs/comparison/spec.md").write_text(
-                "# Comparison (Delta)\n\n## Purpose\nCompare two runs deterministically.\n\n## ADDED Requirements\n\n"
-                "### Requirement: [REQ-CMP-001] Compare runs\nThe system SHALL return deterministic diff counts.\n\n"
-                "#### Scenario: equal\n- **WHEN** two identical runs are compared\n- **THEN** diff count is 0\n",
-                encoding="utf-8",
-            )
-            (ch / "tasks.md").write_text("## File Plan\n- [Create] `src/compare.py`\n\n## 1. Impl\n- [x] 1.1 Compare [REQ-CMP-001] — verify: pytest\n", encoding="utf-8")
-            for c in (["git", "init", "-qb", "main"], ["git", "config", "user.email", "t@e.com"], ["git", "config", "user.name", "T"], ["git", "add", "."], ["git", "commit", "-qm", "init"]):
-                subprocess.run(c, cwd=repo, check=True, capture_output=True)
-
-            prop_sha = hashlib.sha256((ch / "proposal.md").read_bytes()).hexdigest()
-            spec_check.merge_change(ch, repo / "specs", write=True, retire=set())
-            living = repo / "specs/comparison/spec.md"
-            liv_sha = hashlib.sha256(living.read_bytes()).hexdigest()
-            self.assertTrue(spec_check.is_verified_merged_living_spec(living, liv_sha))
-            self.assertTrue(spec_check.has_merge_receipt_for_change(ch, proposal_sha256=prop_sha))
-            self.assertFalse(spec_check.has_merge_receipt_for_change(ch, proposal_sha256="0" * 64))
-            self.assertFalse(spec_check.is_verified_audited_living_spec(living, liv_sha))
-            self.assertFalse(spec_check.is_verified_spec_index(repo))
-
-            self.assertEqual(spec_check.main(["audit", str(repo / "specs")]), 0)
-            self.assertTrue(spec_check.is_verified_audited_living_spec(living, liv_sha))
-            self.assertFalse(spec_check.is_verified_spec_index(repo))
-
-            subprocess.run([sys.executable, str(idx_script), "--root", str(repo), "--sync"], check=True, capture_output=True)
-            self.assertTrue(spec_check.is_verified_spec_index(repo))
-
-            # Archive s1 and commit — all receipts still verify against archived s1
-            arch = repo / "specs/changes/archive/2026-12-25-s1-core"
-            arch.parent.mkdir(parents=True, exist_ok=True)
-            ch.rename(arch)
-            subprocess.run(["git", "add", "-A"], cwd=repo, check=True, capture_output=True)
-            subprocess.run(["git", "commit", "-qm", "archive s1"], cwd=repo, check=True, capture_output=True)
-            self.assertTrue(spec_check.is_verified_merged_living_spec(living, liv_sha))
-            self.assertTrue(spec_check.is_verified_audited_living_spec(living, liv_sha))
-            self.assertTrue(spec_check.has_merge_receipt_for_change(ch, proposal_sha256=prop_sha))
-            self.assertTrue(spec_check.is_verified_spec_index(repo))
-
-            # Negative control 1: 1-byte living spec tamper invalidates merge, audit, and index receipts
-            orig_liv = living.read_text(encoding="utf-8")
-            living.write_text(orig_liv + " ", encoding="utf-8")
-            tampered_sha = hashlib.sha256(living.read_bytes()).hexdigest()
-            self.assertFalse(spec_check.is_verified_merged_living_spec(living, tampered_sha))
-            self.assertFalse(spec_check.is_verified_audited_living_spec(living, tampered_sha))
-            self.assertFalse(spec_check.is_verified_spec_index(repo))
-
-            # Negative control 2: 1-byte index.md tamper invalidates index receipt
-            living.write_text(orig_liv, encoding="utf-8")
-            self.assertTrue(spec_check.is_verified_spec_index(repo))
-            idx_p = repo / "specs/index.md"
-            idx_p.write_text(idx_p.read_text(encoding="utf-8") + "\n<!-- tamper -->\n", encoding="utf-8")
-            self.assertFalse(spec_check.is_verified_spec_index(repo))
-
-    def test_worktree_relative_receipts_monotonic_rollback_block_and_locked_audit(self) -> None:
-        """Regressions for Opus P1-1 (worktree receipts), Opus P1-3 (rollback to S1 blocked), and Carbon P2-2/Opus P2-6 (concurrent locked audit)."""
-        import concurrent.futures
-        import hashlib
-        idx_script = Path(__file__).resolve().with_name("check_indexes.py")
-        with tempfile.TemporaryDirectory() as td:
-            base = Path(td)
-            repo = base / "main_repo"
-            wt = base / "wt_feat"
-            (repo / "specs").mkdir(parents=True)
-            (repo / "specs/index.md").write_text(
-                "# Specs Index\n\n<!-- check-indexes:start -->\n| Capability | Spec |\n|---|---|\n<!-- check-indexes:end -->\n",
-                encoding="utf-8",
-            )
-            for c in (["git", "init", "-qb", "main"], ["git", "config", "user.email", "t@e.com"], ["git", "config", "user.name", "T"], ["git", "add", "."], ["git", "commit", "-qm", "init"]):
-                subprocess.run(c, cwd=repo, check=True, capture_output=True)
-
-            # 1) Opus P1-1: Merge, audit, index, and archive inside linked git worktree -> main worktree verifies cleanly!
-            subprocess.run(["git", "worktree", "add", "-q", "-b", "feat", str(wt)], cwd=repo, check=True, capture_output=True)
-            ch_wt = wt / "specs/changes/s1-wt"
-            (ch_wt / "specs/comparison").mkdir(parents=True)
-            (ch_wt / "proposal.md").write_text(
-                "# S1 WT\n\n## Why\nDeliver comparison spec inside linked worktree cleanly.\n\n"
-                "## What changes\n- Add comparison.\n\n## Non-goals\n- None\n\n## Decisions needing sign-off\nNone\n",
-                encoding="utf-8",
-            )
-            (ch_wt / "specs/comparison/spec.md").write_text(
-                "# Comparison (Delta)\n\n## Purpose\nCompare runs.\n\n## ADDED Requirements\n\n"
-                "### Requirement: [REQ-CMP-001] Compare\nThe system SHALL compare v1.\n\n"
-                "#### Scenario: s\n- **WHEN** compared\n- **THEN** returns v1\n",
-                encoding="utf-8",
-            )
-            (ch_wt / "tasks.md").write_text("## File Plan\n- [Create] `src/cmp.py`\n\n## 1. Impl\n- [x] 1.1 Compare [REQ-CMP-001] — verify: pytest\n", encoding="utf-8")
-            p1_sha = hashlib.sha256((ch_wt / "proposal.md").read_bytes()).hexdigest()
-            spec_check.merge_change(ch_wt, wt / "specs", write=True, retire=set())
-            self.assertEqual(spec_check.main(["audit", str(wt / "specs")]), 0)
-            subprocess.run([sys.executable, str(idx_script), "--root", str(wt), "--sync"], check=True, capture_output=True)
-            spec_check.record_archive_receipt(ch_wt, p1_sha, {"src/cmp.py": "abc"})
-            arch_wt = wt / "specs/changes/archive/2026-12-25-s1-wt"
-            arch_wt.parent.mkdir(parents=True, exist_ok=True)
-            ch_wt.rename(arch_wt)
-            subprocess.run(["git", "add", "-A"], cwd=wt, check=True, capture_output=True)
-            subprocess.run(["git", "commit", "-qm", "wt s1 done"], cwd=wt, check=True, capture_output=True)
-
-            # Merge feat into main -> main resolves receipts by worktree-relative path!
-            subprocess.run(["git", "merge", "-q", "feat"], cwd=repo, check=True, capture_output=True)
-            main_liv = repo / "specs/comparison/spec.md"
-            h_v1 = hashlib.sha256(main_liv.read_bytes()).hexdigest()
-            self.assertTrue(spec_check.is_verified_merged_living_spec(main_liv, h_v1))
-            self.assertTrue(spec_check.is_verified_audited_living_spec(main_liv, h_v1))
-            self.assertTrue(spec_check.has_merge_receipt_for_change(repo / "specs/changes/s1-wt", proposal_sha256=p1_sha))
-            self.assertIsNotNone(spec_check.get_archive_receipt(repo / "specs/changes/s1-wt", p1_sha))
-            self.assertTrue(spec_check.is_verified_spec_index(repo))
-
-            # 2) Opus P1-3: S2 modifies comparison to v2 -> rolling back to S1's old SHA h_v1 MUST FAIL!
-            ch_s2 = repo / "specs/changes/s2-upd"
-            (ch_s2 / "specs/comparison").mkdir(parents=True)
-            (ch_s2 / "proposal.md").write_text(
-                "# S2 Update\n\n## Why\nUpgrade comparison spec from v1 to v2 cleanly so rollback detection can be verified.\n\n"
-                "## What changes\n- Modify comparison.\n\n## Non-goals\n- None\n\n## Decisions needing sign-off\nNone\n",
-                encoding="utf-8",
-            )
-            (ch_s2 / "specs/comparison/spec.md").write_text(
-                "# Comparison (Delta)\n\n## MODIFIED Requirements\n\n"
-                "### Requirement: [REQ-CMP-001] Compare\nThe system SHALL compare v2.\n\n"
-                "#### Scenario: s\n- **WHEN** compared\n- **THEN** returns v2\n",
-                encoding="utf-8",
-            )
-            (ch_s2 / "tasks.md").write_text("## File Plan\n- [Modify] `src/cmp.py`\n\n## 1. Impl\n- [x] 1.1 Compare [REQ-CMP-001] — verify: pytest\n", encoding="utf-8")
-            spec_check.merge_change(ch_s2, repo / "specs", write=True, retire=set())
-            h_v2 = hashlib.sha256(main_liv.read_bytes()).hexdigest()
-            self.assertNotEqual(h_v1, h_v2)
-            self.assertTrue(spec_check.is_verified_merged_living_spec(main_liv, h_v2))
-            self.assertFalse(spec_check.is_verified_merged_living_spec(main_liv, h_v1), "Rollback to superseded S1 SHA escaped!")
-
-            # 3) Carbon P2-2 / Opus P2-6: 12 concurrent locked audit writes preserve all 12 entries (0 lost updates)
-            cap_files: list[Path] = []
-            for idx_c in range(12):
-                cf = repo / f"specs/cap-{idx_c:02d}/spec.md"
-                cf.parent.mkdir(parents=True, exist_ok=True)
-                cf.write_text(
-                    f"# Cap {idx_c}\n\n## Purpose\nCap {idx_c}.\n\n## Requirements\n\n"
-                    f"### Requirement: [REQ-C{idx_c:02d}-001] Rule\nThe system SHALL run {idx_c}.\n\n"
-                    f"#### Scenario: ok\n- **WHEN** ok\n- **THEN** ok\n",
-                    encoding="utf-8",
-                )
-                cap_files.append(cf)
-            with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
-                list(ex.map(lambda p: spec_check._record_audit_receipts([p]), cap_files))
-            for cf in cap_files:
-                h_cf = hashlib.sha256(cf.read_bytes()).hexdigest()
-                self.assertTrue(spec_check.is_verified_audited_living_spec(cf, h_cf), f"Lost concurrent audit receipt for {cf}")
-
-    def test_7b720cd_parallel_worktrees_stacked_branches_and_cross_worktree_resync(self) -> None:
-        """Regressions for 7b720cd Opus P1-1 (content-addressed audit/index), P1-3 (stacked branches), and Carbon P2-1 (cross-worktree resync)."""
-        import hashlib
-        idx_script = Path(__file__).resolve().with_name("check_indexes.py")
+    def test_retire_receipt_and_cross_worktree_resync(self) -> None:
+        """Verify `--retire` records `__RETIRED__` receipt for `change_deltas_merged`, and cross-worktree unarchived resync works."""
         with tempfile.TemporaryDirectory() as td_s:
             td = Path(td_s)
             repo = td / "main"
-            wt_a = td / "wt_a"
-            wt_b = td / "wt_b"
-            wt_fb = td / "wt_fb"
-            (repo / "specs/changes").mkdir(parents=True)
+            (repo / "specs/changes/archive").mkdir(parents=True)
             (repo / "specs/index.md").write_text(
                 "# Specs Index\n\n<!-- check-indexes:start -->\n| Capability | Spec |\n|---|---|\n<!-- check-indexes:end -->\n",
                 encoding="utf-8",
@@ -2787,113 +2621,37 @@ class ActiveHarnessKernelTests(unittest.TestCase):
                 "GIT_COMMITTER_EMAIL": "t@t",
             }
             subprocess.run(["git", "init", "-q", "-b", "main"], cwd=repo, env=env_git, check=True)
-            subprocess.run(["git", "add", "."], cwd=repo, env=env_git, check=True)
+            subprocess.run(["git", "add", "specs"], cwd=repo, env=env_git, check=True)
             subprocess.run(["git", "commit", "-qm", "init"], cwd=repo, env=env_git, check=True)
 
-            # 1) Opus P1-1: Worktrees A & B archive DIFFERENT capabilities; both audit + sync index -> NEITHER clobbers the other!
-            subprocess.run(["git", "worktree", "add", "-q", "-b", "br-a", str(wt_a)], cwd=repo, env=env_git, check=True)
-            subprocess.run(["git", "worktree", "add", "-q", "-b", "br-b", str(wt_b)], cwd=repo, env=env_git, check=True)
-            for wt_i, slug_i, cap_i, req_i in (
-                (wt_a, "c-alpha", "alpha", "REQ-ALP-001"),
-                (wt_b, "c-beta", "beta", "REQ-BET-001"),
-            ):
-                ch_i = wt_i / f"specs/changes/{slug_i}"
-                (ch_i / f"specs/{cap_i}").mkdir(parents=True)
-                (ch_i / "proposal.md").write_text(
-                    f"# {cap_i}\n\n## Why\nDeliver {cap_i} in parallel worktree without overwriting sibling receipts.\n\n"
-                    f"## What changes\n- {cap_i}\n\n## Non-goals\n- None\n\n## Decisions needing sign-off\nNone\n",
-                    encoding="utf-8",
-                )
-                (ch_i / f"specs/{cap_i}/spec.md").write_text(
-                    f"# {cap_i}\n\n## Purpose\n{cap_i}.\n\n## ADDED Requirements\n\n"
-                    f"### Requirement: [{req_i}] {cap_i}\nThe system SHALL support {cap_i}.\n\n"
-                    f"#### Scenario: ok\n- **WHEN** ok\n- **THEN** ok\n",
-                    encoding="utf-8",
-                )
-                (ch_i / "tasks.md").write_text(f"## File Plan\n- [Create] `src/{cap_i}.py`\n\n## 1. Impl\n- [x] 1.1 Done [{req_i}] — verify: pytest\n", encoding="utf-8")
-                spec_check.merge_change(ch_i, wt_i / "specs", write=True, retire=set())
-                self.assertEqual(spec_check.main(["audit", str(wt_i / "specs")]), 0)
-                subprocess.run([sys.executable, str(idx_script), "--root", str(wt_i), "--sync"], check=True, capture_output=True)
-            # Worktree A's audit AND index receipts MUST STILL BE VERIFIED after Worktree B ran!
-            liv_a = wt_a / "specs/alpha/spec.md"
-            self.assertTrue(spec_check.is_verified_audited_living_spec(liv_a, hashlib.sha256(liv_a.read_bytes()).hexdigest()))
-            self.assertTrue(spec_check.is_verified_spec_index(wt_a))
-            self.assertTrue(spec_check.is_verified_spec_index(wt_b))
+            # 1) Add tempcap -> manual unlink fails `is_verified_retired_living_spec` & `change_deltas_merged`; `--retire` passes!
+            ch_add = repo / "specs/changes/c-add"; (ch_add / "specs/tempcap").mkdir(parents=True)
+            (ch_add / "proposal.md").write_text("# Add\n\n## Why\nAdd tempcap so capability retirement verification can be tested cleanly.\n\n## What changes\n- tempcap\n\n## Non-goals\n- None\n\n## Decisions needing sign-off\nNone\n", encoding="utf-8")
+            (ch_add / "specs/tempcap/spec.md").write_text("# Tempcap (Delta)\n\n## Purpose\nTempcap.\n\n## ADDED Requirements\n\n### Requirement: [REQ-TMP-001] Temp\nThe system SHALL temp.\n\n#### Scenario: ok\n- **WHEN** ok\n- **THEN** ok\n", encoding="utf-8")
+            (ch_add / "tasks.md").write_text("## File Plan\n- [Create] `src/tmp.py`\n\n## 1. Impl\n- [x] 1.1 Temp [REQ-TMP-001] — verify: pytest\n", encoding="utf-8")
+            spec_check.merge_change(ch_add, repo / "specs", write=True, retire=set())
+            liv_tc = repo / "specs/tempcap/spec.md"
+            self.assertTrue(liv_tc.is_file())
+            self.assertFalse(spec_check.is_verified_retired_living_spec(liv_tc))
 
-            # 2) Opus P1-3: Stacked branches fb on fa both updating specs/auth/spec.md -> merging ONLY fa into main MUST verify!
-            subprocess.run(["git", "checkout", "-q", "-b", "fa"], cwd=repo, env=env_git, check=True)
-            ch_fa = repo / "specs/changes/c-fa"
-            (ch_fa / "specs/auth").mkdir(parents=True)
-            (ch_fa / "proposal.md").write_text(
-                "# FA\n\n## Why\nAdd baseline auth requirement v1 on branch fa before stacked branch fb starts.\n\n"
-                "## What changes\n- auth v1\n\n## Non-goals\n- None\n\n## Decisions needing sign-off\nNone\n",
-                encoding="utf-8",
-            )
-            (ch_fa / "specs/auth/spec.md").write_text(
-                "# Auth\n\n## Purpose\nAuth.\n\n## ADDED Requirements\n\n"
-                "### Requirement: [REQ-AU-001] Auth\nThe system SHALL enforce v1.\n\n#### Scenario: ok\n- **WHEN** ok\n- **THEN** v1\n",
-                encoding="utf-8",
-            )
-            (ch_fa / "tasks.md").write_text("## File Plan\n- [Create] `src/auth.py`\n\n## 1. Impl\n- [x] 1.1 Auth [REQ-AU-001] — verify: pytest\n", encoding="utf-8")
-            spec_check.merge_change(ch_fa, repo / "specs", write=True, retire=set())
-            (repo / "specs/changes/archive").mkdir(parents=True, exist_ok=True)
-            ch_fa.rename(repo / "specs/changes/archive/2026-12-26-c-fa")
-            subprocess.run(["git", "add", "-A"], cwd=repo, env=env_git, check=True)
-            subprocess.run(["git", "commit", "-qm", "fa done"], cwd=repo, env=env_git, check=True)
-            h_fa = hashlib.sha256((repo / "specs/auth/spec.md").read_bytes()).hexdigest()
+            ch_ret = repo / "specs/changes/c-ret"; (ch_ret / "specs/tempcap").mkdir(parents=True)
+            (ch_ret / "proposal.md").write_text("# Ret\n\n## Why\nRetire tempcap via explicit --retire flag to confirm clean retirement receipt.\n\n## What changes\n- retire tempcap\n\n## Non-goals\n- None\n\n## Decisions needing sign-off\nNone\n", encoding="utf-8")
+            (ch_ret / "specs/tempcap/spec.md").write_text("# Tempcap (Delta)\n\n## REMOVED Requirements\n\n### Requirement: [REQ-TMP-001] Temp\n**Reason**: obsolete.\n**Migration**: none.\n", encoding="utf-8")
+            (ch_ret / "tasks.md").write_text("## File Plan\n- [Delete] `src/tmp.py`\n\n## 1. Impl\n- [x] 1.1 Retire [REQ-TMP-001] — verify: pytest\n", encoding="utf-8")
+            # Manual deletion without --retire is NOT verified retired
+            saved_tc = liv_tc.read_text(encoding="utf-8")
+            liv_tc.unlink()
+            self.assertFalse(spec_check.is_verified_retired_living_spec(liv_tc))
+            self.assertEqual(spec_check.change_deltas_merged(ch_ret, repo / "specs", repo_root=repo), ["tempcap"])
+            # Restore and properly retire via --retire --write
+            liv_tc.write_text(saved_tc, encoding="utf-8")
+            spec_check.merge_change(ch_ret, repo / "specs", write=True, retire={"tempcap"})
+            self.assertFalse(liv_tc.exists())
+            self.assertTrue(spec_check.is_verified_retired_living_spec(liv_tc))
+            self.assertEqual(spec_check.change_deltas_merged(ch_ret, repo / "specs", repo_root=repo), [])
+            self.assertEqual(spec_check.change_deltas_merged(ch_add, repo / "specs", repo_root=repo), [])
 
-            # Create stacked branch fb in a separate worktree AND merge a v2 update to specs/auth/spec.md!
-            subprocess.run(["git", "worktree", "add", "-q", "-b", "fb", str(wt_fb), "fa"], cwd=repo, env=env_git, check=True)
-            ch_fb = wt_fb / "specs/changes/c-fb"
-            (ch_fb / "specs/auth").mkdir(parents=True)
-            (ch_fb / "proposal.md").write_text(
-                "# FB\n\n## Why\nStack auth v2 refinement on top of fa in a separate branch before fa lands on main.\n\n"
-                "## What changes\n- auth v2\n\n## Non-goals\n- None\n\n## Decisions needing sign-off\nNone\n",
-                encoding="utf-8",
-            )
-            (ch_fb / "specs/auth/spec.md").write_text(
-                "# Auth\n\n## MODIFIED Requirements\n\n"
-                "### Requirement: [REQ-AU-001] Auth\nThe system SHALL enforce v2.\n\n#### Scenario: ok\n- **WHEN** ok\n- **THEN** v2\n",
-                encoding="utf-8",
-            )
-            (ch_fb / "tasks.md").write_text("## File Plan\n- [Modify] `src/auth.py`\n\n## 1. Impl\n- [x] 1.1 Auth [REQ-AU-001] — verify: pytest\n", encoding="utf-8")
-            spec_check.merge_change(ch_fb, wt_fb / "specs", write=True, retire=set())
-            ch_fb.rename(wt_fb / "specs/changes/archive/2026-12-26-c-fb")
-            subprocess.run(["git", "add", "-A"], cwd=wt_fb, env=env_git, check=True)
-            subprocess.run(["git", "commit", "-qm", "fb done"], cwd=wt_fb, env=env_git, check=True)
-
-            # Switch main back & fast-forward/merge ONLY fa -> specs/auth/spec.md at h_fa MUST verify!
-            subprocess.run(["git", "checkout", "-q", "main"], cwd=repo, env=env_git, check=True)
-            subprocess.run(["git", "merge", "-q", "--ff-only", "fa"], cwd=repo, env=env_git, check=True)
-            self.assertTrue(spec_check.is_verified_merged_living_spec(repo / "specs/auth/spec.md", h_fa), "Stacked fb falsely superseded fa on main!")
-
-            # Also verify same-worktree stacked branch fb2 on fa (branched off fa in SAME worktree, then main FF to fa -> MUST verify!)
-            subprocess.run(["git", "checkout", "-q", "-b", "fb-same", "fa"], cwd=repo, env=env_git, check=True)
-            ch_fbs = repo / "specs/changes/c-fbs"
-            (ch_fbs / "specs/auth").mkdir(parents=True)
-            (ch_fbs / "proposal.md").write_text(
-                "# FB Same\n\n## Why\nStack auth v3 in the same worktree on another branch to test branch-scoped supersession.\n\n"
-                "## What changes\n- auth v3\n\n## Non-goals\n- None\n\n## Decisions needing sign-off\nNone\n",
-                encoding="utf-8",
-            )
-            (ch_fbs / "specs/auth/spec.md").write_text(
-                "# Auth\n\n## MODIFIED Requirements\n\n"
-                "### Requirement: [REQ-AU-001] Auth\nThe system SHALL enforce v3.\n\n#### Scenario: ok\n- **WHEN** ok\n- **THEN** v3\n",
-                encoding="utf-8",
-            )
-            (ch_fbs / "tasks.md").write_text("## File Plan\n- [Modify] `src/auth.py`\n\n## 1. Impl\n- [x] 1.1 Auth [REQ-AU-001] — verify: pytest\n", encoding="utf-8")
-            spec_check.merge_change(ch_fbs, repo / "specs", write=True, retire=set())
-            ch_fbs.rename(repo / "specs/changes/archive/2026-12-26-c-fbs")
-            subprocess.run(["git", "add", "-A"], cwd=repo, env=env_git, check=True)
-            subprocess.run(["git", "commit", "-qm", "fb-same done"], cwd=repo, env=env_git, check=True)
-            subprocess.run(["git", "checkout", "-q", "main"], cwd=repo, env=env_git, check=True)
-            self.assertTrue(spec_check.is_verified_merged_living_spec(repo / "specs/auth/spec.md", h_fa), "Same-worktree stacked fb-same falsely superseded fa on main!")
-
-            # Now merge fb into main so v2 IS in main's HEAD history -> rolling back to h_fa MUST FAIL!
-            subprocess.run(["git", "merge", "-q", "--no-edit", "fb"], cwd=repo, env=env_git, check=True)
-            self.assertFalse(spec_check.is_verified_merged_living_spec(repo / "specs/auth/spec.md", h_fa), "Rollback to superseded h_fa escaped after fb landed on main!")
-
-            # 3) Carbon P2-1: Cross-worktree unarchived `merge --write` resync finds worktree-relative receipt cleanly!
+            # 2) Cross-worktree unarchived `merge --write` resync finds worktree-relative receipt cleanly!
             subprocess.run(["git", "checkout", "-q", "-b", "resync-br"], cwd=repo, env=env_git, check=True)
             ch_rs = repo / "specs/changes/c-rs"
             (ch_rs / "specs/rs").mkdir(parents=True)
