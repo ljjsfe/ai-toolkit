@@ -76,33 +76,23 @@ class InstallAndUpdateTests(unittest.TestCase):
             # Codex trust note emitted when config.toml lacks trust entries
             self.assertIn("Review hooks -> Trust", res.stdout)
 
-            # Fresh install defaults to enforce (no TOOLKIT_GUARD_MODE=warn prefix)
-            default_pre_cmds = [h.get("command", "") for e in claude_settings["hooks"]["PreToolUse"] for h in e.get("hooks", [])]
-            self.assertFalse(any("TOOLKIT_GUARD_MODE=warn" in c for c in default_pre_cmds))
-
-            # --guard-mode warn updates guard_check command in-place (no duplicate entries)
-            res_warn = _run(["./install.sh", "all", "--apply", "--no-external", "--guard-mode", "warn"], home)
-            self.assertEqual(res_warn.returncode, 0, res_warn.stdout + "\n" + res_warn.stderr)
-            claude_warn = json.loads((home / ".claude" / "settings.json").read_text(encoding="utf-8"))
-            pre_cmds = [h.get("command", "") for e in claude_warn["hooks"]["PreToolUse"] for h in e.get("hooks", [])]
-            self.assertEqual(len([c for c in pre_cmds if "guard_check.py" in c]), 1)
-            self.assertTrue(any("TOOLKIT_GUARD_MODE=warn" in c for c in pre_cmds))
-
-            # Plain reinstall without --guard-mode MUST preserve warn across all 3 hosts!
-            res_re = _run(["./install.sh", "all", "--apply", "--no-external"], home)
-            self.assertEqual(res_re.returncode, 0, res_re.stdout + "\n" + res_re.stderr)
-            claude_re = json.loads((home / ".claude" / "settings.json").read_text(encoding="utf-8"))
-            self.assertTrue(any("TOOLKIT_GUARD_MODE=warn" in h.get("command", "") for e in claude_re["hooks"]["PreToolUse"] for h in e.get("hooks", [])))
-            codex_re = json.loads((home / ".codex" / "hooks.json").read_text(encoding="utf-8"))
-            self.assertTrue(any("TOOLKIT_GUARD_MODE=warn" in h.get("command", "") for e in codex_re["hooks"]["PreToolUse"] for h in e.get("hooks", [])))
-            agy_re = json.loads((home / ".gemini" / "config" / "hooks.json").read_text(encoding="utf-8"))
-            self.assertTrue(any("TOOLKIT_GUARD_MODE=warn" in h.get("command", "") for e in agy_re["toolkit-guard-check"]["PreToolUse"] for h in e.get("hooks", [])))
-
-            # Switching back to --guard-mode enforce removes TOOLKIT_GUARD_MODE=warn across all 3 hosts
-            res_enf = _run(["./install.sh", "all", "--apply", "--no-external", "--guard-mode", "enforce"], home)
-            self.assertEqual(res_enf.returncode, 0, res_enf.stdout + "\n" + res_enf.stderr)
-            claude_enf = json.loads((home / ".claude" / "settings.json").read_text(encoding="utf-8"))
-            self.assertFalse(any("TOOLKIT_GUARD_MODE=warn" in h.get("command", "") for e in claude_enf["hooks"]["PreToolUse"] for h in e.get("hooks", [])))
+            # Upgrading an install registered in the retired warn mode rewrites its command in place on every host
+            files = [home / ".claude" / "settings.json", home / ".codex" / "hooks.json", home / ".gemini" / "config" / "hooks.json"]
+            for f in files:
+                data = json.loads(f.read_text(encoding="utf-8"))
+                pre = data["toolkit-guard-check"]["PreToolUse"] if "toolkit-guard-check" in data else data["hooks"]["PreToolUse"]
+                for h in (h for e in pre for h in e["hooks"] if "guard_check.py" in h["command"]):
+                    h["command"] = "TOOLKIT_GUARD_MODE=warn " + h["command"]
+                f.write_text(json.dumps(data), encoding="utf-8")
+            res_up = _run(["./install.sh", "all", "--apply", "--no-external", "--guard-mode", "warn"], home)
+            self.assertEqual(res_up.returncode, 0, res_up.stdout + "\n" + res_up.stderr)
+            self.assertIn("no longer has an effect", res_up.stderr)
+            for f in files:
+                data = json.loads(f.read_text(encoding="utf-8"))
+                pre = data["toolkit-guard-check"]["PreToolUse"] if "toolkit-guard-check" in data else data["hooks"]["PreToolUse"]
+                cmds = [h["command"] for e in pre for h in e["hooks"] if "guard_check.py" in h["command"]]
+                self.assertEqual(len(cmds), 1, f)
+                self.assertTrue(cmds[0].startswith("python3 "), cmds)
 
             # Opus P1-1 / Carbon P1-3: Pre-existing untracked / locked skill dir is backed up before overwrite!
             with tempfile.TemporaryDirectory() as tmp2:
@@ -383,7 +373,6 @@ class InstallAndUpdateTests(unittest.TestCase):
                 vdata = json.loads(vp.read_text(encoding="utf-8"))
                 self.assertEqual(vdata["source_repo"], str(ROOT.resolve()))
                 self.assertTrue(len(vdata["core_digest"]) == 16)
-                self.assertEqual(vdata.get("guard_mode"), "enforce")
 
             # All 3 layered `_harness_*.py` modules deployed alongside hooks across all 3 hosts
             for hdir in (
@@ -393,11 +382,6 @@ class InstallAndUpdateTests(unittest.TestCase):
             ):
                 for mod_name in ("_harness_common.py", "_harness_git.py", "_harness_shell.py"):
                     self.assertTrue((hdir / mod_name).is_file(), f"missing {mod_name} in {hdir}")
-
-            # `--guard-mode warn` persists `guard_mode: "warn"` into version.json across hosts
-            res_w = _run(["./install.sh", "all", "--apply", "--no-external", "--guard-mode", "warn"], home)
-            self.assertEqual(res_w.returncode, 0, res_w.stdout + "\n" + res_w.stderr)
-            self.assertEqual(json.loads((home / ".claude" / "hooks" / "toolkit" / "version.json").read_text(encoding="utf-8")).get("guard_mode"), "warn")
 
             # Claude & AGY register SessionStart idempotently; Codex preserves PreToolUse without adding SessionStart
             cl_s = json.loads((home / ".claude" / "settings.json").read_text(encoding="utf-8"))
@@ -415,7 +399,6 @@ class InstallAndUpdateTests(unittest.TestCase):
             guard_installed = home / ".claude" / "hooks" / "toolkit" / "guard_check.py"
             env = os.environ.copy()
             env["HOME"] = str(home)
-            env["TOOLKIT_GUARD_DIR"] = str(Path(tmp) / "gstate")
             p_g = subprocess.run(
                 [sys.executable, str(guard_installed)],
                 input=json.dumps({
@@ -434,24 +417,6 @@ class InstallAndUpdateTests(unittest.TestCase):
             vdata_check = json.loads((home / ".claude" / "hooks" / "toolkit" / "version.json").read_text(encoding="utf-8"))
             self.assertEqual(vdata_check["head_sha"], hg.read_git_head_fast(ROOT))
             self.assertEqual(vdata_check["core_digest"], hg.compute_core_digest(ROOT))
-
-            # Default guard receipt dir is isolated inside $HOME/.cache/ai-toolkit/guard-state when TOOLKIT_GUARD_DIR is unset
-            subprocess.run(["git", "init", "-q"], cwd=proj, check=True)
-            env_no_gdir = {k: v for k, v in os.environ.items() if k != "TOOLKIT_GUARD_DIR"}
-            env_no_gdir["HOME"] = str(home)
-            p_iso_rec = subprocess.run(
-                [sys.executable, str(guard_installed)],
-                input=json.dumps({
-                    "tool_name": "Read",
-                    "tool_input": {"file_path": str(proj / "specs" / "index.md")},
-                    "cwd": str(proj),
-                    "session_id": "s-home-iso",
-                }),
-                text=True, capture_output=True, env=env_no_gdir, check=True,
-            )
-            self.assertEqual(json.loads(p_iso_rec.stdout), {})
-            iso_state_dir = home / ".cache" / "ai-toolkit" / "guard-state"
-            self.assertTrue(iso_state_dir.is_dir() and any(iso_state_dir.glob("*.json")), f"expected HOME-isolated receipts in {iso_state_dir}")
 
 
 if __name__ == "__main__":

@@ -1,32 +1,21 @@
 #!/usr/bin/env python3
-"""Layer 0 minimal shared core for ai-toolkit hooks (`guard_check.py` & `claim_check.py`).
+"""Shared core for the ai-toolkit hooks (stdlib only, Python 3.9+).
 
-Zero internal dependencies (stdlib only, Python 3.9+). Provides:
-  - Canonical tool names, path classifiers (code vs docs vs tests vs structural), and guard-mode/logging
-  - ELOOP-safe path resolution, repo/managed-root discovery, and `spec_check.py` / `check_indexes.py` bridge
-  - Compact File Plan & proposal `[DEC-NN]` parsers
-  - Tiny turn-scoped `HOME`-isolated state store (`~/.cache/ai-toolkit/guard-state`, under `fcntl.flock`)
-  - 3-host protocol & tail-window transcript iterator (Claude Code, Codex, Antigravity)
+Tool names and path classifiers, repo and managed-root discovery, the `spec_check.py` bridge, and one
+transcript iterator for the three hosts (Claude Code, Codex, Antigravity).
 """
 from __future__ import annotations
 
 import errno
-import hashlib
 import importlib.util
 import json
 import os
 import posixpath
 import re
 import sys
-import time
 import unicodedata
 from pathlib import Path
-from typing import Callable, Iterator
-
-try:
-    import fcntl
-except ImportError:  # pragma: no cover - non-POSIX fallback
-    fcntl = None  # type: ignore[assignment]
+from typing import Iterator
 
 # ---- Tool sets & canonical regexes ---------------------------------------------------------
 
@@ -52,8 +41,8 @@ SUBAGENT_TOOLS = frozenset({
 MCP_APPLY_EDITS_RE = re.compile(r"(?:^|[_-])(?:fast_)?apply_edits$")
 MCP_RUN_CHECKS_RE = re.compile(r"(?:^|[_-])(?:fast_)?run_checks$")
 PATCH_FILE_RE = re.compile(r"^\*\*\*\s+(?:(Add|Update|Delete)\s+File|(Move)\s+to):\s+(.+?)\s*$", re.M)
-DEC_LINE_RE = re.compile(r"^\s*(?:[-*+]|\d{1,9}[.)])\s*\[([^\]]+)\]\s*.*(\[DEC-[A-Z0-9-]+\])", re.M)
-UNCHECKED_TASK_RE = re.compile(r"^\s*(?:[-*+]|\d{1,9}[.)])\s*\[ \]\s+\S", re.M)
+# `- [x] [DEC-01] …`: the decision's own line, not a task line that cites it.
+DEC_LINE_RE = re.compile(r"^\s*(?:[-*+]|\d{1,3}[.)])\s*\[([ xX])\]\s*[*`]*\[(DEC-[A-Z0-9-]+)\]", re.M)
 
 INJECTED_PREFIXES = (
     "<task-notification", "<system-reminder", "<local-command", "<command-",
@@ -70,6 +59,7 @@ INJECTED_BLOCK_RE = re.compile(
 )
 DENIED_OUTPUT_RE = re.compile(
     r'"permissionDecision"\s*:\s*"deny"|"decision"\s*:\s*"deny"|'
+    r"PreToolUse:\S+ hook error|The user doesn't want to proceed with this tool use|Permission to use \S+ has been denied|"
     r"apply_patch verification failed|Failed to (?:read file|find expected lines)|Atomic edit aborted",
     re.I,
 )
@@ -102,17 +92,6 @@ SECRET_BASENAME_RE = re.compile(
 )
 SAFE_ENV_BASENAME_RE = re.compile(r"^\.env(?:\.[^/]+)*\.(?:example|sample|template|dist|schema|bak|backup)$", re.I)
 
-NON_PROD_PREFIXES = (
-    "specs/", "openspec/", "changes/", "docs/", ".harness/", "tests/", "test/", "__tests__/",
-    "build/", "dist/", "out/", "target/", ".cache/", "coverage/",
-)
-TEST_DIR_SEG_RE = re.compile(
-    r"(?:^|/)(?:tests?|__tests__|testdata|__snapshots__|androidTest|unitTests?|integrationTests?|e2e)/",
-    re.I,
-)
-TEST_FILE_RE = re.compile(
-    r"(?:^|/)(?:test_[^/]+|[^/]+_test\.[^/]+|[^/]+\.(?:test|spec)\.[^/]+|[A-Za-z0-9_]+(?:Test|Tests|IT|Spec)\.[^/]+)$",
-)
 DOC_SUFFIXES = (".md", ".mdx", ".rst", ".adoc", ".diff", ".patch", ".log", ".out", ".err", ".csv", ".tsv", ".stamp")
 CONFIG_TXT_BASENAMES = frozenset({"cmakelists.txt", "robots.txt", "humans.txt", "security.txt", "llms.txt"})
 LOCKFILE_BASENAMES = frozenset({
@@ -122,14 +101,6 @@ LOCKFILE_BASENAMES = frozenset({
     "mix.lock", "pubspec.lock", "podfile.lock", "package.resolved",
     "packages.lock.json", "gradle.lockfile", "npm-shrinkwrap.json", ".terraform.lock.hcl",
 })
-COMPANION_CONFIG_BASENAMES = LOCKFILE_BASENAMES | frozenset({
-    "pyproject.toml", "package.json", "cargo.toml", "go.mod", "gemfile",
-    "requirements.txt", "requirements-dev.txt", "setup.cfg", "setup.py",
-    "tsconfig.json", "makefile", ".gitignore", ".editorconfig",
-    ".prettierrc", ".eslintrc", "ruff.toml", "pytest.ini", "tox.ini",
-    "license", "changelog", "credits.md", "readme", "conftest.py",
-    ".env.example", ".env.sample", ".env.template", ".openspec.yaml",
-})
 EPHEMERAL_CACHE_DIRS = frozenset({
     ".pytest_cache", "__pycache__", ".mypy_cache", ".ruff_cache", ".tox", ".nox",
     ".venv", "venv", "node_modules", ".cache", ".nyc_output",
@@ -137,7 +108,6 @@ EPHEMERAL_CACHE_DIRS = frozenset({
     "htmlcov", ".eggs",
 })
 BUILD_ARTIFACT_DIRS = frozenset({"build", "dist", "out", "target", "coverage", "playwright-report", "test-results"})
-EPHEMERAL_CLEANUP_DIRS = EPHEMERAL_CACHE_DIRS | frozenset({"playwright-report", "test-results", "coverage"})
 _MONOREPO_ROOT_PARENTS = frozenset({"packages", "apps", "services", "modules", "libs"})
 UNTRACKED_NOISE_SUFFIXES = (
     ".sqlite", ".sqlite3", ".db", ".db-wal", ".db-shm",
@@ -146,76 +116,9 @@ UNTRACKED_NOISE_SUFFIXES = (
     ".tsbuildinfo", ".tmp", ".bak", ".orig", ".swp", ".snap", ".snapshot",
     ".png", ".jpg", ".jpeg", ".gif", ".webp", ".pdf",
 )
-STRUCTURAL_BOUNDARY_RE = re.compile(
-    r"(?:^|/)migrations/|\.sql$|(?:^|/)schema\.[^/]+$|\.tf(?:\.json|vars)?$|(?:^|/)Dockerfile[^/]*$|(?:^|/)\.github/workflows/",
-    re.I,
-)
-LIVING_SPEC_PATH_RE = re.compile(r"^(?:openspec/)?specs/(?!changes(?:/|$)).+/spec\.md$")
-LIVING_SPEC_DIR_RE = re.compile(r"^(?:openspec/)?specs/(?!changes(?:/|$))[^/]+(?:/.*)?$")
-ARCHIVE_ANY_PATH_RE = re.compile(r"(?:^|/)(?:openspec/|specs/)?changes/archive(?:/|$)")
-CHANGE_PROPOSAL_RE = re.compile(r"(?:^|/)(?:openspec/|specs/)?changes/(?!archive(?:/|$))([^/]+)/proposal\.md$")
-EMERGENCY_FILE_RE = re.compile(r"(?:^|/)\.harness/emergency(?:/[^/]+|[^/]*)\.md$", re.I)
 
-_FP_PATH_CHARS = r"\w./@()+\[\]*$-"
-FILE_OP_PREFIX_RE = re.compile(
-    rf"(?:\*\*|`)?\[(Create|Modify|Delete)\](?:\*\*|`)?\s*(?::|—|–|-|\|)?\s*`?([{_FP_PATH_CHARS}]+)`?",
-    re.I,
-)
-FILE_OP_SUFFIX_RE = re.compile(
-    rf"`?([{_FP_PATH_CHARS}]+)`?\s*(?::|—|–|-|\|)?\s*(?:\*\*|`)?\[(Create|Modify|Delete)\](?:\*\*|`)?",
-    re.I,
-)
 
-RECEIPT_TTL_SECONDS = 24 * 3600
-EMERGENCY_MAX_TTL_SECONDS = 24 * 3600 + 60
 TRANSCRIPT_TAIL_BYTES = 4 * 1024 * 1024
-MAX_CONTENT_HASH_BYTES = 16 * 1024 * 1024
-
-
-# ---- Guard mode & logging ------------------------------------------------------------------
-
-def read_guard_mode(script_file: str | Path | None = None) -> str:
-    """Resolve guard mode: `TOOLKIT_GUARD_MODE` env overrides sibling `version.json`, default `enforce`."""
-    env_mode = os.environ.get("TOOLKIT_GUARD_MODE", "").strip().lower()
-    if env_mode in ("warn", "enforce"):
-        return env_mode
-    vf_env = os.environ.get("TOOLKIT_VERSION_FILE", "").strip()
-    cands: list[Path] = []
-    if vf_env:
-        cands.append(Path(vf_env))
-    if script_file is not None:
-        cands.append(Path(script_file).resolve().with_name("version.json"))
-    cands.append(Path(__file__).resolve().with_name("version.json"))
-    for vpath in cands:
-        if vpath.is_file():
-            try:
-                meta = json.loads(vpath.read_text(encoding="utf-8"))
-                if isinstance(meta, dict):
-                    gm = str(meta.get("guard_mode") or "").strip().lower()
-                    if gm in ("warn", "enforce"):
-                        return gm
-            except (OSError, json.JSONDecodeError):
-                pass
-    return "enforce"
-
-
-def guard_warn_log_path() -> Path:
-    override = os.environ.get("TOOLKIT_GUARD_LOG", "").strip()
-    return Path(override) if override else (Path.home() / ".cache" / "ai-toolkit" / "guard-warn.log")
-
-
-def log_guard_warning(hook: str, reason: str, *, mode: str = "warn", hard: bool = False) -> None:
-    first_line = reason.splitlines()[0] if reason else ""
-    tag = "guard_check warn" if (hook == "guard-check" and mode == "warn") else (f"{hook} {mode}" if mode == "warn" else hook)
-    print(f"[{tag}] {first_line}", file=sys.stderr)
-    try:
-        lp = guard_warn_log_path()
-        lp.parent.mkdir(parents=True, exist_ok=True)
-        entry = {"ts": int(time.time()), "hook": hook, "mode": mode, "hard": hard, "reason": reason}
-        with lp.open("a", encoding="utf-8") as fh:
-            fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
-    except OSError:
-        pass
 
 
 # ---- ELOOP-safe path helpers & repo/managed-root discovery ---------------------------------
@@ -252,16 +155,6 @@ def safe_is_dir(p: Path) -> bool:
 def safe_read_text(p: Path) -> str:
     try:
         return p.read_text(encoding="utf-8", errors="replace")
-    except OSError:
-        return ""
-
-
-def file_sha256(p: Path) -> str:
-    try:
-        st = p.stat()
-        if not os.path.isfile(p) or st.st_size > MAX_CONTENT_HASH_BYTES:
-            return f"BIG:{st.st_size}:{st.st_mtime_ns}" if os.path.isfile(p) else ""
-        return hashlib.sha256(p.read_bytes()).hexdigest()
     except OSError:
         return ""
 
@@ -411,76 +304,11 @@ def is_doc_or_non_code_path(rel: str) -> bool:
     return False
 
 
-def _is_non_source_fixtures_path(rel: str) -> bool:
-    parts = [p for p in norm_rel(rel).lower().split("/")[:-1] if p]
-    if "fixtures" in parts:
-        idx = parts.index("fixtures")
-        return not any(p in _STRUCT_SOURCE_TREE_DIRS for p in parts[:idx])
-    return False
-
-
-def is_test_path(rel: str) -> bool:
-    r = norm_rel(rel)
-    return bool(TEST_DIR_SEG_RE.search(r) or TEST_FILE_RE.search(r) or _is_non_source_fixtures_path(r))
-
-
-_COLOCATED_SCHEMA_TEST_RE = re.compile(
-    r"(?:^|/)(?:schema\.(?:test|spec)\.[^/]+|test_schema\.[^/]+|schema_test\.[^/]+)$",
-    re.I,
-)
-_STRUCT_ROOT_OUTPUT_DIRS = frozenset({"dist", "out", "playwright-report", "test-results"})
-_STRUCT_SOURCE_TREE_DIRS = frozenset({
-    "src", "lib", "app", "pkg", "internal", "cmd", "components", "locales", "i18n", "schemas", "config",
-})
-
-
-def is_structural_boundary(rel: str) -> bool:
-    r = norm_rel(rel)
-    low = r.lower()
-    base = posixpath.basename(low)
-    parts = [p for p in low.split("/")[:-1] if p]
-    if low.startswith(("docs/", "specs/", "openspec/", "changes/", ".harness/")):
-        return False
-    if _is_root_or_pkg_dir(parts, _STRUCT_ROOT_OUTPUT_DIRS):
-        return False
-    if low.endswith(DOC_SUFFIXES) or low.endswith(UNTRACKED_NOISE_SUFFIXES):
-        return False
-    if low.endswith(".txt") and base not in CONFIG_TXT_BASENAMES and not base.startswith("requirements"):
-        return False
-    if TEST_DIR_SEG_RE.search(r) or _COLOCATED_SCHEMA_TEST_RE.search(low):
-        return False
-    if "fixtures" in parts:
-        idx = parts.index("fixtures")
-        if not any(p in _STRUCT_SOURCE_TREE_DIRS for p in parts[:idx]):
-            return False
-    return bool(STRUCTURAL_BOUNDARY_RE.search(r))
-
-
-def is_prod_source_path(rel: str) -> bool:
-    """True for production code/config files subject to Spec Tier 0/1 gates (excludes docs, specs, tests, lockfiles)."""
-    r = norm_rel(rel)
-    if not r or r == ".":
-        return False
-    if is_structural_boundary(r):
-        return True
-    if is_doc_or_non_code_path(r) or is_test_path(r):
-        return False
-    low = r.lower()
-    if low in ("specs", "openspec", "changes", "docs", ".harness", "tests", "test", "__tests__") or low.startswith(NON_PROD_PREFIXES):
-        return False
-    base = posixpath.basename(low)
-    if low.endswith(".lock") or base in COMPANION_CONFIG_BASENAMES or SAFE_ENV_BASENAME_RE.match(base) or SECRET_BASENAME_RE.match(base):
-        return False
-    return True
-
-
 def is_verifiable_code_path(rel: str) -> bool:
     """True for any code/test/config file whose edit requires verification before claiming tests pass."""
     r = norm_rel(rel)
     if not r or r == ".":
         return False
-    if is_structural_boundary(r):
-        return True
     if is_doc_or_non_code_path(r):
         return False
     low = r.lower()
@@ -521,261 +349,25 @@ def load_spec_check() -> object | None:
     return _load_script_module("spec_check.py", "_toolkit_spec_check")
 
 
-def load_check_indexes() -> object | None:
-    return _load_script_module("check_indexes.py", "_toolkit_check_indexes")
+# ---- `[DEC-NN]` helper ---------------------------------------------------------------------
 
-
-# ---- Active change, `[DEC-NN]`, and File Plan helpers --------------------------------------
-
-def parse_change_meta(ch_dir: Path) -> dict[str, object]:
-    meta_f = ch_dir / ".openspec.yaml"
-    if not safe_is_file(meta_f):
-        return {}
-    out: dict[str, object] = {}
-    for raw in safe_read_text(meta_f).splitlines():
-        ln = raw.split("#", 1)[0].strip()
-        if ":" not in ln:
-            continue
-        k, v = (x.strip() for x in ln.split(":", 1))
-        if v.lower() == "true":
-            out[k] = True
-        elif v.lower() == "false":
-            out[k] = False
-        else:
-            out[k] = v.strip("\"'")
-    return out
-
-
-def discover_active_change_dirs(repo_root: Path) -> list[Path]:
-    out: list[Path] = []
-    seen: set[Path] = set()
-    for cr in (repo_root / "openspec" / "changes", repo_root / "specs" / "changes", repo_root / "changes"):
-        if not safe_is_dir(cr):
-            continue
-        try:
-            for d in sorted(cr.iterdir()):
-                if not safe_is_dir(d) or d.name == "archive" or d.name.startswith("."):
-                    continue
-                rd = safe_resolve(d) or d
-                if rd in seen:
-                    continue
-                meta = parse_change_meta(d)
-                if str(meta.get("phase") or "").lower() == "parked":
-                    continue
-                seen.add(rd)
-                out.append(d)
-        except OSError:
-            continue
-    return out
-
-
-def proposal_dec_states(prop_path: Path) -> tuple[set[str], set[str]]:
-    """Return `(unchecked_dec_ids, checked_dec_ids)` from `proposal.md`."""
-    unchecked: set[str] = set()
-    checked: set[str] = set()
-    if not safe_is_file(prop_path):
-        return unchecked, checked
+def checked_decisions(proposal_text: str) -> set[str]:
+    """IDs of ticked `- [x] ... [DEC-NN]` lines outside code fences."""
+    out: set[str] = set()
     in_fence = False
-    for ln in safe_read_text(prop_path).splitlines():
+    for ln in proposal_text.splitlines():
         if re.match(r"^\s*(?:```|~~~)", ln):
             in_fence = not in_fence
-            continue
-        if in_fence:
-            continue
-        m = DEC_LINE_RE.match(ln)
-        if not m:
-            continue
-        mark, dec_id = m.group(1).strip(), m.group(2)
-        if mark in ("x", "X"):
-            checked.add(dec_id)
-        else:
-            unchecked.add(dec_id)
-    return unchecked, checked
-
-
-def proposal_has_open_decisions(prop_path: Path) -> bool:
-    unchecked, _ = proposal_dec_states(prop_path)
-    return bool(unchecked)
-
-
-def extract_file_plan(ch_dir: Path) -> tuple[bool, list[str]]:
-    """Return `(has_file_plan_section, declared_patterns)` from `tasks.md` / `design.md`."""
-    patterns: list[str] = []
-    has_section = False
-    for fname in ("tasks.md", "design.md"):
-        fp = ch_dir / fname
-        if not safe_is_file(fp):
-            continue
-        in_fence = False
-        in_fp = False
-        for ln in safe_read_text(fp).splitlines():
-            if re.match(r"^\s*(?:```|~~~)", ln):
-                in_fence = not in_fence
-                continue
-            if in_fence:
-                continue
-            if re.match(r"^#{1,3}\s+File\s+Plan\b", ln, re.I):
-                has_section = True
-                in_fp = True
-                continue
-            if in_fp and re.match(r"^#{1,3}\s+", ln):
-                in_fp = False
-            if not in_fp:
-                continue
-            m = FILE_OP_PREFIX_RE.search(ln)
-            if m:
-                patterns.append(norm_rel(m.group(2)))
-                continue
-            m2 = FILE_OP_SUFFIX_RE.search(ln)
-            if m2:
-                patterns.append(norm_rel(m2.group(1)))
-    return has_section, patterns
-
-
-def file_plan_matches(rel: str, patterns: list[str]) -> bool:
-    r = norm_rel(rel)
-    if not r or not patterns:
-        return False
-    import fnmatch
-    for pat in patterns:
-        p = norm_rel(pat).rstrip("/")
-        if not p:
-            continue
-        if r == p or r.startswith(p + "/") or fnmatch.fnmatch(r, p):
-            return True
-    return False
-
-
-# ---- Tiny turn-scoped HOME-isolated state store --------------------------------------------
-
-def state_dir() -> Path:
-    override = os.environ.get("TOOLKIT_GUARD_DIR", "").strip()
-    if override:
-        return Path(override)
-    return Path.home() / ".cache" / "ai-toolkit" / "guard-state"
-
-
-def _state_path(key: str) -> Path:
-    digest = hashlib.sha256(key.encode("utf-8")).hexdigest()[:24]
-    return state_dir() / f"{digest}.json"
-
-
-def session_state_key(repo_root: Path, session_id: str) -> str:
-    rr = safe_resolve(repo_root) or repo_root
-    return f"v2:{rr.as_posix()}:{session_id}"
-
-
-def read_state(key: str) -> dict:
-    if not key:
-        return {}
-    p = _state_path(key)
-    if not safe_is_file(p):
-        return {}
-    try:
-        data = json.loads(p.read_text(encoding="utf-8"))
-        if not isinstance(data, dict):
-            return {}
-        ts = data.get("_ts")
-        if isinstance(ts, (int, float)) and time.time() - ts > RECEIPT_TTL_SECONDS:
-            return {}
-        return data
-    except (OSError, json.JSONDecodeError):
-        return {}
-
-
-def update_state(key: str, mutator: Callable[[dict], bool]) -> dict:
-    """Atomically read-modify-write state JSON under `fcntl.flock`."""
-    if not key:
-        return {}
-    p = _state_path(key)
-    lock_fd: int | None = None
-    try:
-        p.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        if fcntl is not None:
-            lock_fd = os.open(str(p.with_suffix(".lock")), os.O_CREAT | os.O_RDWR, 0o600)
-            fcntl.flock(lock_fd, fcntl.LOCK_EX)
-        cur = read_state(key)
-        if mutator(cur):
-            cur["_ts"] = time.time()
-            tmp = p.with_name(f".{p.name}.{os.getpid()}.tmp")
-            tmp.write_text(json.dumps(cur, ensure_ascii=False), encoding="utf-8")
-            os.chmod(tmp, 0o600)
-            os.replace(tmp, p)
-        return cur
-    except OSError:
-        return {}
-    finally:
-        if lock_fd is not None:
-            try:
-                if fcntl is not None:
-                    fcntl.flock(lock_fd, fcntl.LOCK_UN)
-            except OSError:
-                pass
-            try:
-                os.close(lock_fd)
-            except OSError:
-                pass
-
-
-def snapshot_active_proposals(repo_root: Path) -> dict[str, dict[str, list[str]]]:
-    snap: dict[str, dict[str, list[str]]] = {}
-    for ch in discover_active_change_dirs(repo_root):
-        prop = ch / "proposal.md"
-        if not safe_is_file(prop):
-            continue
-        rel = resolve_rel(str(prop), repo_root, repo_root)
-        if not rel:
-            continue
-        unc, chk = proposal_dec_states(prop)
-        snap[rel] = {"unchecked": sorted(unc), "checked": sorted(chk)}
-    return snap
-
-
-def check_turn_dec_invariant(
-    repo_root: Path,
-    turn_snap: dict[str, dict[str, list[str]]] | None,
-    *,
-    approved_from_git: Callable[[str, set[str]], bool] | None = None,
-) -> str | None:
-    """Block if any active `proposal.md` gained a checked `[x] [DEC-NN]` since the start of this turn."""
-    if not isinstance(turn_snap, dict):
-        return None
-    for ch in discover_active_change_dirs(repo_root):
-        prop = ch / "proposal.md"
-        if not safe_is_file(prop):
-            continue
-        rel = resolve_rel(str(prop), repo_root, repo_root)
-        if not rel:
-            continue
-        _, cur_chk = proposal_dec_states(prop)
-        if not cur_chk:
-            continue
-        prev_entry = turn_snap.get(rel) or {}
-        prev_known = set(prev_entry.get("checked") or ()) | set(prev_entry.get("unchecked") or ())
-        added_set = cur_chk - prev_known
-        if added_set and approved_from_git is not None and approved_from_git(rel, added_set):
-            continue
-        added_chk = sorted(added_set)
-        if added_chk:
-            return (
-                f"Blocked: `{rel}` has decision(s) {', '.join(added_chk)} checked `[x]` in the same turn they were "
-                "created. Only the human may sign off `[DEC-NN]` items; revert them to `- [ ]` and wait for human approval."
-            )
-    return None
+        m = None if in_fence else DEC_LINE_RE.match(ln)
+        if m and m.group(1) in "xX":
+            out.add(m.group(2))
+    return out
 
 
 # ---- 3-Host protocol & unified transcript parsing ------------------------------------------
 
 def is_antigravity(payload: dict) -> bool:
     return any(k in payload for k in ("hookEventName", "transcriptPath", "terminationReason", "executionNum", "toolCall"))
-
-
-def is_claude_code(payload: dict) -> bool:
-    if is_antigravity(payload) or "turn_id" in payload or "model" in payload:
-        return False
-    if "hook_event_name" in payload:
-        return True
-    return str(payload.get("tool_name") or "") in ("Bash", "Edit", "MultiEdit", "Write", "Read", "NotebookEdit")
 
 
 def parse_args(args: object) -> object:
@@ -836,6 +428,30 @@ def command_of(args: object) -> str | None:
         if isinstance(v, str) and v.strip():
             return v
     return None
+
+
+def edited_paths(name: str, args: object) -> list[str]:
+    """Paths a structured edit tool call writes (absolute, or relative to the call's own cwd)."""
+    parsed = parse_args(args)
+    if name == "apply_patch":
+        text = parsed if isinstance(parsed, str) else ""
+        if isinstance(parsed, dict):
+            text = str(parsed.get("input") or parsed.get("patch") or parsed.get("command") or "")
+        return [m[2] for m in PATCH_FILE_RE.findall(text)]
+    if not isinstance(parsed, dict):
+        return []
+    if is_mcp_apply_edits(name):
+        edits = parsed.get("edits")
+        if is_truthy(parsed.get("dryRun")) or not isinstance(edits, list):
+            return []
+        return [str(e["path"]) for e in edits if isinstance(e, dict) and e.get("path")]
+    # Antigravity saves its plan and walkthrough artifacts through edit tools; those are not workspace files.
+    if name not in EDIT_TOOLS or parsed.get("ArtifactMetadata"):
+        return []
+    for key in ("file_path", "path", "Path", "TargetFile", "target_file", "notebook_path", "AbsolutePath"):
+        if isinstance(parsed.get(key), str) and parsed[key].strip():
+            return [parsed[key].strip()]
+    return []
 
 
 def resolve_codex_transcript(session_id: str) -> str:
@@ -934,20 +550,6 @@ def is_user_prompt(entry: dict) -> bool:
                     if cleaned and not cleaned.startswith(INJECTED_PREFIXES):
                         return True
     return False
-
-
-def latest_user_turn_fingerprint(entries: list[dict], fallback: str = "") -> str:
-    for idx in range(len(entries) - 1, -1, -1):
-        e = entries[idx]
-        if not is_user_prompt(e):
-            continue
-        parts = [f"{k}={e[k]}" for k in ("uuid", "promptId", "id", "timestamp", "created_at", "step_index") if e.get(k)]
-        if parts:
-            return hashlib.sha256("|".join(parts).encode("utf-8")).hexdigest()[:12]
-        return hashlib.sha256(json.dumps(e, sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()[:12]
-    if fallback:
-        return hashlib.sha256(fallback.encode("utf-8")).hexdigest()[:12]
-    return ""
 
 
 def result_text(obj: dict) -> str:

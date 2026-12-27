@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Install the toolkit for Claude Code, Codex, and/or Antigravity (agy).
 #
-#   ./install.sh claude|codex|agy|both|all [--apply] [--replace-legacy] [--no-external] [--guard-mode warn|enforce]
+#   ./install.sh claude|codex|agy|both|all [--apply] [--replace-legacy] [--no-external]
 #
 # Targets: `both` means claude+codex (backwards-compatible); `all` means claude+codex+agy.
 # Skills are stored once in ~/.agents/skills/ (read directly by Codex and used by the `skills`
@@ -49,12 +49,13 @@ case "$GUARD_MODE" in
   auto|warn|enforce) ;;
   *) echo "invalid --guard-mode: $GUARD_MODE (expected warn or enforce)" >&2; exit 2 ;;
 esac
+[ "$GUARD_MODE" = auto ] || echo "note: --guard-mode no longer has an effect; the hooks do not gate the spec workflow" >&2
 case "$TARGET" in
   claude|codex|agy|both|all) ;;
   *) sed -n '2,14p' "$0"; exit 2 ;;
 esac
 
-exec python3 - "$ROOT" "$TARGET" "$APPLY" "$REPLACE" "$EXTERNAL" "$GUARD_MODE" <<'PY'
+exec python3 - "$ROOT" "$TARGET" "$APPLY" "$REPLACE" "$EXTERNAL" <<'PY'
 from __future__ import annotations
 import hashlib, json, os, re, shlex, shutil, subprocess, sys, tempfile, time
 from datetime import date, datetime, timezone
@@ -62,7 +63,6 @@ from pathlib import Path
 
 root, target, apply, replace = Path(sys.argv[1]), sys.argv[2], sys.argv[3] == "1", sys.argv[4] == "1"
 external = sys.argv[5] == "1"
-guard_mode = sys.argv[6]
 home = Path.home()
 toolkit = root / "toolkit"
 personal = root / "personal"
@@ -540,19 +540,6 @@ def install_store():
 
 
 # ---- Claude Code -----------------------------------------------------------------------
-def _effective_guard_mode(existing_cmds: list[str]) -> str:
-    if guard_mode in ("warn", "enforce"):
-        return guard_mode
-    if any("TOOLKIT_GUARD_MODE=warn" in c for c in existing_cmds):
-        return "warn"
-    return "enforce"
-
-
-def _guard_cmd(dst: Path, mode: str) -> str:
-    base = f"python3 {shlex.quote(str(dst))}"
-    return f"TOOLKIT_GUARD_MODE=warn {base}" if mode == "warn" else base
-
-
 def _upsert_guard_entry(entries: list, guard_dst: Path, gcmd: str, matcher: str) -> bool:
     dst_str = str(guard_dst)
     for entry in entries:
@@ -588,7 +575,7 @@ def _copy_harness_modules(dest_dir: Path) -> None:
             shutil.copy(mod_path, dest_dir / mod_path.name)
 
 
-def _write_version_manifest(target_name: str, hook_dir: Path, guard_mode_val: str = "enforce") -> None:
+def _write_version_manifest(target_name: str, hook_dir: Path) -> None:
     if not apply:
         return
     hg = _load_harness_git()
@@ -599,7 +586,6 @@ def _write_version_manifest(target_name: str, hook_dir: Path, guard_mode_val: st
         "head_sha": head_sha,
         "core_digest": digest,
         "target": target_name,
-        "guard_mode": guard_mode_val,
         "installed_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
     }
     raw = json.dumps(payload, indent=2, ensure_ascii=False) + "\n"
@@ -653,9 +639,7 @@ def install_claude():
     if guard.is_file():
         say(f"copy {guard.relative_to(root)} -> {guard_dst}")
         pre = data.setdefault("hooks", {}).setdefault("PreToolUse", [])
-        existing_gcmds = [str(h.get("command", "")) for e in pre for h in e.get("hooks", []) if str(guard_dst) in str(h.get("command", ""))]
-        eff_mode = _effective_guard_mode(existing_gcmds)
-        gcmd = _guard_cmd(guard_dst, eff_mode)
+        gcmd = f"python3 {shlex.quote(str(guard_dst))}"
         guard_changed = _upsert_guard_entry(pre, guard_dst, gcmd, "*")
         ss = data.setdefault("hooks", {}).setdefault("SessionStart", [])
         ss_cmd = f"python3 {shlex.quote(str(guard_dst))}"
@@ -663,14 +647,14 @@ def install_claude():
             ss.append({"hooks": [{"type": "command", "command": ss_cmd, "timeout": 5}]})
             guard_changed = True
         if guard_changed:
-            say(f"register PreToolUse + SessionStart hook ({eff_mode} mode for Tier 0/1; Rule 1 enforced) in {settings} (previous file backed up)")
+            say(f"register PreToolUse + SessionStart hook in {settings} (previous file backed up)")
     if apply:
         hook_dst.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy(hook, hook_dst)
         _copy_harness_modules(hook_dst.parent)
         if guard.is_file():
             shutil.copy(guard, guard_dst)
-            _write_version_manifest("claude", guard_dst.parent, guard_mode_val=eff_mode)
+            _write_version_manifest("claude", guard_dst.parent)
         if changed or guard_changed:
             backup_file(settings)
             settings.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
@@ -711,12 +695,10 @@ def install_codex():
     if guard.is_file():
         say(f"copy {guard.relative_to(root)} -> {guard_dst}")
         pre = hdata.setdefault("hooks", {}).setdefault("PreToolUse", [])
-        existing_gcmds = [str(h.get("command", "")) for e in pre for h in e.get("hooks", []) if str(guard_dst) in str(h.get("command", ""))]
-        eff_mode = _effective_guard_mode(existing_gcmds)
-        gcmd = _guard_cmd(guard_dst, eff_mode)
+        gcmd = f"python3 {shlex.quote(str(guard_dst))}"
         guard_changed = _upsert_guard_entry(pre, guard_dst, gcmd, ".*")
         if guard_changed:
-            say(f"register PreToolUse hook ({eff_mode} mode for Tier 0/1; Rule 1 enforced) in {hooks_json} (previous file backed up; approve the Codex hook trust prompt on next interactive launch)")
+            say(f"register PreToolUse hook in {hooks_json} (previous file backed up; approve the Codex hook trust prompt on next interactive launch)")
     cfg_toml = base / "config.toml"
     cfg_text = cfg_toml.read_text(encoding="utf-8", errors="replace") if cfg_toml.is_file() else ""
     if changed or guard_changed or ("pre_tool_use" not in cfg_text and "guard_check.py" not in cfg_text):
@@ -730,7 +712,7 @@ def install_codex():
         _copy_harness_modules(hook_dst.parent)
         if guard.is_file():
             shutil.copy(guard, guard_dst)
-            _write_version_manifest("codex", guard_dst.parent, guard_mode_val=eff_mode)
+            _write_version_manifest("codex", guard_dst.parent)
         if changed or guard_changed:
             backup_file(hooks_json)
             hooks_json.parent.mkdir(parents=True, exist_ok=True)
@@ -793,10 +775,7 @@ def install_agy():
     guard_changed = False
     if guard.is_file():
         say(f"copy {guard.relative_to(root)} -> {guard_dst}")
-        existing_agy = hdata.get("toolkit-guard-check", {}).get("PreToolUse", [])
-        existing_gcmds = [str(h.get("command", "")) for e in existing_agy for h in (e.get("hooks", []) if isinstance(e, dict) else [])]
-        eff_mode = _effective_guard_mode(existing_gcmds)
-        gcmd = _guard_cmd(guard_dst, eff_mode)
+        gcmd = f"python3 {shlex.quote(str(guard_dst))}"
         ss_cmd = f"python3 {shlex.quote(str(guard_dst))}"
         desired_guard = {
             "PreToolUse": [{"matcher": "*", "hooks": [{"type": "command", "command": gcmd, "timeout": 10}]}],
@@ -805,14 +784,14 @@ def install_agy():
         guard_changed = hdata.get("toolkit-guard-check") != desired_guard
         if guard_changed:
             hdata["toolkit-guard-check"] = desired_guard
-            say(f"register PreToolUse + SessionStart hook ({eff_mode} mode for Tier 0/1; Rule 1 enforced) in {hooks_json} (previous file backed up)")
+            say(f"register PreToolUse + SessionStart hook in {hooks_json} (previous file backed up)")
     if apply:
         hook_dst.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy(hook, hook_dst)
         _copy_harness_modules(hook_dst.parent)
         if guard.is_file():
             shutil.copy(guard, guard_dst)
-            _write_version_manifest("agy", guard_dst.parent, guard_mode_val=eff_mode)
+            _write_version_manifest("agy", guard_dst.parent)
         if changed or guard_changed:
             backup_file(hooks_json)
             hooks_json.parent.mkdir(parents=True, exist_ok=True)

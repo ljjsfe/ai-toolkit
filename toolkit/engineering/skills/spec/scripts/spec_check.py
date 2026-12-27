@@ -5,7 +5,7 @@ Usage:
   spec_check.py init [--dir specs|openspec] [--root <dir>]    # initialize managed specs/changes layout
   spec_check.py validate <changes/slug> [--require-signoff] [--repo-root <dir>]
   spec_check.py merge <changes/slug> --specs <specs-root>    # plan every capability; print the plan
-  spec_check.py merge <changes/slug> --specs <specs-root> --write [--retire <capability> ...]
+  spec_check.py merge <changes/slug> --specs <specs-root> --write [--strict-drift] [--retire <capability> ...]
   spec_check.py audit <specs-root | spec.md ...>             # living specs: structure, no changelog
   spec_check.py overlap <changes-root> [--no-worktrees]      # detect active change & worktree collisions
   spec_check.py drift <changes/slug> [--specs <dir>] [--git-base <ref>] [--repo-root <dir>]
@@ -2194,7 +2194,7 @@ def validate_change(change: Path, require_signoff: bool = False,
     if fp_mode == "degraded_single_file":
         warnings.append(
             "[NO-FILE-PLAN] no `## File Plan` declared; "
-            "`guard-check` (enforce mode) blocks production edits until `## File Plan` (`- [Create|Modify|Delete] <path>`) is declared in `design.md` or `tasks.md`"
+            "declare `## File Plan` (`- [Create|Modify|Delete] <path>`) in `design.md` or `tasks.md` so `drift` can report `UNASKED` files"
         )
     elif fp_mode == "disabled_legacy":
         warnings.append(
@@ -2512,14 +2512,14 @@ def merge_change(change: Path, specs_root: Path, write: bool, retire: set[str], 
         raise MergeError("validation failed; fix these first:\n  " + "\n  ".join(errors))
 
     # Inline drift check (monorepo-aware and parallel-change-aware):
-    # ESCALATE always aborts; UNASKED warns by default (or aborts with --strict-drift) so unrelated hotfixes don't deadlock valid merges.
+    # ESCALATE always aborts; the rest warn by default (or abort with --strict-drift) so unrelated hotfixes don't deadlock valid merges.
     managed_root = find_managed_root(change)
     sibling_declared = _approved_sibling_declared_files(change, managed_root)
     drift_findings, _ = drift_report(
         change, specs_root=specs_root, git_base=None, repo_root=managed_root,
         auto_git=True, extra_declared=sibling_declared,
     )
-    hard_prefixes = ("ESCALATE", "UNASKED:") if strict_drift else ("ESCALATE",)
+    hard_prefixes = ("ESCALATE", "UNASKED:", "UNFINISHED_TASK", "UNCOVERED_REQ:") if strict_drift else ("ESCALATE",)
     hard_drift = [df for df in drift_findings if df.startswith(hard_prefixes)]
     if hard_drift:
         raise MergeError("drift check failed before merge; resolve first:\n  " + "\n  ".join(hard_drift))
@@ -3178,12 +3178,12 @@ def drift_report(change: Path, specs_root: Path | None = None, git_base: str | N
     if fp_mode == "degraded_single_file":
         lines.append(
             "- Scope check: MISSING FILE PLAN (`[NO-FILE-PLAN]` — no `## File Plan` declared; "
-            "`guard-check` blocks production edits in enforce mode, `UNASKED` whitelist inactive)"
+            "`UNASKED` whitelist inactive)"
         )
     elif fp_mode == "disabled_legacy":
         lines.append(
             "- Scope check: DEGRADED (`[NO-FILE-PLAN]` historical/drain-only change — "
-            "`UNASKED` file-scope whitelist inactive; structural boundaries remain guarded)"
+            "`UNASKED` file-scope whitelist inactive)"
         )
     if not findings:
         lines.append("No drift detected.")
@@ -3289,7 +3289,7 @@ def _is_change_package_dir(cand: Path) -> bool:
 
 
 def is_managed_repo(cand: Path) -> bool:
-    """Canonical managed-repo predicate shared by spec_check, guard_check, and claim_check."""
+    """Canonical managed-repo predicate (the hooks use the same rule in `_harness_common.is_managed_repo_dir`)."""
     try:
         if _is_change_package_dir(cand):
             return False
@@ -3367,7 +3367,7 @@ def _git_file_exists_in_head(repo_root: Path, rel_path: str) -> bool:
 
 
 def _has_active_emergency(repo_root: Path) -> bool:
-    """Aligned with guard_check/claim_check: must be committed in git HEAD (when in git), status: active, and unexpired <= 24h."""
+    """The ledger must be committed in git HEAD (when in git), status: active, and unexpired <= 24h."""
     em_dir = repo_root / ".harness" / "emergency"
     if not em_dir.is_dir():
         return False

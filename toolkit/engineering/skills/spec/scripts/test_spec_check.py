@@ -310,6 +310,16 @@ class MergeTests(unittest.TestCase):
             self.assertNotIn("Login rate throttle", text)
             self.assertEqual(spec_check.audit_living(f.living), [])
 
+    def test_strict_drift_refuses_unfinished_tasks_and_writes_nothing(self) -> None:
+        with Fixture() as f:
+            tasks = f.change / "tasks.md"
+            tasks.write_text(tasks.read_text(encoding="utf-8").replace("- [x]", "- [ ]"), encoding="utf-8")
+            before = {q: q.read_text(encoding="utf-8") for q in f.specs.rglob("spec.md")}
+            with self.assertRaisesRegex(spec_check.MergeError, "UNFINISHED_TASK"):
+                spec_check.merge_change(f.change, f.specs, write=True, retire=set(), strict_drift=True)
+            self.assertEqual(before, {q: q.read_text(encoding="utf-8") for q in f.specs.rglob("spec.md")})
+            spec_check.merge_change(f.change, f.specs, write=False, retire=set())  # default only warns
+
     def test_partial_modified_block_aborts_and_writes_nothing(self) -> None:
         partial = FULL_MODIFIED.split("#### Scenario: Idle session is rejected")[0]
         with Fixture(delta=DELTA.format(modified=partial)) as f:
