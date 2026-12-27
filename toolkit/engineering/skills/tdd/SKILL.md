@@ -3,7 +3,7 @@ name: tdd
 description: >-
   Build test-first in thin vertical slices: agree public seams first, go red-before-green one
   slice at a time, mock only system boundaries, and slice plans or specs into tickets with real
-  blocking edges. Un-reproduced bugs: debugging; behavioral contracts: spec; diff review: code-review.
+  blocking edges. Un-reproduced bugs: debugging; behavioral contracts: spec; diff review: review-gates.
 version: 1.2.2
 sources:
   - upstream/mattpocock-skills/skills/engineering/tdd (MIT, commit 5beb35b) — tests at agreed seams, implementation-coupled and tautological tests, horizontal slicing as an anti-pattern, mock only at system boundaries, no refactoring mid-cycle [port "agree the seams first" "implementation-coupled" "mock only at system boundaries" "no refactoring mid-cycle"]
@@ -39,7 +39,7 @@ Scale it to the change: a small change is one slice, and its seams are stated, n
    `WHEN`/`THEN` scenario in `spec`. Never a recomputation done the way the code does it.
 5. **No refactoring mid-cycle.** Tidy only once the slice is green, with the suite green before
    and after. Planning a larger restructure goes to `system-design`; its diff goes to
-   `code-review`.
+   `review-gates`.
 
 ## 1. Slice the work
 

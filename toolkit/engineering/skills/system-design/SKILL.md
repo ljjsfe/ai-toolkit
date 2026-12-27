@@ -4,7 +4,7 @@ description: >-
   Design or resize a system with numbers before boxes (RPS, storage, SLO/RPO/RTO, unit/monthly
   cost, failure domains), or review an existing technical design/plan without inventing findings.
   Not for unsettled framing (design-discussion), behavioral specs (spec), agent loops
-  (agent-architecture), or diffs (code-review).
+  (agent-architecture), or diffs (review-gates).
 version: 1.4.0
 sources:
   - upstream/jeffallan-claude-skills/plugin/skills/architecture-designer/references/nfr-checklist.md (MIT) — numeric non-functional requirements before design; RPO and RTO as separate targets [port "numbers before boxes" "resilience as three numbers"]
