@@ -78,7 +78,8 @@ FAILED_OUTPUT_RE = re.compile(
     r"apply_patch verification failed|Failed to (?:read file|find expected lines)|Atomic edit aborted",
     re.I,
 )
-_BG_OUTPUT_RE = re.compile(r"Process running with session ID\b|Command running in background\b", re.I)
+BG_OUTPUT_RE = re.compile(r"Process running with session ID\b|Command running in background\b|running in background\b", re.I)
+_BG_OUTPUT_RE = BG_OUTPUT_RE
 _BG_EXIT0_RE = re.compile(r"(?:^|\n)\s*(?:Process|Command) exited with code\s+0\b", re.I)
 
 SECRET_BASENAME_RE = re.compile(
@@ -393,7 +394,10 @@ def is_test_path(rel: str) -> bool:
 
 def is_structural_boundary(rel: str) -> bool:
     r = norm_rel(rel)
-    if is_doc_or_non_code_path(r) or is_test_path(r):
+    low = r.lower()
+    if low.startswith(("docs/", "specs/", "openspec/", "changes/", ".harness/")) or low.endswith(DOC_SUFFIXES):
+        return False
+    if TEST_DIR_SEG_RE.search(r):
         return False
     return bool(STRUCTURAL_BOUNDARY_RE.search(r))
 

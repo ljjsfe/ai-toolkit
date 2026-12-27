@@ -687,13 +687,18 @@ def unwrap_command_tokens(tokens: list[str]) -> list[str]:
                     cur = _strip_leading_assignments_and_wrappers(shlex_tokens(segs[0][0]))
                     continue
                 return cur
-        # `uv run <cmd>`, `poetry run <cmd>`, `pdm run <cmd>`, `pipenv run <cmd>`, `bundle exec <cmd>`
-        if prog in ("uv", "poetry", "pdm", "pipenv", "hatch", "pixi", "conda") and len(cur) >= 3 and cur[1] == "run":
-            j = 2
-            while j < len(cur) and cur[j].startswith("-"):
-                j += 2 if cur[j] in ("--with", "-p", "--python", "-n", "--name", "-e", "--env", "--extra", "--group", "--directory", "--project") else 1
-            cur = _strip_leading_assignments_and_wrappers(cur[j:])
-            continue
+        # `uv [opts] run <cmd>`, `poetry [opts] run <cmd>`, `pdm [opts] run <cmd>`, `pipenv run <cmd>`
+        if prog in ("uv", "poetry", "pdm", "pipenv", "hatch", "pixi", "conda") and len(cur) >= 3:
+            _runner_pre_vflags = frozenset({"-p", "--project", "-C", "--directory", "--manifest-path", "--config-file", "-n", "--name", "-e", "--env"})
+            ri = 1
+            while ri < len(cur) and cur[ri].startswith("-"):
+                ri += 2 if cur[ri] in _runner_pre_vflags else 1
+            if ri + 1 < len(cur) and cur[ri] == "run":
+                j = ri + 1
+                while j < len(cur) and cur[j].startswith("-"):
+                    j += 2 if cur[j] in ("--with", "-p", "--python", "-n", "--name", "-e", "--env", "--extra", "--group", "--directory", "--project") else 1
+                cur = _strip_leading_assignments_and_wrappers(cur[j:])
+                continue
         if prog in ("bundle", "pnpm", "yarn", "npm") and len(cur) >= 3 and cur[1] == "exec":
             j = 2
             if j < len(cur) and cur[j] == "--":
@@ -1187,18 +1192,22 @@ def check_rule1_shell(cmd: str, cwd: Path | None = None, *, _inherited_hd: str =
 
         # 3. `docker compose down -v` / `--volumes` & `docker [compose] exec ... <sql_cli>`
         if prog in ("docker", "docker-compose"):
-            _docker_vflags = frozenset({
-                "-f", "--file", "-p", "--project-name", "--project-directory", "--profile",
-                "--env-file", "-H", "--host", "--context", "--config", "-c",
+            _docker_short_vflags = frozenset({"-f", "-p", "-H", "-c", "-l"})
+            _docker_long_vflags = frozenset({
+                "--file", "--project-name", "--project-directory", "--profile",
+                "--env-file", "--host", "--context", "--config",
+                "--ansi", "--progress", "--parallel", "--log-level",
+                "--tlscacert", "--tlscert", "--tlskey",
             })
             d_pos: list[str] = []
             di = 0
             while di < len(rest):
-                da = rest[di].lower()
-                if da in _docker_vflags and di + 1 < len(rest):
+                raw_a = rest[di]
+                da = raw_a.lower()
+                if (raw_a in _docker_short_vflags or da in _docker_long_vflags) and di + 1 < len(rest):
                     di += 2
                     continue
-                if da.startswith("-"):
+                if raw_a.startswith("-"):
                     di += 1
                     continue
                 d_pos.append(da)

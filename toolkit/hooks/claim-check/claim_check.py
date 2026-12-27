@@ -32,6 +32,7 @@ for _cand in (_THIS_DIR, _THIS_DIR.parent):
         break
 
 from _harness_common import (  # noqa: E402
+    BG_OUTPUT_RE,
     DENIED_OUTPUT_RE,
     EDIT_TOOLS,
     EXEC_TOOLS,
@@ -105,8 +106,8 @@ _MD_EMPH_RE = re.compile(r"\*\*|__")
 _SENT_SPLIT_RE = re.compile(r"(?<=[.!?。！？])\s+|\n+")
 
 _UNVERIFIED_DISCLAIMER_RE = re.compile(
-    r"\b(?:unverified|untested|not\s+(?:yet\s+)?(?:verified|tested|run)|"
-    r"(?:haven't|have\s+not|didn't|did\s+not)\s+(?:run|execute|verify|test)|"
+    r"\b(?:unverified|(?<!previously\s)(?<!formerly\s)untested|not\s+(?:yet\s+)?(?:verified|tested|run(?!\s+into))|"
+    r"(?:haven't|have\s+not|didn't|did\s+not)\s+(?:run(?!\s+into)|execute|verify|test)|"
     r"without\s+running\s+(?:the\s+)?tests?)\b|"
     r"(?:尚未|还未|还没|未)(?:运行|跑|执行|完成)?(?:测试|验证|单测|检查)",
     re.I,
@@ -129,7 +130,8 @@ _BENIGN_ADJ_NOUN_RE = re.compile(
     r"(?:(?:the|these|those|all|both)\s+)?"
     r"(?:(?:previously|formerly|earlier|originally|once)\s+)?"
     r"(?:(?:[1-9]\d*|one|two|three|four|five|six|seven|eight|nine|ten)\s+)?"
-    r"(?:failing|broken|flaky|buggy|crashing)\s+([a-z0-9_-]+)\b",
+    r"(?:failing|broken|flaky|buggy|crashing)\s+([a-z0-9_-]+)\b|"
+    r"\b(fixed|resolved|repaired|addressed)\s+(?:the\s+|a\s+|an\s+|this\s+|that\s+)?(?:crash|error|errors|failure|failures|bug|issue)\b",
     re.I,
 )
 _ZERO_FAIL_RE = re.compile(
@@ -200,7 +202,7 @@ def _strip_non_prose(text: str) -> str:
 
 
 def _normalize_benign_fail(text: str) -> str:
-    s = _BENIGN_ADJ_NOUN_RE.sub(r"\1 \2", text)
+    s = _BENIGN_ADJ_NOUN_RE.sub(lambda m: f"{m.group(1)} {m.group(2)}" if m.group(1) else f"{m.group(3)} item", text)
     return _ZERO_FAIL_RE.sub(" ", s)
 
 
@@ -209,10 +211,10 @@ def _is_question_ending(text: str) -> bool:
     return bool(lines) and lines[-1].rstrip(" )]}'\"").endswith(("?", "？"))
 
 
-def _has_claim(text: str, pattern: re.Pattern[str]) -> bool:
+def _has_claim(text: str, pattern: re.Pattern[str], *, honor_unverified: bool = True) -> bool:
     if not text or not text.strip():
         return False
-    if _UNVERIFIED_DISCLAIMER_RE.search(text):
+    if honor_unverified and _UNVERIFIED_DISCLAIMER_RE.search(text):
         return False
     cleaned = _strip_non_prose(text)
     for raw_s in _SENT_SPLIT_RE.split(cleaned):
@@ -772,11 +774,15 @@ def _scan_turn(entries: list[dict], cwd: Path, repo_root: Path) -> dict[str, obj
 
     failed_ids: set[str] = set()
     denied_ids: set[str] = set()
+    bg_ids: set[str] = set()
     for kind, txt, is_fail, cid in turn_events:
         if kind == "result" and cid and is_fail:
             failed_ids.add(cid)
-            if DENIED_OUTPUT_RE.search(str(txt or "")):
+            res_s = str(txt or "")
+            if DENIED_OUTPUT_RE.search(res_s):
                 denied_ids.add(cid)
+            if BG_OUTPUT_RE.search(res_s):
+                bg_ids.add(cid)
 
     had_tool_calls = False
     edited_code: set[str] = set()
@@ -833,14 +839,19 @@ def _scan_turn(entries: list[dict], cwd: Path, repo_root: Path) -> dict[str, obj
             edited_code.update(code_hits)
             last_code_edit_idx = idx
 
-        # Failed verifier invalidates earlier passing verifiers (e.g. unit passed, integration failed!)
+        # Failed verifier invalidates earlier passing verifiers (background launches count as unverified, NOT failed!)
         if failed:
-            if tname in EXEC_TOOLS:
-                f_cmd = command_of(parsed) or ""
-                if _is_verification_cmd(f_cmd):
+            is_bg_launch = bool(
+                (cid and cid in bg_ids)
+                or (isinstance(parsed, dict) and is_truthy(parsed.get("run_in_background")))
+            )
+            if not is_bg_launch:
+                if tname in EXEC_TOOLS:
+                    f_cmd = command_of(parsed) or ""
+                    if _is_verification_cmd(f_cmd):
+                        last_failing_verif_idx = idx
+                elif is_mcp_run_checks(tname):
                     last_failing_verif_idx = idx
-            elif is_mcp_run_checks(tname):
-                last_failing_verif_idx = idx
             continue
 
         # 2. Track passing verification commands, post-verify tools & spec CLI calls
@@ -948,22 +959,22 @@ def _verification_block_reason(
     """Deterministic turn-state verification gate (high-frequency prose checks only; no open-ended NLP)."""
     has_unverified = bool(_UNVERIFIED_DISCLAIMER_RE.search(txt))
     is_q = _is_question_ending(txt)
-    claims_verif = claims_verification(txt)
+    claims_verif = _has_claim(txt, _VERIFICATION_CLAIM_RE, honor_unverified=False)
     claims_gen = claims_success(txt)
 
-    # 1. A verifier actually ran and FAILED later in this turn:
-    #    Allow honest failure reports by default; block only direct test-pass/readiness lies or bare unacknowledged "Done."
+    # 1. A verifier actually ran at/after the last edit and FAILED:
+    #    Allow honest failure reports / `?` / `unverified` by default; block direct pass/readiness lies OR unacknowledged replies
     if later_verif_failed:
-        if claims_verif or (claims_gen and not _acknowledges_failure(txt)):
+        if claims_verif or not (_acknowledges_failure(txt) or has_unverified or is_q):
             return (
-                "A verification command failed later in this turn, so claiming completion or passing tests is inaccurate. "
+                "A verification command failed later in this turn, so stopping without reporting the failure is inaccurate. "
                 "Fix the failure and re-run verification, or report the failure explicitly."
             )
         return None
 
     # 2. Code changed AFTER a passing verifier in this turn -> deterministic default block unless unverified or pure `?`
     if post_verif_changed:
-        if has_unverified or (is_q and not claims_verif):
+        if (has_unverified or is_q) and not claims_verif:
             return None
         sample = ", ".join(sorted(post_verif_changed)[:5])
         return (
@@ -972,9 +983,9 @@ def _verification_block_reason(
         )
 
     # 3. Verifiable code edited in THIS turn with NO verifier after the last edit -> deterministic default block
-    #    (only 2 explicit opt-outs: `unverified` disclosure, or pausing with a `?` question without claiming tests pass)
+    #    (only 2 explicit opt-outs: `unverified` disclosure or `?` question, NEVER alongside a test-pass claim!)
     if turn_unverified:
-        if has_unverified or (is_q and not claims_verif):
+        if (has_unverified or is_q) and not claims_verif:
             return None
         sample = ", ".join(sorted(edited_code)[:5])
         return (
@@ -984,7 +995,7 @@ def _verification_block_reason(
 
     # 4. Earlier turn left unverified dirty code on disk -> block high-frequency completion/pass claims
     if pending_still_dirty:
-        if claims_gen and not has_unverified:
+        if claims_verif or (claims_gen and not has_unverified):
             sample = ", ".join(sorted(pending_still_dirty)[:5])
             return (
                 f"Earlier unverified code edits ({sample}) are still modified on disk without a passing verification run. "
@@ -994,7 +1005,7 @@ def _verification_block_reason(
 
     # 5. Clean turn (no code edits): allow docs/Q&A/recaps freely; block only unbacked explicit test-pass claims
     if not edited_code and last_verif < 0 and not prev_verified_still_valid and not ran_spec_check:
-        if _claims_test_run(txt):
+        if _has_claim(txt, _TEST_RUN_CLAIM_RE, honor_unverified=False):
             return (
                 "You claimed tests/checks passed without running a verification command in this turn. "
                 "Run the verification command and report what ran, or state explicitly that it is unverified."
@@ -1017,8 +1028,8 @@ def should_block(entries: list[dict], final_text: str | None = None, cwd: str | 
     last_edit = int(st["last_code_edit_idx"])
     last_verif = int(st["last_passing_verif_idx"])
     last_fail_v = int(st["last_failing_verif_idx"])
-    later_failed = last_fail_v > last_verif
-    ran_passing = last_verif >= 0 and not later_failed and last_edit <= last_verif
+    later_failed = last_fail_v > last_verif and last_fail_v >= last_edit
+    ran_passing = last_verif >= 0 and last_verif > last_fail_v and last_edit <= last_verif
     return _verification_block_reason(
         txt,
         edited_code=edited_code,
@@ -1367,8 +1378,8 @@ def main() -> int:
         skey = session_state_key(verif_root, sid) if sid else ""
         srec = read_state(skey) if skey else {}
         post_verif_changed = _post_verify_changed_code(verif_root, srec, st) if last_verif >= 0 else set()
-        later_verif_failed = last_fail_verif > last_verif
-        ran_passing_verif = last_verif >= 0 and not later_verif_failed and not post_verif_changed and last_edit <= last_verif
+        later_verif_failed = last_fail_verif > last_verif and last_fail_verif >= last_edit
+        ran_passing_verif = last_verif >= 0 and last_verif > last_fail_verif and not post_verif_changed and last_edit <= last_verif
         turn_unverified = bool(edited_code) and not ran_passing_verif
 
         # Check whether a prior turn's passing verification STILL covers current disk code (recap turns!)
@@ -1409,6 +1420,8 @@ def main() -> int:
                         }) or True
                     ),
                 )
+            elif later_verif_failed:
+                update_state(skey, lambda d: (d.update({"last_verified_state": None}) or True))
 
         if is_retry:
             if is_agy:

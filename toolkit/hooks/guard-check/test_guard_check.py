@@ -637,33 +637,52 @@ class GuardCheckV2Tests(unittest.TestCase):
                 "cat <<'END OF'\nhi\nEND OF\ngit add -A",
                 "docker compose down --volumes=true",
                 "docker compose -p run down -v",
+                "docker compose --progress plain down -v",
+                "docker -H ssh://h compose down -v",
+                "docker compose --ansi never down -v",
+                "docker compose --parallel 4 down -v",
+                "docker -l debug compose down -v",
+                "docker --log-level debug compose down -v",
             ):
                 r = _run_hook({"hook_event_name": "PreToolUse", "cwd": str(repo), "session_id": "sr4", "turn_id": "t1", "tool_name": "Bash", "tool_input": {"command": bad_cmd}}, repo, env)
                 self.assertTrue(_is_denied(r), f"Round-4 must-block escaped `{bad_cmd}`: {r}")
 
-            # Opus P1-2: docs and tests matching structural keywords (`docs/schema.md`, `tests/fixtures/seed.sql`, `tests/schema.py`) MUST be allowed even with no active change!
+            # Opus P1-2 + P1-3: docs and test DIRS allowed; real structural files with `_test` or `build/` STILL blocked!
             repo_t0 = td / "r7_t0_docs_tests"
             _setup_managed_repo(repo_t0, env)
             for ok_doc_or_test in ("docs/schema.md", "docs/migrations/v2.md", "tests/fixtures/seed.sql", "tests/schema.py"):
                 r_dt = _run_hook({"hook_event_name": "PreToolUse", "cwd": str(repo_t0), "session_id": "sdt", "turn_id": "t1", "tool_name": "Write", "tool_input": {"file_path": ok_doc_or_test, "content": "x"}}, repo_t0, env)
                 self.assertFalse(_is_denied(r_dt), f"Doc/test `{ok_doc_or_test}` denied as structural: {r_dt}")
-            # Real structural files remain blocked under Tier 0!
-            for bad_struct in ("migrations/001_init.sql", "prisma/schema.prisma"):
+            for bad_struct in (
+                "migrations/001_init.sql",
+                "migrations/002_add_load_test.sql",
+                "prisma/schema.prisma",
+                ".github/workflows/e2e_test.yml",
+                "build/package/Dockerfile",
+                "infra/build/main.tf",
+            ):
                 r_st = _run_hook({"hook_event_name": "PreToolUse", "cwd": str(repo_t0), "session_id": "sdt", "turn_id": "t1", "tool_name": "Write", "tool_input": {"file_path": bad_struct, "content": "x"}}, repo_t0, env)
                 self.assertTrue(_is_denied(r_st), f"Real structural `{bad_struct}` bypassed Tier 0: {r_st}")
 
-            # Opus P2 #2: `legacy_unscoped: true` change without File Plan allows non-structural prod edits while still guarding structural boundaries!
+            # Opus P2 #2 + P2-3: uncommitted `legacy_unscoped: true` denied; committed `legacy_unscoped: true` alone allows non-structural edits,
+            # while a normal scoped change beside it STILL enforces its File Plan!
             repo_leg = td / "r7_legacy"
             _setup_managed_repo(repo_leg, env)
             _write_change(repo_leg, "c-leg", checked=True, file_plan="")
             (repo_leg / "specs/changes/c-leg/tasks.md").write_text("## 1. Impl\n- [ ] 1.1 Fix [REQ-AUTH-002] — verify: unittest\n", encoding="utf-8")
             (repo_leg / "specs/changes/c-leg/.openspec.yaml").write_text("schema: spec-driven\nphase: implementing\nlegacy_unscoped: true\n", encoding="utf-8")
+            r_leg_uncomm = _run_hook({"hook_event_name": "PreToolUse", "cwd": str(repo_leg), "session_id": "sleg0", "turn_id": "t1", "tool_name": "Edit", "tool_input": {"file_path": "src/app.py"}}, repo_leg, env)
+            self.assertTrue(_is_denied(r_leg_uncomm), f"Uncommitted self-stamped legacy_unscoped bypassed File Plan: {r_leg_uncomm}")
             subprocess.run(["git", "add", "specs/changes/c-leg"], cwd=repo_leg, env=env, check=True)
             subprocess.run(["git", "commit", "-qm", "legacy change"], cwd=repo_leg, env=env, check=True)
             r_leg_ok = _run_hook({"hook_event_name": "PreToolUse", "cwd": str(repo_leg), "session_id": "sleg", "turn_id": "t1", "tool_name": "Edit", "tool_input": {"file_path": "src/app.py"}}, repo_leg, env)
-            self.assertFalse(_is_denied(r_leg_ok), f"legacy_unscoped non-structural edit denied: {r_leg_ok}")
+            self.assertFalse(_is_denied(r_leg_ok), f"Committed legacy_unscoped non-structural edit denied: {r_leg_ok}")
             r_leg_st = _run_hook({"hook_event_name": "PreToolUse", "cwd": str(repo_leg), "session_id": "sleg", "turn_id": "t1", "tool_name": "Write", "tool_input": {"file_path": "migrations/001.sql", "content": "x"}}, repo_leg, env)
             self.assertTrue(_is_denied(r_leg_st), f"legacy_unscoped structural boundary bypassed: {r_leg_st}")
+            # Adding a normal scoped change beside `c-leg` restores File Plan enforcement for out-of-plan edits!
+            _write_change(repo_leg, "c-scoped", checked=True, file_plan="- [Modify] `src/app.py`")
+            r_leg_mix = _run_hook({"hook_event_name": "PreToolUse", "cwd": str(repo_leg), "session_id": "sleg2", "turn_id": "t1", "tool_name": "Edit", "tool_input": {"file_path": "src/other.py"}}, repo_leg, env)
+            self.assertTrue(_is_denied(r_leg_mix), f"legacy_unscoped disabled File Plan of sibling scoped change: {r_leg_mix}")
 
             # Opus P2 #6: Git checkout folder literally named `specs` STILL enforces spec gates!
             named_specs = td / "specs"

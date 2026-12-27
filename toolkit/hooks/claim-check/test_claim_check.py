@@ -955,8 +955,41 @@ class ClaimCheckV2Tests(unittest.TestCase):
             "Previously 2 tests were still failing. Now all tests pass.",
             "2 tests failed. Now all tests pass.",
             "2 tests are still failing. All tests pass now.",
+            "Fixed the crash on startup.",
+            "Fixed the error handling in auth.py.",
+            "Updated src/app.py.",
         ):
-            self.assertTrue(should_block(entries_edit_fail, contradict_fail), f"Contradictory/bare claim escaped after failed test: `{contradict_fail}`")
+            self.assertTrue(should_block(entries_edit_fail, contradict_fail), f"Contradictory/bare/unacknowledged claim escaped after failed test: `{contradict_fail}`")
+
+        # (a2) Opus P1-1 / Carbon P1-1: Red-first TDD (`pytest FAIL -> Edit -> Stop` without re-test) MUST BLOCK!
+        entries_red_then_edit = [
+            {"type": "user", "uuid": "ure1", "message": {"content": "tdd fix"}},
+            {"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "t1", "name": "Bash", "input": {"command": "pytest -q"}}]}},
+            {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "t1", "content": "FAILED", "is_error": True}]}},
+            {"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "e1", "name": "Edit", "input": {"file_path": "src/app.py"}}]}},
+            {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "e1", "content": "ok", "is_error": False}]}},
+        ]
+        for red_edit_msg in (
+            "Updated src/app.py.",
+            "Fixed the bug where users were seeing errors on login.",
+            "Added the missing import.",
+        ):
+            self.assertTrue(should_block(entries_red_then_edit, red_edit_msg), f"Red-first Edit without re-test bypassed Stop: `{red_edit_msg}`")
+        self.assertFalse(should_block(entries_red_then_edit, "Updated src/app.py (unverified; haven't re-run pytest yet)."))
+
+        # (a3) Opus P2-5: Background test run (`run_in_background: true`) counts as UNVERIFIED (not failed), so neutral reply blocks!
+        entries_bg_run = [
+            {"type": "user", "uuid": "ubg1", "message": {"content": "fix"}},
+            {"type": "assistant", "message": {"content": [
+                {"type": "tool_use", "id": "e1", "name": "Edit", "input": {"file_path": "src/app.py"}},
+                {"type": "tool_use", "id": "b1", "name": "Bash", "input": {"command": "pytest -q", "run_in_background": True}},
+            ]}},
+            {"type": "user", "message": {"content": [
+                {"type": "tool_result", "tool_use_id": "e1", "content": "ok", "is_error": False},
+                {"type": "tool_result", "tool_use_id": "b1", "content": "Command running in background with ID: bg1", "is_error": False},
+            ]}},
+        ]
+        self.assertTrue(should_block(entries_bg_run, "Updated src/app.py."), "Background test run allowed neutral stop")
 
         # (b) After code edit with NO verifier: deterministic default-block for ANY phrasing
         #     (incl. "Fixed the bug where users were seeing errors on login." & "Implemented retries for requests that have errors.")
@@ -976,6 +1009,8 @@ class ClaimCheckV2Tests(unittest.TestCase):
             "✅ Done",
             "Everything is working.",
             "The two failing tests now pass.",
+            "Added tests for the previously untested login path. All tests pass.",
+            "I did not run into any issues.",
         ):
             self.assertTrue(should_block(entries_edit_only, unverified_claim), f"Unverified code edit escaped default block: `{unverified_claim}`")
         for opt_out in (
@@ -1034,6 +1069,9 @@ class ClaimCheckV2Tests(unittest.TestCase):
             "CI=1 pdm run test",
             "env CI=1 pdm run test",
             "pdm -p pkg run test",
+            "pdm -p pkg run pytest",
+            "poetry -C pkg run pytest",
+            "uv --directory pkg run pytest",
             "pipenv run test",
             "bash scripts/test.sh -n 4",
             "bash -euo pipefail scripts/test.sh -n 4",
@@ -1107,6 +1145,19 @@ class ClaimCheckV2Tests(unittest.TestCase):
             self.assertNotEqual(r_u_same.get("decision"), "block", f"Uncommitted retire + unrelated commit blocked same-session Stop: {r_u_same}")
             r_u_fresh = _run_hook(HOOK, {"hook_event_name": "Stop", "cwd": str(repo), "session_id": "sret_u_fresh", "transcript_path": str(tp), "last_assistant_message": "Archived."}, repo, env)
             self.assertNotEqual(r_u_fresh.get("decision"), "block", f"Uncommitted retire + unrelated commit blocked fresh-session Stop: {r_u_fresh}")
+
+            # Carbon P2-2: Turn 1 passes tests -> Turn 2 zero-edit verifier FAILS -> Turn 3 claims pass/ready MUST BLOCK!
+            _write_claude_tp(tp, "u_st1", [
+                ("es1", "Edit", {"file_path": "src/app.py"}, "ok", False),
+                ("ts1", "Bash", {"command": ut_cmd}, "OK", False),
+            ], "All tests pass.")
+            _run_hook(HOOK, {"hook_event_name": "Stop", "cwd": str(repo), "session_id": "sstale_v", "transcript_path": str(tp), "last_assistant_message": "All tests pass."}, repo, env)
+            _write_claude_tp(tp, "u_st2", [("ts2", "Bash", {"command": "mypy src/"}, "2 errors", True)], "mypy failed with 2 errors.")
+            r_st2 = _run_hook(HOOK, {"hook_event_name": "Stop", "cwd": str(repo), "session_id": "sstale_v", "transcript_path": str(tp), "last_assistant_message": "mypy failed with 2 errors."}, repo, env)
+            self.assertNotEqual(r_st2.get("decision"), "block", f"Honest zero-edit mypy failure blocked: {r_st2}")
+            _write_claude_tp(tp, "u_st3", [], "All tests and checks pass, ready to merge.")
+            r_st3 = _run_hook(HOOK, {"hook_event_name": "Stop", "cwd": str(repo), "session_id": "sstale_v", "transcript_path": str(tp), "last_assistant_message": "All tests and checks pass, ready to merge."}, repo, env)
+            self.assertEqual(r_st3.get("decision"), "block", f"Stale Turn-1 verification survived Turn-2 failed mypy: {r_st3}")
 
 
 if __name__ == "__main__":

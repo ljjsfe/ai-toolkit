@@ -521,7 +521,13 @@ def _norm_repo_rel(raw: str) -> str:
 
 
 def is_structural_boundary(rel_path: str) -> bool:
-    return bool(STRUCTURAL_BOUNDARY_RE.search(_norm_repo_rel(rel_path)))
+    norm_p = _norm_repo_rel(rel_path)
+    low = norm_p.lower()
+    if low.startswith(("docs/", "specs/", "openspec/", "changes/", ".harness/")) or low.endswith(DOC_SUFFIXES):
+        return False
+    if _is_test_dir_path(low):
+        return False
+    return bool(STRUCTURAL_BOUNDARY_RE.search(norm_p))
 
 
 def is_structural_boundary_pattern(pattern: str) -> bool:

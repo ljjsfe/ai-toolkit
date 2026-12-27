@@ -9,7 +9,7 @@ Turn-scoped deterministic enforcement (Python 3.9+ stdlib only):
       * Archive immutability (`changes/archive/`) & pre-archive DEC/ESCALATE check
       * H1 living-spec protection (never delete without `--retire`; never direct-edit with active changes)
       * Tier 0 (1 non-structural prod file) vs Tier 1 (approved change + `spec_check.validate_change` + File Plan)
-      * Pure docs/tests/specs/config edits are NEVER blocked
+      * Pure docs/tests/specs/manifests-and-lockfiles edits are NEVER blocked
   - SessionStart: offline `version.json` core-digest check + 1-line active-change HUD.
 """
 from __future__ import annotations
@@ -79,6 +79,7 @@ from _harness_git import (  # noqa: E402
     git_code_state,
     git_dirty_paths,
     git_file_exists_in_head,
+    git_show_text,
     proposal_approved_by_prior_git_commit,
 )
 from _harness_shell import (  # noqa: E402
@@ -514,8 +515,14 @@ def _check_spec_managed(
                 except Exception:
                     fp_mode = ""
             if fp_mode == "disabled_legacy":
-                has_legacy_unscoped = True
-                continue
+                # Agents must never self-stamp `legacy_unscoped: true` uncommitted; require HEAD commitment in Git repos
+                rel_meta = resolve_rel(str(ch / ".openspec.yaml"), repo_root, repo_root)
+                head_meta = git_show_text(repo_root, "HEAD", rel_meta) if (rel_meta and find_git_worktree_root(repo_root) is not None) else None
+                is_stock = bool(mod is not None and hasattr(mod, "is_legacy_stock_openspec") and mod.is_legacy_stock_openspec(ch, repo_root))
+                meta_committed = is_stock or (head_meta is not None and "legacy_unscoped: true" in head_meta) or (find_git_worktree_root(repo_root) is None)
+                if meta_committed:
+                    has_legacy_unscoped = True
+                    continue
             block_reasons.append(f"`changes/{ch.name}/tasks.md` has no `## File Plan` entries")
             continue
         approved_plans.append((ch, pats))
@@ -527,7 +534,8 @@ def _check_spec_managed(
     for rel in prod_targets:
         if any(file_plan_matches(rel, pats) for _, pats in approved_plans):
             continue
-        if has_legacy_unscoped and not is_structural_boundary(rel):
+        # Only allow unscoped legacy edits when NO scoped change with a File Plan is active alongside it
+        if has_legacy_unscoped and not approved_plans and not is_structural_boundary(rel):
             continue
         slugs = ", ".join(f"`changes/{c.name}/`" for c, _ in approved_plans) or ", ".join(f"`changes/{c.name}/`" for c in active)
         return _deny(
