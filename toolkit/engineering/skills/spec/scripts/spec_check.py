@@ -523,9 +523,17 @@ def _norm_repo_rel(raw: str) -> str:
 def is_structural_boundary(rel_path: str) -> bool:
     norm_p = _norm_repo_rel(rel_path)
     low = norm_p.lower()
-    if low.startswith(("docs/", "specs/", "openspec/", "changes/", ".harness/")) or low.endswith(DOC_SUFFIXES):
+    base = posixpath.basename(low)
+    parts = [p for p in low.split("/")[:-1] if p]
+    if low.startswith(("docs/", "specs/", "openspec/", "changes/", ".harness/")) or any(
+        p in ("dist", "out", "target", "coverage", "playwright-report", "test-results") for p in parts
+    ):
         return False
-    if _is_test_dir_path(low):
+    if low.endswith(DOC_SUFFIXES) or low.endswith(_UNTRACKED_MEDIA_TEST_SUFFIXES):
+        return False
+    if low.endswith(".txt") and base not in ("requirements.txt", "cmakelists.txt", "robots.txt", "humans.txt") and not base.startswith("requirements"):
+        return False
+    if _is_test_dir_path(low) or re.search(r"(?:^|/)(?:schema\.(?:test|spec)\.[^/]+|test_schema\.[^/]+|schema_test\.[^/]+)$", low):
         return False
     return bool(STRUCTURAL_BOUNDARY_RE.search(norm_p))
 
@@ -1004,12 +1012,22 @@ def is_grandfathered_change(
     repo_root: Path | None = None,
     meta_written_by_agent: bool = False,
 ) -> bool:
-    """Clean grandfathering (no magic dates): legacy stock OpenSpec OR human-marked `legacy_unscoped: true`."""
+    """Clean grandfathering (no magic dates): legacy stock OpenSpec OR human-marked `legacy_unscoped: true` (committed in Git HEAD)."""
     if is_legacy_stock_openspec(change, repo_root):
         return True
     if meta_written_by_agent:
         return False
-    return parse_change_meta(change).get("legacy_unscoped") is True
+    if parse_change_meta(change).get("legacy_unscoped") is not True:
+        return False
+    # In Git worktrees, require `legacy_unscoped: true` to be committed in HEAD so uncommitted agent stamps never bypass File Plan!
+    probe_dir = repo_root if (repo_root is not None and repo_root.is_dir()) else change.parent
+    git_top = _git_output(probe_dir, ["rev-parse", "--show-toplevel"])
+    if git_top:
+        head_meta = _git_show_head_file(change / ".openspec.yaml")
+        if head_meta is None:
+            return False
+        return bool(re.search(r"^\s*legacy_unscoped\s*:\s*['\"]?true['\"]?\s*(?:#.*)?$", head_meta, re.I | re.M))
+    return True
 
 
 def _count_change_tasks(change: Path) -> tuple[int, int]:
@@ -3115,11 +3133,12 @@ def drift_report(change: Path, specs_root: Path | None = None, git_base: str | N
             prod_changed = [p for p in non_spec_changed if is_production_source(p, allow_companion_configs=True, repo_root=scope_root)]
             struct_changed = [p for p in non_spec_changed if is_structural_boundary(p)]
             grandfathered = fp_mode == "disabled_legacy"
-            if not grandfathered and (len(prod_changed) >= 2 or bool(struct_changed)):
-                sample = ", ".join(sorted(set(prod_changed) | set(struct_changed))[:5])
+            if bool(struct_changed) or (not grandfathered and len(prod_changed) >= 2):
+                offenders = sorted(set(struct_changed) if grandfathered else (set(prod_changed) | set(struct_changed)))
+                sample = ", ".join(offenders[:5])
                 findings.append(
                     f"MISSING_FILE_PLAN: no [Create|Modify|Delete] File Plan declared, but "
-                    f"{len(set(prod_changed) | set(struct_changed))} production/structural file(s) changed vs "
+                    f"{len(offenders)} production/structural file(s) changed vs "
                     f"{eff_base} ({sample}); add a ## File Plan section"
                 )
         else:

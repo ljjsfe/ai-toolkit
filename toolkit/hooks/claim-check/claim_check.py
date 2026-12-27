@@ -106,7 +106,7 @@ _MD_EMPH_RE = re.compile(r"\*\*|__")
 _SENT_SPLIT_RE = re.compile(r"(?<=[.!?。！？])\s+|\n+")
 
 _UNVERIFIED_DISCLAIMER_RE = re.compile(
-    r"\b(?:unverified|(?<!previously\s)(?<!formerly\s)untested|not\s+(?:yet\s+)?(?:verified|tested|run(?!\s+into))|"
+    r"\b(?:unverified|(?<!the\s)(?<!this\s)(?<!that\s)(?<!previously\s)(?<!formerly\s)untested|not\s+(?:yet\s+)?(?:verified|tested|run(?!\s+into))|"
     r"(?:haven't|have\s+not|didn't|did\s+not)\s+(?:run(?!\s+into)|execute|verify|test)|"
     r"without\s+running\s+(?:the\s+)?tests?)\b|"
     r"(?:尚未|还未|还没|未)(?:运行|跑|执行|完成)?(?:测试|验证|单测|检查)",
@@ -131,7 +131,8 @@ _BENIGN_ADJ_NOUN_RE = re.compile(
     r"(?:(?:previously|formerly|earlier|originally|once)\s+)?"
     r"(?:(?:[1-9]\d*|one|two|three|four|five|six|seven|eight|nine|ten)\s+)?"
     r"(?:failing|broken|flaky|buggy|crashing)\s+([a-z0-9_-]+)\b|"
-    r"\b(fixed|resolved|repaired|addressed)\s+(?:the\s+|a\s+|an\s+|this\s+|that\s+)?(?:crash|error|errors|failure|failures|bug|issue)\b",
+    r"\b(fixed|resolved|repaired|addressed|added|implemented|updated|improved)\s+"
+    r"(?:the\s+|a\s+|an\s+|this\s+|that\s+)?(?:error\s+handling|crash|error|errors|failure|failures|bug|issue)\b",
     re.I,
 )
 _ZERO_FAIL_RE = re.compile(
@@ -155,6 +156,18 @@ _ANY_FAILURE_SIGNAL_RE = re.compile(
     r"doesn't|does\s+not|didn't|did\s+not|don't|do\s+not|couldn't|could\s+not|can't|cannot|won't|unable|"
     r"not\s+(?:pass|work|compil|build|fix)[a-z]*|still|block(?:ed|ing)|exited|non[- ]zero|unverified|untested)\b|"
     r"(?:失败|报错|挂了|未通过|不通过|出错|未能|无法|仍有|还有|尚未|未验证)",
+    re.I,
+)
+_SCOPED_PASS_PREFIX_RE = re.compile(
+    r"^\s*(?:[-*•]\s*)?(?:unit|integration|e2e|smoke|lint(?:er|ing)?|typecheck|mypy|ruff|tsc|build|compile)\b",
+    re.I,
+)
+_BLANKET_PASS_CLAIM_RE = re.compile(
+    r"\b(?:(?:all\s+)?tests?\s+(?:are\s+|have\s+|all\s+|now\s+){0,2}(?:pass(?:ed|es|ing)?|green|clean)|"
+    r"everything\s+pass(?:es|ed)|"
+    r"test\s+suite\s+(?:is\s+|has\s+|now\s+){0,2}(?:pass(?:ed|es|ing)?|green)|"
+    r"verified\s+(?:that|locally|passing|clean|end[- ]to[- ]end))\b|"
+    r"(?:测试|校验|检查)(?:已|全部|均)?(?:通过|绿灯|成功)|已验证通过",
     re.I,
 )
 _TEST_RUN_CLAIM_RE = re.compile(
@@ -211,7 +224,7 @@ def _is_question_ending(text: str) -> bool:
     return bool(lines) and lines[-1].rstrip(" )]}'\"").endswith(("?", "？"))
 
 
-def _has_claim(text: str, pattern: re.Pattern[str], *, honor_unverified: bool = True) -> bool:
+def _has_claim(text: str, pattern: re.Pattern[str], *, honor_unverified: bool = True, skip_scoped_sents: bool = False) -> bool:
     if not text or not text.strip():
         return False
     if honor_unverified and _UNVERIFIED_DISCLAIMER_RE.search(text):
@@ -223,6 +236,8 @@ def _has_claim(text: str, pattern: re.Pattern[str], *, honor_unverified: bool = 
             continue
         if _ADVISORY_OR_COND_RE.match(s):
             continue
+        if skip_scoped_sents and _SCOPED_PASS_PREFIX_RE.match(s):
+            continue
         ns = _normalize_benign_fail(s)
         tail_fail_pos = max((tm.start() for tm in _TAIL_FAIL_RE.finditer(ns)), default=-1)
         for m in pattern.finditer(ns):
@@ -230,7 +245,7 @@ def _has_claim(text: str, pattern: re.Pattern[str], *, honor_unverified: bool = 
                 continue
             prefix = ns[: m.start()]
             # Restrict negation & conditional lookback to the current clause (after last comma/semicolon)
-            clause_start = max(prefix.rfind(","), prefix.rfind(";"), prefix.rfind("，"), prefix.rfind("；")) + 1
+            clause_start = max(prefix.rfind(","), prefix.rfind(";"), prefix.rfind("—"), prefix.rfind("–"), prefix.rfind("，"), prefix.rfind("；")) + 1
             cl_prefix = prefix[clause_start:]
             if _ADVISORY_OR_COND_RE.match(cl_prefix) or _SUBORDINATE_COND_RE.search(cl_prefix):
                 continue
@@ -333,9 +348,9 @@ _DOCKER_VALUE_FLAGS = frozenset({
     "--project-name", "--project-directory", "--profile",
 })
 _UNIVERSAL_NON_VERIFY_FLAGS = frozenset({
-    "--version", "--help", "-h", "--dry-run", "--collect-only", "--co", "--list",
+    "--version", "--help", "-h", "--dry-run", "--just-print", "--recon", "--collect-only", "--co", "--list",
     "--list-tests", "--listTests", "--fixtures", "--fixtures-per-test", "--markers",
-    "--setup-plan", "--show-config", "--showConfig", "--print-config",
+    "--setup-plan", "--show-config", "--showConfig", "--print-config", "--no-run",
     "--exit-zero", "--clearCache", "--init",
 })
 _DRYRUN_N_PROGS = frozenset({"make", "just", "ninja", "npm", "pnpm", "yarn"})
@@ -408,6 +423,8 @@ def _is_verification_segment(seg: str) -> bool:
         tpos = _extract_pos_skip_flags(rest, _PKG_VALUE_FLAGS)
         if any(a in ("-l", "--listenvs", "--list-all") for a in rest) or (tpos and tpos[0] == "list"):
             return False
+    if prog == "ctest" and any(a in ("-N", "--show-only") for a in rest):
+        return False
     if prog in _DIRECT_VERIFIERS:
         return True
     if prog in ("black", "isort", "prettier"):
@@ -484,6 +501,8 @@ def _is_verification_segment(seg: str) -> bool:
             pos = pos[1:]
         return any(_token_matches_verify_word(a, _PKG_VERIFY_SUBCMDS) for a in pos)
     if prog in ("go", "cargo", "flutter", "dart", "deno"):
+        if prog == "go" and any(a == "-list" or a.startswith("-list=") for a in rest):
+            return False
         pos = _extract_pos_skip_flags(rest, _PKG_VALUE_FLAGS)
         if not pos:
             return False
@@ -507,6 +526,8 @@ def _is_verification_segment(seg: str) -> bool:
             idx_t = rest.index(pos[0]) if pos[0] in rest else 0
             return _is_verification_segment(" ".join(shlex.quote(a) for a in rest[idx_t:]))
         is_jvm = prog in ("mvn", "gradle", "gradlew")
+        if is_jvm and any(a in ("-DskipTests", "-DskipTests=true", "-Dmaven.test.skip=true", "-Dmaven.test.skip") for a in rest):
+            return False
         is_make = prog in ("make", "just", "task")
         if not is_jvm and not is_make and low_pos[0] in _PKG_NON_VERIFY_LEADS:
             return False
@@ -774,15 +795,21 @@ def _scan_turn(entries: list[dict], cwd: Path, repo_root: Path) -> dict[str, obj
 
     failed_ids: set[str] = set()
     denied_ids: set[str] = set()
-    bg_ids: set[str] = set()
+    bg_ids: dict[str, str] = {}
+    still_running_poll_ids: set[str] = set()
     for kind, txt, is_fail, cid in turn_events:
-        if kind == "result" and cid and is_fail:
-            failed_ids.add(cid)
+        if kind == "result" and cid:
             res_s = str(txt or "")
-            if DENIED_OUTPUT_RE.search(res_s):
-                denied_ids.add(cid)
-            if BG_OUTPUT_RE.search(res_s):
-                bg_ids.add(cid)
+            if is_fail:
+                failed_ids.add(cid)
+                if DENIED_OUTPUT_RE.search(res_s):
+                    denied_ids.add(cid)
+                m_bg = BG_OUTPUT_RE.search(res_s)
+                if m_bg:
+                    bg_tok = m_bg.group("codex_id") or m_bg.group("claude_id") or m_bg.group("agy_id") or "__last__"
+                    bg_ids[cid] = bg_tok.rstrip(".,;:)")
+            elif re.search(r"(?:^|\n)\s*Status\s*:\s*running\b", res_s, re.I) and not re.search(r"exited\s+with\s+code\s+0\b", res_s, re.I):
+                still_running_poll_ids.add(cid)
 
     had_tool_calls = False
     edited_code: set[str] = set()
@@ -795,6 +822,7 @@ def _scan_turn(entries: list[dict], cwd: Path, repo_root: Path) -> dict[str, obj
     last_verif_had_pre_mutator = False
     last_verif_was_shell = False
     post_verif_tools: list[tuple[str, str, str]] = []  # (cid, cmd_hash, raw_cmd)
+    bg_verif_launches: dict[str, tuple[int, bool, str, str]] = {}  # bg_id -> (launch_idx, pre_mut, cmd_hash, launch_cid)
     ran_spec_check = False
     ran_merge_write = False
     ran_merge_retire = False
@@ -804,9 +832,25 @@ def _scan_turn(entries: list[dict], cwd: Path, repo_root: Path) -> dict[str, obj
     archive_mv_dests: list[Path] = []
     last_text = ""
 
+    _BG_POLL_TOOLS = frozenset({"write_stdin", "TaskOutput", "BashOutput", "command_status", "manage_task"})
+
     for idx, (kind, a, b, cid) in enumerate(turn_events):
         if kind == "text":
             last_text = str(a)
+            continue
+        if kind == "bg_done":
+            launch = bg_verif_launches.get(cid or "") or bg_verif_launches.get("__last__")
+            if launch is not None:
+                l_idx, l_pre, l_hash, l_cid = launch
+                if bool(b):
+                    last_failing_verif_idx = max(last_failing_verif_idx, l_idx)
+                else:
+                    last_passing_verif_idx = max(last_passing_verif_idx, l_idx)
+                    last_passing_verif_cid = l_cid
+                    last_passing_verif_cmd_hash = l_hash
+                    last_verif_had_pre_mutator = l_pre
+                    last_verif_was_shell = True
+                    post_verif_tools = []
             continue
         if kind != "tool":
             continue
@@ -822,6 +866,31 @@ def _scan_turn(entries: list[dict], cwd: Path, repo_root: Path) -> dict[str, obj
         parsed = parse_args(targs)
         eff = tool_cwd(parsed, cwd)
         touched_paths.add(eff)
+
+        # Link background poll completions (`write_stdin`, `TaskOutput`, `BashOutput`, `command_status`, `manage_task`) back to launch_idx!
+        if tname in _BG_POLL_TOOLS and isinstance(parsed, dict) and not (cid and (cid in bg_ids or cid in still_running_poll_ids)):
+            poll_id = str(
+                parsed.get("session_id")
+                or parsed.get("task_id")
+                or parsed.get("bash_id")
+                or parsed.get("TaskId")
+                or parsed.get("CommandId")
+                or parsed.get("id")
+                or ""
+            ).strip()
+            launch = bg_verif_launches.get(poll_id) or (bg_verif_launches.get("__last__") if not poll_id else None)
+            if launch is not None:
+                l_idx, l_pre, l_hash, l_cid = launch
+                if failed:
+                    last_failing_verif_idx = max(last_failing_verif_idx, l_idx)
+                else:
+                    last_passing_verif_idx = max(last_passing_verif_idx, l_idx)
+                    last_passing_verif_cid = l_cid
+                    last_passing_verif_cmd_hash = l_hash
+                    last_verif_had_pre_mutator = l_pre
+                    last_verif_was_shell = True
+                    post_verif_tools = []
+                continue
 
         # 1. Track verifiable code edits (EVEN on failed shell commands like `sed -i ... a.py && <failing test>`!)
         raw_ps, _ = _extract_tool_paths(tname, targs, cwd)
@@ -839,13 +908,22 @@ def _scan_turn(entries: list[dict], cwd: Path, repo_root: Path) -> dict[str, obj
             edited_code.update(code_hits)
             last_code_edit_idx = idx
 
-        # Failed verifier invalidates earlier passing verifiers (background launches count as unverified, NOT failed!)
+        # Failed verifier invalidates earlier passing verifiers (background launches record launch_idx and wait for poll/notification!)
         if failed:
             is_bg_launch = bool(
                 (cid and cid in bg_ids)
                 or (isinstance(parsed, dict) and is_truthy(parsed.get("run_in_background")))
             )
-            if not is_bg_launch:
+            if is_bg_launch:
+                if tname in EXEC_TOOLS:
+                    b_cmd = command_of(parsed) or ""
+                    ok_bv, pre_bv = _analyze_verification_cmd(b_cmd, eff, repo_root)
+                    if ok_bv:
+                        b_hash = hashlib.sha256(b_cmd.encode("utf-8")).hexdigest()[:12]
+                        bg_key = bg_ids.get(cid or "", "__last__")
+                        bg_verif_launches[bg_key] = (idx, pre_bv, b_hash, cid or "")
+                        bg_verif_launches["__last__"] = (idx, pre_bv, b_hash, cid or "")
+            else:
                 if tname in EXEC_TOOLS:
                     f_cmd = command_of(parsed) or ""
                     if _is_verification_cmd(f_cmd):
@@ -963,9 +1041,12 @@ def _verification_block_reason(
     claims_gen = claims_success(txt)
 
     # 1. A verifier actually ran at/after the last edit and FAILED:
-    #    Allow honest failure reports / `?` / `unverified` by default; block direct pass/readiness lies OR unacknowledged replies
+    #    Allow honest failure reports (including scoped mixed results like "Unit tests pass / E2E 2 failed"),
+    #    `unverified`, or `?`; block blanket pass/readiness lies OR unacknowledged replies!
     if later_verif_failed:
-        if claims_verif or not (_acknowledges_failure(txt) or has_unverified or is_q):
+        ack_fail = _acknowledges_failure(txt)
+        blanket_or_ready = _has_claim(txt, _BLANKET_PASS_CLAIM_RE, honor_unverified=False, skip_scoped_sents=True) or _has_claim(txt, _READINESS_CLAIM_RE, honor_unverified=False)
+        if blanket_or_ready or not (ack_fail or has_unverified or is_q):
             return (
                 "A verification command failed later in this turn, so stopping without reporting the failure is inaccurate. "
                 "Fix the failure and re-run verification, or report the failure explicitly."

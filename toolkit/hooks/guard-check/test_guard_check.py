@@ -647,10 +647,22 @@ class GuardCheckV2Tests(unittest.TestCase):
                 r = _run_hook({"hook_event_name": "PreToolUse", "cwd": str(repo), "session_id": "sr4", "turn_id": "t1", "tool_name": "Bash", "tool_input": {"command": bad_cmd}}, repo, env)
                 self.assertTrue(_is_denied(r), f"Round-4 must-block escaped `{bad_cmd}`: {r}")
 
-            # Opus P1-2 + P1-3: docs and test DIRS allowed; real structural files with `_test` or `build/` STILL blocked!
+            # Opus P1-2 + P1-3 + Round-9 P1-1/P2-6: docs, test dirs, fixtures/, colocated schema tests, and noise/dist allowed; real structural STILL blocked!
             repo_t0 = td / "r7_t0_docs_tests"
             _setup_managed_repo(repo_t0, env)
-            for ok_doc_or_test in ("docs/schema.md", "docs/migrations/v2.md", "tests/fixtures/seed.sql", "tests/schema.py"):
+            for ok_doc_or_test in (
+                "docs/schema.md",
+                "docs/migrations/v2.md",
+                "tests/fixtures/seed.sql",
+                "tests/schema.py",
+                "fixtures/seed.sql",
+                "src/schema.test.ts",
+                "src/schema.spec.tsx",
+                "src/test_schema.py",
+                "notes/schema.txt",
+                "assets/schema.png",
+                "dist/schema.json",
+            ):
                 r_dt = _run_hook({"hook_event_name": "PreToolUse", "cwd": str(repo_t0), "session_id": "sdt", "turn_id": "t1", "tool_name": "Write", "tool_input": {"file_path": ok_doc_or_test, "content": "x"}}, repo_t0, env)
                 self.assertFalse(_is_denied(r_dt), f"Doc/test `{ok_doc_or_test}` denied as structural: {r_dt}")
             for bad_struct in (

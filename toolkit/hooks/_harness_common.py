@@ -57,13 +57,13 @@ UNCHECKED_TASK_RE = re.compile(r"^\s*(?:[-*+]|\d{1,9}[.)])\s*\[ \]\s+\S", re.M)
 
 INJECTED_PREFIXES = (
     "<task-notification", "<system-reminder", "<local-command", "<command-",
-    "<SYSTEM_MESSAGE>", "<environment_context", "<permissions", "<collaboration_mode",
+    "<SYSTEM_MESSAGE>", "<task-notification>", "<environment_context", "<permissions", "<collaboration_mode",
     "<hook_prompt", "<INSTRUCTIONS>", "# AGENTS.md instructions",
     "Caveat:", "[Request interrupted",
 )
 INJECTED_BLOCK_RE = re.compile(
-    r"<(?:INSTRUCTIONS|environment_context|hook_prompt\b[^>]*|ADDITIONAL_METADATA|USER_SETTINGS_CHANGE|SYSTEM_MESSAGE)>.*?"
-    r"</(?:INSTRUCTIONS|environment_context|hook_prompt|ADDITIONAL_METADATA|USER_SETTINGS_CHANGE|SYSTEM_MESSAGE)>",
+    r"<(?:INSTRUCTIONS|environment_context|hook_prompt\b[^>]*|ADDITIONAL_METADATA|USER_SETTINGS_CHANGE|SYSTEM_MESSAGE|task-notification)>.*?"
+    r"</(?:INSTRUCTIONS|environment_context|hook_prompt|ADDITIONAL_METADATA|USER_SETTINGS_CHANGE|SYSTEM_MESSAGE|task-notification)>",
     re.S,
 )
 DENIED_OUTPUT_RE = re.compile(
@@ -78,7 +78,12 @@ FAILED_OUTPUT_RE = re.compile(
     r"apply_patch verification failed|Failed to (?:read file|find expected lines)|Atomic edit aborted",
     re.I,
 )
-BG_OUTPUT_RE = re.compile(r"Process running with session ID\b|Command running in background\b|running in background\b", re.I)
+BG_OUTPUT_RE = re.compile(
+    r"Process running with session ID\s+(?P<codex_id>\S+)|"
+    r"Command running in background(?:\s+with\s+ID:\s*(?P<claude_id>\S+))?|"
+    r"Tool is running as a background task with task id:\s*(?P<agy_id>\S+)",
+    re.I,
+)
 _BG_OUTPUT_RE = BG_OUTPUT_RE
 _BG_EXIT0_RE = re.compile(r"(?:^|\n)\s*(?:Process|Command) exited with code\s+0\b", re.I)
 
@@ -392,13 +397,31 @@ def is_test_path(rel: str) -> bool:
     return bool(TEST_DIR_SEG_RE.search(r) or TEST_FILE_RE.search(r))
 
 
+_COLOCATED_SCHEMA_TEST_RE = re.compile(
+    r"(?:^|/)(?:schema\.(?:test|spec)\.[^/]+|test_schema\.[^/]+|schema_test\.[^/]+)$",
+    re.I,
+)
+_STRUCT_NON_PROD_DIRS = frozenset({"dist", "out", "target", "coverage", "playwright-report", "test-results"})
+_STRUCT_SOURCE_TREE_DIRS = frozenset({"src", "app", "lib", "pkg", "packages", "services", "server", "backend", "frontend", "web", "api", "cmd", "internal"})
+
+
 def is_structural_boundary(rel: str) -> bool:
     r = norm_rel(rel)
     low = r.lower()
-    if low.startswith(("docs/", "specs/", "openspec/", "changes/", ".harness/")) or low.endswith(DOC_SUFFIXES):
+    base = posixpath.basename(low)
+    parts = [p for p in low.split("/")[:-1] if p]
+    if low.startswith(("docs/", "specs/", "openspec/", "changes/", ".harness/")) or any(p in _STRUCT_NON_PROD_DIRS for p in parts):
         return False
-    if TEST_DIR_SEG_RE.search(r):
+    if low.endswith(DOC_SUFFIXES) or low.endswith(UNTRACKED_NOISE_SUFFIXES):
         return False
+    if low.endswith(".txt") and base not in CONFIG_TXT_BASENAMES and not base.startswith("requirements"):
+        return False
+    if TEST_DIR_SEG_RE.search(r) or _COLOCATED_SCHEMA_TEST_RE.search(low):
+        return False
+    if "fixtures" in parts:
+        idx = parts.index("fixtures")
+        if not any(p in _STRUCT_SOURCE_TREE_DIRS for p in parts[:idx]):
+            return False
     return bool(STRUCTURAL_BOUNDARY_RE.search(r))
 
 
@@ -936,7 +959,17 @@ def iter_turn_events(entries: list[dict]) -> Iterator[tuple[str, object, object,
                         yield ("text", b["text"], None, None)
         elif t == "user":
             content = (e.get("message") or {}).get("content", [])
-            if isinstance(content, list):
+            if isinstance(content, str) and "<task-notification>" in content:
+                m_tid = re.search(r"<task-id>\s*([^<\s]+)\s*</task-id>", content)
+                m_st = re.search(r"<status>\s*([^<\s]+)\s*</status>", content, re.I)
+                m_ec = re.search(r"<exit-code>\s*(-?\d+)\s*</exit-code>", content, re.I)
+                is_fail = bool(
+                    (m_st and m_st.group(1).lower() in ("failed", "error", "killed", "timed_out"))
+                    or (m_ec and int(m_ec.group(1)) != 0)
+                    or FAILED_OUTPUT_RE.search(content)
+                )
+                yield ("bg_done", content, is_fail, m_tid.group(1) if m_tid else None)
+            elif isinstance(content, list):
                 for b in content:
                     if isinstance(b, dict) and b.get("type") == "tool_result":
                         txt = result_text(b)
@@ -944,6 +977,17 @@ def iter_turn_events(entries: list[dict]) -> Iterator[tuple[str, object, object,
                         is_bg = bool((tid and tid in bg_tool_ids) or (_BG_OUTPUT_RE.search(txt) and not _BG_EXIT0_RE.search(txt)))
                         failed = bool(b.get("is_error") or is_bg or FAILED_OUTPUT_RE.search(txt))
                         yield ("result", txt, failed, tid)
+                    elif isinstance(b, dict) and b.get("type") == "text" and isinstance(b.get("text"), str) and "<task-notification>" in b["text"]:
+                        raw_n = b["text"]
+                        m_tid = re.search(r"<task-id>\s*([^<\s]+)\s*</task-id>", raw_n)
+                        m_st = re.search(r"<status>\s*([^<\s]+)\s*</status>", raw_n, re.I)
+                        m_ec = re.search(r"<exit-code>\s*(-?\d+)\s*</exit-code>", raw_n, re.I)
+                        is_fail = bool(
+                            (m_st and m_st.group(1).lower() in ("failed", "error", "killed", "timed_out"))
+                            or (m_ec and int(m_ec.group(1)) != 0)
+                            or FAILED_OUTPUT_RE.search(raw_n)
+                        )
+                        yield ("bg_done", raw_n, is_fail, m_tid.group(1) if m_tid else None)
         elif t == "PLANNER_RESPONSE":
             if isinstance(e.get("content"), str) and e["content"]:
                 yield ("text", e["content"], None, None)
@@ -965,6 +1009,8 @@ def iter_turn_events(entries: list[dict]) -> Iterator[tuple[str, object, object,
             if ec is None:
                 ec = e.get("exit_code")
             st_u = str(res_obj.get("status") or e.get("status") or "").upper()
+            if st_u == "RUNNING" and not _BG_OUTPUT_RE.search(txt):
+                txt = f"Tool is running as a background task with task id: {cid or 'bg'}\n{txt}"
             failed = bool(
                 e.get("is_error")
                 or res_obj.get("is_error")

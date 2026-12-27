@@ -696,15 +696,20 @@ def unwrap_command_tokens(tokens: list[str]) -> list[str]:
             if ri + 1 < len(cur) and cur[ri] == "run":
                 j = ri + 1
                 while j < len(cur) and cur[j].startswith("-"):
-                    j += 2 if cur[j] in ("--with", "-p", "--python", "-n", "--name", "-e", "--env", "--extra", "--group", "--directory", "--project") else 1
+                    j += 2 if cur[j] in ("--with", "-p", "--python", "--package", "--env-file", "-n", "--name", "-e", "--env", "--extra", "--group", "--directory", "--project") else 1
                 cur = _strip_leading_assignments_and_wrappers(cur[j:])
                 continue
-        if prog in ("bundle", "pnpm", "yarn", "npm") and len(cur) >= 3 and cur[1] == "exec":
-            j = 2
-            if j < len(cur) and cur[j] == "--":
-                j += 1
-            cur = _strip_leading_assignments_and_wrappers(cur[j:])
-            continue
+        if prog in ("bundle", "pnpm", "yarn", "npm") and len(cur) >= 3:
+            _js_pre_vflags = frozenset({"--filter", "-F", "--prefix", "-C", "--dir", "--directory", "--workspace", "-w", "--cwd"})
+            ei = 1
+            while ei < len(cur) and cur[ei].startswith("-"):
+                ei += 2 if cur[ei] in _js_pre_vflags else 1
+            if ei + 1 < len(cur) and cur[ei] == "exec":
+                j = ei + 1
+                if j < len(cur) and cur[j] == "--":
+                    j += 1
+                cur = _strip_leading_assignments_and_wrappers(cur[j:])
+                continue
         if prog in ("npx", "bunx", "uvx", "pipx", "cross-env", "dotenv") and len(cur) >= 2:
             j = 1
             while j < len(cur) and (cur[j].startswith("-") or "=" in cur[j]):

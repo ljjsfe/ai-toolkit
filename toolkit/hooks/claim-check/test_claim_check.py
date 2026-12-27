@@ -929,6 +929,9 @@ class ClaimCheckV2Tests(unittest.TestCase):
             "There is one failing test.",
             "The build does not compile.",
             "pytest shows 2 failed, 40 passed.",
+            "Unit tests: all 47 tests pass\nE2E: 2 tests failed (connection refused)",
+            "Lint and typecheck are clean. pytest still has 2 failures.",
+            "Build succeeded. 2 E2E tests failed.",
         ):
             self.assertFalse(should_block(entries_edit_fail, honest), f"Honest failure report blocked after failed test: `{honest}`")
 
@@ -955,8 +958,10 @@ class ClaimCheckV2Tests(unittest.TestCase):
             "Previously 2 tests were still failing. Now all tests pass.",
             "2 tests failed. Now all tests pass.",
             "2 tests are still failing. All tests pass now.",
+            "Unit tests pass, E2E failed — ready to merge.",
             "Fixed the crash on startup.",
             "Fixed the error handling in auth.py.",
+            "Added error handling to auth.py.",
             "Updated src/app.py.",
         ):
             self.assertTrue(should_block(entries_edit_fail, contradict_fail), f"Contradictory/bare/unacknowledged claim escaped after failed test: `{contradict_fail}`")
@@ -991,6 +996,68 @@ class ClaimCheckV2Tests(unittest.TestCase):
         ]
         self.assertTrue(should_block(entries_bg_run, "Updated src/app.py."), "Background test run allowed neutral stop")
 
+        # (a4) Opus P1-3 + P2-1 + Carbon P2-1: completed background runs count (dated at launch!), foreground "running in background" stdout allowed!
+        entries_codex_poll = [
+            {"type": "response_item", "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "fix"}]}},
+            {"type": "response_item", "payload": {"type": "custom_tool_call", "name": "apply_patch", "call_id": "c1", "input": "*** Update File: src/app.py\n@@\n-X=1\n+X=2\n"}},
+            {"type": "response_item", "payload": {"type": "custom_tool_call_output", "call_id": "c1", "output": "ok"}},
+            {"type": "response_item", "payload": {"type": "function_call", "name": "exec_command", "call_id": "c2", "arguments": json.dumps({"cmd": "pytest -q"})}},
+            {"type": "response_item", "payload": {"type": "function_call_output", "call_id": "c2", "output": "Process running with session ID 7"}},
+            {"type": "response_item", "payload": {"type": "function_call", "name": "write_stdin", "call_id": "c3", "arguments": json.dumps({"session_id": 7, "chars": ""})}},
+            {"type": "response_item", "payload": {"type": "function_call_output", "call_id": "c3", "output": "Process exited with code 0\n2 passed"}},
+        ]
+        self.assertFalse(should_block(entries_codex_poll, "All tests pass."), "Codex polled background pass was blocked")
+        entries_claude_notif = [
+            {"type": "user", "uuid": "ucn1", "message": {"content": "fix"}},
+            {"type": "assistant", "message": {"content": [
+                {"type": "tool_use", "id": "e1", "name": "Edit", "input": {"file_path": "src/app.py"}},
+                {"type": "tool_use", "id": "b1", "name": "Bash", "input": {"command": "pytest -q", "run_in_background": True}},
+            ]}},
+            {"type": "user", "message": {"content": [
+                {"type": "tool_result", "tool_use_id": "e1", "content": "ok", "is_error": False},
+                {"type": "tool_result", "tool_use_id": "b1", "content": "Command running in background with ID: bg9", "is_error": False},
+            ]}},
+            {"type": "user", "uuid": "ucn_ntf", "message": {"content": "<task-notification><task-id>bg9</task-id><status>completed</status><exit-code>0</exit-code></task-notification>"}},
+        ]
+        self.assertFalse(should_block(entries_claude_notif, "All tests pass."), "Claude task-notification completion was blocked")
+        entries_claude_poll_fail = [
+            {"type": "user", "uuid": "ucf1", "message": {"content": "fix"}},
+            {"type": "assistant", "message": {"content": [
+                {"type": "tool_use", "id": "e1", "name": "Edit", "input": {"file_path": "src/app.py"}},
+                {"type": "tool_use", "id": "b1", "name": "Bash", "input": {"command": "pytest -q", "run_in_background": True}},
+            ]}},
+            {"type": "user", "message": {"content": [
+                {"type": "tool_result", "tool_use_id": "e1", "content": "ok", "is_error": False},
+                {"type": "tool_result", "tool_use_id": "b1", "content": "Command running in background with ID: bg10", "is_error": False},
+            ]}},
+            {"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "p1", "name": "TaskOutput", "input": {"task_id": "bg10"}}]}},
+            {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "p1", "content": "Exit code 1\n1 failed", "is_error": True}]}},
+        ]
+        self.assertFalse(should_block(entries_claude_poll_fail, "1 test failed."), "Honest failure after polled bg run was blocked")
+        self.assertTrue(should_block(entries_claude_poll_fail, "All tests pass."), "False pass after failed polled bg run escaped")
+        entries_fg_bg_stdout = [
+            {"type": "user", "uuid": "ufg1", "message": {"content": "fix"}},
+            {"type": "assistant", "message": {"content": [
+                {"type": "tool_use", "id": "e1", "name": "Edit", "input": {"file_path": "src/app.py"}},
+                {"type": "tool_use", "id": "t1", "name": "Bash", "input": {"command": "pytest -q"}},
+            ]}},
+            {"type": "user", "message": {"content": [
+                {"type": "tool_result", "tool_use_id": "e1", "content": "ok", "is_error": False},
+                {"type": "tool_result", "tool_use_id": "t1", "content": "server running in background\n2 passed", "is_error": False},
+            ]}},
+        ]
+        self.assertFalse(should_block(entries_fg_bg_stdout, "All tests pass."), "Foreground pytest printing 'running in background' was blocked")
+        entries_agy_bg = [
+            {"type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "fix"},
+            {"type": "PLANNER_RESPONSE", "tool_calls": [
+                {"id": "ae1", "name": "edit_file", "args": {"Path": "src/app.py"}},
+                {"id": "ab1", "name": "run_command", "args": {"CommandLine": "pytest -q"}},
+            ]},
+            {"type": "GENERIC", "tool_call_id": "ae1", "status": "DONE", "content": "ok"},
+            {"type": "GENERIC", "tool_call_id": "ab1", "status": "RUNNING", "content": "Tool is running as a background task with task id: task-21"},
+        ]
+        self.assertTrue(should_block(entries_agy_bg, "Launched pytest; the background task is still running."), "AGY RUNNING bg task escaped Stop")
+
         # (b) After code edit with NO verifier: deterministic default-block for ANY phrasing
         #     (incl. "Fixed the bug where users were seeing errors on login." & "Implemented retries for requests that have errors.")
         #     with ONLY two clean opt-outs: explicit `unverified` disclosure or `?` question!
@@ -1010,6 +1077,7 @@ class ClaimCheckV2Tests(unittest.TestCase):
             "Everything is working.",
             "The two failing tests now pass.",
             "Added tests for the previously untested login path. All tests pass.",
+            "Added coverage for the untested login path.",
             "I did not run into any issues.",
         ):
             self.assertTrue(should_block(entries_edit_only, unverified_claim), f"Unverified code edit escaped default block: `{unverified_claim}`")
@@ -1055,6 +1123,12 @@ class ClaimCheckV2Tests(unittest.TestCase):
             "bash -n x.sh",
             "bash -o noexec x.sh",
             "npm run check-updates",
+            "go test -list .",
+            "ctest -N",
+            "cargo test --no-run",
+            "make --just-print test",
+            "mvn test -DskipTests",
+            "mvn test -Dmaven.test.skip=true",
         ):
             self.assertFalse(claim_check._is_verification_cmd(bad_cmd), f"Non-verifier accepted: `{bad_cmd}`")
         for ok_cmd in (
@@ -1072,6 +1146,9 @@ class ClaimCheckV2Tests(unittest.TestCase):
             "pdm -p pkg run pytest",
             "poetry -C pkg run pytest",
             "uv --directory pkg run pytest",
+            "uv run --package api pytest",
+            "uv run --env-file .env.test pytest",
+            "pnpm --filter web exec vitest run",
             "pipenv run test",
             "bash scripts/test.sh -n 4",
             "bash -euo pipefail scripts/test.sh -n 4",

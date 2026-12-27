@@ -17,6 +17,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import sys
 from pathlib import Path
 
@@ -515,11 +516,13 @@ def _check_spec_managed(
                 except Exception:
                     fp_mode = ""
             if fp_mode == "disabled_legacy":
-                # Agents must never self-stamp `legacy_unscoped: true` uncommitted; require HEAD commitment in Git repos
+                # Require HEAD commitment (or legacy stock OpenSpec / hist_over from HEAD) so uncommitted agent stamps never bypass File Plan
                 rel_meta = resolve_rel(str(ch / ".openspec.yaml"), repo_root, repo_root)
                 head_meta = git_show_text(repo_root, "HEAD", rel_meta) if (rel_meta and find_git_worktree_root(repo_root) is not None) else None
                 is_stock = bool(mod is not None and hasattr(mod, "is_legacy_stock_openspec") and mod.is_legacy_stock_openspec(ch, repo_root))
-                meta_committed = is_stock or (head_meta is not None and "legacy_unscoped: true" in head_meta) or (find_git_worktree_root(repo_root) is None)
+                is_hist_over = bool(mod is not None and hasattr(mod, "change_capacity_status") and mod.change_capacity_status(ch).get("hist_over"))
+                head_legacy_flag = bool(head_meta and re.search(r"^\s*legacy_unscoped\s*:\s*['\"]?true['\"]?\s*(?:#.*)?$", head_meta, re.I | re.M))
+                meta_committed = is_stock or is_hist_over or head_legacy_flag or (find_git_worktree_root(repo_root) is None)
                 if meta_committed:
                     has_legacy_unscoped = True
                     continue
