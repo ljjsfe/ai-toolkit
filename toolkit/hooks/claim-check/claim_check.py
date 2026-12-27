@@ -401,7 +401,7 @@ def _token_matches_verify_word(arg: str, allowed: frozenset[str]) -> bool:
     return parts[0] in allowed or any(p in allowed for p in parts)
 
 
-def _is_verification_segment(seg: str) -> bool:
+def _is_verification_segment(seg: str, *, strict_bg: bool = False) -> bool:
     raw_sh_toks = shlex_tokens(seg)
     toks = unwrap_command_tokens(raw_sh_toks)
     if not toks:
@@ -528,7 +528,7 @@ def _is_verification_segment(seg: str) -> bool:
         if prog in ("cargo", "deno") and pos[0] == "fmt" and "--check" in rest:
             return True
         return False
-    if prog in ("npm", "pnpm", "yarn", "bun", "make", "just", "task", "mvn", "gradle", "gradlew"):
+    if prog in ("npm", "pnpm", "yarn", "bun", "make", "just", "task", "mvn", "mvnw", "gradle", "gradlew"):
         pos = _extract_pos_skip_flags(rest, _PKG_VALUE_FLAGS)
         if not pos:
             return False
@@ -541,8 +541,8 @@ def _is_verification_segment(seg: str) -> bool:
             low_pos[0] in _DIRECT_VERIFIERS or low_pos[0] in _DELEGABLE_CLI_TOOLS
         ):
             idx_t = rest.index(pos[0]) if pos[0] in rest else 0
-            return _is_verification_segment(" ".join(shlex.quote(a) for a in rest[idx_t:]))
-        is_jvm = prog in ("mvn", "gradle", "gradlew")
+            return _is_verification_segment(" ".join(shlex.quote(a) for a in rest[idx_t:]), strict_bg=strict_bg)
+        is_jvm = prog in ("mvn", "mvnw", "gradle", "gradlew")
         if is_jvm and any(a in ("-DskipTests", "-DskipTests=true", "-Dmaven.test.skip=true", "-Dmaven.test.skip") for a in rest):
             return False
         is_make = prog in ("make", "just", "task")
@@ -556,7 +556,7 @@ def _is_verification_segment(seg: str) -> bool:
             idx = rest.index("run")
             inner_args = rest[idx + 1 :]
             if inner_args:
-                return _is_verification_segment("python3 " + " ".join(shlex.quote(a) for a in inner_args))
+                return _is_verification_segment("python3 " + " ".join(shlex.quote(a) for a in inner_args), strict_bg=strict_bg)
         return False
     if prog in ("docker", "docker-compose"):
         low = [a.lower() for a in rest]
@@ -575,7 +575,7 @@ def _is_verification_segment(seg: str) -> bool:
                 j += 1
                 break
             if j < len(rem):
-                return _is_verification_cmd(" ".join(shlex.quote(a) for a in rem[j:]))
+                return _is_verification_cmd(" ".join(shlex.quote(a) for a in rem[j:]), strict_bg=strict_bg)
         return False
     if prog in ("bash", "sh", "zsh"):
         # Check ONLY shell flags before the script filename (never script args like `bash scripts/test.sh -n 4`!)
@@ -588,7 +588,7 @@ def _is_verification_segment(seg: str) -> bool:
                 pos = rest[i_b + 1 :]
                 break
             if a == "-c" or (a.startswith("-") and not a.startswith("--") and "c" in a[1:]):
-                return _is_verification_cmd(rest[i_b + 1]) if i_b + 1 < len(rest) else False
+                return _is_verification_cmd(rest[i_b + 1], strict_bg=strict_bg) if i_b + 1 < len(rest) else False
             if a in ("-o", "+o") or (a.startswith("-") and not a.startswith("--") and a.endswith("o")):
                 if i_b + 1 < len(rest) and rest[i_b + 1] == "noexec":
                     return False
@@ -603,7 +603,9 @@ def _is_verification_segment(seg: str) -> bool:
             break
         if any(f == "-n" or (f.startswith("-") and not f.startswith("--") and "n" in f[1:]) for f in shell_flags):
             return False
-        return bool(pos) and Path(pos[0]).name not in _NON_VERIFY_SCRIPT_NAMES
+        return bool(pos) and Path(pos[0]).name not in _NON_VERIFY_SCRIPT_NAMES and (
+            not strict_bg or _is_bg_test_script(pos[0], pos[1] if len(pos) >= 2 else "")
+        )
     if prog.startswith("python"):
         if "-m" in rest:
             idx = rest.index("-m")
@@ -614,26 +616,31 @@ def _is_verification_segment(seg: str) -> bool:
                 # Delegate `python -m <tool>` (black, isort, playwright, ruff, pytest, pre_commit, etc.) to that tool's own rule!
                 cli_alias = mod_name.replace("_", "-")
                 if cli_alias in _DIRECT_VERIFIERS or cli_alias in _DELEGABLE_CLI_TOOLS or cli_alias == "coverage":
-                    return _is_verification_segment(" ".join(shlex.quote(a) for a in [cli_alias, *rest[idx + 2 :]]))
-                return True
+                    return _is_verification_segment(" ".join(shlex.quote(a) for a in [cli_alias, *rest[idx + 2 :]]), strict_bg=strict_bg)
+                return not strict_bg or bool(_TESTISH_RE.search(rest[idx + 1]))
         if "-c" in rest:
             idx = rest.index("-c")
             code = rest[idx + 1] if idx + 1 < len(rest) else ""
-            return bool(code.strip()) and not _PRINT_ONLY_PY_RE.match(code)
-        pos = [a for a in rest if not a.startswith("-")]
+            return bool(code.strip()) and not _PRINT_ONLY_PY_RE.match(code) and (not strict_bg or bool(_TESTISH_RE.search(code)))
+        pos = _extract_pos_skip_flags(rest, _PY_VALUE_FLAGS)
         if not pos or Path(pos[0]).name in _NON_VERIFY_SCRIPT_NAMES:
             return False
         if Path(pos[0]).name == "manage.py":
             return len(pos) >= 2 and pos[1].lower() in ("test", "check")
-        return True
+        return not strict_bg or _is_bg_test_script(pos[0], pos[1] if len(pos) >= 2 else "")
     if prog in ("node", "ruby", "perl", "php"):
         if prog == "node" and ("--test" in rest or any(a.startswith("--test-") for a in rest)):
             return True
-        pos = [a for a in rest if not a.startswith("-")]
-        return bool(pos) and Path(pos[0]).name not in _NON_VERIFY_SCRIPT_NAMES
+        pos = _extract_pos_skip_flags(rest, _INTERP_VALUE_FLAGS)
+        return bool(pos) and Path(pos[0]).name not in _NON_VERIFY_SCRIPT_NAMES and (
+            not strict_bg or _is_bg_test_script(pos[0], pos[1] if len(pos) >= 2 else "")
+        )
     # Project-local executable scripts (`./verify.sh`, `scripts/check.py`, `scripts/test.sh`)
     if (raw_head.startswith(("./", "../")) or "/" in raw_head) and not raw_head.startswith(("/bin/", "/usr/bin/", "/sbin/")):
-        return Path(raw_head).name not in _NON_VERIFY_SCRIPT_NAMES
+        sub_pos = [a for a in rest if not a.startswith("-")]
+        return Path(raw_head).name not in _NON_VERIFY_SCRIPT_NAMES and (
+            not strict_bg or _is_bg_test_script(raw_head, sub_pos[0] if sub_pos else "")
+        )
     # Named task scripts via `[VAR=val] [env ...] pdm|pipenv|pixi|hatch [flags] run <task>`
     r_idx = 0
     while r_idx < len(raw_sh_toks):
@@ -661,12 +668,26 @@ _LINT_ONLY_PROGS = frozenset({
     "black", "isort", "prettier", "pre-commit", "py-compile",
 })
 _LINT_ONLY_SUBCMDS = frozenset({"lint", "typecheck", "types", "format", "fmt", "clippy", "vet", "validate"})
-_GENERIC_RUNNERS = ("python", "node", "ruby", "perl", "php", "bash", "sh", "zsh")
+_PY_VALUE_FLAGS = frozenset({"-W", "-X", "--check-hash-based-pycs"})
+_INTERP_VALUE_FLAGS = frozenset({"-r", "--require", "--import", "--loader", "--env-file", "-C", "--conditions"})
 _SERVER_STEMS = frozenset({"server", "srv", "app", "index", "main", "dev", "serve", "start", "worker", "daemon", "mock"})
 _TESTISH_RE = re.compile(
     r"(?:^|[/_.:-])(?:tests?|specs?|checks?|verify|e2e|smoke|ci|qa|build|eval|lint|unittest|pytest)(?:[/_.:-]|$)",
     re.I,
 )
+
+
+def _is_bg_test_script(script: str, subcmd: str = "") -> bool:
+    """True when an unclassified generic script path (or immediate subcommand) looks test/check-like, not a dev server."""
+    pt = Path(script)
+    stem_parts = [p for p in re.split(r"[._-]+", pt.stem.lower()) if p]
+    if any(p in _SERVER_STEMS for p in stem_parts) and not any(p in ("test", "tests", "spec", "specs", "e2e") for p in stem_parts):
+        return False
+    if _TESTISH_RE.search(pt.name):
+        return True
+    if subcmd and _TESTISH_RE.fullmatch(subcmd.strip()):
+        return True
+    return not pt.is_absolute() and len(pt.parts) >= 2 and any(p.lower() in ("test", "tests", "e2e") for p in pt.parts[:-1])
 
 
 _NON_LINT_TASK_WORDS = frozenset({"test", "tests", "e2e", "spec", "unit", "integration", "build", "compile", "verify"})
@@ -740,6 +761,13 @@ def _is_lint_only_segment(seg: str) -> bool:
             if nx_targets:
                 return all(_is_lint_task_name(t) for t in nx_targets)
         pos = _extract_pos_skip_flags(eff_rest, _PKG_VALUE_FLAGS)
+        if eff_prog == "yarn" and pos:
+            if len(pos) >= 3 and pos[0].lower() == "workspace":
+                pos = pos[2:]
+            elif len(pos) >= 2 and pos[0].lower() == "workspaces":
+                pos = pos[1:]
+                if len(pos) >= 2 and pos[0].lower() == "foreach":
+                    pos = pos[1:]
         while len(pos) >= 2 and pos[0] in ("run", "exec", "dlx", "turbo", "nx", "lerna"):
             pos = pos[1:]
         if eff_prog in ("turbo", "nx", "lerna") and pos:
@@ -768,75 +796,18 @@ def _is_lint_only_cmd(cmd: str) -> bool:
     return bool(v_segs) and all(_is_lint_only_segment(seg) for seg in v_segs)
 
 
-def _is_generic_script_cmd(cmd: str) -> bool:
-    """True when every verifying segment is a generic script runner with no test/check word (e.g. background dev server)."""
-    saw = False
-    for seg, _ in split_shell_segments(cmd):
-        if not _is_verification_segment(seg):
-            continue
-        saw = True
-        toks = unwrap_command_tokens(shlex_tokens(seg))
-        if not toks:
-            return False
-        head = Path(toks[0]).name
-        if head in ("bash", "sh", "zsh"):
-            ci = next(
-                (i for i in range(1, len(toks) - 1) if toks[i] == "-c" or (toks[i].startswith("-") and not toks[i].startswith("--") and "c" in toks[i][1:])),
-                -1,
-            )
-            if ci >= 1:
-                if not _is_generic_script_cmd(toks[ci + 1]):
-                    return False
-                continue
-        head_low = head.lower()
-        if head_low in _DIRECT_VERIFIERS or head_low.split(".")[0] in _DIRECT_VERIFIERS:
-            return False
-        generic = head.startswith(_GENERIC_RUNNERS) or "/" in toks[0]
-        if not generic:
-            return False
-        if head == "node" and any(a == "--test" or a.startswith("--test-") for a in toks[1:]):
-            return False
-        if head.startswith("python") and "-m" in toks[1:]:
-            mi = toks.index("-m", 1)
-            if mi + 1 < len(toks):
-                mod = toks[mi + 1].lower()
-                mod_base = mod.split(".")[0].replace("_", "-")
-                if mod_base in _DIRECT_VERIFIERS or _TESTISH_RE.search(mod):
-                    return False
-            continue
-        script_tok = toks[0] if "/" in toks[0] else ""
-        if not script_tok:
-            i_s = 1
-            while i_s < len(toks):
-                tk = toks[i_s]
-                if tk in ("-c", "-e", "-r", "--require", "--import", "--loader", "--env-file", "--config") and i_s + 1 < len(toks):
-                    i_s += 2
-                    continue
-                if tk.startswith("-"):
-                    i_s += 1
-                    continue
-                script_tok = tk
-                break
-        if script_tok:
-            pt = Path(script_tok)
-            tname = pt.name.lower()
-            if tname in _DIRECT_VERIFIERS or tname.split(".")[0] in _DIRECT_VERIFIERS:
-                return False
-            if _TESTISH_RE.search(tname):
-                return False
-            if not pt.is_absolute() and len(pt.parts) >= 2 and any(p.lower() in ("test", "tests", "e2e") for p in pt.parts[:-1]):
-                stem_parts = [p for p in re.split(r"[._-]+", pt.stem.lower()) if p]
-                if not any(p in _SERVER_STEMS for p in stem_parts):
-                    return False
-    return saw
-
-
 def _is_nonzero_fail_exit(seg: str) -> bool:
     toks = unwrap_command_tokens(shlex_tokens(seg))
     return len(toks) >= 2 and toks[0] in ("exit", "return") and toks[1].isdigit() and int(toks[1]) != 0
 
 
-def _analyze_verification_cmd(cmd: str, cwd: Path | None = None, repo_root: Path | None = None) -> tuple[bool, bool]:
+def _analyze_verification_cmd(
+    cmd: str,
+    cwd: Path | None = None,
+    repo_root: Path | None = None,
+    *,
+    strict_bg: bool = False,
+) -> tuple[bool, bool]:
     """Return `(is_valid_verifier, had_pre_mutator)` with per-pipeline masking and segment-order checks."""
     if not cmd or not cmd.strip():
         return False, False
@@ -860,12 +831,12 @@ def _analyze_verification_cmd(cmd: str, cwd: Path | None = None, repo_root: Path
     for idx_s, (seg, sep) in enumerate(segs):
         sub_inner, _sub_tail = unwrap_subshell(seg)
         if sub_inner is not None:
-            sub_ok, sub_pre = _analyze_verification_cmd(sub_inner, cwd, repo_root)
+            sub_ok, sub_pre = _analyze_verification_cmd(sub_inner, cwd, repo_root, strict_bg=strict_bg)
             if not sub_ok:
                 continue
         else:
             sub_pre = False
-            if not _is_verification_segment(seg):
+            if not _is_verification_segment(seg, strict_bg=strict_bg):
                 continue
 
         # Reject ANY un-`pipefail`'d pipe after a verifier (e.g. `| tail`, `| tee`, `| head`, `| grep`)
@@ -921,8 +892,8 @@ def _analyze_verification_cmd(cmd: str, cwd: Path | None = None, repo_root: Path
     return True, had_pre_mut
 
 
-def _is_verification_cmd(cmd: str) -> bool:
-    ok, _ = _analyze_verification_cmd(cmd)
+def _is_verification_cmd(cmd: str, *, strict_bg: bool = False) -> bool:
+    ok, _ = _analyze_verification_cmd(cmd, strict_bg=strict_bg)
     return ok
 
 
@@ -1168,8 +1139,8 @@ def _scan_turn(entries: list[dict], cwd: Path, repo_root: Path) -> dict[str, obj
             if is_bg_launch:
                 if tname in EXEC_TOOLS:
                     b_cmd = command_of(parsed) or ""
-                    ok_bv, pre_bv = _analyze_verification_cmd(b_cmd, eff, repo_root)
-                    if ok_bv and not _is_generic_script_cmd(b_cmd):
+                    ok_bv, pre_bv = _analyze_verification_cmd(b_cmd, eff, repo_root, strict_bg=True)
+                    if ok_bv:
                         b_hash = hashlib.sha256(b_cmd.encode("utf-8")).hexdigest()[:12]
                         bg_key = bg_ids.get(cid or "", "")
                         if bg_key:
