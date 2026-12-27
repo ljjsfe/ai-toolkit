@@ -641,9 +641,14 @@ _LINT_ONLY_PROGS = frozenset({
     "ruff", "eslint", "biome", "oxlint", "flake8", "pylint", "bandit",
     "shellcheck", "hadolint", "tflint", "golangci-lint", "staticcheck",
     "mypy", "pyright", "basedpyright", "tsc", "vue-tsc", "svelte-check",
-    "black", "isort", "prettier", "pre-commit",
+    "black", "isort", "prettier", "pre-commit", "py-compile",
 })
-_LINT_ONLY_SUBCMDS = frozenset({"lint", "typecheck", "types", "format", "fmt", "clippy", "vet"})
+_LINT_ONLY_SUBCMDS = frozenset({"lint", "typecheck", "types", "format", "fmt", "clippy", "vet", "validate"})
+_GENERIC_RUNNERS = ("python", "node", "ruby", "perl", "php", "bash", "sh", "zsh")
+_TESTISH_RE = re.compile(
+    r"(?:^|[/_.:-])(?:tests?|specs?|checks?|verify|e2e|smoke|ci|qa|build|eval|lint|unittest|pytest)(?:[/_.:-]|$)",
+    re.I,
+)
 
 
 def _is_lint_only_segment(seg: str) -> bool:
@@ -658,13 +663,19 @@ def _is_lint_only_segment(seg: str) -> bool:
         idx = rest.index("-m")
         if idx + 1 < len(rest) and rest[idx + 1].split(".")[0].replace("_", "-") in _LINT_ONLY_PROGS:
             return True
-    if prog in ("npm", "pnpm", "yarn", "bun", "cargo", "go", "uv", "poetry", "pdm", "pipenv", "make", "just"):
+    if prog in (
+        "npm", "npx", "pnpm", "yarn", "bun", "cargo", "go", "uv", "poetry",
+        "pdm", "pipenv", "turbo", "nx", "lerna", "deno", "terraform", "make", "just",
+    ):
         pos = _extract_pos_skip_flags(rest, _PKG_VALUE_FLAGS)
-        if pos and pos[0] == "run" and len(pos) >= 2:
+        while len(pos) >= 2 and pos[0] in ("run", "exec", "dlx", "turbo", "nx", "lerna"):
             pos = pos[1:]
         if pos:
-            parts = [p for s in pos[0].lower().split(":") for p in s.split("-") if p]
-            if parts and parts[0] in _LINT_ONLY_SUBCMDS:
+            lead = pos[0].lower()
+            if lead in _LINT_ONLY_PROGS:
+                return True
+            parts = [p for s in lead.split(":") for p in s.split("-") if p]
+            if parts and (parts[0] in _LINT_ONLY_SUBCMDS or ("check" in parts and ("type" in parts or "types" in parts))):
                 return True
     return False
 
@@ -672,6 +683,22 @@ def _is_lint_only_segment(seg: str) -> bool:
 def _is_lint_only_cmd(cmd: str) -> bool:
     v_segs = [seg for seg, _ in split_shell_segments(cmd) if _is_verification_segment(seg)]
     return bool(v_segs) and all(_is_lint_only_segment(seg) for seg in v_segs)
+
+
+def _is_generic_script_cmd(cmd: str) -> bool:
+    """True when every verifying segment is a generic script runner with no test/check word (e.g. background dev server)."""
+    saw = False
+    for seg, _ in split_shell_segments(cmd):
+        if not _is_verification_segment(seg):
+            continue
+        saw = True
+        toks = unwrap_command_tokens(shlex_tokens(seg))
+        if not toks:
+            return False
+        generic = Path(toks[0]).name.startswith(_GENERIC_RUNNERS) or "/" in toks[0]
+        if not generic or any(_TESTISH_RE.search(Path(t).name) for t in toks):
+            return False
+    return saw
 
 
 def _is_nonzero_fail_exit(seg: str) -> bool:
@@ -903,9 +930,10 @@ def _scan_turn(entries: list[dict], cwd: Path, repo_root: Path) -> dict[str, obj
                 l_idx, l_pre, l_hash, l_cid, l_lint = launch
                 bg_resolved_keys.add(cid or "")
                 if bool(b):
-                    last_failing_verif_idx = max(last_failing_verif_idx, l_idx)
+                    fail_idx = idx if l_idx >= last_code_edit_idx else l_idx
+                    last_failing_verif_idx = max(last_failing_verif_idx, fail_idx)
                     if not l_lint:
-                        last_failing_test_idx = max(last_failing_test_idx, l_idx)
+                        last_failing_test_idx = max(last_failing_test_idx, fail_idx)
                 else:
                     last_passing_verif_idx = max(last_passing_verif_idx, l_idx)
                     if not l_lint:
@@ -948,9 +976,10 @@ def _scan_turn(entries: list[dict], cwd: Path, repo_root: Path) -> dict[str, obj
                 if m_act == "kill":
                     if launch is not None:
                         bg_resolved_keys.add(poll_id)
-                        last_failing_verif_idx = max(last_failing_verif_idx, launch[0])
+                        fail_idx = idx if launch[0] >= last_code_edit_idx else launch[0]
+                        last_failing_verif_idx = max(last_failing_verif_idx, fail_idx)
                         if not launch[4]:
-                            last_failing_test_idx = max(last_failing_test_idx, launch[0])
+                            last_failing_test_idx = max(last_failing_test_idx, fail_idx)
                     continue
                 if m_act != "status":
                     continue
@@ -961,9 +990,10 @@ def _scan_turn(entries: list[dict], cwd: Path, repo_root: Path) -> dict[str, obj
                 if poll_failed:
                     if not (cid and cid in bg_ids):
                         bg_resolved_keys.add(poll_id)
-                        last_failing_verif_idx = max(last_failing_verif_idx, l_idx)
+                        fail_idx = idx if l_idx >= last_code_edit_idx else l_idx
+                        last_failing_verif_idx = max(last_failing_verif_idx, fail_idx)
                         if not l_lint:
-                            last_failing_test_idx = max(last_failing_test_idx, l_idx)
+                            last_failing_test_idx = max(last_failing_test_idx, fail_idx)
                     continue
                 if cid and cid in still_running_poll_ids:
                     continue
@@ -1004,7 +1034,7 @@ def _scan_turn(entries: list[dict], cwd: Path, repo_root: Path) -> dict[str, obj
                 if tname in EXEC_TOOLS:
                     b_cmd = command_of(parsed) or ""
                     ok_bv, pre_bv = _analyze_verification_cmd(b_cmd, eff, repo_root)
-                    if ok_bv:
+                    if ok_bv and not _is_generic_script_cmd(b_cmd):
                         b_hash = hashlib.sha256(b_cmd.encode("utf-8")).hexdigest()[:12]
                         bg_key = bg_ids.get(cid or "", "")
                         if bg_key:

@@ -737,6 +737,18 @@ class GuardCheckV2Tests(unittest.TestCase):
             _write_change(pkg_api, "c1", checked=True)
             r_m_commit = _run_hook({"hook_event_name": "PreToolUse", "cwd": str(mono_top), "session_id": "smono12", "turn_id": "t1", "tool_name": "Bash", "tool_input": {"command": "git add packages/api/specs/changes/c1 && git commit -m plan"}}, mono_top, env)
             self.assertTrue(_is_denied(r_m_commit), f"Monorepo top-level same-turn [DEC-NN] commit bypassed guard: {r_m_commit}")
+            # Round-13 Carbon P1-2 + Opus P2-1: in `warn` mode, same-turn `[DEC-NN]` commit STILL records `turn_committed_proposals`!
+            warn_env = {**env, "TOOLKIT_GUARD_MODE": "warn"}
+            r_mw_w = _run_hook({"hook_event_name": "PreToolUse", "cwd": str(mono_top), "session_id": "smono_warn13", "turn_id": "t1", "tool_name": "Write", "tool_input": {"file_path": "packages/api/specs/changes/c2/proposal.md", "content": "# C2\n\n## Decisions needing sign-off\n- [x] [DEC-01] ok\n"}}, mono_top, warn_env)
+            self.assertFalse(_is_denied(r_mw_w), r_mw_w)
+            _write_change(pkg_api, "c2", checked=True)
+            r_mw_c = _run_hook({"hook_event_name": "PreToolUse", "cwd": str(mono_top), "session_id": "smono_warn13", "turn_id": "t1", "tool_name": "Bash", "tool_input": {"command": "git add packages/api/specs/changes/c2 && git commit -m plan"}}, mono_top, warn_env)
+            self.assertIn("[guard_check warn]", str(r_mw_c), f"Warn mode did not warn on self-signed commit: {r_mw_c}")
+            subprocess.run(["git", "add", "packages/api/specs/changes/c2"], cwd=mono_top, env=env, check=True)
+            subprocess.run(["git", "commit", "-qm", "self-signed plan"], cwd=mono_top, env=env, check=True)
+            # Subsequent edit in same turn STILL warns (self-signed commit NOT laundered as human-approved!)
+            r_mw_e = _run_hook({"hook_event_name": "PreToolUse", "cwd": str(mono_top), "session_id": "smono_warn13", "turn_id": "t1", "tool_name": "Edit", "tool_input": {"file_path": "packages/api/src/app.py"}}, mono_top, warn_env)
+            self.assertIn("DEC-01", str(r_mw_e), f"Warn-mode commit laundered [DEC-01] instead of recording turn_committed_proposals: {r_mw_e}")
 
 
 if __name__ == "__main__":

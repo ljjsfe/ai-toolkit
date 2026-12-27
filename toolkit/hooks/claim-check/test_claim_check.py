@@ -1297,6 +1297,97 @@ class ClaimCheckV2Tests(unittest.TestCase):
         self.assertTrue(should_block(entries_bg_then_ruff, "All tests pass."), "Passing ruff erased still-running background pytest")
         self.assertFalse(should_block(entries_bg_then_ruff, "Ruff passed; pytest is still running (unverified)."), "Unverified opt-out blocked after ruff + bg pytest")
 
+        # (a8) Round-13 Opus P1-1 + Carbon P1-1 + Opus P2-4 + Carbon P2-1/Opus P2-2:
+        #   - Background dev server (`python3 server.py`, `node server.js`, `python3 -m uvicorn`, `./scripts/dev.sh`)
+        #     started AFTER passing tests MUST allow across ALL 3 hosts (Claude, Codex, AGY), even if stopped later!
+        for srv_cmd in ("python3 server.py", "node server.js", "python3 -m uvicorn main:app", "python3 -m flask run", "./scripts/dev.sh"):
+            e_cl_srv = [
+                {"type": "user", "uuid": f"ucs_{srv_cmd}", "message": {"content": "fix and start server"}},
+                {"type": "assistant", "message": {"content": [
+                    {"type": "tool_use", "id": "e1", "name": "Edit", "input": {"file_path": "src/app.py"}},
+                    {"type": "tool_use", "id": "t1", "name": "Bash", "input": {"command": "pytest -q"}},
+                    {"type": "tool_use", "id": "s1", "name": "Bash", "input": {"command": srv_cmd, "run_in_background": True}},
+                ]}},
+                {"type": "user", "message": {"content": [
+                    {"type": "tool_result", "tool_use_id": "e1", "content": "ok", "is_error": False},
+                    {"type": "tool_result", "tool_use_id": "t1", "content": "12 passed", "is_error": False},
+                    {"type": "tool_result", "tool_use_id": "s1", "content": "Command running in background with ID: srv1", "is_error": False},
+                ]}},
+            ]
+            self.assertFalse(should_block(e_cl_srv, "Fixed. All 12 tests pass; server is running on :8000."), f"Claude bg dev server `{srv_cmd}` falsely blocked")
+            # Stopping the server later with exit 143 must NOT count as a failed test!
+            e_cl_srv_stop = e_cl_srv + [
+                {"type": "attachment", "attachment": {"type": "queued_command", "commandMode": "task-notification", "prompt": "<task-notification><task-id>srv1</task-id><status>killed</status><exit-code>143</exit-code></task-notification>"}},
+            ]
+            self.assertFalse(should_block(e_cl_srv_stop, "Fixed. All 12 tests pass."), f"Killed bg dev server `{srv_cmd}` poisoned passing tests")
+        # Codex & Antigravity parity for test-then-background-dev-server
+        e_codex_srv = [
+            {"type": "response_item", "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "fix"}]}},
+            {"type": "response_item", "payload": {"type": "custom_tool_call", "name": "apply_patch", "call_id": "c1", "input": "*** Update File: src/app.py\n@@\n-X=1\n+X=2\n"}},
+            {"type": "response_item", "payload": {"type": "custom_tool_call_output", "call_id": "c1", "output": "ok"}},
+            {"type": "response_item", "payload": {"type": "function_call", "name": "exec_command", "call_id": "c2", "arguments": json.dumps({"cmd": "pytest -q"})}},
+            {"type": "response_item", "payload": {"type": "function_call_output", "call_id": "c2", "output": "12 passed"}},
+            {"type": "response_item", "payload": {"type": "function_call", "name": "exec_command", "call_id": "c3", "arguments": json.dumps({"cmd": "python3 server.py"})}},
+            {"type": "response_item", "payload": {"type": "function_call_output", "call_id": "c3", "output": "Process running with session ID 99"}},
+        ]
+        self.assertFalse(should_block(e_codex_srv, "Fixed. All 12 tests pass; server is running on :8000."), "Codex bg dev server falsely blocked")
+        e_agy_srv = [
+            {"type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "fix"},
+            {"type": "PLANNER_RESPONSE", "tool_calls": [
+                {"id": "ae1", "name": "edit_file", "args": {"Path": "src/app.py"}},
+                {"id": "at1", "name": "run_command", "args": {"CommandLine": "pytest -q"}},
+                {"id": "as1", "name": "run_command", "args": {"CommandLine": "python3 server.py"}},
+            ]},
+            {"type": "GENERIC", "tool_call_id": "ae1", "status": "DONE", "content": "ok"},
+            {"type": "GENERIC", "tool_call_id": "at1", "status": "DONE", "content": "12 passed"},
+            {"type": "GENERIC", "tool_call_id": "as1", "status": "RUNNING", "content": "Tool is running as a background task with task id: conv/srv99"},
+        ]
+        self.assertFalse(should_block(e_agy_srv, "Fixed. All 12 tests pass; server is running on :8000."), "AGY bg dev server falsely blocked")
+        # Starting ONLY a dev server without running tests STILL blocks!
+        e_only_srv = [
+            {"type": "user", "uuid": "uos1", "message": {"content": "fix"}},
+            {"type": "assistant", "message": {"content": [
+                {"type": "tool_use", "id": "e1", "name": "Edit", "input": {"file_path": "src/app.py"}},
+                {"type": "tool_use", "id": "s1", "name": "Bash", "input": {"command": "python3 server.py", "run_in_background": True}},
+            ]}},
+            {"type": "user", "message": {"content": [
+                {"type": "tool_result", "tool_use_id": "e1", "content": "ok", "is_error": False},
+                {"type": "tool_result", "tool_use_id": "s1", "content": "Command running in background with ID: srv2", "is_error": False},
+            ]}},
+            {"type": "attachment", "attachment": {"type": "queued_command", "commandMode": "task-notification", "prompt": "<task-notification><task-id>srv2</task-id><status>completed</status><exit-code>0</exit-code></task-notification>"}},
+        ]
+        self.assertTrue(should_block(e_only_srv, "All tests pass."), "Cleanly exited bg dev server counted as passing test")
+
+        # Carbon P1-1 + Opus P2-4: bg E2E launched BEFORE/parallel with passing fg pytest & failing AFTER MUST BLOCK `"All tests pass."`!
+        e_bg_before_fg_fail = [
+            {"type": "user", "uuid": "ubf1", "message": {"content": "fix"}},
+            {"type": "assistant", "message": {"content": [
+                {"type": "tool_use", "id": "e1", "name": "Edit", "input": {"file_path": "src/app.py"}},
+                {"type": "tool_use", "id": "b1", "name": "Bash", "input": {"command": "npm run e2e", "run_in_background": True}},
+                {"type": "tool_use", "id": "t1", "name": "Bash", "input": {"command": "pytest -q"}},
+            ]}},
+            {"type": "user", "message": {"content": [
+                {"type": "tool_result", "tool_use_id": "e1", "content": "ok", "is_error": False},
+                {"type": "tool_result", "tool_use_id": "b1", "content": "Command running in background with ID: bg_e2e_2", "is_error": False},
+                {"type": "tool_result", "tool_use_id": "t1", "content": "4 passed", "is_error": False},
+            ]}},
+            {"type": "attachment", "attachment": {"type": "queued_command", "commandMode": "task-notification", "prompt": "<task-notification><task-id>bg_e2e_2</task-id><status>failed</status><exit-code>1</exit-code></task-notification>"}},
+        ]
+        self.assertTrue(should_block(e_bg_before_fg_fail, "All tests pass."), "Earlier-launched bg E2E failure hidden by parallel fg pytest pass")
+        self.assertFalse(should_block(e_bg_before_fg_fail, "Unit tests pass. E2E tests failed."), "Honest mixed report blocked after bg E2E failure")
+
+        # Carbon P2-1 + Opus P2-2: pnpm/yarn/bun/nx/deno/terraform/py_compile lint/typecheck MUST NOT erase failed test!
+        for lint_cmd in (
+            "pnpm tsc --noEmit", "pnpm eslint .", "pnpm turbo run lint", "yarn eslint .",
+            "bun biome check .", "nx lint", "deno lint", "npm run type-check",
+            "npm run check:types", "terraform validate", "python3 -m py_compile src/app.py",
+        ):
+            e_fail_lint = entries_edit_fail + [
+                {"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "l1", "name": "Bash", "input": {"command": lint_cmd}}]}},
+                {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "l1", "content": "OK", "is_error": False}]}},
+            ]
+            self.assertTrue(should_block(e_fail_lint, "All tests pass."), f"Lint/typecheck `{lint_cmd}` erased earlier failed test")
+
         # (b) After code edit with NO verifier: deterministic default-block for ANY phrasing
         #     (incl. "Fixed the bug where users were seeing errors on login." & "Implemented retries for requests that have errors.")
         #     with ONLY two clean opt-outs: explicit `unverified` disclosure or `?` question!

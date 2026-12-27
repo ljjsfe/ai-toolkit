@@ -346,16 +346,8 @@ def _check_spec_managed(
                 entry["checked"] = sorted(set(entry.get("checked") or ()) | decs)
             return True
         srec = update_state(skey, _absorb)
-    if dec_err:
-        only_props = bool(targets) and all(
-            (r := resolve_rel(rt, cwd, repo_root)) and CHANGE_PROPOSAL_RE.search(r)
-            for _, rt in targets
-        )
-        if not only_props:
-            return _deny(is_agy, dec_err)
-
-    # Track proposals that could be committed by this command (unrelated commits never block later `git switch`!)
-    if skey and any(cmd_runs_git_commit(c) for c, _ in cmds):
+    # Track proposals that could be committed by this command (also in `warn` mode before early return!)
+    if skey and (not dec_err or read_guard_mode(__file__) == "warn") and any(cmd_runs_git_commit(c) for c, _ in cmds):
         touched_for_commit: set[str] = set()
         for _, rt in targets:
             r_p = resolve_rel(rt, cwd, repo_root)
@@ -374,6 +366,13 @@ def _check_spec_managed(
                     d.update({"turn_committed_proposals": sorted(set(d.get("turn_committed_proposals") or ()) | tp)}) or True
                 ),
             )
+    if dec_err:
+        only_props = bool(targets) and all(
+            (r := resolve_rel(rt, cwd, repo_root)) and CHANGE_PROPOSAL_RE.search(r)
+            for _, rt in targets
+        )
+        if not only_props:
+            return _deny(is_agy, dec_err)
 
     # Determine pure `git restore` paths (allowed to restore tracked living specs back to HEAD)
     pure_restore_paths: set[str] = set()
