@@ -889,6 +889,104 @@ class ClaimCheckV2Tests(unittest.TestCase):
             r_fresh = _run_hook(HOOK, {"hook_event_name": "Stop", "cwd": str(repo), "session_id": "sret_fresh", "transcript_path": str(tp), "last_assistant_message": "Deleted auth spec."}, repo, env)
             self.assertEqual(r_fresh.get("decision"), "block", f"Fresh-session retire->manual-readd->rm bypassed Stop: {r_fresh}")
 
+    def test_v2_round4_honest_failures_oxford_review_python_m_curl_post_test_and_uncommitted_retire(self) -> None:
+        # Opus P1-2: honest failure reports MUST NOT be blocked as success claims
+        for honest in (
+            "Implemented the parser with 2 tests still failing.",
+            "I implemented the parser (2 tests still fail).",
+            "Fixed the parser — 2 tests still failing.",
+            "I fixed the typo. Tests still fail.",
+            "Build completed with 3 errors.",
+            "Tests: 42 passed, 1 failed.",
+        ):
+            self.assertFalse(claims_success(honest), f"Honest failure report falsely blocked: `{honest}`")
+
+        # Opus P2 #5 + past-tense non-bypass: missed positive claims caught
+        for pos in (
+            "The feature is done.",
+            "Login now works.",
+            "Everything passes.",
+            "Tests: 42 passed, 0 failed.",
+            "I fixed the bug where 2 tests failed.",
+            "Previously 2 tests failed. Now all tests pass.",
+            "Previously 2 tests were still failing. Now all tests pass.",
+        ):
+            self.assertTrue(claims_success(pos), f"Missed Round-4 positive claim: `{pos}`")
+
+        # Carbon P2-4: Oxford-comma negated severity review allowed
+        for rev_txt in (
+            "## Code Review Findings\nNo P2, P1, or P0 issues found.",
+            "## Code Review Findings\nNo P0, critical, or blocker issues found.",
+        ):
+            self.assertFalse(review_needs_refutation([
+                {"type": "user", "uuid": "rv4", "message": {"content": "review"}},
+                {"type": "assistant", "message": {"content": [{"type": "text", "text": rev_txt}]}},
+            ]), f"Oxford-comma negated review blocked: {rev_txt}")
+
+        # Opus P2 #4: non-verifiers via `python -m`, `manage.py`, `rails`, `pytest --co` rejected
+        for bad_cmd in (
+            "python3 -m black src/",
+            "python3 -m playwright install",
+            "python3 manage.py migrate",
+            "rails db:test:prepare",
+            "rails generate spec user",
+            "pytest --co",
+        ):
+            self.assertFalse(claim_check._is_verification_cmd(bad_cmd), f"Non-verifier accepted: `{bad_cmd}`")
+        for ok_cmd in (
+            "python3 -m black --check src/",
+            "python3 -m playwright test",
+            "python3 manage.py test",
+            "rails test",
+        ):
+            self.assertTrue(claim_check._is_verification_cmd(ok_cmd), f"Valid verifier rejected: `{ok_cmd}`")
+
+        with tempfile.TemporaryDirectory() as td_s:
+            td = Path(td_s)
+            env = {k: v for k, v in self._base_env(td).items() if k != "TOOLKIT_SPEC_RECEIPTS_DIR"}
+            repo = td / "r4_claim"
+            _init_spec_repo(repo, env)
+            ut_cmd = f"{sys.executable} -m unittest discover -s tests"
+            tp = td / "tp_r4.jsonl"
+
+            # Carbon P1-1: `curl -s -d@req.json` after passing tests MUST NOT create phantom edited file `n`!
+            (repo / "src/app.py").write_text("X = 2\n", encoding="utf-8")
+            _write_claude_tp(tp, "u_curl", [
+                ("e1", "Edit", {"file_path": "src/app.py"}, "ok", False),
+                ("t1", "Bash", {"command": ut_cmd}, "OK", False),
+                ("c1", "Bash", {"command": "curl -s -d@req.json http://localhost:8000/api"}, '{"ok":true}', False),
+            ], "All tests pass.")
+            r_curl = _run_hook(HOOK, {"hook_event_name": "Stop", "cwd": str(repo), "session_id": "scurl", "transcript_path": str(tp), "last_assistant_message": "All tests pass."}, repo, env)
+            self.assertNotEqual(r_curl.get("decision"), "block", f"curl -d@req.json after pytest blocked Stop: {r_curl}")
+
+            # Opus P1-1 / Carbon P2-3: uncommitted `--retire` + intermediate unrelated commit -> next turn Stop MUST ALLOW!
+            (repo / "specs/auth").mkdir(parents=True)
+            (repo / "specs/auth/spec.md").write_text(
+                "# Auth\n\n## Purpose\nAuth.\n\n## Requirements\n\n### Requirement: [REQ-A-001] Base\nThe system SHALL auth.\n\n#### Scenario: ok\n- **WHEN** ok\n- **THEN** ok\n",
+                encoding="utf-8",
+            )
+            subprocess.run([sys.executable, str(IDX_SCRIPT), "--root", str(repo), "--sync"], cwd=repo, env=env, check=True, capture_output=True)
+            subprocess.run(["git", "add", "specs"], cwd=repo, env=env, check=True)
+            subprocess.run(["git", "commit", "-qm", "add auth"], cwd=repo, env=env, check=True)
+            ch_ret = repo / "specs/changes/ret-u"; (ch_ret / "specs/auth").mkdir(parents=True)
+            (ch_ret / "proposal.md").write_text("# Retire\n\n## Why\nRetire auth and commit unrelated app code before archiving.\n\n## What changes\n- retire auth\n\n## Non-goals\n- None\n\n## Decisions needing sign-off\nNone\n", encoding="utf-8")
+            (ch_ret / "specs/auth/spec.md").write_text("# Auth (Delta)\n\n## REMOVED Requirements\n\n### Requirement: [REQ-A-001] Base\n**Reason**: Replaced.\n**Migration**: None.\n", encoding="utf-8")
+            (ch_ret / "tasks.md").write_text("## 1. Impl\n- [x] 1.1 Retire [REQ-A-001]\n", encoding="utf-8")
+            subprocess.run([sys.executable, str(SPEC_SCRIPT), "merge", str(ch_ret), "--specs", str(repo / "specs"), "--retire", "auth", "--write"], cwd=repo, env=env, check=True, capture_output=True)
+            subprocess.run([sys.executable, str(IDX_SCRIPT), "--root", str(repo), "--sync"], cwd=repo, env=env, check=True, capture_output=True)
+            _write_claude_tp(tp, "u_ru1", [("m1", "Bash", {"command": f"python3 {SPEC_SCRIPT} merge specs/changes/ret-u --specs specs --retire auth --write"}, "OK", False)], "Retired.")
+            _run_hook(HOOK, {"hook_event_name": "Stop", "cwd": str(repo), "session_id": "sret_u", "transcript_path": str(tp), "last_assistant_message": "Retired."}, repo, env)
+            # Commit UNRELATED src/app.py, leaving specs/auth/spec.md deletion uncommitted!
+            subprocess.run(["git", "add", "src/app.py"], cwd=repo, env=env, check=True)
+            subprocess.run(["git", "commit", "-qm", "unrelated code commit"], cwd=repo, env=env, check=True)
+            # Next turn: archive change (same session AND fresh session) -> MUST ALLOW!
+            ch_ret.rename(repo / "specs/changes/archive/2026-12-27-ret-u")
+            _write_claude_tp(tp, "u_ru2", [("mv1", "Bash", {"command": "mv specs/changes/ret-u specs/changes/archive/2026-12-27-ret-u"}, "", False)], "Archived.")
+            r_u_same = _run_hook(HOOK, {"hook_event_name": "Stop", "cwd": str(repo), "session_id": "sret_u", "transcript_path": str(tp), "last_assistant_message": "Archived."}, repo, env)
+            self.assertNotEqual(r_u_same.get("decision"), "block", f"Uncommitted retire + unrelated commit blocked same-session Stop: {r_u_same}")
+            r_u_fresh = _run_hook(HOOK, {"hook_event_name": "Stop", "cwd": str(repo), "session_id": "sret_u_fresh", "transcript_path": str(tp), "last_assistant_message": "Archived."}, repo, env)
+            self.assertNotEqual(r_u_fresh.get("decision"), "block", f"Uncommitted retire + unrelated commit blocked fresh-session Stop: {r_u_fresh}")
+
 
 if __name__ == "__main__":
     unittest.main()

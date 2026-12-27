@@ -318,9 +318,15 @@ def is_managed_repo_dir(d: Path) -> bool:
     """True when `d` is a spec-managed root (contains `openspec/`, `specs/changes/`, `specs/index.md`, or root `changes/`)."""
     if not safe_is_dir(d):
         return False
-    # Never misclassify `<repo>/specs/`, `<repo>/openspec/`, or a `changes/<slug>` / `changes/archive/<slug>` dir as a repo root!
+    # Never misclassify `<repo>/specs/`, `<repo>/openspec/`, or a `changes/<slug>` / `changes/archive/<slug>` dir as a repo root
+    # (exempt a real Git checkout root whose directory happens to be named `specs` or `openspec`)
+    is_git_top = False
+    try:
+        is_git_top = (d / ".git").exists()
+    except OSError:
+        pass
     if (
-        d.name in ("specs", "openspec")
+        (d.name in ("specs", "openspec") and not is_git_top)
         or d.parent.name == "changes"
         or (d.parent.name == "archive" and d.parent.parent.name == "changes")
     ):

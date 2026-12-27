@@ -1618,11 +1618,24 @@ def is_verified_retired_living_spec(living_path: Path) -> bool:
             continue
     if latest is None or latest[1] != "__RETIRED__":
         return False
-    # If a commit AFTER `--retire` manually re-added `living_path` into `HEAD`, the old retirement receipt is stale!
+    # If a commit AFTER `--retire` actually touched `living_path` AND re-added it into `HEAD`, the old receipt is stale!
+    ret_head = latest[2]
+    if not ret_head:
+        return True
     probe = _existing_ancestor(living_path.parent)
-    cur_head = (_git_output(probe if probe.is_dir() else probe.parent, ["rev-parse", "HEAD"]) or "").strip()
-    if cur_head and cur_head != latest[2] and _git_show_head_file(living_path) is not None:
-        return False
+    probe_dir = probe if probe.is_dir() else probe.parent
+    cur_head = (_git_output(probe_dir, ["rev-parse", "HEAD"]) or "").strip()
+    if cur_head and cur_head != ret_head and _git_show_head_file(living_path) is not None:
+        top_out = (_git_output(probe_dir, ["rev-parse", "--show-toplevel"]) or "").strip()
+        if top_out:
+            try:
+                git_rel = living_path.resolve().relative_to(Path(top_out).resolve()).as_posix()
+            except (ValueError, OSError, RuntimeError):
+                git_rel = ""
+            if git_rel:
+                touched = (_git_output(Path(top_out), ["rev-list", "-n", "1", f"{ret_head}..HEAD", "--", git_rel]) or "").strip()
+                if touched:
+                    return False
     return True
 
 

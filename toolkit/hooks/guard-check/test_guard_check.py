@@ -573,6 +573,54 @@ class GuardCheckV2Tests(unittest.TestCase):
                 rt = _run_hook({"hook_event_name": "PreToolUse", "cwd": str(repo), "session_id": "sr3", "turn_id": "t2", "tool_name": "Write", "tool_input": {"file_path": tmpl, "content": "A=\n"}}, repo, env)
                 self.assertFalse(_is_denied(rt), f"Safe env template `{tmpl}` blocked: {rt}")
 
+    def test_v2_round4_curl_short_flags_sql_comment_quotes_grouped_pipe_and_specs_checkout(self) -> None:
+        with tempfile.TemporaryDirectory() as td_s:
+            td = Path(td_s)
+            env = self._base_env(td)
+            repo = td / "r4_repo"
+            _setup_managed_repo(repo, env)
+            _write_change(repo, "c1", checked=True, file_plan="- [Modify] `src/app.py`")
+
+            # Carbon P1-1, P2-1, P2-2: safe curl value-flags, apostrophe in dq, nested "$(printf ... > ...)"
+            for ok_cmd in (
+                "curl -s -d@req.json http://localhost:8000/api",
+                'curl -s -w"%{http_code}" http://localhost:8000/api',
+                "curl -d -o http://localhost:8000/api",
+                'git commit -m "Don\'t panic" -m \'Literal $(git add -A) example\'',
+                'git commit -m "$(printf "%s\\n" "score > threshold")"',
+                'echo "$(echo "a > .env")"',
+                "echo {a,b}",
+                '{ echo "${HOME}"; }',
+            ):
+                r = _run_hook({"hook_event_name": "PreToolUse", "cwd": str(repo), "session_id": "sr4", "turn_id": "t1", "tool_name": "Bash", "tool_input": {"command": ok_cmd}}, repo, env)
+                self.assertFalse(_is_denied(r), f"Round-4 safe cmd blocked `{ok_cmd}`: {r}")
+
+            # Carbon P1-2, P2-1 + Opus P2 #1-#3: SQL leading `--` comment, live dq `$(...)`, `./*`, grouped SQL pipe, `$((1<<2))`, case, function
+            for bad_cmd in (
+                'psql db -c "-- Drop legacy table\nDROP TABLE users;"',
+                'sqlite3 prod.db "-- wipe\nDELETE FROM users;"',
+                'echo "it\'s $(git add -A)"',
+                "git add ./*",
+                "git checkout -- ./*",
+                "git restore ./*",
+                "(cat <<'EOF'\nDROP TABLE users;\nEOF\n) | psql db",
+                "{ echo 'DROP TABLE users;'; } | psql db",
+                "{ echo ${HOME}; git add -A; }",
+                "echo { foo && git add -A",
+                "echo $((1<<2)) && git add -A",
+                "case x in a) git add -A;; esac",
+                "f() { git add -A; }",
+            ):
+                r = _run_hook({"hook_event_name": "PreToolUse", "cwd": str(repo), "session_id": "sr4", "turn_id": "t1", "tool_name": "Bash", "tool_input": {"command": bad_cmd}}, repo, env)
+                self.assertTrue(_is_denied(r), f"Round-4 must-block escaped `{bad_cmd}`: {r}")
+
+            # Opus P2 #6: Git checkout folder literally named `specs` STILL enforces spec gates!
+            named_specs = td / "specs"
+            _setup_managed_repo(named_specs, env)
+            _write_change(named_specs, "c-sp", checked=False)
+            r_sp = _run_hook({"hook_event_name": "PreToolUse", "cwd": str(named_specs), "session_id": "ssp_dir", "turn_id": "t1", "tool_name": "Edit", "tool_input": {"file_path": "src/app.py"}}, named_specs, env)
+            self.assertTrue(_is_denied(r_sp), f"Checkout named `specs` bypassed spec enforcement: {r_sp}")
+
 
 if __name__ == "__main__":
     unittest.main()

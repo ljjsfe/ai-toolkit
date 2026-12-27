@@ -260,6 +260,21 @@ def git_file_exists_in_head(repo_root: Path, rel: str) -> bool:
         return False
 
 
+def git_path_touched_since(repo_root: Path, old_head: str, rel: str) -> bool:
+    """True if any commit in `old_head..HEAD` modified `rel`."""
+    if not old_head or find_git_worktree_root(repo_root) is None:
+        return False
+    git_top, prefix_slash = git_top_and_prefix(repo_root)
+    try:
+        r = subprocess.run(
+            ["git", "rev-list", "-n", "1", f"{old_head}..HEAD", "--", f"{prefix_slash}{norm_rel(rel)}"],
+            cwd=git_top, capture_output=True, text=True, check=False, timeout=2,
+        )
+        return r.returncode == 0 and bool(r.stdout.strip())
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
 def git_show_text(repo_root: Path, ref: str, rel: str) -> str | None:
     """Read UTF-8 text of `<ref>:<rel>` from Git, or None if absent/unreadable."""
     git_top, prefix_slash = git_top_and_prefix(repo_root)

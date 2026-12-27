@@ -81,6 +81,7 @@ from _harness_git import (  # noqa: E402
     git_dirty_paths,
     git_file_exists_in_head,
     git_head_diff_code_paths,
+    git_path_touched_since,
     proposal_approved_by_prior_git_commit,
     read_git_head_fast,
     resolve_git_dir,
@@ -139,8 +140,22 @@ _CONTRAST_FAIL_RE = re.compile(
     r"(?:失败|报错|挂了|未通过|仍有问题)",
     re.I,
 )
+_ONGOING_FAILURE_RE = re.compile(
+    r"(?<!\bwas\s)(?<!\bwere\s)\bstill\s+(?:fail(?:ing|s)?|broken|red)\b|"
+    r"\b(?:\d+\s+)?(?:tests?|specs?|checks?|cases?|suites?)\s+(?:are|is)\s+still\s+(?:fail(?:ing|s)?|red|broken)\b|"
+    r"\bwith\s+[1-9]\d*\s+(?:[a-z0-9_-]+\s+){0,2}(?:tests?\s+(?:still\s+)?failing|failures?|errors?|failing\s+tests?)\b|"
+    r"\b[1-9]\d*\s+failing\s+tests?\b|"
+    r"(?:仍有|还有)\s*\d*\s*(?:个|条)?(?:测试|用例|报错|错误)?(?:失败|报错|未通过)",
+    re.I,
+)
+_COUNT_FAILED_RE = re.compile(
+    r"(?:^|[,;:\n(])\s*[1-9]\d*\s+(?:tests?\s+)?(?:failed|failing)\b",
+    re.I,
+)
 _TEST_RUN_CLAIM_RE = re.compile(
     r"\b(?:(?:all\s+)?(?:unit\s+|integration\s+|e2e\s+)?tests?\s+(?:are\s+|have\s+|all\s+|now\s+){0,2}(?:pass(?:ed|es|ing)?|green|clean)|"
+    r"tests?\s*:\s*\d+\s+passed|"
+    r"everything\s+pass(?:es|ed)|"
     r"test\s+suite\s+(?:is\s+|has\s+|now\s+){0,2}(?:pass(?:ed|es|ing)?|green)|"
     r"(?:build|lint|typecheck|mypy|ruff|tsc|ci|checks?)\s+(?:is\s+|are\s+|has\s+|have\s+|all\s+|now\s+){0,2}(?:pass(?:ed|es|ing)?|succeed(?:ed|s)?|clean|green)|"
     r"verified\s+(?:that|locally|passing|clean|end[- ]to[- ]end))\b|"
@@ -156,10 +171,10 @@ _GENERAL_CLAIM_RE = re.compile(
     r"^\s*(?:done|all\s+set)\s*[.!]?\s*$|"
     r"\b(?:(?:i(?:'ve|\s+have)\s+)?(?:fixed|resolved|completed|finished|implemented|shipped|deployed)\b|"
     r"\b(?:it(?:'s|\s+is)\s+)?(?:all\s+done|fixed\s+now|working\s+now|bug\s+is\s+fixed)\b|"
-    r"\b(?:implementation|feature|fix|refactor|migration|change|task|work|setup|integration|update|patch|build)\s+(?:is\s+)?complete(?:d)?\b|"
+    r"\b(?:the\s+)?(?:implementation|feature|fix|refactor|migration|change|task|work|setup|integration|update|patch|build)\s+(?:is\s+)?(?:done|complete(?:d)?)\b|"
     r"\b(?:ready\s+for\s+review|good\s+to\s+go|all\s+good)\b|"
     r"\b(?:everything|it|that|this)\s+works\s+(?:now|again|properly|correctly|as\s+expected)\b|"
-    r"\bworks\s+now\b)|"
+    r"\b[a-z0-9_]+\s+now\s+works\b|\bworks\s+now\b)|"
     r"(?:已(?:经)?(?:修复|解决|完成|搞定|实现|上线|部署)|全部完成|修好了)",
     re.I,
 )
@@ -167,7 +182,7 @@ _REVIEW_REPORT_RE = re.compile(r"(?:^|\n)\s*(?:#{1,4}\s*)?(?:code\s+review|revie
 _SEVERE_FINDING_RE = re.compile(r"\b(?:P0|P1|critical|blocker)\b", re.I)
 _NEGATED_SEVERITY_RE = re.compile(
     r"\b(?:no|zero|0|without|none\s+of)\s+(?:[a-z0-9/_-]+\s+){0,3}"
-    r"(?:P[0-3]|critical|blocker)(?:\s*(?:,|/|\bor\b|\band\b)\s*(?:P[0-3]|critical|blocker))*\b|"
+    r"(?:P[0-3]|critical|blocker)(?:\s*(?:,\s*(?:or|and)\b|,|/|\bor\b|\band\b)\s*(?:P[0-3]|critical|blocker))*\b|"
     r"\b(?:P0|P1|critical|blocker)\s*[:=]\s*(?:0|none)\b",
     re.I,
 )
@@ -186,11 +201,17 @@ def _has_claim(text: str, pattern: re.Pattern[str]) -> bool:
     if _UNVERIFIED_DISCLAIMER_RE.search(text):
         return False
     cleaned = _strip_non_prose(text)
-    for sent in _SENT_SPLIT_RE.split(cleaned):
-        s = sent.strip()
-        if not s or s.endswith(("?", "？")) or s.startswith("#"):
+    sents = [s.strip() for s in _SENT_SPLIT_RE.split(cleaned) if s.strip()]
+    norm_sents = [_BENIGN_FAIL_PHRASE_RE.sub(" ", s) for s in sents]
+    if any(_ONGOING_FAILURE_RE.search(ns) for ns in norm_sents):
+        return False
+    last_count_fail_sent = max((si for si, ns in enumerate(norm_sents) if _COUNT_FAILED_RE.search(ns)), default=-1)
+    for si, s in enumerate(sents):
+        if s.endswith(("?", "？")) or s.startswith("#"):
             continue
         if _ADVISORY_OR_COND_RE.match(s):
+            continue
+        if si < last_count_fail_sent:
             continue
         clauses = [c.strip() for c in _CLAUSE_SPLIT_RE.split(s) if c.strip()]
         # Precompute last contrast-fail clause index in O(N) (guarantees linear time on 1,000-comma input!)
@@ -209,6 +230,8 @@ def _has_claim(text: str, pattern: re.Pattern[str]) -> bool:
                 continue
             # If a later clause in the same sentence reports a failure ("tests pass, except lint failed"), don't count as success!
             if last_fail_idx > idx:
+                continue
+            if si == last_count_fail_sent and _COUNT_FAILED_RE.search(ncl[m.end() :]):
                 continue
             return True
     return False
@@ -299,7 +322,7 @@ _DOCKER_VALUE_FLAGS = frozenset({
     "--project-name", "--project-directory", "--profile",
 })
 _UNIVERSAL_NON_VERIFY_FLAGS = frozenset({
-    "--version", "--help", "-h", "--dry-run", "--collect-only", "--list",
+    "--version", "--help", "-h", "--dry-run", "--collect-only", "--co", "--list",
     "--list-tests", "--show-config", "--exit-zero", "--clearCache",
 })
 _DRYRUN_N_PROGS = frozenset({"make", "just", "ninja", "npm", "pnpm", "yarn"})
@@ -404,7 +427,10 @@ def _is_verification_segment(seg: str) -> bool:
     if prog == "hatch":
         pos = _extract_pos_skip_flags(rest, _PKG_VALUE_FLAGS)
         return bool(pos) and pos[0] in ("test", "build")
-    if prog in ("rails", "rake", "composer", "sbt", "lein", "ant"):
+    if prog == "rails":
+        pos = [a.lower() for a in _extract_pos_skip_flags(rest, _PKG_VALUE_FLAGS)]
+        return bool(pos) and (pos[0] in ("test", "spec", "t") or pos[0].startswith("test:"))
+    if prog in ("rake", "composer", "sbt", "lein", "ant"):
         pos = [a.lower() for a in _extract_pos_skip_flags(rest, _PKG_VALUE_FLAGS)]
         if not pos or pos[0] in _PKG_NON_VERIFY_LEADS:
             return False
@@ -502,13 +528,23 @@ def _is_verification_segment(seg: str) -> bool:
             idx = rest.index("-m")
             if idx + 1 < len(rest):
                 mod_name = rest[idx + 1].split(".")[0]
-                return mod_name not in ("http", "json", "venv", "pip", "ensurepip", "timeit")
+                if mod_name in ("http", "json", "venv", "pip", "ensurepip", "timeit"):
+                    return False
+                # Delegate `python -m <tool>` (black, isort, playwright, ruff, pytest, pre_commit, etc.) to that tool's own rule!
+                cli_alias = mod_name.replace("_", "-")
+                if cli_alias in _DIRECT_VERIFIERS or cli_alias in _DELEGABLE_CLI_TOOLS or cli_alias == "coverage":
+                    return _is_verification_segment(" ".join(shlex.quote(a) for a in [cli_alias, *rest[idx + 2 :]]))
+                return True
         if "-c" in rest:
             idx = rest.index("-c")
             code = rest[idx + 1] if idx + 1 < len(rest) else ""
             return bool(code.strip()) and not _PRINT_ONLY_PY_RE.match(code)
         pos = [a for a in rest if not a.startswith("-")]
-        return bool(pos) and Path(pos[0]).name not in _NON_VERIFY_SCRIPT_NAMES
+        if not pos or Path(pos[0]).name in _NON_VERIFY_SCRIPT_NAMES:
+            return False
+        if Path(pos[0]).name == "manage.py":
+            return len(pos) >= 2 and pos[1].lower() in ("test", "check")
+        return True
     if prog in ("node", "ruby", "perl", "php"):
         if prog == "node" and ("--test" in rest or any(a.startswith("--test-") for a in rest)):
             return True
@@ -1018,9 +1054,15 @@ def _spec_completion_block_reason(
     for r in orig_retired:
         if safe_is_file(managed_root / r):
             continue
-        # If a newer commit after `--retire` restored `r` into HEAD (manual re-add), evict it!
+        # Only evict if a commit AFTER `--retire` actually touched `r` AND restored it into HEAD!
         prev_h = str(ret_heads.get(r) or "")
-        if prev_h and cur_head_mr and cur_head_mr != prev_h and git_file_exists_in_head(managed_root, r):
+        if (
+            prev_h
+            and cur_head_mr
+            and cur_head_mr != prev_h
+            and git_path_touched_since(managed_root, prev_h, r)
+            and git_file_exists_in_head(managed_root, r)
+        ):
             readded_in_head.add(r)
             continue
         sess_retired.add(r)
