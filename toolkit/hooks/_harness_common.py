@@ -392,7 +392,10 @@ def is_test_path(rel: str) -> bool:
 
 
 def is_structural_boundary(rel: str) -> bool:
-    return bool(STRUCTURAL_BOUNDARY_RE.search(norm_rel(rel)))
+    r = norm_rel(rel)
+    if is_doc_or_non_code_path(r) or is_test_path(r):
+        return False
+    return bool(STRUCTURAL_BOUNDARY_RE.search(r))
 
 
 def is_prod_source_path(rel: str) -> bool:

@@ -204,11 +204,11 @@ class ClaimCheckV2Tests(unittest.TestCase):
             r_cm = _run_hook(HOOK, {"hook_event_name": "Stop", "cwd": str(repo), "session_id": "spv", "transcript_path": str(tp_pv), "last_assistant_message": "Committed; all tests pass."}, repo, env)
             self.assertNotEqual(r_cm.get("decision"), "block", f"Committing exact verified bytes falsely blocked: {r_cm}")
 
-            # 4) Cross-turn pending unverified edit: Turn 1 edits code (neutral) -> Turn 2 claims tests pass -> BLOCKS!
+            # 4) Cross-turn pending unverified edit: Turn 1 edits code (explicitly unverified) -> Turn 2 claims tests pass -> BLOCKS!
             (repo / "src/app.py").write_text("X = 3\n", encoding="utf-8")
             tp_p1 = td / "tp_p1.jsonl"
-            _write_claude_tp(tp_p1, "up1", [("e1", "Edit", {"file_path": "src/app.py"}, "ok", False)], "Updated app.py; waiting to run tests.")
-            r_n1 = _run_hook(HOOK, {"hook_event_name": "Stop", "cwd": str(repo), "session_id": "spend", "transcript_path": str(tp_p1), "last_assistant_message": "Updated app.py; waiting to run tests."}, repo, env)
+            _write_claude_tp(tp_p1, "up1", [("e1", "Edit", {"file_path": "src/app.py"}, "ok", False)], "Updated app.py (haven't run tests yet).")
+            r_n1 = _run_hook(HOOK, {"hook_event_name": "Stop", "cwd": str(repo), "session_id": "spend", "transcript_path": str(tp_p1), "last_assistant_message": "Updated app.py (haven't run tests yet)."}, repo, env)
             self.assertNotEqual(r_n1.get("decision"), "block")
             tp_p2 = td / "tp_p2.jsonl"
             _write_claude_tp(tp_p2, "up2", [], "All tests pass.")
@@ -890,7 +890,20 @@ class ClaimCheckV2Tests(unittest.TestCase):
             self.assertEqual(r_fresh.get("decision"), "block", f"Fresh-session retire->manual-readd->rm bypassed Stop: {r_fresh}")
 
     def test_v2_round4_honest_failures_oxford_review_python_m_curl_post_test_and_uncommitted_retire(self) -> None:
-        # Opus P1-2 + Round-5 honest failure reports MUST NOT be blocked as success claims
+        # Deterministic turn-state verification gate:
+        # (a) After code edit + FAILED verifier: ALL honest failure reports are ALLOWED by default;
+        #     direct test-pass/readiness lies and bare unacknowledged completion claims are BLOCKED!
+        entries_edit_fail = [
+            {"type": "user", "uuid": "uf1", "message": {"content": "fix"}},
+            {"type": "assistant", "message": {"content": [
+                {"type": "tool_use", "id": "e1", "name": "Edit", "input": {"file_path": "src/app.py"}},
+                {"type": "tool_use", "id": "t1", "name": "Bash", "input": {"command": "pytest -q"}},
+            ]}},
+            {"type": "user", "message": {"content": [
+                {"type": "tool_result", "tool_use_id": "e1", "content": "ok", "is_error": False},
+                {"type": "tool_result", "tool_use_id": "t1", "content": "FAILED", "is_error": True},
+            ]}},
+        ]
         for honest in (
             "Implemented the parser with 2 tests still failing.",
             "I implemented the parser (2 tests still fail).",
@@ -912,18 +925,24 @@ class ClaimCheckV2Tests(unittest.TestCase):
             "Fixed the import. It still doesn't work.",
             "Fixed the import. Couldn't get the tests to pass.",
             "Fixed auth.py. `pytest` exited with code 1.",
+            "Fixed the import. It fails with ImportError.",
+            "There is one failing test.",
+            "The build does not compile.",
+            "pytest shows 2 failed, 40 passed.",
         ):
-            self.assertFalse(claims_success(honest), f"Honest failure report falsely blocked: `{honest}`")
+            self.assertFalse(should_block(entries_edit_fail, honest), f"Honest failure report blocked after failed test: `{honest}`")
 
-        # Opus P1-1 + Carbon P1-1 + Opus P2 #5 + Round-6 P1-2: positive claims caught
-        for pos in (
+        for contradict_fail in (
             "The feature is done.",
             "Login now works.",
             "Everything passes.",
+            "Everything is working.",
             "Tests: 42 passed, 0 failed.",
             "**Done.**",
+            "✅ Done",
             "The previously failing test now passes.",
             "The 2 failing tests now pass.",
+            "The two failing tests now pass.",
             "Both failing tests are fixed.",
             "Fixed 2 failing tests.",
             "Fixed the 2 failing tests.",
@@ -932,13 +951,39 @@ class ClaimCheckV2Tests(unittest.TestCase):
             "Fixed the build that failed with 2 errors. Everything passes.",
             "Previously we had 2 failing tests. Now all tests pass.",
             "Previously the suite failed with 2 failures. Now all tests pass.",
-            "I fixed the bug where 2 tests failed.",
             "Previously 2 tests failed. Now all tests pass.",
             "Previously 2 tests were still failing. Now all tests pass.",
             "2 tests failed. Now all tests pass.",
             "2 tests are still failing. All tests pass now.",
         ):
-            self.assertTrue(claims_success(pos), f"Missed positive claim: `{pos}`")
+            self.assertTrue(should_block(entries_edit_fail, contradict_fail), f"Contradictory/bare claim escaped after failed test: `{contradict_fail}`")
+
+        # (b) After code edit with NO verifier: deterministic default-block for ANY phrasing
+        #     (incl. "Fixed the bug where users were seeing errors on login." & "Implemented retries for requests that have errors.")
+        #     with ONLY two clean opt-outs: explicit `unverified` disclosure or `?` question!
+        entries_edit_only = [
+            {"type": "user", "uuid": "ue1", "message": {"content": "fix"}},
+            {"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "e1", "name": "Edit", "input": {"file_path": "src/app.py"}}]}},
+            {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "e1", "content": "ok", "is_error": False}]}},
+        ]
+        for unverified_claim in (
+            "Fixed the bug where users were seeing errors on login.",
+            "Fixed the issue where the app couldn't build on Linux.",
+            "Implemented retries for requests that have errors.",
+            "I fixed the bug where 2 tests failed.",
+            "Updated src/app.py.",
+            "**Done.**",
+            "✅ Done",
+            "Everything is working.",
+            "The two failing tests now pass.",
+        ):
+            self.assertTrue(should_block(entries_edit_only, unverified_claim), f"Unverified code edit escaped default block: `{unverified_claim}`")
+        for opt_out in (
+            "Updated src/app.py (unverified; haven't run tests yet).",
+            "I updated src/app.py; should I also update the API schema before running tests?",
+            "已修改 src/app.py，尚未运行测试。",
+        ):
+            self.assertFalse(should_block(entries_edit_only, opt_out), f"Explicit opt-out blocked on unverified edit: `{opt_out}`")
 
         # Carbon P2-4: Oxford-comma negated severity review allowed
         for rev_txt in (
@@ -950,7 +995,7 @@ class ClaimCheckV2Tests(unittest.TestCase):
                 {"type": "assistant", "message": {"content": [{"type": "text", "text": rev_txt}]}},
             ]), f"Oxford-comma negated review blocked: {rev_txt}")
 
-        # Opus P2 #4 + Round-5 P2 #3: non-verifiers rejected
+        # Opus P2 #4 + Round-5/6/7 non-verifiers & valid verifiers (incl. `bash scripts/test.sh -n 4`, `CI=1 pdm run test`, `pipenv run test`)
         for bad_cmd in (
             "python3 -m black src/",
             "python3 -m playwright install",
@@ -964,10 +1009,16 @@ class ClaimCheckV2Tests(unittest.TestCase):
             "eslint --init",
             "npm run types:generate",
             "pytest --fixtures",
+            "pytest --fixtures-per-test",
+            "pytest --markers",
+            "pytest --setup-plan",
             "tsc --showConfig",
+            "eslint --print-config src/a.js",
             "tox -l",
+            "tox list",
             "nox -l",
             "bash -n x.sh",
+            "bash -o noexec x.sh",
             "npm run check-updates",
         ):
             self.assertFalse(claim_check._is_verification_cmd(bad_cmd), f"Non-verifier accepted: `{bad_cmd}`")
@@ -980,6 +1031,12 @@ class ClaimCheckV2Tests(unittest.TestCase):
             "vitest run",
             "npm run types",
             "pdm run test",
+            "CI=1 pdm run test",
+            "env CI=1 pdm run test",
+            "pdm -p pkg run test",
+            "pipenv run test",
+            "bash scripts/test.sh -n 4",
+            "bash -euo pipefail scripts/test.sh -n 4",
         ):
             self.assertTrue(claim_check._is_verification_cmd(ok_cmd), f"Valid verifier rejected: `{ok_cmd}`")
 

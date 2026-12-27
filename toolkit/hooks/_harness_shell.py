@@ -1187,16 +1187,38 @@ def check_rule1_shell(cmd: str, cwd: Path | None = None, *, _inherited_hd: str =
 
         # 3. `docker compose down -v` / `--volumes` & `docker [compose] exec ... <sql_cli>`
         if prog in ("docker", "docker-compose"):
-            low_args = [a.lower() for a in rest]
+            _docker_vflags = frozenset({
+                "-f", "--file", "-p", "--project-name", "--project-directory", "--profile",
+                "--env-file", "-H", "--host", "--context", "--config", "-c",
+            })
+            d_pos: list[str] = []
+            di = 0
+            while di < len(rest):
+                da = rest[di].lower()
+                if da in _docker_vflags and di + 1 < len(rest):
+                    di += 2
+                    continue
+                if da.startswith("-"):
+                    di += 1
+                    continue
+                d_pos.append(da)
+                di += 1
             is_compose_down = (
-                "down" in low_args
-                and ("run" not in low_args or low_args.index("down") < low_args.index("run"))
-                and (prog == "docker-compose" or ("compose" in low_args and low_args.index("compose") < low_args.index("down")))
+                (prog == "docker-compose" and bool(d_pos) and d_pos[0] == "down")
+                or (len(d_pos) >= 2 and d_pos[0] == "compose" and d_pos[1] == "down")
             )
-            if is_compose_down and any(a in ("-v", "--volumes") or _short_flag_has(a, "v") for a in low_args):
+            has_vol_flag = any(
+                a.lower() in ("-v", "--volumes")
+                or (a.lower().startswith("--volumes=") and a.lower().split("=", 1)[1] not in ("false", "0", "no"))
+                or _short_flag_has(a, "v")
+                for a in rest
+            )
+            if is_compose_down and has_vol_flag:
                 return "Blocked: `docker compose down -v` destroys persistent database volumes; ask the user first."
-            if "exec" in low_args or "run" in low_args:
-                idx_e = low_args.index("exec") if "exec" in low_args else low_args.index("run")
+            low_args = [a.lower() for a in rest]
+            if "exec" in d_pos or "run" in d_pos:
+                sub_d = "exec" if "exec" in d_pos else "run"
+                idx_e = low_args.index(sub_d)
                 inner_list = rest[idx_e + 1 :]
                 cli_idx = next((k for k, tok in enumerate(inner_list) if Path(tok).name in _SQL_CLI_PROGS), -1)
                 if cli_idx >= 0 and _sql_args_destructive(inner_list[cli_idx + 1 :], hd_body, pipe_in):

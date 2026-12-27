@@ -487,6 +487,7 @@ def _check_spec_managed(
     # Active changes exist -> require an approved, valid active change whose File Plan covers each prod file
     mod = load_spec_check()
     approved_plans: list[tuple[Path, list[str]]] = []
+    has_legacy_unscoped = False
     block_reasons: list[str] = []
     for ch in active:
         prop = ch / "proposal.md"
@@ -506,22 +507,34 @@ def _check_spec_managed(
                 continue
         has_fp, pats = extract_file_plan(ch)
         if not has_fp or not pats:
+            fp_mode = ""
+            if mod is not None and hasattr(mod, "file_plan_status"):
+                try:
+                    fp_mode = str(mod.file_plan_status(ch, repo_root=repo_root) or "")
+                except Exception:
+                    fp_mode = ""
+            if fp_mode == "disabled_legacy":
+                has_legacy_unscoped = True
+                continue
             block_reasons.append(f"`changes/{ch.name}/tasks.md` has no `## File Plan` entries")
             continue
         approved_plans.append((ch, pats))
 
-    if not approved_plans:
+    if not approved_plans and not has_legacy_unscoped:
         detail = "; ".join(block_reasons[:2]) or "no approved active change found"
         return _deny(is_agy, f"Blocked: cannot edit production code (`{prod_targets[0]}`) — {detail}.")
 
     for rel in prod_targets:
-        if not any(file_plan_matches(rel, pats) for _, pats in approved_plans):
-            slugs = ", ".join(f"`changes/{c.name}/`" for c, _ in approved_plans)
-            return _deny(
-                is_agy,
-                f"Blocked: `{rel}` is not listed in the `## File Plan` of any approved active change ({slugs}). "
-                "Add it to `tasks.md` `## File Plan` first.",
-            )
+        if any(file_plan_matches(rel, pats) for _, pats in approved_plans):
+            continue
+        if has_legacy_unscoped and not is_structural_boundary(rel):
+            continue
+        slugs = ", ".join(f"`changes/{c.name}/`" for c, _ in approved_plans) or ", ".join(f"`changes/{c.name}/`" for c in active)
+        return _deny(
+            is_agy,
+            f"Blocked: `{rel}` is not listed in the `## File Plan` of any approved active change ({slugs}). "
+            "Add it to `tasks.md` `## File Plan` first.",
+        )
     return None
 
 

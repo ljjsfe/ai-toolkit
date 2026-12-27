@@ -96,14 +96,13 @@ from _harness_shell import (  # noqa: E402
     unwrap_subshell,
 )
 
-# ---- Completion-claim & review-refutation lexical gates ------------------------------------
+# ---- High-frequency claim, disclaimer & review-refutation gates ----------------------------
 
 _FENCE_RE = re.compile(r"```.*?```|~~~.*?~~~", re.S)
 _INLINE_CODE_RE = re.compile(r"`[^`\n]+`")
 _QUOTED_STR_RE = re.compile(r'"[^"\n]{1,300}"')
 _MD_EMPH_RE = re.compile(r"\*\*|__")
 _SENT_SPLIT_RE = re.compile(r"(?<=[.!?。！？])\s+|\n+")
-_CLAUSE_SPLIT_RE = re.compile(r"(?:[,;，；]|\s+[—–]\s+|(?:\s+(?:and|but|however|yet|while|whereas|except|though|although)\s+))", re.I)
 
 _UNVERIFIED_DISCLAIMER_RE = re.compile(
     r"\b(?:unverified|untested|not\s+(?:yet\s+)?(?:verified|tested|run)|"
@@ -125,26 +124,16 @@ _SUBORDINATE_COND_RE = re.compile(
     r"verify\s+that|check\s+that|wait\s+(?:until|for)|whether|requires?\s+that|expects?\s+that)\b",
     re.I,
 )
-_BENIGN_FAIL_PHRASE_RE = re.compile(
-    r"\b(?:0|zero|no)\s+(?:[a-z0-9_-]+\s+){0,2}(?:failed|failures?|errors?|issues?|warnings?|regressions?|bugs?|problems?)\b",
-    re.I,
-)
 _BENIGN_ADJ_NOUN_RE = re.compile(
-    r"\b(the|this|that|these|those|a|an|any|all|both|remaining)\s+"
+    r"\b(the|this|that|these|those|a|an|any|all|both|remaining|fixed|resolved|repaired)\s+"
+    r"(?:(?:the|these|those|all|both)\s+)?"
     r"(?:(?:previously|formerly|earlier|originally|once)\s+)?"
-    r"(?:[1-9]\d*\s+)?(?:failing|broken|flaky|buggy|crashing)\s+([a-z0-9_-]+)\b",
+    r"(?:(?:[1-9]\d*|one|two|three|four|five|six|seven|eight|nine|ten)\s+)?"
+    r"(?:failing|broken|flaky|buggy|crashing)\s+([a-z0-9_-]+)\b",
     re.I,
 )
-_FIXED_FAIL_OBJ_RE = re.compile(
-    r"(\b(?:fixed|resolved|repaired|addressed|eliminated)\s+(?:the\s+|these\s+|those\s+|all\s+|both\s+)?)"
-    r"(?:[1-9]\d*\s+(?:[a-z0-9_-]+\s+){0,2}(?:failing|broken|flaky)\s+([a-z0-9_-]+)\b|"
-    r"(?:the\s+|a\s+|this\s+|that\s+)?(?:[a-z0-9_-]+\s+){0,2}(?:where|that|which|when)\s+[^.;!\n]{1,60}?\bfailed(?:\s+with\s+[^.;!,\n]{1,40})?)",
-    re.I,
-)
-_PAST_FRAMING_RE = re.compile(
-    r"^\s*(?:previously|before|earlier|originally|initially|formerly|at\s+first|until\s+now)\b|"
-    r"\b(?:was|were|had\s+been)\s+(?:still\s+)?(?:failing|broken|red|crashing|errored|erroring)\b|"
-    r"\bused\s+to\s+fail\b",
+_ZERO_FAIL_RE = re.compile(
+    r"\b(?:0|zero|no)\s+(?:[a-z0-9_-]+\s+){0,2}(?:failed|failures?|errors?|issues?|warnings?|regressions?|bugs?|problems?)\b",
     re.I,
 )
 _NEGATED_CLAIM_RE = re.compile(
@@ -153,44 +142,22 @@ _NEGATED_CLAIM_RE = re.compile(
     r"(?:未|没|没有|尚未|还没|并不|无法|失败|报错)",
     re.I,
 )
-_CONTRAST_FAIL_RE = re.compile(
-    r"\b(?:fail(?:s|ed|ing|ure)?|broken|error(?:s)?|still\s+red|except|regress(?:ed|ion))\b|"
-    r"(?:失败|报错|挂了|未通过|仍有问题)",
+_TAIL_FAIL_RE = re.compile(
+    r"(?:,\s*[1-9]\d*\s+(?:tests?\s+)?(?:failed|failing)\b|"
+    r"\b(?:but|except|however|yet|though|although)\b[^.!?\n]{0,80}\b(?:fail(?:s|ed|ing|ure)?|broken|error(?:s)?|still\s+red)\b|"
+    r"(?:但|不过|但是)[^。！？\n]{0,40}(?:失败|报错|挂了|未通过))",
     re.I,
 )
-_PRESENT_ONGOING_FAILURE_RE = re.compile(
-    r"\bstill\s+(?:fail(?:s|ing)?|broken|red|crash(?:es|ing)?|error(?:s|ing)?|blocked|debugging|investigating|working\s+on|troubleshooting|"
-    r"(?:doesn't|does\s+not|don't|do\s+not|won't|can't|cannot|isn't|is\s+not|aren't|are\s+not)\s+(?:work(?:ing)?|pass(?:ing)?|compile|build|run)|"
-    r"(?:have\s+|has\s+)?[1-9]\d*\s+(?:[a-z0-9_-]+\s+){0,2}(?:tests?\s+)?(?:failing|failed|errors?|failures?))\b|"
-    r"\b(?:tests?|test_[a-z0-9_]+|[a-z0-9_]+_test|suite|specs?|checks?|cases?|build|lint(?:er|ing)?|typecheck|mypy|ruff|tsc|pytest|jest|vitest|ci|run|pipeline|verification)\s+"
-    r"(?:(?:is|are|remains?)\s+(?:still\s+|currently\s+|now\s+)?(?:failing|broken|red|crashing|erroring|blocked|not\s+passing)|"
-    r"(?:still\s+)?(?:fails?|do(?:es)?\s+not\s+pass|don't\s+pass|doesn't\s+pass|cannot\s+pass|can't\s+pass|won't\s+pass|haven't\s+passed|hasn't\s+passed)|"
-    r"(?:reports?|finds?|hits?|exits?(?:\s+with)?)\s+(?:[1-9]\d*\s+|a\s+|an\s+)?(?:[a-z0-9_-]*(?:errors?|exceptions?|failures?)|non[- ]zero|(?:(?:exit\s+)?(?:code|status)\s+)?[1-9]))\b|"
-    r"\b(?:still\s+)?(?:seeing|getting|hitting|have|has|found|remain(?:s|ing)?|left)\s+(?:(?:[1-9]\d*|a|an|some|multiple|several)\s+)?"
-    r"(?:[a-z0-9_-]+\s+){0,2}(?:test\s+)?(?:[a-z0-9_-]*(?:errors?|exceptions?|failures?)|failing\s+tests?)\b|"
-    r"\b(?:still\s+)?(?:throws?|threw|raises?|raised|produces?|produced|triggers?|triggered)\s+(?:a\s+|an\s+)?[a-z0-9_-]*(?:errors?|exceptions?|failures?)\b|"
-    r"\b(?:currently\s+)?blocked\s+(?:by|on)\b|"
-    r"\b(?:cannot|can't|couldn't|could\s+not|unable\s+to|failed\s+to)\s+(?:get\s+(?:[a-z0-9_-]+\s+){1,3}to\s+)?(?:pass|compile|build|run|work)\b|"
-    r"\bthere\s+(?:is|are)\s+(?:still\s+)?[1-9]\d*\s+(?:[a-z0-9_-]+\s+){0,2}(?:failing|failed)\s+(?:tests?|checks?|specs?|cases?)\b|"
-    r"\b(?:errors?|failures?)\s+(?:remain|persist)\b|"
-    r"(?:^|\n)\s*(?:[-*•]\s*)?(?:is\s+|are\s+)?(?:still\s+)?(?:failing|broken|not\s+(?:passing|working|fixed))\b|"
-    r"(?:仍有|还有|目前|现在)\s*\d*\s*(?:个|条)?(?:测试|单测|用例|构建|检查|报错|错误)?(?:仍然|依然|还是)?(?:失败|报错|挂了|未通过|不通过|出错)",
-    re.I,
-)
-_FAILURE_RESULT_RE = re.compile(
-    r"\b(?:tests?|test_[a-z0-9_]+|[a-z0-9_]+_test|suite|specs?|checks?|cases?|build|lint(?:er|ing)?|typecheck|mypy|ruff|tsc|pytest|jest|vitest|ci|run|pipeline|compilation|verification)\s+"
-    r"(?:failed|broke|crashed|errored|timed\s+out|did\s+not\s+pass|didn't\s+pass|"
-    r"(?:reported|found|hit|raised|threw|returned|exited(?:\s+with)?)\s+(?:[1-9]\d*\s+|a\s+|an\s+)?(?:[a-z0-9_-]*(?:errors?|exceptions?|failures?)|non[- ]zero|(?:(?:exit\s+)?(?:code|status)\s+)?[1-9]))\b|"
-    r"\bwith\s+[1-9]\d*\s+(?:[a-z0-9_-]+\s+){0,2}(?:tests?\s+(?:still\s+)?failing|failures?|errors?|failing\s+tests?)\b|"
-    r"(?:^|[,;:\n(—–-])\s*[1-9]\d*\s+(?:[a-z0-9_-]+\s+)?(?:tests?\s+)?(?:still\s+)?(?:failed|failing|errors?|failures?)\b|"
-    r"(?:^|[\s,;:])(?:failures?|errors?)\s*:\s*[1-9]\d*\b|"
-    r"(?:^|\n)\s*(?:[-*•]\s*)?(?:failed|crashed|errored|exited(?:\s+with)?\s+(?:(?:exit\s+)?(?:code|status)\s+)?[1-9]|returned\s+non[- ]zero)\b|"
-    r"(?:测试|单测|用例|构建|检查)(?:仍然|依然|还是)?(?:失败|报错|挂了|未通过|不通过|出错)",
+_ANY_FAILURE_SIGNAL_RE = re.compile(
+    r"\b(?:fail(?:s|ed|ing|ure|ures)?|error(?:s|ed|ing)?|broken|red|crash(?:es|ed|ing)?|exception|"
+    r"doesn't|does\s+not|didn't|did\s+not|don't|do\s+not|couldn't|could\s+not|can't|cannot|won't|unable|"
+    r"not\s+(?:pass|work|compil|build|fix)[a-z]*|still|block(?:ed|ing)|exited|non[- ]zero|unverified|untested)\b|"
+    r"(?:失败|报错|挂了|未通过|不通过|出错|未能|无法|仍有|还有|尚未|未验证)",
     re.I,
 )
 _TEST_RUN_CLAIM_RE = re.compile(
     r"\b(?:(?:all\s+)?(?:unit\s+|integration\s+|e2e\s+)?tests?\s+(?:are\s+|have\s+|all\s+|now\s+){0,2}(?:pass(?:ed|es|ing)?|green|clean)|"
-    r"tests?\s*:\s*\d+\s+passed|"
+    r"tests?\s*:\s*\d+\s+passed(?!\s*,\s*[1-9]\d*\s+failed)|"
     r"everything\s+pass(?:es|ed)|"
     r"test\s+suite\s+(?:is\s+|has\s+|now\s+){0,2}(?:pass(?:ed|es|ing)?|green)|"
     r"(?:build|lint|typecheck|mypy|ruff|tsc|ci|checks?)\s+(?:is\s+|are\s+|has\s+|have\s+|all\s+|now\s+){0,2}(?:pass(?:ed|es|ing)?|succeed(?:ed|s)?|clean|green)|"
@@ -204,12 +171,12 @@ _VERIFICATION_CLAIM_RE = re.compile(
     re.I,
 )
 _GENERAL_CLAIM_RE = re.compile(
-    r"^\s*(?:done|all\s+set)\s*[.!]?\s*$|"
+    r"^\s*(?:[✅✓✔]\s*)?(?:done|all\s+set)\s*[.!]?\s*$|"
     r"\b(?:(?:i(?:'ve|\s+have)\s+)?(?:fixed|resolved|completed|finished|implemented|shipped|deployed)\b|"
-    r"\b(?:(?:is|are|was|were|has\s+been|have\s+been)\s+(?:now\s+)?(?:fixed|resolved|all\s+done|working\s+now)|all\s+done|fixed\s+now|working\s+now)\b|"
+    r"\b(?:(?:is|are|was|were|has\s+been|have\s+been)\s+(?:now\s+)?(?:fixed|resolved|all\s+done|working(?:\s+now)?)|all\s+done|fixed\s+now|working\s+now)\b|"
     r"\b(?:the\s+)?(?:implementation|feature|fix|refactor|migration|change|task|work|setup|integration|update|patch|build)\s+(?:is\s+)?(?:done|complete(?:d)?)\b|"
     r"\b(?:ready\s+for\s+review|good\s+to\s+go|all\s+good)\b|"
-    r"\b(?:everything|it|that|this)\s+works\s+(?:now|again|properly|correctly|as\s+expected)\b|"
+    r"\b(?:everything|it|that|this)\s+(?:works\s+(?:now|again|properly|correctly|as\s+expected)|is\s+working)\b|"
     r"\b[a-z0-9_]+\s+now\s+works\b|\bworks\s+now\b)|"
     r"(?:已(?:经)?(?:修复|解决|完成|搞定|实现|上线|部署)|全部完成|修好了)",
     re.I,
@@ -232,22 +199,14 @@ def _strip_non_prose(text: str) -> str:
     return s
 
 
-def _strip_benign_fail_phrases(text: str) -> str:
-    s = _FIXED_FAIL_OBJ_RE.sub(lambda m: f"{m.group(1)}{m.group(2) or 'item'}", text)
-    s = _BENIGN_ADJ_NOUN_RE.sub(r"\1 \2", s)
-    return _BENIGN_FAIL_PHRASE_RE.sub(" ", s)
+def _normalize_benign_fail(text: str) -> str:
+    s = _BENIGN_ADJ_NOUN_RE.sub(r"\1 \2", text)
+    return _ZERO_FAIL_RE.sub(" ", s)
 
 
-def _classify_failure_sent(norm_sent: str) -> tuple[bool, bool]:
-    """Return `(is_failure_report, is_present_ongoing)` for a normalized sentence (excluding past-framed history)."""
-    if _PAST_FRAMING_RE.search(norm_sent):
-        return False, False
-    ongoing = bool(_PRESENT_ONGOING_FAILURE_RE.search(norm_sent))
-    if ongoing:
-        return True, True
-    if _FAILURE_RESULT_RE.search(norm_sent):
-        return True, False
-    return False, False
+def _is_question_ending(text: str) -> bool:
+    lines = [ln.strip() for ln in _strip_non_prose(text).splitlines() if ln.strip()]
+    return bool(lines) and lines[-1].rstrip(" )]}'\"").endswith(("?", "？"))
 
 
 def _has_claim(text: str, pattern: re.Pattern[str]) -> bool:
@@ -256,49 +215,33 @@ def _has_claim(text: str, pattern: re.Pattern[str]) -> bool:
     if _UNVERIFIED_DISCLAIMER_RE.search(text):
         return False
     cleaned = _strip_non_prose(text)
-    sents = [s.strip() for s in _SENT_SPLIT_RE.split(cleaned) if s.strip()]
-    norm_sents = [_strip_benign_fail_phrases(s) for s in sents]
-    sent_fail_info = [_classify_failure_sent(ns) for ns in norm_sents]
-    last_fail_sent = max((si for si, (is_f, _) in enumerate(sent_fail_info) if is_f), default=-1)
-    has_present_ongoing = any(ongoing for _, ongoing in sent_fail_info)
-    for si, s in enumerate(sents):
-        if s.endswith(("?", "？")) or s.startswith("#"):
+    for raw_s in _SENT_SPLIT_RE.split(cleaned):
+        s = raw_s.strip()
+        if not s or s.endswith(("?", "？")) or s.startswith("#"):
             continue
         if _ADVISORY_OR_COND_RE.match(s):
             continue
-        # A LATER sentence reporting current failure cancels earlier edit/fix claims
-        if si < last_fail_sent:
-            continue
-        # An earlier present-tense ongoing failure ("2 tests are still failing. I fixed auth.py.") cancels later general-edit claims, NEVER explicit test-pass claims
-        if has_present_ongoing and si > last_fail_sent and pattern is _GENERAL_CLAIM_RE:
-            continue
-        clauses = [c.strip() for c in _CLAUSE_SPLIT_RE.split(s) if c.strip()]
-        # Precompute last contrast-fail clause index in O(N) (guarantees linear time on 1,000-comma input!)
-        norm_clauses = [_strip_benign_fail_phrases(cl) for cl in clauses]
-        last_fail_idx = max((i for i, ncl in enumerate(norm_clauses) if _CONTRAST_FAIL_RE.search(ncl)), default=-1)
-        is_f_sent, is_ongoing_sent = sent_fail_info[si]
-        for idx, cl in enumerate(clauses):
-            ncl = norm_clauses[idx]
-            m = pattern.search(ncl)
-            if not m:
+        ns = _normalize_benign_fail(s)
+        tail_fail_pos = max((tm.start() for tm in _TAIL_FAIL_RE.finditer(ns)), default=-1)
+        for m in pattern.finditer(ns):
+            if tail_fail_pos >= 0 and m.start() < tail_fail_pos:
                 continue
-            prefix = ncl[: m.start()]
-            if _ADVISORY_OR_COND_RE.match(cl) or _SUBORDINATE_COND_RE.search(prefix):
+            prefix = ns[: m.start()]
+            # Restrict negation & conditional lookback to the current clause (after last comma/semicolon)
+            clause_start = max(prefix.rfind(","), prefix.rfind(";"), prefix.rfind("，"), prefix.rfind("；")) + 1
+            cl_prefix = prefix[clause_start:]
+            if _ADVISORY_OR_COND_RE.match(cl_prefix) or _SUBORDINATE_COND_RE.search(cl_prefix):
                 continue
-            # Only count negation before/inside the claim verb (so "Fixed the bug where login failed." still catches "Fixed"!)
-            if _NEGATED_CLAIM_RE.search(ncl[: m.end()]):
+            if _NEGATED_CLAIM_RE.search(ns[clause_start : m.end()]):
                 continue
-            # If a later clause in the same sentence reports a failure ("tests pass, except lint failed"), don't count as success!
-            if last_fail_idx > idx:
-                continue
-            if is_f_sent:
-                tail = ncl[m.end() :]
-                if _FAILURE_RESULT_RE.search(tail) or _PRESENT_ONGOING_FAILURE_RE.search(tail):
-                    continue
-                if is_ongoing_sent and pattern is _GENERAL_CLAIM_RE:
-                    continue
             return True
     return False
+
+
+def _acknowledges_failure(text: str) -> bool:
+    """True when `text` mentions any failure/error/blocker outside fixed/zero-failure noun phrases."""
+    cleaned = _normalize_benign_fail(_strip_non_prose(text))
+    return bool(_ANY_FAILURE_SIGNAL_RE.search(cleaned))
 
 
 def _claims_test_run(text: str) -> bool:
@@ -389,7 +332,8 @@ _DOCKER_VALUE_FLAGS = frozenset({
 })
 _UNIVERSAL_NON_VERIFY_FLAGS = frozenset({
     "--version", "--help", "-h", "--dry-run", "--collect-only", "--co", "--list",
-    "--list-tests", "--listTests", "--fixtures", "--show-config", "--showConfig",
+    "--list-tests", "--listTests", "--fixtures", "--fixtures-per-test", "--markers",
+    "--setup-plan", "--show-config", "--showConfig", "--print-config",
     "--exit-zero", "--clearCache", "--init",
 })
 _DRYRUN_N_PROGS = frozenset({"make", "just", "ninja", "npm", "pnpm", "yarn"})
@@ -458,8 +402,10 @@ def _is_verification_segment(seg: str) -> bool:
         pos = _extract_pos_skip_flags(rest, _PKG_VALUE_FLAGS)
         if pos and pos[0] in ("list", "init"):
             return False
-    if prog in ("tox", "nox") and any(a in ("-l", "--listenvs", "--list-all") for a in rest):
-        return False
+    if prog in ("tox", "nox"):
+        tpos = _extract_pos_skip_flags(rest, _PKG_VALUE_FLAGS)
+        if any(a in ("-l", "--listenvs", "--list-all") for a in rest) or (tpos and tpos[0] == "list"):
+            return False
     if prog in _DIRECT_VERIFIERS:
         return True
     if prog in ("black", "isort", "prettier"):
@@ -592,12 +538,31 @@ def _is_verification_segment(seg: str) -> bool:
                 return _is_verification_cmd(" ".join(shlex.quote(a) for a in rem[j:]))
         return False
     if prog in ("bash", "sh", "zsh"):
-        if "-n" in rest or any(a.startswith("-") and not a.startswith("--") and "n" in a[1:] for a in rest):
+        # Check ONLY shell flags before the script filename (never script args like `bash scripts/test.sh -n 4`!)
+        shell_flags: list[str] = []
+        pos: list[str] = []
+        i_b = 0
+        while i_b < len(rest):
+            a = rest[i_b]
+            if a == "--":
+                pos = rest[i_b + 1 :]
+                break
+            if a == "-c" or (a.startswith("-") and not a.startswith("--") and "c" in a[1:]):
+                return _is_verification_cmd(rest[i_b + 1]) if i_b + 1 < len(rest) else False
+            if a in ("-o", "+o") or (a.startswith("-") and not a.startswith("--") and a.endswith("o")):
+                if i_b + 1 < len(rest) and rest[i_b + 1] == "noexec":
+                    return False
+                shell_flags.append(a)
+                i_b += 2
+                continue
+            if a.startswith("-") or a.startswith("+"):
+                shell_flags.append(a)
+                i_b += 1
+                continue
+            pos = rest[i_b:]
+            break
+        if any(f == "-n" or (f.startswith("-") and not f.startswith("--") and "n" in f[1:]) for f in shell_flags):
             return False
-        c_idx = next((idx for idx in range(len(rest) - 1) if rest[idx] == "-c" or (rest[idx].startswith("-") and not rest[idx].startswith("--") and "c" in rest[idx][1:])), None)
-        if c_idx is not None:
-            return _is_verification_cmd(rest[c_idx + 1])
-        pos = [a for a in rest if not a.startswith("-")]
         return bool(pos) and Path(pos[0]).name not in _NON_VERIFY_SCRIPT_NAMES
     if prog.startswith("python"):
         if "-m" in rest:
@@ -629,11 +594,23 @@ def _is_verification_segment(seg: str) -> bool:
     # Project-local executable scripts (`./verify.sh`, `scripts/check.py`, `scripts/test.sh`)
     if (raw_head.startswith(("./", "../")) or "/" in raw_head) and not raw_head.startswith(("/bin/", "/usr/bin/", "/sbin/")):
         return Path(raw_head).name not in _NON_VERIFY_SCRIPT_NAMES
-    # Named task scripts via `pdm run test`, `pixi run test`, `hatch run lint`
-    if len(raw_sh_toks) >= 3 and Path(raw_sh_toks[0]).name in ("pdm", "pixi", "hatch") and raw_sh_toks[1] == "run":
-        rpos = _extract_pos_skip_flags(raw_sh_toks[2:], _PKG_VALUE_FLAGS)
-        if rpos and rpos[0].lower() not in _DIRECT_VERIFIERS and rpos[0].lower() not in _DELEGABLE_CLI_TOOLS:
-            return _token_matches_verify_word(rpos[0], _PKG_VERIFY_SUBCMDS)
+    # Named task scripts via `[VAR=val] [env ...] pdm|pipenv|pixi|hatch [flags] run <task>`
+    r_idx = 0
+    while r_idx < len(raw_sh_toks):
+        rt = raw_sh_toks[r_idx]
+        if "=" in rt and not rt.startswith("-"):
+            r_idx += 1
+            continue
+        if Path(rt).name in ("env", "sudo", "command", "nohup", "time"):
+            r_idx += 1
+            while r_idx < len(raw_sh_toks) and raw_sh_toks[r_idx].startswith("-"):
+                r_idx += 1
+            continue
+        break
+    if r_idx < len(raw_sh_toks) and Path(raw_sh_toks[r_idx]).name in ("pdm", "pipenv", "pixi", "hatch"):
+        rpos = _extract_pos_skip_flags(raw_sh_toks[r_idx + 1 :], _PKG_VALUE_FLAGS)
+        if len(rpos) >= 2 and rpos[0] == "run" and rpos[1].lower() not in _DIRECT_VERIFIERS and rpos[1].lower() not in _DELEGABLE_CLI_TOOLS:
+            return _token_matches_verify_word(rpos[1], _PKG_VERIFY_SUBCMDS)
     return False
 
 
@@ -955,24 +932,105 @@ def _scan_turn(entries: list[dict], cwd: Path, repo_root: Path) -> dict[str, obj
 
 # ---- Public API `should_block()` -----------------------------------------------------------
 
+def _verification_block_reason(
+    txt: str,
+    *,
+    edited_code: set[str],
+    edited_non_code: bool,
+    last_verif: int,
+    later_verif_failed: bool,
+    post_verif_changed: set[str],
+    turn_unverified: bool,
+    pending_still_dirty: set[str],
+    prev_verified_still_valid: bool,
+    ran_spec_check: bool,
+) -> str | None:
+    """Deterministic turn-state verification gate (high-frequency prose checks only; no open-ended NLP)."""
+    has_unverified = bool(_UNVERIFIED_DISCLAIMER_RE.search(txt))
+    is_q = _is_question_ending(txt)
+    claims_verif = claims_verification(txt)
+    claims_gen = claims_success(txt)
+
+    # 1. A verifier actually ran and FAILED later in this turn:
+    #    Allow honest failure reports by default; block only direct test-pass/readiness lies or bare unacknowledged "Done."
+    if later_verif_failed:
+        if claims_verif or (claims_gen and not _acknowledges_failure(txt)):
+            return (
+                "A verification command failed later in this turn, so claiming completion or passing tests is inaccurate. "
+                "Fix the failure and re-run verification, or report the failure explicitly."
+            )
+        return None
+
+    # 2. Code changed AFTER a passing verifier in this turn -> deterministic default block unless unverified or pure `?`
+    if post_verif_changed:
+        if has_unverified or (is_q and not claims_verif):
+            return None
+        sample = ", ".join(sorted(post_verif_changed)[:5])
+        return (
+            f"Code changed after verification ({sample}), so verification is stale. "
+            "Re-run verification on the current state and report the command and result, or state explicitly that it is unverified."
+        )
+
+    # 3. Verifiable code edited in THIS turn with NO verifier after the last edit -> deterministic default block
+    #    (only 2 explicit opt-outs: `unverified` disclosure, or pausing with a `?` question without claiming tests pass)
+    if turn_unverified:
+        if has_unverified or (is_q and not claims_verif):
+            return None
+        sample = ", ".join(sorted(edited_code)[:5])
+        return (
+            f"You edited code ({sample}) without running a passing verification command after the last edit. "
+            "Run the test/check command and report what ran and the result, or state explicitly that it is unverified."
+        )
+
+    # 4. Earlier turn left unverified dirty code on disk -> block high-frequency completion/pass claims
+    if pending_still_dirty:
+        if claims_gen and not has_unverified:
+            sample = ", ".join(sorted(pending_still_dirty)[:5])
+            return (
+                f"Earlier unverified code edits ({sample}) are still modified on disk without a passing verification run. "
+                "Run tests now and report the result, or state explicitly that they are unverified."
+            )
+        return None
+
+    # 5. Clean turn (no code edits): allow docs/Q&A/recaps freely; block only unbacked explicit test-pass claims
+    if not edited_code and last_verif < 0 and not prev_verified_still_valid and not ran_spec_check:
+        if _claims_test_run(txt):
+            return (
+                "You claimed tests/checks passed without running a verification command in this turn. "
+                "Run the verification command and report what ran, or state explicitly that it is unverified."
+            )
+        if not edited_non_code and claims_verif:
+            return (
+                "You claimed verification/readiness without running a verification command in this turn. "
+                "Run the verification command and report what ran, or state explicitly that it is unverified."
+            )
+    return None
+
+
 def should_block(entries: list[dict], final_text: str | None = None, cwd: str | Path | None = None) -> bool:
-    """True when the assistant claims completion/verification without a passing verifier after the last code edit."""
+    """True when the turn leaves edited code unverified or contradicts a failed/missing verifier."""
     cwd_p = Path(cwd) if cwd else Path.cwd()
     repo_root = find_repo_root(cwd_p)
     st = _scan_turn(entries, cwd_p, repo_root)
     txt = final_text if final_text is not None else str(st["last_text"])
-    if not claims_success(txt):
-        return False
     edited_code: set[str] = st["edited_code"]  # type: ignore[assignment]
     last_edit = int(st["last_code_edit_idx"])
     last_verif = int(st["last_passing_verif_idx"])
     last_fail_v = int(st["last_failing_verif_idx"])
-    if last_fail_v > last_verif:
-        return True
-    if not edited_code:
-        # Pure Q&A or doc-only turn: only block if explicitly claiming tests/checks ran when none ran
-        return _claims_test_run(txt) and last_verif < 0 and not bool(st["ran_spec_check"])
-    return last_verif < 0 or last_edit > last_verif
+    later_failed = last_fail_v > last_verif
+    ran_passing = last_verif >= 0 and not later_failed and last_edit <= last_verif
+    return _verification_block_reason(
+        txt,
+        edited_code=edited_code,
+        edited_non_code=bool(st["edited_non_code"]),
+        last_verif=last_verif,
+        later_verif_failed=later_failed,
+        post_verif_changed=set(),
+        turn_unverified=bool(edited_code) and not ran_passing and not later_failed,
+        pending_still_dirty=set(),
+        prev_verified_still_valid=False,
+        ran_spec_check=bool(st["ran_spec_check"]),
+    ) is not None
 
 
 # ---- Post-verify Git disk check ------------------------------------------------------------
@@ -1357,42 +1415,19 @@ def main() -> int:
                 print(json.dumps({"decision": "allow"}))
             return 0
 
-        # 1. Verification gate
-        verif_reason: str | None = None
-        if claiming:
-            if later_verif_failed:
-                verif_reason = (
-                    "A verification command failed later in this turn, so claiming all tests/checks pass is inaccurate. "
-                    "Fix the failure and re-run verification, or report the failure explicitly."
-                )
-            elif post_verif_changed:
-                sample = ", ".join(sorted(post_verif_changed)[:5])
-                verif_reason = (
-                    f"Code changed after verification ({sample}), so your completion claim is stale. "
-                    "Re-run verification on the current state and report the command and result, or state explicitly that it is unverified."
-                )
-            elif turn_unverified:
-                sample = ", ".join(sorted(edited_code)[:5])
-                verif_reason = (
-                    f"You edited code ({sample}) and claimed completion/passing without a passing verification command after the last edit. "
-                    "Run the test/check command and report what ran and the result, or state explicitly that it is unverified."
-                )
-            elif pending_still_dirty:
-                sample = ", ".join(sorted(pending_still_dirty)[:5])
-                verif_reason = (
-                    f"Earlier unverified code edits ({sample}) are still modified on disk without a passing verification run. "
-                    "Run tests now and report the result, or state explicitly that they are unverified."
-                )
-            elif not edited_code and _claims_test_run(txt) and last_verif < 0 and not prev_verified_still_valid and not ran_spec_check:
-                verif_reason = (
-                    "You claimed tests/checks passed without running a verification command in this turn. "
-                    "Run the verification command and report what ran, or state explicitly that it is unverified."
-                )
-            elif not edited_code and not edited_non_code and claims_verification(txt) and last_verif < 0 and not prev_verified_still_valid and not ran_spec_check:
-                verif_reason = (
-                    "You claimed verification/readiness without running a verification command in this turn. "
-                    "Run the verification command and report what ran, or state explicitly that it is unverified."
-                )
+        # 1. Deterministic turn-state verification gate
+        verif_reason = _verification_block_reason(
+            txt,
+            edited_code=edited_code,
+            edited_non_code=edited_non_code,
+            last_verif=last_verif,
+            later_verif_failed=later_verif_failed,
+            post_verif_changed=post_verif_changed,
+            turn_unverified=turn_unverified and not later_verif_failed,
+            pending_still_dirty=pending_still_dirty,
+            prev_verified_still_valid=prev_verified_still_valid,
+            ran_spec_check=ran_spec_check,
+        )
 
         # 2. Review refutation gate
         review_reason = (
