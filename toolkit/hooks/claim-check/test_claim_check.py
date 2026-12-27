@@ -906,15 +906,25 @@ class ClaimCheckV2Tests(unittest.TestCase):
             "Fixed all 3 failing tests — still 1 test failing.",
             "Fixed the crash. The build is broken.",
             "Fixed auth.py. Not passing yet.",
+            "Fixed the import.\n\n**Tests:** 2 failed, 40 passed",
+            "Fixed the import. test_login failed with AssertionError.",
+            "I implemented the change. pytest reports 2 failures.",
+            "Fixed the import. It still doesn't work.",
+            "Fixed the import. Couldn't get the tests to pass.",
+            "Fixed auth.py. `pytest` exited with code 1.",
         ):
             self.assertFalse(claims_success(honest), f"Honest failure report falsely blocked: `{honest}`")
 
-        # Opus P1-1 + Carbon P1-1 + Opus P2 #5 + past-tense non-bypass: positive claims caught
+        # Opus P1-1 + Carbon P1-1 + Opus P2 #5 + Round-6 P1-2: positive claims caught
         for pos in (
             "The feature is done.",
             "Login now works.",
             "Everything passes.",
             "Tests: 42 passed, 0 failed.",
+            "**Done.**",
+            "The previously failing test now passes.",
+            "The 2 failing tests now pass.",
+            "Both failing tests are fixed.",
             "Fixed 2 failing tests.",
             "Fixed the 2 failing tests.",
             "Fixed all 3 failing tests. All tests pass now.",
@@ -953,6 +963,12 @@ class ClaimCheckV2Tests(unittest.TestCase):
             "vitest list",
             "eslint --init",
             "npm run types:generate",
+            "pytest --fixtures",
+            "tsc --showConfig",
+            "tox -l",
+            "nox -l",
+            "bash -n x.sh",
+            "npm run check-updates",
         ):
             self.assertFalse(claim_check._is_verification_cmd(bad_cmd), f"Non-verifier accepted: `{bad_cmd}`")
         for ok_cmd in (
@@ -963,6 +979,7 @@ class ClaimCheckV2Tests(unittest.TestCase):
             "rake test",
             "vitest run",
             "npm run types",
+            "pdm run test",
         ):
             self.assertTrue(claim_check._is_verification_cmd(ok_cmd), f"Valid verifier rejected: `{ok_cmd}`")
 

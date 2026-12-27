@@ -201,8 +201,8 @@ def _advance_quote_stack(src: str, i: int, quote_stack: list[str]) -> int:
     return 0
 
 
-def _scan_heredoc_line(line: str, quote_stack: list[str]) -> list[str]:
-    """Scan `line` updating cross-line `quote_stack` (pushing a fresh unquoted context inside `\"$(...)\"`, skipping `$((...))`) and return unquoted heredoc delimiters."""
+def _scan_heredoc_line(line: str, quote_stack: list[str]) -> tuple[list[str], str]:
+    """Scan `line` updating cross-line `quote_stack` (handling nested arithmetic, `$'...'`, and `#` comments) and return `(heredoc_delims, comment_stripped_line)`."""
     delims: list[str] = []
     esc = False
     i = 0
@@ -212,12 +212,12 @@ def _scan_heredoc_line(line: str, quote_stack: list[str]) -> list[str]:
         top = quote_stack[-1] if quote_stack else ""
         in_sq = top in ("'", "$'")
         in_dq = top == '"'
-        in_arith = top in ("$((", "((")
+        in_arith = any(t in ("$((", "((") for t in quote_stack)
         if esc:
             esc = False
             i += 1
             continue
-        if ch == "\\" and not in_sq:
+        if ch == "\\" and top != "'":
             esc = True
             i += 1
             continue
@@ -225,11 +225,11 @@ def _scan_heredoc_line(line: str, quote_stack: list[str]) -> list[str]:
         if step:
             i += step
             continue
-        if in_sq or in_dq or in_arith:
+        if in_sq or in_dq or in_arith or top == "${":
             i += 1
             continue
-        if ch == "#" and (i == 0 or line[i - 1] in " \t;"):
-            break
+        if ch == "#" and (i == 0 or line[i - 1] in " \t;|&("):
+            return delims, line[:i]
         if ch == "<" and i + 1 < n and line[i + 1] == "<":
             if i + 2 < n and line[i + 2] == "<":
                 i += 3
@@ -240,26 +240,35 @@ def _scan_heredoc_line(line: str, quote_stack: list[str]) -> list[str]:
             while j < n and line[j] in (" ", "\t"):
                 j += 1
             q = ""
-            if j < n and line[j] in ("'", '"'):
+            if j < n and line[j] == "\\":
+                j += 1
+            elif j < n and line[j] in ("'", '"'):
                 q = line[j]
                 j += 1
             start_d = j
-            while j < n and (line[j].isalnum() or line[j] in ("_", "-")):
-                j += 1
+            if q:
+                while j < n and line[j] != q:
+                    j += 1
+            else:
+                while j < n and (line[j].isalnum() or line[j] in ("_", "-", ".")):
+                    j += 1
             delim = line[start_d:j]
-            if q and j < n and line[j] == q:
-                j += 1
+            if q:
+                if j < n and line[j] == q:
+                    j += 1
+                else:
+                    delim = ""
             if delim:
                 delims.append(delim)
                 i = j
                 continue
         i += 1
-    return delims
+    return delims, line
 
 
 def _find_unquoted_heredocs(line: str) -> list[str]:
-    """Extract unquoted heredoc delimiters (`<<EOF`, `\"$(cat <<'EOF')\"`) from `line`, ignoring quotes, `<<<`, `$((...))`, and `#` comments."""
-    return _scan_heredoc_line(line, [])
+    """Extract unquoted heredoc delimiters (`<<EOF`, `<<\\EOF`, `<<'END OF'`, `\"$(cat <<'EOF')\"`) from `line`, ignoring quotes, `<<<`, arithmetic, and `#` comments."""
+    return _scan_heredoc_line(line, [])[0]
 
 
 def _line_ends_with_unquoted_continuation(line: str, quote_stack: list[str] | None = None) -> bool:
@@ -279,7 +288,17 @@ def _line_ends_with_unquoted_continuation(line: str, quote_stack: list[str] | No
             i += 1
             continue
         step = _advance_quote_stack(line, i, st)
-        i += step if step else 1
+        if step:
+            i += step
+            continue
+        if (
+            top not in ("'", "$'", '"', "${")
+            and not any(t in ("$((", "((") for t in st)
+            and ch == "#"
+            and (i == 0 or line[i - 1] in " \t;|&(")
+        ):
+            return False
+        i += 1
     return esc and (not st or st[-1] != "'")
 
 
@@ -312,7 +331,8 @@ def _split_with_heredocs(cmd: str) -> list[tuple[str, str, str]]:
             continuing = True
             continue
         continuing = False
-        found = _scan_heredoc_line(cmd_lines[-1], quote_stack)
+        found, clean_ln = _scan_heredoc_line(cmd_lines[-1], quote_stack)
+        cmd_lines[-1] = clean_ln
         if found:
             pending_delims.extend(found)
             cur_body = []
@@ -1049,12 +1069,14 @@ def check_rule1_shell(cmd: str, cwd: Path | None = None, *, _inherited_hd: str =
             if sub in ("add", "stage"):
                 flags = [a for a in grest if a.startswith("-")]
                 pos = [a for a in grest if not a.startswith("-")]
-                if any(f in ("-A", "--all", "-u", "--update") or _short_flag_has(f, "Au") for f in flags):
-                    return "Blocked: bulk `git add`/`stage` (`-A`, `--all`, `-u`, `--update`) is forbidden; stage explicit files for this task only."
-                if any(p in (".", "..", "./", ":/", "*", "./*") for p in pos):
-                    return "Blocked: bulk `git add`/`stage` (`.`, `..`, `:/`, `*`) is forbidden; stage explicit files for this task only."
-                if any(f in ("-f", "--force") or _short_flag_has(f, "f") for f in flags) and any(is_secret_path(p) for p in pos):
-                    return "Blocked: `git add -f` on secret/credential file is forbidden."
+                is_dry_add = any(f in ("-n", "--dry-run") or _short_flag_has(f, "n") for f in flags)
+                if not is_dry_add:
+                    if any(f in ("-A", "--all", "-u", "--update") or _short_flag_has(f, "Au") for f in flags):
+                        return "Blocked: bulk `git add`/`stage` (`-A`, `--all`, `-u`, `--update`) is forbidden; stage explicit files for this task only."
+                    if any(p in (".", "..", "./", ":/", "*", "./*") for p in pos):
+                        return "Blocked: bulk `git add`/`stage` (`.`, `..`, `:/`, `*`) is forbidden; stage explicit files for this task only."
+                    if any(f in ("-f", "--force") or _short_flag_has(f, "f") for f in flags) and any(is_secret_path(p) for p in pos):
+                        return "Blocked: `git add -f` on secret/credential file is forbidden."
             elif sub == "commit":
                 _cm_val_flags = frozenset({
                     "-m", "--message", "-F", "--file", "-C", "--reuse-message", "-c", "--reedit-message",
@@ -1166,7 +1188,12 @@ def check_rule1_shell(cmd: str, cwd: Path | None = None, *, _inherited_hd: str =
         # 3. `docker compose down -v` / `--volumes` & `docker [compose] exec ... <sql_cli>`
         if prog in ("docker", "docker-compose"):
             low_args = [a.lower() for a in rest]
-            if "down" in low_args and any(a in ("-v", "--volumes") or _short_flag_has(a, "v") for a in low_args):
+            is_compose_down = (
+                "down" in low_args
+                and ("run" not in low_args or low_args.index("down") < low_args.index("run"))
+                and (prog == "docker-compose" or ("compose" in low_args and low_args.index("compose") < low_args.index("down")))
+            )
+            if is_compose_down and any(a in ("-v", "--volumes") or _short_flag_has(a, "v") for a in low_args):
                 return "Blocked: `docker compose down -v` destroys persistent database volumes; ask the user first."
             if "exec" in low_args or "run" in low_args:
                 idx_e = low_args.index("exec") if "exec" in low_args else low_args.index("run")

@@ -101,6 +101,7 @@ from _harness_shell import (  # noqa: E402
 _FENCE_RE = re.compile(r"```.*?```|~~~.*?~~~", re.S)
 _INLINE_CODE_RE = re.compile(r"`[^`\n]+`")
 _QUOTED_STR_RE = re.compile(r'"[^"\n]{1,300}"')
+_MD_EMPH_RE = re.compile(r"\*\*|__")
 _SENT_SPLIT_RE = re.compile(r"(?<=[.!?。！？])\s+|\n+")
 _CLAUSE_SPLIT_RE = re.compile(r"(?:[,;，；]|\s+[—–]\s+|(?:\s+(?:and|but|however|yet|while|whereas|except|though|although)\s+))", re.I)
 
@@ -125,13 +126,18 @@ _SUBORDINATE_COND_RE = re.compile(
     re.I,
 )
 _BENIGN_FAIL_PHRASE_RE = re.compile(
-    r"\b(?:0|zero|no)\s+(?:[a-z0-9_-]+\s+){0,2}(?:failed|failures?|errors?|issues?|warnings?|regressions?|bugs?|problems?)\b|"
-    r"\b(?:the|this|that|these|those|a|an|any|all)\s+(?:[1-9]\d*\s+)?(?:failing|broken|flaky|buggy|crashing)\s+[a-z0-9_-]+\b",
+    r"\b(?:0|zero|no)\s+(?:[a-z0-9_-]+\s+){0,2}(?:failed|failures?|errors?|issues?|warnings?|regressions?|bugs?|problems?)\b",
+    re.I,
+)
+_BENIGN_ADJ_NOUN_RE = re.compile(
+    r"\b(the|this|that|these|those|a|an|any|all|both|remaining)\s+"
+    r"(?:(?:previously|formerly|earlier|originally|once)\s+)?"
+    r"(?:[1-9]\d*\s+)?(?:failing|broken|flaky|buggy|crashing)\s+([a-z0-9_-]+)\b",
     re.I,
 )
 _FIXED_FAIL_OBJ_RE = re.compile(
-    r"(\b(?:fixed|resolved|repaired|addressed|eliminated)\s+(?:the\s+|these\s+|those\s+|all\s+)?)"
-    r"(?:[1-9]\d*\s+(?:[a-z0-9_-]+\s+){0,2}(?:failing|broken|flaky)\s+[a-z0-9_-]+\b|"
+    r"(\b(?:fixed|resolved|repaired|addressed|eliminated)\s+(?:the\s+|these\s+|those\s+|all\s+|both\s+)?)"
+    r"(?:[1-9]\d*\s+(?:[a-z0-9_-]+\s+){0,2}(?:failing|broken|flaky)\s+([a-z0-9_-]+)\b|"
     r"(?:the\s+|a\s+|this\s+|that\s+)?(?:[a-z0-9_-]+\s+){0,2}(?:where|that|which|when)\s+[^.;!\n]{1,60}?\bfailed(?:\s+with\s+[^.;!,\n]{1,40})?)",
     re.I,
 )
@@ -154,15 +160,17 @@ _CONTRAST_FAIL_RE = re.compile(
 )
 _PRESENT_ONGOING_FAILURE_RE = re.compile(
     r"\bstill\s+(?:fail(?:s|ing)?|broken|red|crash(?:es|ing)?|error(?:s|ing)?|blocked|debugging|investigating|working\s+on|troubleshooting|"
+    r"(?:doesn't|does\s+not|don't|do\s+not|won't|can't|cannot|isn't|is\s+not|aren't|are\s+not)\s+(?:work(?:ing)?|pass(?:ing)?|compile|build|run)|"
     r"(?:have\s+|has\s+)?[1-9]\d*\s+(?:[a-z0-9_-]+\s+){0,2}(?:tests?\s+)?(?:failing|failed|errors?|failures?))\b|"
-    r"\b(?:tests?|suite|specs?|checks?|cases?|build|lint(?:er)?|typecheck|mypy|ruff|tsc|ci|run|pipeline|verification)\s+"
+    r"\b(?:tests?|test_[a-z0-9_]+|[a-z0-9_]+_test|suite|specs?|checks?|cases?|build|lint(?:er|ing)?|typecheck|mypy|ruff|tsc|pytest|jest|vitest|ci|run|pipeline|verification)\s+"
     r"(?:(?:is|are|remains?)\s+(?:still\s+|currently\s+|now\s+)?(?:failing|broken|red|crashing|erroring|blocked|not\s+passing)|"
-    r"(?:still\s+)?(?:fails?|do(?:es)?\s+not\s+pass|don't\s+pass|doesn't\s+pass|cannot\s+pass|can't\s+pass|won't\s+pass|haven't\s+passed|hasn't\s+passed))\b|"
-    r"\b(?:still\s+)?(?:seeing|getting|hitting|have|has|found|remain(?:s|ing)?|left)\s+(?:[1-9]\d*|a|an|some|multiple|several)\s+"
+    r"(?:still\s+)?(?:fails?|do(?:es)?\s+not\s+pass|don't\s+pass|doesn't\s+pass|cannot\s+pass|can't\s+pass|won't\s+pass|haven't\s+passed|hasn't\s+passed)|"
+    r"(?:reports?|finds?|hits?|exits?(?:\s+with)?)\s+(?:[1-9]\d*\s+|a\s+|an\s+)?(?:[a-z0-9_-]*(?:errors?|exceptions?|failures?)|non[- ]zero|(?:(?:exit\s+)?(?:code|status)\s+)?[1-9]))\b|"
+    r"\b(?:still\s+)?(?:seeing|getting|hitting|have|has|found|remain(?:s|ing)?|left)\s+(?:(?:[1-9]\d*|a|an|some|multiple|several)\s+)?"
     r"(?:[a-z0-9_-]+\s+){0,2}(?:test\s+)?(?:[a-z0-9_-]*(?:errors?|exceptions?|failures?)|failing\s+tests?)\b|"
     r"\b(?:still\s+)?(?:throws?|threw|raises?|raised|produces?|produced|triggers?|triggered)\s+(?:a\s+|an\s+)?[a-z0-9_-]*(?:errors?|exceptions?|failures?)\b|"
     r"\b(?:currently\s+)?blocked\s+(?:by|on)\b|"
-    r"\b(?:cannot|can't|unable\s+to)\s+(?:get\s+\S+\s+to\s+)?(?:pass|compile|build|run)\b|"
+    r"\b(?:cannot|can't|couldn't|could\s+not|unable\s+to|failed\s+to)\s+(?:get\s+(?:[a-z0-9_-]+\s+){1,3}to\s+)?(?:pass|compile|build|run|work)\b|"
     r"\bthere\s+(?:is|are)\s+(?:still\s+)?[1-9]\d*\s+(?:[a-z0-9_-]+\s+){0,2}(?:failing|failed)\s+(?:tests?|checks?|specs?|cases?)\b|"
     r"\b(?:errors?|failures?)\s+(?:remain|persist)\b|"
     r"(?:^|\n)\s*(?:[-*•]\s*)?(?:is\s+|are\s+)?(?:still\s+)?(?:failing|broken|not\s+(?:passing|working|fixed))\b|"
@@ -170,13 +178,13 @@ _PRESENT_ONGOING_FAILURE_RE = re.compile(
     re.I,
 )
 _FAILURE_RESULT_RE = re.compile(
-    r"\b(?:tests?|suite|specs?|checks?|cases?|build|lint(?:er)?|typecheck|mypy|ruff|tsc|pytest|jest|vitest|ci|run|pipeline|compilation|verification)\s+"
+    r"\b(?:tests?|test_[a-z0-9_]+|[a-z0-9_]+_test|suite|specs?|checks?|cases?|build|lint(?:er|ing)?|typecheck|mypy|ruff|tsc|pytest|jest|vitest|ci|run|pipeline|compilation|verification)\s+"
     r"(?:failed|broke|crashed|errored|timed\s+out|did\s+not\s+pass|didn't\s+pass|"
-    r"(?:reported|found|hit|raised|threw|returned|exited(?:\s+with)?)\s+(?:[1-9]\d*\s+|a\s+|an\s+)?(?:[a-z0-9_-]*(?:errors?|exceptions?|failures?)|non[- ]zero|(?:exit\s+code\s+)?[1-9]))\b|"
+    r"(?:reported|found|hit|raised|threw|returned|exited(?:\s+with)?)\s+(?:[1-9]\d*\s+|a\s+|an\s+)?(?:[a-z0-9_-]*(?:errors?|exceptions?|failures?)|non[- ]zero|(?:(?:exit\s+)?(?:code|status)\s+)?[1-9]))\b|"
     r"\bwith\s+[1-9]\d*\s+(?:[a-z0-9_-]+\s+){0,2}(?:tests?\s+(?:still\s+)?failing|failures?|errors?|failing\s+tests?)\b|"
     r"(?:^|[,;:\n(—–-])\s*[1-9]\d*\s+(?:[a-z0-9_-]+\s+)?(?:tests?\s+)?(?:still\s+)?(?:failed|failing|errors?|failures?)\b|"
     r"(?:^|[\s,;:])(?:failures?|errors?)\s*:\s*[1-9]\d*\b|"
-    r"(?:^|\n)\s*(?:[-*•]\s*)?(?:failed|crashed|errored)\b|"
+    r"(?:^|\n)\s*(?:[-*•]\s*)?(?:failed|crashed|errored|exited(?:\s+with)?\s+(?:(?:exit\s+)?(?:code|status)\s+)?[1-9]|returned\s+non[- ]zero)\b|"
     r"(?:测试|单测|用例|构建|检查)(?:仍然|依然|还是)?(?:失败|报错|挂了|未通过|不通过|出错)",
     re.I,
 )
@@ -198,7 +206,7 @@ _VERIFICATION_CLAIM_RE = re.compile(
 _GENERAL_CLAIM_RE = re.compile(
     r"^\s*(?:done|all\s+set)\s*[.!]?\s*$|"
     r"\b(?:(?:i(?:'ve|\s+have)\s+)?(?:fixed|resolved|completed|finished|implemented|shipped|deployed)\b|"
-    r"\b(?:it(?:'s|\s+is)\s+)?(?:all\s+done|fixed\s+now|working\s+now|bug\s+is\s+fixed)\b|"
+    r"\b(?:(?:is|are|was|were|has\s+been|have\s+been)\s+(?:now\s+)?(?:fixed|resolved|all\s+done|working\s+now)|all\s+done|fixed\s+now|working\s+now)\b|"
     r"\b(?:the\s+)?(?:implementation|feature|fix|refactor|migration|change|task|work|setup|integration|update|patch|build)\s+(?:is\s+)?(?:done|complete(?:d)?)\b|"
     r"\b(?:ready\s+for\s+review|good\s+to\s+go|all\s+good)\b|"
     r"\b(?:everything|it|that|this)\s+works\s+(?:now|again|properly|correctly|as\s+expected)\b|"
@@ -220,11 +228,13 @@ def _strip_non_prose(text: str) -> str:
     s = _FENCE_RE.sub(" ", text)
     s = _INLINE_CODE_RE.sub(" ", s)
     s = _QUOTED_STR_RE.sub(" ", s)
+    s = _MD_EMPH_RE.sub("", s)
     return s
 
 
 def _strip_benign_fail_phrases(text: str) -> str:
-    s = _FIXED_FAIL_OBJ_RE.sub(r"\1item", text)
+    s = _FIXED_FAIL_OBJ_RE.sub(lambda m: f"{m.group(1)}{m.group(2) or 'item'}", text)
+    s = _BENIGN_ADJ_NOUN_RE.sub(r"\1 \2", s)
     return _BENIGN_FAIL_PHRASE_RE.sub(" ", s)
 
 
@@ -353,7 +363,7 @@ _PKG_VERIFY_SUBCMDS = frozenset({
     "e2e", "verify", "vet", "clippy", "analyze",
 })
 _SCRIPT_NON_VERIFY_SUFFIXES = frozenset({
-    "clean", "install", "uninstall", "reset", "setup", "init", "purge", "remove", "prepare", "generate",
+    "clean", "install", "uninstall", "reset", "setup", "init", "purge", "remove", "prepare", "generate", "updates",
 })
 _MAKE_EXTRA_VERIFY = frozenset({"ci"})
 _JVM_EXTRA_VERIFY = frozenset({"install", "package"})
@@ -379,7 +389,8 @@ _DOCKER_VALUE_FLAGS = frozenset({
 })
 _UNIVERSAL_NON_VERIFY_FLAGS = frozenset({
     "--version", "--help", "-h", "--dry-run", "--collect-only", "--co", "--list",
-    "--list-tests", "--listTests", "--show-config", "--exit-zero", "--clearCache", "--init",
+    "--list-tests", "--listTests", "--fixtures", "--show-config", "--showConfig",
+    "--exit-zero", "--clearCache", "--init",
 })
 _DRYRUN_N_PROGS = frozenset({"make", "just", "ninja", "npm", "pnpm", "yarn"})
 _PRINT_ONLY_PY_RE = re.compile(r"^\s*(?:print|pass|exit\(0\)|sys\.exit\(0\))\b")
@@ -430,7 +441,8 @@ def _token_matches_verify_word(arg: str, allowed: frozenset[str]) -> bool:
 
 
 def _is_verification_segment(seg: str) -> bool:
-    toks = unwrap_command_tokens(shlex_tokens(seg))
+    raw_sh_toks = shlex_tokens(seg)
+    toks = unwrap_command_tokens(raw_sh_toks)
     if not toks:
         return False
     raw_head = toks[0]
@@ -446,6 +458,8 @@ def _is_verification_segment(seg: str) -> bool:
         pos = _extract_pos_skip_flags(rest, _PKG_VALUE_FLAGS)
         if pos and pos[0] in ("list", "init"):
             return False
+    if prog in ("tox", "nox") and any(a in ("-l", "--listenvs", "--list-all") for a in rest):
+        return False
     if prog in _DIRECT_VERIFIERS:
         return True
     if prog in ("black", "isort", "prettier"):
@@ -578,6 +592,8 @@ def _is_verification_segment(seg: str) -> bool:
                 return _is_verification_cmd(" ".join(shlex.quote(a) for a in rem[j:]))
         return False
     if prog in ("bash", "sh", "zsh"):
+        if "-n" in rest or any(a.startswith("-") and not a.startswith("--") and "n" in a[1:] for a in rest):
+            return False
         c_idx = next((idx for idx in range(len(rest) - 1) if rest[idx] == "-c" or (rest[idx].startswith("-") and not rest[idx].startswith("--") and "c" in rest[idx][1:])), None)
         if c_idx is not None:
             return _is_verification_cmd(rest[c_idx + 1])
@@ -613,6 +629,11 @@ def _is_verification_segment(seg: str) -> bool:
     # Project-local executable scripts (`./verify.sh`, `scripts/check.py`, `scripts/test.sh`)
     if (raw_head.startswith(("./", "../")) or "/" in raw_head) and not raw_head.startswith(("/bin/", "/usr/bin/", "/sbin/")):
         return Path(raw_head).name not in _NON_VERIFY_SCRIPT_NAMES
+    # Named task scripts via `pdm run test`, `pixi run test`, `hatch run lint`
+    if len(raw_sh_toks) >= 3 and Path(raw_sh_toks[0]).name in ("pdm", "pixi", "hatch") and raw_sh_toks[1] == "run":
+        rpos = _extract_pos_skip_flags(raw_sh_toks[2:], _PKG_VALUE_FLAGS)
+        if rpos and rpos[0].lower() not in _DIRECT_VERIFIERS and rpos[0].lower() not in _DELEGABLE_CLI_TOOLS:
+            return _token_matches_verify_word(rpos[0], _PKG_VERIFY_SUBCMDS)
     return False
 
 

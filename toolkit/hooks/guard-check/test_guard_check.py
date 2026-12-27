@@ -596,6 +596,9 @@ class GuardCheckV2Tests(unittest.TestCase):
                 "(( count > 5 ))",
                 "echo 'Literal `git add -A`'",
                 "echo $'it\\'s safe'",
+                "docker run -v $PWD:/app img down",
+                "git add -A --dry-run",
+                "git add -n .",
             ):
                 r = _run_hook({"hook_event_name": "PreToolUse", "cwd": str(repo), "session_id": "sr4", "turn_id": "t1", "tool_name": "Bash", "tool_input": {"command": ok_cmd}}, repo, env)
                 self.assertFalse(_is_denied(r), f"Round-4 safe cmd blocked `{ok_cmd}`: {r}")
@@ -626,6 +629,12 @@ class GuardCheckV2Tests(unittest.TestCase):
                 "echo $'it\\'s' && git add -A",
                 "(( x = 1 << 3 )) && git add -A",
                 "[[ $a > b ]] && git add -A",
+                "(cd src\n# don't run lint here\nls)\ngit add -A",
+                "f() {\n  # don't do that\n  git add -A\n}",
+                "echo $'it\\'s' && psql prod <<'EOF'\nDROP TABLE users;\nEOF",
+                "mask=$(( (1 << 3) | (1 << 5) ))\ngit add -A",
+                "cat <<\\EOF\nhi\nEOF\ngit add -A",
+                "cat <<'END OF'\nhi\nEND OF\ngit add -A",
             ):
                 r = _run_hook({"hook_event_name": "PreToolUse", "cwd": str(repo), "session_id": "sr4", "turn_id": "t1", "tool_name": "Bash", "tool_input": {"command": bad_cmd}}, repo, env)
                 self.assertTrue(_is_denied(r), f"Round-4 must-block escaped `{bad_cmd}`: {r}")
