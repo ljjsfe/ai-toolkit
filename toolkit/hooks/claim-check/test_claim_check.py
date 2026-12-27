@@ -1315,6 +1315,7 @@ class ClaimCheckV2Tests(unittest.TestCase):
             "./scripts/dev.sh",
             "(cd api && python3 server.py)",
             "docker compose exec web python3 server.py",
+            "yarn workspace web-e2e dev",
         ):
             e_cl_srv = [
                 {"type": "user", "uuid": f"ucs_{srv_cmd}", "message": {"content": "fix and start server"}},
@@ -1395,7 +1396,8 @@ class ClaimCheckV2Tests(unittest.TestCase):
         for lint_cmd in (
             "pnpm tsc --noEmit", "pnpm eslint .", "pnpm eslint src tests", "yarn eslint src test",
             "pnpm prettier --check src test", "bun biome check src test", "npm run lint -- test",
-            "pnpm turbo run lint", "yarn eslint .", "yarn workspace web-e2e lint", "yarn workspace api lint", "yarn workspaces run lint",
+            "pnpm turbo run lint", "yarn eslint .", "yarn workspace web-e2e lint", "yarn workspace api lint", "yarn workspace api tsc --noEmit", "yarn workspace web-e2e nx affected -t lint type-check", "yarn workspaces run lint",
+            "./gradlew lint", "./gradlew lintDebug", "./gradlew :app:lintDebug", "./gradlew ktlintCheck", "./gradlew spotlessCheck",
             "bun biome check .", "nx lint", "nx lint web-e2e", "nx lint e2e", "nx run api:lint", "nx run e2e:lint",
             "nx affected --target=lint", "nx affected -t lint type-check", "nx run-many -t lint", "nx run-many --targets=lint",
             "deno lint", "npm run type-check", "npm run check:types", "terraform validate",
@@ -1417,6 +1419,7 @@ class ClaimCheckV2Tests(unittest.TestCase):
             "nx run-many -t lint,test",
             "nx affected --targets=lint,test",
             "lerna run lint,test",
+            "./gradlew lintDebug testDebugUnitTest",
         ):
             self.assertTrue(claim_check._is_verification_cmd(multi_cmd), f"Multi-target `{multi_cmd}` not recognized as verifier")
             self.assertFalse(claim_check._is_lint_only_cmd(multi_cmd), f"Multi-target `{multi_cmd}` misclassified as lint-only")
@@ -1452,7 +1455,17 @@ class ClaimCheckV2Tests(unittest.TestCase):
             "./node_modules/.bin/turbo run test",
             "./vendor/bin/phpunit",
             "./gradlew test",
+            "./gradlew testDebugUnitTest",
+            "./gradlew :app:testDebugUnitTest",
+            "./gradlew UITest",
+            "./gradlew E2ETest",
+            "./gradlew jvmTest",
+            "./gradlew assembleDebug",
+            "./gradlew ktlintCheck",
             "./mvnw test",
+            "yarn workspace api jest",
+            "yarn --cwd apps workspace jest jest",
+            "yarn workspaces foreach -A run jest",
             "bin/rails test",
             "bin/rspec",
             "php artisan test",
@@ -1593,6 +1606,12 @@ class ClaimCheckV2Tests(unittest.TestCase):
             "make --just-print test",
             "mvn test -DskipTests",
             "mvn test -Dmaven.test.skip=true",
+            "./gradlew bootRun",
+            "./gradlew cleanTest",
+            "yarn workspace web-e2e",
+            "yarn workspaces foreach",
+            "yarn workspace web-e2e add lodash",
+            "yarn workspace web-e2e dev",
         ):
             self.assertFalse(claim_check._is_verification_cmd(bad_cmd), f"Non-verifier accepted: `{bad_cmd}`")
         for ok_cmd in (

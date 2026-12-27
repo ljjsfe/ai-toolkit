@@ -326,7 +326,7 @@ _SCRIPT_NON_VERIFY_SUFFIXES = frozenset({
     "clean", "install", "uninstall", "reset", "setup", "init", "purge", "remove", "prepare", "generate", "updates",
 })
 _MAKE_EXTRA_VERIFY = frozenset({"ci"})
-_JVM_EXTRA_VERIFY = frozenset({"install", "package"})
+_JVM_EXTRA_VERIFY = frozenset({"install", "package", "assemble"})
 _DELEGABLE_CLI_TOOLS = frozenset({
     "playwright", "turbo", "nx", "lerna", "next", "vite", "astro", "nuxt", "webpack",
     "esbuild", "rollup", "tsup", "ruff", "deno", "black", "isort", "prettier", "pre-commit",
@@ -392,13 +392,64 @@ def _is_spec_check_verify_cmd(cmd: str) -> bool:
     return False
 
 
+def _split_task_words(tok: str) -> list[str]:
+    s = re.sub(r"([A-Z]+)([A-Z][a-z])", r"\1-\2", re.sub(r"([a-z0-9])([A-Z])", r"\1-\2", tok))
+    return [p for seg in s.lower().split(":") for p in re.split(r"[-_]+", seg) if p]
+
+
 def _token_matches_verify_word(arg: str, allowed: frozenset[str]) -> bool:
-    parts = [p for seg in arg.lower().split(":") for p in seg.split("-") if p]
+    parts = _split_task_words(arg)
     if not parts:
         return False
     if len(parts) > 1 and any(p in _SCRIPT_NON_VERIFY_SUFFIXES for p in parts):
         return False
     return parts[0] in allowed or any(p in allowed for p in parts)
+
+
+def _strip_yarn_workspace_pos(prog: str, pos: list[str]) -> list[str]:
+    if prog != "yarn" or not pos:
+        return pos
+    lead = pos[0].lower()
+    if lead == "workspace":
+        return pos[2:]
+    if lead == "workspaces":
+        out = pos[1:]
+        if out and out[0].lower() == "foreach":
+            out = out[1:]
+        return out
+    return pos
+
+
+def _find_pkg_cmd_index(prog: str, rest: list[str], skip_subs: frozenset[str] = frozenset({"run"})) -> int:
+    i, n, seen_ws = 0, len(rest), False
+    while i < n:
+        tk = rest[i]
+        if tk == "--":
+            return i + 1
+        if tk in _PKG_VALUE_FLAGS and i + 1 < n:
+            i += 2
+            continue
+        if tk.startswith("-"):
+            i += 1
+            continue
+        low = tk.lower()
+        if prog == "yarn" and not seen_ws:
+            if low == "workspace":
+                seen_ws = True
+                i += 2
+                continue
+            if low == "workspaces":
+                seen_ws = True
+                i += 1
+                if i < n and rest[i].lower() == "foreach":
+                    i += 1
+                continue
+        if low in skip_subs and i + 1 < n:
+            seen_ws = True
+            i += 1
+            continue
+        return i
+    return n
 
 
 def _is_verification_segment(seg: str, *, strict_bg: bool = False) -> bool:
@@ -529,19 +580,21 @@ def _is_verification_segment(seg: str, *, strict_bg: bool = False) -> bool:
             return True
         return False
     if prog in ("npm", "pnpm", "yarn", "bun", "make", "just", "task", "mvn", "mvnw", "gradle", "gradlew"):
-        pos = _extract_pos_skip_flags(rest, _PKG_VALUE_FLAGS)
+        pos = _strip_yarn_workspace_pos(prog, _extract_pos_skip_flags(rest, _PKG_VALUE_FLAGS))
         if not pos:
             return False
         low_pos = [a.lower() for a in pos]
         if low_pos[0] == "run" and len(pos) >= 2:
             pos = pos[1:]
             low_pos = low_pos[1:]
-        # Delegate `pnpm tsc --noEmit`, `yarn jest`, `pnpm nx test api`, `pnpm next build`, `pnpm prettier --check`
+        # Delegate `pnpm tsc --noEmit`, `yarn jest`, `yarn workspace api jest`, `pnpm nx test api`, `pnpm next build`, `pnpm prettier --check`
         if prog in ("pnpm", "yarn", "bun") and (
             low_pos[0] in _DIRECT_VERIFIERS or low_pos[0] in _DELEGABLE_CLI_TOOLS
         ):
-            idx_t = rest.index(pos[0]) if pos[0] in rest else 0
-            return _is_verification_segment(" ".join(shlex.quote(a) for a in rest[idx_t:]), strict_bg=strict_bg)
+            idx_t = _find_pkg_cmd_index(prog, rest)
+            if idx_t < len(rest):
+                return _is_verification_segment(" ".join(shlex.quote(a) for a in rest[idx_t:]), strict_bg=strict_bg)
+            return False
         is_jvm = prog in ("mvn", "mvnw", "gradle", "gradlew")
         if is_jvm and any(a in ("-DskipTests", "-DskipTests=true", "-Dmaven.test.skip=true", "-Dmaven.test.skip") for a in rest):
             return False
@@ -549,7 +602,7 @@ def _is_verification_segment(seg: str, *, strict_bg: bool = False) -> bool:
         if not is_jvm and not is_make and low_pos[0] in _PKG_NON_VERIFY_LEADS:
             return False
         allowed = _PKG_VERIFY_SUBCMDS | (_JVM_EXTRA_VERIFY if is_jvm else frozenset()) | (_MAKE_EXTRA_VERIFY if is_make else frozenset())
-        return any(_token_matches_verify_word(arg, allowed) for arg in low_pos)
+        return any(_token_matches_verify_word(arg, allowed) for arg in pos)
     if prog == "coverage":
         pos = _extract_pos_skip_flags(rest, _PKG_VALUE_FLAGS)
         if pos and pos[0] == "run" and "run" in rest:
@@ -694,18 +747,18 @@ _NON_LINT_TASK_WORDS = frozenset({"test", "tests", "e2e", "spec", "unit", "integ
 
 
 def _is_lint_task_name(tok: str) -> bool:
-    low = tok.strip().lower()
-    if not low:
+    raw = tok.strip()
+    if not raw:
         return False
-    if low in _LINT_ONLY_PROGS:
+    if raw.lower() in _LINT_ONLY_PROGS:
         return True
-    parts = [p for s in low.split(":") for p in s.split("-") if p]
+    parts = _split_task_words(raw)
     if not parts or any(p in _NON_LINT_TASK_WORDS for p in parts):
         return False
     return (
         parts[0] in _LINT_ONLY_SUBCMDS
         or parts[-1] in _LINT_ONLY_SUBCMDS
-        or ("check" in parts and ("type" in parts or "types" in parts))
+        or ("check" in parts and any(p in ("type", "types", "ktlint", "spotless", "lint", "fmt", "format") for p in parts))
     )
 
 
@@ -723,23 +776,12 @@ def _is_lint_only_segment(seg: str) -> bool:
             return True
     if prog in (
         "npm", "npx", "pnpm", "yarn", "bun", "cargo", "go", "uv", "poetry",
-        "pdm", "pipenv", "turbo", "nx", "lerna", "deno", "terraform", "tofu", "make", "just",
+        "pdm", "pipenv", "turbo", "nx", "lerna", "deno", "terraform", "tofu",
+        "make", "just", "gradle", "gradlew",
     ):
         eff_prog, eff_rest = prog, rest
         if eff_prog in ("npm", "npx", "pnpm", "yarn", "bun"):
-            r_i = 0
-            while r_i < len(eff_rest):
-                tk = eff_rest[r_i]
-                if tk in _PKG_VALUE_FLAGS and r_i + 1 < len(eff_rest):
-                    r_i += 2
-                    continue
-                if tk.startswith("-"):
-                    r_i += 1
-                    continue
-                if tk in ("run", "exec", "dlx") and r_i + 1 < len(eff_rest):
-                    r_i += 1
-                    continue
-                break
+            r_i = _find_pkg_cmd_index(eff_prog, eff_rest, frozenset({"run", "exec", "dlx"}))
             if r_i < len(eff_rest) and eff_rest[r_i].lower() in ("nx", "turbo", "lerna"):
                 eff_prog = eff_rest[r_i].lower()
                 eff_rest = eff_rest[r_i + 1 :]
@@ -749,43 +791,35 @@ def _is_lint_only_segment(seg: str) -> bool:
             while i_f < len(eff_rest):
                 tok_f = eff_rest[i_f]
                 if tok_f.startswith(("--target=", "--targets=", "-t=")):
-                    nx_targets.extend(t.strip().lower() for t in tok_f.split("=", 1)[1].split(",") if t.strip())
+                    nx_targets.extend(t.strip() for t in tok_f.split("=", 1)[1].split(",") if t.strip())
                     i_f += 1
                 elif tok_f in ("--target", "--targets", "-t"):
                     i_f += 1
                     while i_f < len(eff_rest) and not eff_rest[i_f].startswith("-"):
-                        nx_targets.extend(t.strip().lower() for t in eff_rest[i_f].split(",") if t.strip())
+                        nx_targets.extend(t.strip() for t in eff_rest[i_f].split(",") if t.strip())
                         i_f += 1
                 else:
                     i_f += 1
             if nx_targets:
                 return all(_is_lint_task_name(t) for t in nx_targets)
-        pos = _extract_pos_skip_flags(eff_rest, _PKG_VALUE_FLAGS)
-        if eff_prog == "yarn" and pos:
-            if len(pos) >= 3 and pos[0].lower() == "workspace":
-                pos = pos[2:]
-            elif len(pos) >= 2 and pos[0].lower() == "workspaces":
-                pos = pos[1:]
-                if len(pos) >= 2 and pos[0].lower() == "foreach":
-                    pos = pos[1:]
+        pos = _strip_yarn_workspace_pos(eff_prog, _extract_pos_skip_flags(eff_rest, _PKG_VALUE_FLAGS))
         while len(pos) >= 2 and pos[0] in ("run", "exec", "dlx", "turbo", "nx", "lerna"):
             pos = pos[1:]
         if eff_prog in ("turbo", "nx", "lerna") and pos:
             pos = [sub_p.strip() for p in pos for sub_p in p.split(",") if sub_p.strip()]
         if pos:
-            lead = pos[0].lower()
-            if lead in _LINT_ONLY_PROGS:
+            lead = pos[0]
+            if lead.lower() in _LINT_ONLY_PROGS:
                 return True
-            if eff_prog in ("turbo", "lerna", "make", "just"):
-                if any(
-                    part in _NON_LINT_TASK_WORDS
-                    for p in pos[1:]
-                    for s in p.lower().split(":")
-                    for part in s.split("-")
-                    if part
-                ):
+            if eff_prog in ("turbo", "lerna", "make", "just", "gradle", "gradlew"):
+                if any(part in _NON_LINT_TASK_WORDS for p in pos[1:] for part in _split_task_words(p)):
                     return False
-            lead_task = lead.split(":", 1)[1] if (eff_prog == "nx" and ":" in lead) else lead
+            if eff_prog in ("gradle", "gradlew") and ":" in lead:
+                lead_task = lead.rsplit(":", 1)[-1]
+            elif eff_prog == "nx" and ":" in lead:
+                lead_task = lead.split(":", 1)[1]
+            else:
+                lead_task = lead
             if _is_lint_task_name(lead_task):
                 return True
     return False
