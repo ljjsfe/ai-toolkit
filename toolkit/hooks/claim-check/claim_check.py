@@ -323,13 +323,13 @@ _PKG_VERIFY_SUBCMDS = frozenset({
     "e2e", "verify", "vet", "clippy", "analyze", "detekt",
 })
 _SCRIPT_NON_VERIFY_SUFFIXES = frozenset({
-    "clean", "install", "uninstall", "reset", "setup", "init", "purge", "remove", "prepare", "generate", "updates",
+    "clean", "install", "uninstall", "reset", "setup", "init", "purge", "remove", "prepare", "generate", "updates", "baseline",
 })
 _MAKE_EXTRA_VERIFY = frozenset({"ci"})
 _JVM_EXTRA_VERIFY = frozenset({"install", "package", "assemble"})
 _DELEGABLE_CLI_TOOLS = frozenset({
     "playwright", "turbo", "nx", "lerna", "next", "vite", "astro", "nuxt", "webpack",
-    "esbuild", "rollup", "tsup", "ruff", "deno", "black", "isort", "prettier", "pre-commit",
+    "esbuild", "rollup", "tsup", "ng", "react-scripts", "ruff", "deno", "black", "isort", "prettier", "pre-commit",
 })
 _PKG_NON_VERIFY_LEADS = frozenset({
     "install", "i", "ci", "add", "remove", "rm", "uninstall", "init", "create", "publish",
@@ -343,10 +343,10 @@ _PKG_VALUE_FLAGS = frozenset({
     "--cwd", "--config", "-c", "--profile", "--from", "--include", "--exclude",
     "--jobs", "--project-dir", "-pl", "--projects",
 })
-_GRADLE_VALUE_FLAGS = (_PKG_VALUE_FLAGS - frozenset({"--profile"})) | frozenset({
+_GRADLE_VALUE_FLAGS = (_PKG_VALUE_FLAGS - frozenset({"--profile", "-w"})) | frozenset({
     "-x", "--exclude-task", "--configuration", "--dependency", "--tests", "--task",
 })
-_MAKE_VALUE_FLAGS = _PKG_VALUE_FLAGS - frozenset({"--jobs"})
+_MAKE_VALUE_FLAGS = _PKG_VALUE_FLAGS - frozenset({"--jobs", "-w", "-p"})
 _DOCKER_VALUE_FLAGS = frozenset({
     "-e", "--env", "--env-file", "-u", "--user", "-w", "--workdir", "-v", "--volume",
     "-p", "--publish", "--name", "--network", "--entrypoint", "-f", "--file",
@@ -426,6 +426,8 @@ def _token_matches_verify_word(arg: str, allowed: frozenset[str]) -> bool:
     if parts[0] in ("dev", "serve", "start") or parts[-1] in ("serve", "environment"):
         return False
     if parts[-1] == "server" and parts[0] not in _SERVER_SAFE_LEAD_VERBS:
+        if parts[0] == "e2e" or any(p in ("start", "run", "mock", "dev", "serve") for p in parts[:-1]):
+            return False
         low = arg.lower()
         if ":" in low:
             c_segs = [s for s in low.split(":") if s]
@@ -526,6 +528,12 @@ def _is_verification_segment(seg: str, *, strict_bg: bool = False) -> bool:
     if prog in ("next", "vite", "astro", "nuxt", "webpack", "esbuild", "rollup", "tsup"):
         pos = _extract_pos_skip_flags(rest, _PKG_VALUE_FLAGS)
         return bool(pos) and pos[0] in ("build", "typecheck", "lint", "check")
+    if prog == "ng":
+        pos = _extract_pos_skip_flags(rest, _PKG_VALUE_FLAGS)
+        return bool(pos) and pos[0] in ("test", "e2e", "build", "lint")
+    if prog == "react-scripts":
+        pos = _extract_pos_skip_flags(rest, _PKG_VALUE_FLAGS)
+        return bool(pos) and pos[0] in ("test", "build")
     if prog in ("bazel", "buck", "buck2"):
         pos = _extract_pos_skip_flags(rest, _PKG_VALUE_FLAGS)
         return bool(pos) and pos[0] in ("test", "build")
@@ -533,8 +541,9 @@ def _is_verification_segment(seg: str, *, strict_bg: bool = False) -> bool:
         pos = _extract_pos_skip_flags(rest, _PKG_VALUE_FLAGS)
         if not pos:
             return False
-        if any(t in ("test", "lint", "build", "typecheck", "e2e", "check") for t in pos[0].split(",") if t.strip()):
-            return True
+        if pos[0] not in ("affected", "run", "run-many") and pos[0].lower() not in _PKG_NON_VERIFY_LEADS:
+            if any(_token_matches_verify_word(t.strip(), _PKG_VERIFY_SUBCMDS) for t in pos[0].split(",") if t.strip()):
+                return True
         if pos[0] in ("affected", "run", "run-many"):
             return any(
                 _token_matches_verify_word(
@@ -611,12 +620,16 @@ def _is_verification_segment(seg: str, *, strict_bg: bool = False) -> bool:
             return True
         if prog in ("cargo", "deno") and pos[0] == "fmt" and "--check" in rest:
             return True
+        if prog == "deno" and pos[0] == "task" and len(pos) >= 2:
+            return _token_matches_verify_word(pos[1], _PKG_VERIFY_SUBCMDS)
         return False
     if prog in ("npm", "pnpm", "yarn", "bun", "make", "just", "task", "mvn", "mvnw", "gradle", "gradlew"):
         pos = _task_positionals(prog, rest)
         if not pos:
             return False
         low_pos = [a.lower() for a in pos]
+        if prog in ("npm", "pnpm") and low_pos[0] == "t":
+            return True
         if low_pos[0] == "run" and len(pos) >= 2:
             pos = pos[1:]
             low_pos = low_pos[1:]
@@ -813,7 +826,7 @@ def _is_lint_only_segment(seg: str) -> bool:
             return True
     if prog in (
         "npm", "npx", "pnpm", "yarn", "bun", "cargo", "go", "uv", "poetry",
-        "pdm", "pipenv", "turbo", "nx", "lerna", "deno", "terraform", "tofu",
+        "pdm", "pipenv", "turbo", "nx", "lerna", "deno", "ng", "terraform", "tofu",
         "make", "just", "task", "gradle", "gradlew",
     ):
         eff_prog, eff_rest = prog, rest
@@ -855,7 +868,9 @@ def _is_lint_only_segment(seg: str) -> bool:
             ver = [t for t in tasks if _token_matches_verify_word(t, allowed) or t.lower() in _LINT_ONLY_PROGS]
             return bool(ver) and all(_is_lint_task_name(t) for t in ver)
         pos = _strip_yarn_workspace_pos(eff_prog, _extract_pos_skip_flags(eff_rest, _PKG_VALUE_FLAGS))
-        while len(pos) >= 2 and pos[0] in ("run", "exec", "dlx", "turbo", "nx", "lerna"):
+        if eff_prog == "deno" and len(pos) >= 2 and pos[0] == "task":
+            pos = pos[1:]
+        while len(pos) >= 2 and pos[0] in ("run", "exec", "dlx", "turbo", "nx", "lerna", "ng"):
             pos = pos[1:]
         if eff_prog == "nx" and pos:
             pos = [sub_p.strip() for p in pos for sub_p in p.split(",") if sub_p.strip()]

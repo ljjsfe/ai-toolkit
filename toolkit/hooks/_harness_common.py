@@ -771,9 +771,9 @@ def is_antigravity(payload: dict) -> bool:
 
 
 def is_claude_code(payload: dict) -> bool:
-    if is_antigravity(payload):
+    if is_antigravity(payload) or "turn_id" in payload or "model" in payload:
         return False
-    if "hook_event_name" in payload and "turn_id" not in payload and "model" not in payload:
+    if "hook_event_name" in payload:
         return True
     return str(payload.get("tool_name") or "") in ("Bash", "Edit", "MultiEdit", "Write", "Read", "NotebookEdit")
 
