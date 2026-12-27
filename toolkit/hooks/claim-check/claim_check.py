@@ -315,12 +315,12 @@ _DIRECT_VERIFIERS = frozenset({
     "cypress", "maestro", "rspec", "phpunit", "mypy", "pyright", "basedpyright", "tsc",
     "vue-tsc", "svelte-check",
     "eslint", "biome", "oxlint", "flake8", "pylint", "bandit", "shellcheck",
-    "hadolint", "tflint", "golangci-lint", "staticcheck", "gotestsum", "nextest",
+    "hadolint", "tflint", "golangci-lint", "staticcheck", "detekt", "gotestsum", "nextest",
     "ctest", "xcodebuild", "tox", "nox",
 })
 _PKG_VERIFY_SUBCMDS = frozenset({
     "test", "tests", "spec", "lint", "typecheck", "types", "check", "build", "compile",
-    "e2e", "verify", "vet", "clippy", "analyze",
+    "e2e", "verify", "vet", "clippy", "analyze", "detekt",
 })
 _SCRIPT_NON_VERIFY_SUFFIXES = frozenset({
     "clean", "install", "uninstall", "reset", "setup", "init", "purge", "remove", "prepare", "generate", "updates",
@@ -343,9 +343,10 @@ _PKG_VALUE_FLAGS = frozenset({
     "--cwd", "--config", "-c", "--profile", "--from", "--include", "--exclude",
     "--jobs", "--project-dir", "-pl", "--projects",
 })
-_GRADLE_VALUE_FLAGS = _PKG_VALUE_FLAGS | frozenset({
+_GRADLE_VALUE_FLAGS = (_PKG_VALUE_FLAGS - frozenset({"--profile"})) | frozenset({
     "-x", "--exclude-task", "--configuration", "--dependency", "--tests", "--task",
 })
+_MAKE_VALUE_FLAGS = _PKG_VALUE_FLAGS - frozenset({"--jobs"})
 _DOCKER_VALUE_FLAGS = frozenset({
     "-e", "--env", "--env-file", "-u", "--user", "-w", "--workdir", "-v", "--volume",
     "-p", "--publish", "--name", "--network", "--entrypoint", "-f", "--file",
@@ -401,12 +402,19 @@ def _split_task_words(tok: str) -> list[str]:
     return [p for seg in s.lower().split(":") for p in re.split(r"[-_]+", seg) if p]
 
 
+_SERVER_SAFE_LEAD_VERBS = frozenset({
+    "compile", "build", "lint", "typecheck", "types", "assemble", "vet", "clippy", "analyze", "detekt",
+})
+
+
 def _task_positionals(prog: str, rest: list[str]) -> list[str]:
-    """Task names only: Gradle leaf tasks (no module path / option values), make/just/task without `VAR=value`."""
+    """Task names only: Gradle leaf tasks (no module path / option values / `*Run` apps), make/just/task without `VAR=value`."""
     if prog in ("gradle", "gradlew"):
-        return [a.rsplit(":", 1)[-1] for a in _extract_pos_skip_flags(rest, _GRADLE_VALUE_FLAGS)]
-    pos = _strip_yarn_workspace_pos(prog, _extract_pos_skip_flags(rest, _PKG_VALUE_FLAGS))
-    return [a for a in pos if "=" not in a] if prog in ("make", "just", "task") else pos
+        leaves = [a.rsplit(":", 1)[-1] for a in _extract_pos_skip_flags(rest, _GRADLE_VALUE_FLAGS)]
+        return [t for t in leaves if (w := _split_task_words(t)) and w[-1] != "run"]
+    if prog in ("make", "just", "task"):
+        return [a for a in _extract_pos_skip_flags(rest, _MAKE_VALUE_FLAGS) if "=" not in a]
+    return _strip_yarn_workspace_pos(prog, _extract_pos_skip_flags(rest, _PKG_VALUE_FLAGS))
 
 
 def _token_matches_verify_word(arg: str, allowed: frozenset[str]) -> bool:
@@ -415,8 +423,16 @@ def _token_matches_verify_word(arg: str, allowed: frozenset[str]) -> bool:
         return False
     if len(parts) > 1 and any(p in _SCRIPT_NON_VERIFY_SUFFIXES for p in parts):
         return False
-    if parts[0] in ("dev", "serve", "start") or parts[-1] in ("server", "serve", "environment"):
+    if parts[0] in ("dev", "serve", "start") or parts[-1] in ("serve", "environment"):
         return False
+    if parts[-1] == "server" and parts[0] not in _SERVER_SAFE_LEAD_VERBS:
+        low = arg.lower()
+        if ":" in low:
+            c_segs = [s for s in low.split(":") if s]
+            if len(c_segs) < 2 or not any(p in allowed for seg in c_segs[:-1] for p in _split_task_words(seg)):
+                return False
+        elif not (low.endswith(("-server", "_server")) and parts[0] in allowed):
+            return False
     return parts[0] in allowed or any(p in allowed for p in parts)
 
 
@@ -521,7 +537,10 @@ def _is_verification_segment(seg: str, *, strict_bg: bool = False) -> bool:
             return True
         if pos[0] in ("affected", "run", "run-many"):
             return any(
-                _token_matches_verify_word(sub_t.strip(), _PKG_VERIFY_SUBCMDS)
+                _token_matches_verify_word(
+                    sub_t.strip().split(":", 1)[-1] if pos[0] == "run" else sub_t.strip(),
+                    _PKG_VERIFY_SUBCMDS,
+                )
                 for a in pos[1:]
                 for sub_t in a.split(",")
                 if sub_t.strip()
@@ -577,7 +596,7 @@ def _is_verification_segment(seg: str, *, strict_bg: bool = False) -> bool:
         if pos and pos[0] == "run":
             pos = pos[1:]
         return any(
-            _token_matches_verify_word(sub_t.strip(), _PKG_VERIFY_SUBCMDS)
+            _token_matches_verify_word(sub_t.strip().rsplit("#", 1)[-1], _PKG_VERIFY_SUBCMDS)
             for a in pos
             for sub_t in a.split(",")
             if sub_t.strip()
@@ -730,11 +749,11 @@ def _is_verification_segment(seg: str, *, strict_bg: bool = False) -> bool:
 
 _LINT_ONLY_PROGS = frozenset({
     "ruff", "eslint", "biome", "oxlint", "flake8", "pylint", "bandit",
-    "shellcheck", "hadolint", "tflint", "golangci-lint", "staticcheck",
+    "shellcheck", "hadolint", "tflint", "golangci-lint", "staticcheck", "detekt",
     "mypy", "pyright", "basedpyright", "tsc", "vue-tsc", "svelte-check",
     "black", "isort", "prettier", "pre-commit", "py-compile",
 })
-_LINT_ONLY_SUBCMDS = frozenset({"lint", "typecheck", "types", "format", "fmt", "clippy", "vet", "validate"})
+_LINT_ONLY_SUBCMDS = frozenset({"lint", "typecheck", "types", "format", "fmt", "clippy", "vet", "validate", "detekt"})
 _PY_VALUE_FLAGS = frozenset({"-W", "-X", "--check-hash-based-pycs"})
 _INTERP_VALUE_FLAGS = frozenset({"-r", "--require", "--import", "--loader", "--env-file", "-C", "--conditions"})
 _SERVER_STEMS = frozenset({"server", "srv", "app", "index", "main", "dev", "serve", "start", "worker", "daemon", "mock"})
@@ -767,7 +786,11 @@ def _is_lint_task_name(tok: str) -> bool:
     if raw.lower() in _LINT_ONLY_PROGS:
         return True
     parts = _split_task_words(raw)
-    if not parts or any(p in _NON_LINT_TASK_WORDS for p in parts):
+    if not parts:
+        return False
+    if parts[0] in ("detekt", "ktlint", "spotless"):
+        return True
+    if any(p in _NON_LINT_TASK_WORDS for p in parts):
         return False
     return (
         parts[0] in _LINT_ONLY_SUBCMDS
@@ -791,7 +814,7 @@ def _is_lint_only_segment(seg: str) -> bool:
     if prog in (
         "npm", "npx", "pnpm", "yarn", "bun", "cargo", "go", "uv", "poetry",
         "pdm", "pipenv", "turbo", "nx", "lerna", "deno", "terraform", "tofu",
-        "make", "just", "gradle", "gradlew",
+        "make", "just", "task", "gradle", "gradlew",
     ):
         eff_prog, eff_rest = prog, rest
         if eff_prog in ("npm", "npx", "pnpm", "yarn", "bun"):
@@ -816,18 +839,18 @@ def _is_lint_only_segment(seg: str) -> bool:
                     i_f += 1
             if nx_targets:
                 return all(_is_lint_task_name(t) for t in nx_targets)
-        if eff_prog in ("turbo", "lerna", "make", "just", "gradle", "gradlew"):
+        if eff_prog in ("turbo", "lerna", "make", "just", "task", "gradle", "gradlew"):
             if eff_prog in ("turbo", "lerna"):
                 pre_dd = eff_rest[:eff_rest.index("--")] if "--" in eff_rest else eff_rest
                 raw_t = _extract_pos_skip_flags(pre_dd, _PKG_VALUE_FLAGS)
                 while len(raw_t) >= 2 and raw_t[0] in ("run", "exec", "dlx", "turbo", "lerna"):
                     raw_t = raw_t[1:]
-                tasks = [sub_p.strip() for p in raw_t for sub_p in p.split(",") if sub_p.strip()]
+                tasks = [sub_p.strip().rsplit("#", 1)[-1] for p in raw_t for sub_p in p.split(",") if sub_p.strip()]
             else:
                 tasks = _task_positionals(eff_prog, eff_rest)
             allowed = _PKG_VERIFY_SUBCMDS | (
                 _JVM_EXTRA_VERIFY if eff_prog in ("gradle", "gradlew")
-                else (_MAKE_EXTRA_VERIFY if eff_prog in ("make", "just") else frozenset())
+                else (_MAKE_EXTRA_VERIFY if eff_prog in ("make", "just", "task") else frozenset())
             )
             ver = [t for t in tasks if _token_matches_verify_word(t, allowed) or t.lower() in _LINT_ONLY_PROGS]
             return bool(ver) and all(_is_lint_task_name(t) for t in ver)
