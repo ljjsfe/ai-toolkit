@@ -609,6 +609,176 @@ class ClaimCheckV2Tests(unittest.TestCase):
             r_mono = _run_hook(HOOK, {"hook_event_name": "Stop", "cwd": str(mono), "session_id": "smono", "transcript_path": str(tp), "last_assistant_message": "Cleaned up."}, mono, env_home)
             self.assertEqual(r_mono.get("decision"), "block", f"Monorepo root cwd bypassed sub-package Stop check: {r_mono}")
 
+    def test_v2_round2_claims_verifiers_bg_failed_edit_and_ro_s1_s2_batch(self) -> None:
+        # Opus P1-2: common success claims recognized
+        for pos in (
+            "Fixed the failing test.",
+            "All tests pass (42 passed, 0 failed).",
+            "Tests now pass.",
+            "All tests have passed.",
+        ):
+            self.assertTrue(claims_success(pos), f"Missed Round-2 success claim: `{pos}`")
+
+        # Opus P1-3: ordinary explanations & negated review severities NOT blocked
+        for neg in (
+            "The merge queue only merges once all tests pass.",
+            "Make sure all tests pass before merging.",
+            "CI checks whether all tests pass.",
+            "Wait until all tests pass before deploying.",
+        ):
+            self.assertFalse(claims_success(neg), f"False claim on explanation: `{neg}`")
+        rev_clean = [
+            {"type": "user", "uuid": "r1", "message": {"content": "review"}},
+            {"type": "assistant", "message": {"content": [{"type": "text", "text": "## Code Review Findings\nNo P0 or P1 issues found."}]}},
+        ]
+        self.assertFalse(review_needs_refutation(rev_clean))
+
+        # Opus P2: 1,000 repeated "all tests pass," clauses stays O(N) (< 50ms!)
+        big_pass = ", ".join("all tests pass" for _ in range(1000)) + ", except lint failed."
+        t0 = time.monotonic()
+        self.assertFalse(claims_success(big_pass))
+        self.assertLess((time.monotonic() - t0) * 1000, 50.0)
+
+        # Opus P1-4 & P2: verifier list precision in BOTH directions
+        for ok_cmd in (
+            "pnpm tsc --noEmit",
+            "yarn jest",
+            "mvn clean install",
+            "uv run --extra dev pytest",
+            "npx turbo run test",
+            "deno test",
+            "terraform validate",
+            "pytest || exit 1",
+            "ruff check --fix src/",
+        ):
+            self.assertTrue(claim_check._is_verification_cmd(ok_cmd), f"Valid verifier rejected: `{ok_cmd}`")
+        for bad_cmd in (
+            "npm ci",
+            "npx playwright install",
+            "dotnet restore",
+            "mix deps.get",
+            "ruff clean",
+        ):
+            self.assertFalse(claim_check._is_verification_cmd(bad_cmd), f"Non-verifier accepted: `{bad_cmd}`")
+
+        with tempfile.TemporaryDirectory() as td_s:
+            td = Path(td_s)
+            env = {k: v for k, v in self._base_env(td).items() if k != "TOOLKIT_SPEC_RECEIPTS_DIR"}
+            repo = td / "r2_claim"
+            _init_spec_repo(repo, env)
+            ut_cmd = f"{sys.executable} -m unittest discover -s tests"
+            tp = td / "tp_r2.jsonl"
+
+            # Opus P1-1: edit + failing test in ONE shell command MUST still record edit & block!
+            _write_claude_tp(tp, "u_p11", [
+                ("b1", "Bash", {"command": "sed -i.bak 's/X = 1/X = 2/' src/app.py && pytest"}, "Exit code 1\n1 failed", True),
+            ], "I have fixed the bug.")
+            r_p11 = _run_hook(HOOK, {"hook_event_name": "Stop", "cwd": str(repo), "session_id": "sr2c", "transcript_path": str(tp), "last_assistant_message": "I have fixed the bug."}, repo, env)
+            self.assertEqual(r_p11.get("decision"), "block", f"Edit+failing-test bypassed Stop: {r_p11}")
+
+            # Opus P1-5: Claude Code `run_in_background: true` & Codex `Process running with session ID` do NOT count as passed!
+            tp_bg_cc = td / "tp_bg_cc.jsonl"
+            tp_bg_cc.write_text(
+                "\n".join(json.dumps(x) for x in [
+                    {"type": "user", "uuid": "ubg1", "message": {"content": "fix"}},
+                    {"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "e1", "name": "Edit", "input": {"file_path": "src/app.py"}}]}},
+                    {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "e1", "content": "ok"}]}},
+                    {"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "b1", "name": "Bash", "input": {"command": ut_cmd, "run_in_background": True}}]}},
+                    {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "b1", "content": "Command running in background with ID: bg1"}]}},
+                ]) + "\n",
+                encoding="utf-8",
+            )
+            r_bg1 = _run_hook(HOOK, {"hook_event_name": "Stop", "cwd": str(repo), "session_id": "sbg1", "transcript_path": str(tp_bg_cc), "last_assistant_message": "Done."}, repo, env)
+            self.assertEqual(r_bg1.get("decision"), "block", f"Claude background test counted as passed: {r_bg1}")
+
+            tp_bg_cx = td / "tp_bg_cx.jsonl"
+            tp_bg_cx.write_text(
+                "\n".join(json.dumps(x) for x in [
+                    {"type": "response_item", "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "fix"}]}},
+                    {"type": "response_item", "payload": {"type": "custom_tool_call", "name": "apply_patch", "call_id": "p1", "input": "*** Begin Patch\n*** Update File: src/app.py\n@@\n-X = 1\n+X = 2\n*** End Patch\n"}},
+                    {"type": "response_item", "payload": {"type": "custom_tool_call_output", "call_id": "p1", "output": "ok"}},
+                    {"type": "response_item", "payload": {"type": "function_call", "name": "exec_command", "call_id": "c1", "arguments": json.dumps({"cmd": ut_cmd})}},
+                    {"type": "response_item", "payload": {"type": "function_call_output", "call_id": "c1", "output": "Process running with session ID 42"}},
+                ]) + "\n",
+                encoding="utf-8",
+            )
+            r_bg2 = _run_hook(HOOK, {"hook_event_name": "Stop", "cwd": str(repo), "session_id": "sbg2", "transcript_path": str(tp_bg_cx), "last_assistant_message": "Done."}, repo, env)
+            self.assertEqual(r_bg2.get("decision"), "block", f"Codex background test counted as passed: {r_bg2}")
+
+            # Opus P2: passing unit tests followed by failing integration tests -> BLOCKS!
+            _write_claude_tp(tp, "u_lf", [
+                ("e1", "Edit", {"file_path": "src/app.py"}, "ok", False),
+                ("t1", "Bash", {"command": ut_cmd}, "OK", False),
+                ("t2", "Bash", {"command": "pytest tests/integration"}, "Exit code 1\n1 failed", True),
+            ], "All tests pass.")
+            r_lf = _run_hook(HOOK, {"hook_event_name": "Stop", "cwd": str(repo), "session_id": "slf", "transcript_path": str(tp), "last_assistant_message": "All tests pass."}, repo, env)
+            self.assertEqual(r_lf.get("decision"), "block", f"Later failing test was ignored: {r_lf}")
+
+            # Carbon P2-1: SessionStart -> human creates uncommitted [x] [DEC-01] -> 0-tool Turn 1 Stop MUST ALLOW!
+            _run_hook(GUARD_HOOK, {"hook_event_name": "SessionStart", "cwd": str(repo), "session_id": "s0h"}, repo, env)
+            ch_h = repo / "specs/changes/c-human"; ch_h.mkdir(parents=True)
+            (ch_h / "proposal.md").write_text("# H\n\n## Why\nHuman approved before turn 1.\n\n## Decisions needing sign-off\n- [x] [DEC-01] Yes\n", encoding="utf-8")
+            _write_claude_tp(tp, "u0h", [], "Confirmed, ready to proceed.")
+            r_0h = _run_hook(HOOK, {"hook_event_name": "Stop", "cwd": str(repo), "session_id": "s0h", "transcript_path": str(tp), "last_assistant_message": "Confirmed, ready to proceed."}, repo, env)
+            self.assertNotEqual(r_0h.get("decision"), "block", f"0-tool Turn 1 blocked human-authored DEC: {r_0h}")
+            ch_h.joinpath("proposal.md").unlink(); ch_h.rmdir()
+
+            # Carbon P1-2: Sequential S1 -> S2 `merge --write` on EXISTING committed living spec under RO `.git` (0555)!
+            (repo / "specs/auth").mkdir(parents=True)
+            (repo / "specs/auth/spec.md").write_text(
+                "# Auth\n\n## Purpose\nAuth.\n\n## Requirements\n\n### Requirement: [REQ-A-001] Base\nThe system SHALL auth.\n\n#### Scenario: ok\n- **WHEN** ok\n- **THEN** ok\n",
+                encoding="utf-8",
+            )
+            subprocess.run([sys.executable, str(IDX_SCRIPT), "--root", str(repo), "--sync"], cwd=repo, env=env, check=True, capture_output=True)
+            subprocess.run(["git", "add", "specs"], cwd=repo, env=env, check=True)
+            subprocess.run(["git", "commit", "-qm", "base auth"], cwd=repo, env=env, check=True)
+            s1 = repo / "specs/changes/s1"; (s1 / "specs/auth").mkdir(parents=True)
+            (s1 / "proposal.md").write_text("# S1\n\n## Why\nAdd second auth requirement in multi-slice batch under read-only git.\n\n## What changes\n- auth\n\n## Non-goals\n- None\n\n## Decisions needing sign-off\nNone\n", encoding="utf-8")
+            (s1 / "specs/auth/spec.md").write_text("# Auth (Delta)\n\n## ADDED Requirements\n\n### Requirement: [REQ-A-002] Token\nThe system SHALL issue token.\n\n#### Scenario: ok\n- **WHEN** login\n- **THEN** token\n", encoding="utf-8")
+            (s1 / "tasks.md").write_text("## 1. Impl\n- [x] 1.1 Token [REQ-A-002]\n", encoding="utf-8")
+            s2 = repo / "specs/changes/s2"; (s2 / "specs/auth").mkdir(parents=True)
+            (s2 / "proposal.md").write_text("# S2\n\n## Why\nUpgrade second auth requirement with expiry under read-only git.\n\n## What changes\n- auth\n\n## Non-goals\n- None\n\n## Decisions needing sign-off\nNone\n", encoding="utf-8")
+            (s2 / "specs/auth/spec.md").write_text("# Auth (Delta)\n\n## MODIFIED Requirements\n\n### Requirement: [REQ-A-002] Token\nThe system SHALL issue expiring token.\n\n#### Scenario: ok\n- **WHEN** login\n- **THEN** expiring token\n", encoding="utf-8")
+            (s2 / "tasks.md").write_text("## 1. Impl\n- [x] 1.1 Expiring token [REQ-A-002]\n", encoding="utf-8")
+            dot_git = repo / ".git"
+            try:
+                os.chmod(dot_git, 0o555)
+                subprocess.run([sys.executable, str(SPEC_SCRIPT), "merge", str(s1), "--specs", str(repo / "specs"), "--write"], cwd=repo, env=env, check=True, capture_output=True)
+                subprocess.run([sys.executable, str(SPEC_SCRIPT), "merge", str(s2), "--specs", str(repo / "specs"), "--write"], cwd=repo, env=env, check=True, capture_output=True)
+            finally:
+                os.chmod(dot_git, 0o700)
+
+            # Carbon P2-3: RW `.git` -> subtree-RO `.git` -> RW `.git` rollback cleans BOTH receipts & passes validate!
+            c5 = repo / "specs/changes/c5"; (c5 / "specs/newcap").mkdir(parents=True)
+            (c5 / "proposal.md").write_text("# C5\n\n## Why\nVerify RW to subtree-RO to RW rollback removes orphan living spec cleanly.\n\n## What changes\n- newcap\n\n## Non-goals\n- None\n\n## Decisions needing sign-off\nNone\n", encoding="utf-8")
+            (c5 / "specs/newcap/spec.md").write_text("# Newcap (Delta)\n\n## Purpose\nNew.\n\n## ADDED Requirements\n\n### Requirement: [REQ-NC-001] One\nThe system SHALL one.\n\n#### Scenario: ok\n- **WHEN** a\n- **THEN** b\n", encoding="utf-8")
+            (c5 / "tasks.md").write_text("## 1. Impl\n- [x] 1.1 One [REQ-NC-001]\n", encoding="utf-8")
+            subprocess.run([sys.executable, str(SPEC_SCRIPT), "merge", str(c5), "--specs", str(repo / "specs"), "--write"], cwd=repo, env=env, check=True, capture_output=True)
+            (c5 / "specs/newcap/spec.md").write_text(
+                (c5 / "specs/newcap/spec.md").read_text(encoding="utf-8")
+                + "\n### Requirement: [REQ-NC-002] Two\nThe system SHALL two.\n\n#### Scenario: ok\n- **WHEN** c\n- **THEN** d\n",
+                encoding="utf-8",
+            )
+            (c5 / "tasks.md").write_text("## 1. Impl\n- [x] 1.1 One [REQ-NC-001] [REQ-NC-002]\n", encoding="utf-8")
+            rec_sub = dot_git / "spec-merge-receipts"
+            try:
+                if rec_sub.is_dir():
+                    os.chmod(rec_sub, 0o555)
+                os.chmod(dot_git, 0o555)
+                subprocess.run([sys.executable, str(SPEC_SCRIPT), "merge", str(c5), "--specs", str(repo / "specs"), "--write"], cwd=repo, env=env, check=True, capture_output=True)
+            finally:
+                os.chmod(dot_git, 0o700)
+                if rec_sub.is_dir():
+                    os.chmod(rec_sub, 0o700)
+            import shutil
+            shutil.rmtree(c5 / "specs")
+            (c5 / ".openspec.yaml").write_text("schema: spec-driven\nskip_specs: true\n", encoding="utf-8")
+            (c5 / "proposal.md").write_text("# C5\n\n## Why\nNo spec delta: observable behaviour unchanged after rolling back newcap.\n\n## What changes\n- rollback\n\n## Non-goals\n- None\n\n## Decisions needing sign-off\nNone\n", encoding="utf-8")
+            (c5 / "tasks.md").write_text("## File Plan\n- [Modify] `src/app.py`\n\n## 1. Impl\n- [x] 1.1 Rollback\n", encoding="utf-8")
+            subprocess.run([sys.executable, str(SPEC_SCRIPT), "merge", str(c5), "--specs", str(repo / "specs"), "--write"], cwd=repo, env=env, check=True, capture_output=True)
+            self.assertFalse((repo / "specs/newcap/spec.md").exists(), "Orphan living spec was not removed on rollback!")
+            subprocess.run([sys.executable, str(SPEC_SCRIPT), "validate", str(c5)], cwd=repo, env=env, check=True, capture_output=True)
+
 
 if __name__ == "__main__":
     unittest.main()

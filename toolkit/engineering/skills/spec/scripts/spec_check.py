@@ -1521,20 +1521,20 @@ def _is_stale_slug_receipt(change: Path, data: dict[str, object]) -> bool:
 
 
 def _list_change_receipts(change: Path, specs_root: Path | None = None) -> list[tuple[Path, dict[str, object]]]:
-    """Return all active merge receipts belonging to `change` (worktree-portable; checks both `.git` and HOME fallback)."""
+    """Return active merge receipts for `change` (newest `(written_at_ns, mtime_ns)` wins across `.git` and HOME)."""
     ch_res = str(change.resolve())
     ch_rel = _canonical_receipt_key(change)
     probe = specs_root if specs_root is not None else change
-    out: list[tuple[Path, dict[str, object]]] = []
-    seen_names: set[str] = set()
+    best_by_name: dict[str, tuple[tuple[int, int], Path, dict[str, object]]] = {}
     for rdir in _all_merge_receipts_dirs(probe):
         if not rdir.is_dir():
             continue
         try:
             for fp in sorted(rdir.glob("*.json")):
-                if fp.name.startswith("_") or fp.name in seen_names:
+                if fp.name.startswith("_"):
                     continue
                 try:
+                    mtime_ns = fp.stat().st_mtime_ns
                     data = json.loads(fp.read_text(encoding="utf-8"))
                 except (OSError, json.JSONDecodeError):
                     continue
@@ -1543,11 +1543,44 @@ def _list_change_receipts(change: Path, specs_root: Path | None = None) -> list[
                 if str(data.get("change_rel") or "") == ch_rel or str(data.get("change_dir") or "") == ch_res:
                     if _is_stale_slug_receipt(change, data):
                         continue
-                    seen_names.add(fp.name)
-                    out.append((fp, data))
+                    w_ns = data.get("written_at_ns")
+                    ord_k = (int(w_ns) if isinstance(w_ns, int) else 0, mtime_ns)
+                    prev = best_by_name.get(fp.name)
+                    if prev is None or ord_k > prev[0]:
+                        best_by_name[fp.name] = (ord_k, fp, data)
         except OSError:
             continue
-    return out
+    return [(fp, data) for _, (_, fp, data) in sorted(best_by_name.items())]
+
+
+def _living_matches_verified_merge_receipt(living_path: Path, base_text: str) -> bool:
+    """True when `base_text` matches the `merged_sha256` of a verified merge receipt for `living_path` (S1->S2 batch)."""
+    target_sha = _sha256_text(base_text)
+    rel_key = _canonical_receipt_key(living_path)
+    abs_key = str(living_path.resolve())
+    for rdir in _all_merge_receipts_dirs(living_path.parent):
+        if not rdir.is_dir():
+            continue
+        try:
+            for fp in rdir.iterdir():
+                if not fp.is_file() or fp.suffix != ".json" or fp.name.startswith("_"):
+                    continue
+                try:
+                    data = json.loads(fp.read_text(encoding="utf-8"))
+                except (OSError, json.JSONDecodeError):
+                    continue
+                if not isinstance(data, dict):
+                    continue
+                if str(data.get("living_rel") or "") not in (rel_key, abs_key) and str(data.get("living_path") or "") not in (rel_key, abs_key):
+                    continue
+                if str(data.get("merged_sha256") or "") == target_sha:
+                    return True
+                known_m = data.get("known_merged_shas")
+                if isinstance(known_m, list) and target_sha in known_m:
+                    return True
+        except OSError:
+            continue
+    return False
 
 
 def _atomic_write_json(path: Path, data: object) -> bool:
@@ -2354,9 +2387,10 @@ def _plan_capability_with_base(
         blocks[i] = Block(blocks[i].name, mod.without_markers(), blocks[i].line_no)
 
     # On first merge (no receipt), refuse to silently clobber uncommitted local edits to targeted blocks
+    # (unless disk bytes match a prior verified `spec_check.py merge --write` receipt, e.g. S1->S2 batch / RO `.git`)
     if receipt is None and base_exists and base_text is not None and (delta.modified or delta.removed or delta.renamed):
         head_text = _git_show_head_file(living_path)
-        if head_text is not None and head_text != base_text:
+        if head_text is not None and head_text != base_text and not _living_matches_verified_merge_receipt(living_path, base_text):
             head_by_norm = {norm(b.name): b for b in _parse_living_blocks_from_text(head_text, living_path)}
             targeted = [m.name for m in delta.modified] + [r.name for r in delta.removed] + [f for f, _ in delta.renamed]
             for tname in targeted:
@@ -2530,6 +2564,7 @@ def merge_change(change: Path, specs_root: Path, write: bool, retire: set[str], 
                         orp_rec.unlink(missing_ok=True)
                     except OSError:
                         pass
+                    _delete_merge_receipt(change, living)
                 elif delta is not None:
                     _write_merge_receipt(change, living, {
                         "change_dir": str(change.resolve()),
@@ -2554,6 +2589,7 @@ def merge_change(change: Path, specs_root: Path, write: bool, retire: set[str], 
                             orp_rec.unlink(missing_ok=True)
                         except OSError:
                             pass
+                        _delete_merge_receipt(change, living)
                 else:
                     prev_rec = _read_merge_receipt(change, living)
                     known_base_shas: set[str] = set()

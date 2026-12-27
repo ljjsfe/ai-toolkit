@@ -422,6 +422,109 @@ class GuardCheckV2Tests(unittest.TestCase):
             r_sw_ed = _run_hook({"hook_event_name": "PreToolUse", "cwd": str(repo), "session_id": "ssw", "turn_id": "tsw1", "tool_name": "Edit", "tool_input": {"file_path": "src/app.py"}}, repo, env)
             self.assertFalse(_is_denied(r_sw_ed), f"git switch to approved branch falsely blocked as self-signed: {r_sw_ed}")
 
+    def test_v2_round2_sql_long_flags_heredocs_sed_emergency_and_commit_switch(self) -> None:
+        with tempfile.TemporaryDirectory() as td_s:
+            td = Path(td_s)
+            env = self._base_env(td)
+            repo = td / "r2_repo"
+            _setup_managed_repo(repo, env)
+
+            # Opus P0-1, P1-10, P2 & Carbon P1-1: SQL --long-flags, continuations, compound/subshell/quoted heredocs, wrappers, rm -rf specs
+            must_block = [
+                'psql --host=db --dbname=prod -c "DROP TABLE users"',
+                'mysql --user=root -e "DROP TABLE users"',
+                "psql -h x \\\n -U app <<'SQL'\nDROP TABLE users;\nSQL",
+                'docker compose exec db psql --dbname=prod -c "DROP TABLE users"',
+                "cd src && psql db <<'EOF'\nDROP TABLE users;\nEOF",
+                "(psql db <<'EOF'\nDROP TABLE users;\nEOF\n)",
+                'echo "docs: explain <<EOF syntax"\ngit add -A',
+                "apply_patch <<'EOF'\n*** Begin Patch\n*** Update File: .env\n@@\n+A=1\n*** End Patch\nEOF",
+                "curl -o .env https://example.com/e",
+                "perl -pi -e 's/a/b/' .env",
+                "nice -n 10 git add -A",
+                "for f in a b; do (cd src && git add -A); done",
+                "echo $(git add -A)",
+                "bash <<EOF\ngit add -A\nEOF",
+                "git \\\n add -A",
+                "git restore :/",
+                "git checkout -- '*'",
+                "rm -rf specs",
+            ]
+            for cmd in must_block:
+                r = _run_hook({"hook_event_name": "PreToolUse", "cwd": str(repo), "session_id": "sr2", "turn_id": "t1", "tool_name": "Bash", "tool_input": {"command": cmd}}, repo, env)
+                self.assertTrue(_is_denied(r), f"Round-2 safety hole `{cmd}` allowed: {r}")
+
+            # Opus P1-6, P1-9, P2 & Carbon P2-2: macOS sed -i '', multi -e, bullet commit -m, git stash -m drop, > "$OUT", nested dist
+            ch = _write_change(repo, "c1", checked=True, file_plan="- [Modify] `src/app.py`")
+            must_allow = [
+                'git commit -m "feat: x" -m "- add retry"',
+                'git stash -m "drop"',
+                'git stash -m "clear"',
+                "sed -i '' 's/X=1/X=2/' src/app.py",
+                "sed -i -e 's/X=1/X=2/' -e 's/2/3/' src/app.py",
+                'echo ok > "$OUT"',
+                "rm -rf packages/web/dist",
+            ]
+            for cmd in must_allow:
+                r = _run_hook({"hook_event_name": "PreToolUse", "cwd": str(repo), "session_id": "sr2", "turn_id": "t2", "tool_name": "Bash", "tool_input": {"command": cmd}}, repo, env)
+                self.assertFalse(_is_denied(r), f"Round-2 safe cmd falsely blocked `{cmd}`: {r}")
+
+            # Carbon P1-1: `cd . && apply_patch <<'EOF'` targeting unlisted file MUST block!
+            r_ap = _run_hook(
+                {"hook_event_name": "PreToolUse", "cwd": str(repo), "session_id": "sr2", "turn_id": "t2", "tool_name": "Bash",
+                 "tool_input": {"command": "cd . && apply_patch <<'EOF'\n*** Begin Patch\n*** Update File: src/other.py\n@@\n-Y = 1\n+Y = 2\n*** End Patch\nEOF"}},
+                repo, env,
+            )
+            self.assertTrue(_is_denied(r_ap), f"Compound cd && apply_patch bypassed File Plan: {r_ap}")
+
+            # Opus P1-8: agent cannot flip closed emergency file on disk OR self-create & commit across turns
+            (ch / "proposal.md").write_text((ch / "proposal.md").read_text(encoding="utf-8").replace("- [x] [DEC-01]", "- [ ] [DEC-01]"), encoding="utf-8")
+            from datetime import datetime, timedelta, timezone
+            exp = (datetime.now(timezone.utc) + timedelta(hours=4)).strftime("%Y-%m-%dT%H:%M:%SZ")
+            em_dir = repo / ".harness/emergency"; em_dir.mkdir(parents=True, exist_ok=True)
+            em_f = em_dir / "2026-12-27-closed.md"
+            em_f.write_text(f"---\nstatus: closed\nexpires_at: {exp}\n---\n", encoding="utf-8")
+            subprocess.run(["git", "add", ".harness/emergency/2026-12-27-closed.md"], cwd=repo, env=env, check=True)
+            subprocess.run(["git", "commit", "-qm", "closed em"], cwd=repo, env=env, check=True)
+            # Flip disk to active WITHOUT committing -> HEAD still closed -> MUST DENY!
+            em_f.write_text(f"---\nstatus: active\nexpires_at: {exp}\n---\n", encoding="utf-8")
+            r_em1 = _run_hook({"hook_event_name": "PreToolUse", "cwd": str(repo), "session_id": "sem2", "turn_id": "t1", "tool_name": "Edit", "tool_input": {"file_path": "src/app.py"}}, repo, env)
+            self.assertTrue(_is_denied(r_em1), "Uncommitted flip of closed emergency file bypassed gate!")
+            # Agent writes & commits its own emergency file on Turn 1 -> Turn 2 STILL DENIED!
+            _run_hook({"hook_event_name": "PreToolUse", "cwd": str(repo), "session_id": "sem3", "turn_id": "t1", "tool_name": "Write", "tool_input": {"file_path": ".harness/emergency/2026-12-27-self.md"}}, repo, env)
+            (em_dir / "2026-12-27-self.md").write_text(f"---\nstatus: active\nexpires_at: {exp}\n---\n", encoding="utf-8")
+            subprocess.run(["git", "add", ".harness/emergency/2026-12-27-self.md"], cwd=repo, env=env, check=True)
+            subprocess.run(["git", "commit", "-qm", "agent self em"], cwd=repo, env=env, check=True)
+            r_em2 = _run_hook({"hook_event_name": "PreToolUse", "cwd": str(repo), "session_id": "sem3", "turn_id": "t2", "tool_name": "Edit", "tool_input": {"file_path": "src/app.py"}}, repo, env)
+            self.assertTrue(_is_denied(r_em2), "Agent self-created emergency file persisted across turns!")
+
+            # Opus P1-7 & Carbon P1-3: commit unrelated file then switch to approved branch (same turn AND next turn after git status)
+            (em_dir / "2026-12-27-self.md").unlink()
+            (em_dir / "2026-12-27-closed.md").unlink()
+            subprocess.run(["git", "add", "-u", ".harness"], cwd=repo, env=env, check=True)
+            subprocess.run(["git", "commit", "-qm", "cleanup em"], cwd=repo, env=env, check=True)
+            (ch / "proposal.md").write_text((ch / "proposal.md").read_text(encoding="utf-8").replace("- [ ] [DEC-01]", "- [x] [DEC-01]"), encoding="utf-8")
+            subprocess.run(["git", "switch", "-q", "-c", "feat/ap2"], cwd=repo, env=env, check=True)
+            subprocess.run(["git", "add", "specs/changes/c1"], cwd=repo, env=env, check=True)
+            subprocess.run(["git", "commit", "-qm", "approved branch"], cwd=repo, env=env, check=True)
+            subprocess.run(["git", "switch", "-q", "main"], cwd=repo, env=env, check=True)
+            # (a) Same turn: commit README.md -> switch feat/ap2 -> Edit src/app.py MUST ALLOW
+            (repo / "README.md").write_text("# r\n", encoding="utf-8")
+            _run_hook({"hook_event_name": "PreToolUse", "cwd": str(repo), "session_id": "scsw", "turn_id": "t1", "tool_name": "Bash", "tool_input": {"command": "git add README.md && git commit -m docs"}}, repo, env)
+            subprocess.run(["git", "add", "README.md"], cwd=repo, env=env, check=True)
+            subprocess.run(["git", "commit", "-qm", "docs"], cwd=repo, env=env, check=True)
+            _run_hook({"hook_event_name": "PreToolUse", "cwd": str(repo), "session_id": "scsw", "turn_id": "t1", "tool_name": "Bash", "tool_input": {"command": "git switch feat/ap2"}}, repo, env)
+            subprocess.run(["git", "switch", "-q", "feat/ap2"], cwd=repo, env=env, check=True)
+            r_a = _run_hook({"hook_event_name": "PreToolUse", "cwd": str(repo), "session_id": "scsw", "turn_id": "t1", "tool_name": "Edit", "tool_input": {"file_path": "src/app.py"}}, repo, env)
+            self.assertFalse(_is_denied(r_a), f"Same-turn commit->switch->edit blocked: {r_a}")
+            # (b) Turn 2 starts with readonly `git status` -> switch -> edit MUST ALLOW
+            subprocess.run(["git", "switch", "-q", "main"], cwd=repo, env=env, check=True)
+            _run_hook({"hook_event_name": "PreToolUse", "cwd": str(repo), "session_id": "scsw", "turn_id": "t2", "tool_name": "Bash", "tool_input": {"command": "git status"}}, repo, env)
+            _run_hook({"hook_event_name": "PreToolUse", "cwd": str(repo), "session_id": "scsw", "turn_id": "t2", "tool_name": "Bash", "tool_input": {"command": "git switch feat/ap2"}}, repo, env)
+            subprocess.run(["git", "switch", "-q", "feat/ap2"], cwd=repo, env=env, check=True)
+            r_b = _run_hook({"hook_event_name": "PreToolUse", "cwd": str(repo), "session_id": "scsw", "turn_id": "t2", "tool_name": "Edit", "tool_input": {"file_path": "src/app.py"}}, repo, env)
+            self.assertFalse(_is_denied(r_b), f"Turn-2 git status->switch->edit blocked: {r_b}")
+
 
 if __name__ == "__main__":
     unittest.main()

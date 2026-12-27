@@ -77,6 +77,7 @@ from _harness_git import (  # noqa: E402
     compute_core_digest,
     emergency_active,
     git_code_state,
+    git_dirty_paths,
     git_file_exists_in_head,
     proposal_approved_by_prior_git_commit,
 )
@@ -84,6 +85,7 @@ from _harness_shell import (  # noqa: E402
     check_rule1_shell,
     cmd_runs_git_commit,
     extract_shell_write_targets,
+    is_pure_git_commit_or_switch_cmd,
     is_pure_git_restore,
     is_readonly_shell_cmd,
     is_secret_path,
@@ -276,6 +278,17 @@ def _extract_targets(tool_name: str, tool_input: object, base_cwd: Path) -> list
 
 # ---- Rule 2 & 3 Spec-Managed Evaluation ----------------------------------------------------
 
+def _reset_turn_state(d: dict, turn_fp: str, dec_snap: dict) -> bool:
+    """Reset per-turn fields while preserving session-long `agent_emergencies` & `retired_living_specs`."""
+    d["turn_fp"] = turn_fp
+    d["turn_dec_snap"] = dec_snap
+    d["turn_tier0_file"] = ""
+    d["turn_committed_proposals"] = []
+    d["pre_exec_snaps"] = {}
+    d.setdefault("agent_emergencies", [])
+    return True
+
+
 def _check_spec_managed(
     repo_root: Path,
     targets: list[tuple[str, str]],
@@ -288,34 +301,34 @@ def _check_spec_managed(
 ) -> dict | None:
     skey = session_state_key(repo_root, session_id) if session_id else ""
     srec = read_state(skey) if skey else {}
-    # Refresh Turn-Start `[DEC-NN]` snapshot & Tier 0 slot on each new user turn
+    # Refresh Turn-Start `[DEC-NN]` snapshot & Tier 0 slot on each new user turn (NEVER wipes `agent_emergencies`!)
     if skey and (not srec or (turn_fp and srec.get("turn_fp") != turn_fp)):
         new_dec_snap = snapshot_active_proposals(repo_root)
-        def _init_turn(d: dict) -> bool:
-            d["turn_fp"] = turn_fp
-            d["turn_dec_snap"] = new_dec_snap
-            d["turn_tier0_file"] = ""
-            d["turn_ran_commit"] = False
-            d["agent_emergencies"] = []
-            return True
-        srec = update_state(skey, _init_turn)
+        srec = update_state(skey, lambda d: _reset_turn_state(d, turn_fp, new_dec_snap))
+
+    # Record emergency files created/edited by the agent (persisted for the entire session!)
+    for _m, raw_t in targets:
+        rel_e = resolve_rel(raw_t, cwd, repo_root)
+        if rel_e and EMERGENCY_FILE_RE.search(rel_e) and skey:
+            srec = update_state(
+                skey,
+                lambda d, r=rel_e: (d.setdefault("agent_emergencies", []).append(r) or True)
+                if r not in d.get("agent_emergencies", [])
+                else False,
+            )
 
     agent_ems = set(srec.get("agent_emergencies") or ())
     if emergency_active(repo_root, agent_ems):
         return None
 
-    # Record emergency files created by the agent this turn so self-created emergencies are never honored
-    for _m, raw_t in targets:
-        rel_e = resolve_rel(raw_t, cwd, repo_root)
-        if rel_e and EMERGENCY_FILE_RE.search(rel_e) and skey:
-            update_state(skey, lambda d, r=rel_e: (d.setdefault("agent_emergencies", []).append(r) or True) if r not in d.get("agent_emergencies", []) else False)
-
     # 1. Turn-Start `[DEC-NN]` anti-self-sign-off disk invariant (allows `[x]` brought in by `git switch`/`git merge`)
     absorbed_proposals: list[tuple[str, set[str]]] = []
-    turn_ran_commit = bool(srec.get("turn_ran_commit"))
+    committed_props = set(srec.get("turn_committed_proposals") or ())
 
     def _approved_from_git(rel_p: str, added_decs: set[str]) -> bool:
-        if proposal_approved_by_prior_git_commit(repo_root, rel_p, added_decs, turn_ran_commit=turn_ran_commit):
+        if proposal_approved_by_prior_git_commit(
+            repo_root, rel_p, added_decs, turn_committed_proposals=committed_props
+        ):
             absorbed_proposals.append((rel_p, added_decs))
             return True
         return False
@@ -339,9 +352,26 @@ def _check_spec_managed(
         if not only_props:
             return _deny(is_agy, dec_err)
 
-    # Track whether this command executes `git commit` (so same-turn self-signed commits aren't treated as branch switches)
+    # Track proposals that could be committed by this command (unrelated commits never block later `git switch`!)
     if skey and any(cmd_runs_git_commit(c) for c, _ in cmds):
-        update_state(skey, lambda d: (d.update({"turn_ran_commit": True}) or True))
+        touched_for_commit: set[str] = set()
+        for _, rt in targets:
+            r_p = resolve_rel(rt, cwd, repo_root)
+            if r_p and CHANGE_PROPOSAL_RE.search(r_p):
+                touched_for_commit.add(r_p)
+        dirty_now = git_dirty_paths(repo_root) or set()
+        for r_d in dirty_now:
+            if CHANGE_PROPOSAL_RE.search(r_d):
+                touched_for_commit.add(r_d)
+        if any(cmd_runs_git_commit(c) and not is_pure_git_commit_or_switch_cmd(c)[0] for c, _ in cmds):
+            touched_for_commit.add("*")
+        if touched_for_commit:
+            update_state(
+                skey,
+                lambda d, tp=touched_for_commit: (
+                    d.update({"turn_committed_proposals": sorted(set(d.get("turn_committed_proposals") or ()) | tp)}) or True
+                ),
+            )
 
     # Determine pure `git restore` paths (allowed to restore tracked living specs back to HEAD)
     pure_restore_paths: set[str] = set()
@@ -376,11 +406,18 @@ def _check_spec_managed(
         if ARCHIVE_ANY_PATH_RE.search(rel):
             return _deny(is_agy, f"Blocked: `{rel}` is inside `changes/archive/`, which is immutable history; cannot edit or delete directly.")
 
-        # 3. H1 living-spec protection
+        # 3. H1 living-spec protection (including deleting the whole `specs/` or `openspec/specs/` directory!)
         low_rel = rel.lower()
         is_index = low_rel in ("specs/index.md", "openspec/specs/index.md")
+        is_living_root_del = (
+            mode == "delete"
+            and low_rel in ("specs", "openspec/specs")
+            and safe_is_dir(repo_root / rel)
+            and any(safe_is_file(p) for p in (repo_root / rel).glob("*/spec.md"))
+        )
         is_living = (not is_index) and (
-            bool(LIVING_SPEC_PATH_RE.match(rel))
+            is_living_root_del
+            or bool(LIVING_SPEC_PATH_RE.match(rel))
             or (mode == "delete" and bool(LIVING_SPEC_DIR_RE.match(rel)))
         )
         if is_living:
@@ -503,10 +540,7 @@ def evaluate(payload: dict) -> dict:
                 skey_ss = session_state_key(mr_ss, sid)
                 if not read_state(skey_ss):
                     snap_ss = snapshot_active_proposals(mr_ss)
-                    update_state(
-                        skey_ss,
-                        lambda d: (d.update({"turn_fp": "", "turn_dec_snap": snap_ss, "turn_tier0_file": "", "turn_ran_commit": False, "agent_emergencies": []}) or True),
-                    )
+                    update_state(skey_ss, lambda d: _reset_turn_state(d, "", snap_ss))
         parts = [m for m in (_check_version_lag(sid), _session_start_hud(sid, cwd_ss)) if m]
         if not parts:
             return {}
@@ -580,7 +614,7 @@ def evaluate(payload: dict) -> dict:
             srec0 = read_state(skey0)
             if not srec0 or (turn_fp and srec0.get("turn_fp") != turn_fp):
                 snap0 = snapshot_active_proposals(cwd_managed)
-                update_state(skey0, lambda d: (d.update({"turn_fp": turn_fp, "turn_dec_snap": snap0, "turn_tier0_file": "", "agent_emergencies": []}) or True))
+                update_state(skey0, lambda d: _reset_turn_state(d, turn_fp, snap0))
 
     for mr, grp_targets in groups.items():
         res = _check_spec_managed(

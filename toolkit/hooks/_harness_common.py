@@ -66,13 +66,20 @@ INJECTED_BLOCK_RE = re.compile(
     r"</(?:INSTRUCTIONS|environment_context|hook_prompt|ADDITIONAL_METADATA|USER_SETTINGS_CHANGE|SYSTEM_MESSAGE)>",
     re.S,
 )
+DENIED_OUTPUT_RE = re.compile(
+    r'"permissionDecision"\s*:\s*"deny"|"decision"\s*:\s*"deny"|'
+    r"apply_patch verification failed|Failed to (?:read file|find expected lines)|Atomic edit aborted",
+    re.I,
+)
 FAILED_OUTPUT_RE = re.compile(
     r"(?:^|\n)\s*(?:Exit code|Command exited with code|Process exited with code|VERIFY FAIL \(exit)\s*:?\s*[1-9]\d*|"
     r'"exit_code"\s*:\s*[1-9]\d*|exec_command failed:|'
     r'"permissionDecision"\s*:\s*"deny"|"decision"\s*:\s*"deny"|'
-    r"apply_patch verification failed|Failed to (?:read file|find expected lines)",
+    r"apply_patch verification failed|Failed to (?:read file|find expected lines)|Atomic edit aborted",
     re.I,
 )
+_BG_OUTPUT_RE = re.compile(r"Process running with session ID\b|Command running in background\b", re.I)
+_BG_EXIT0_RE = re.compile(r"(?:^|\n)\s*(?:Process|Command) exited with code\s+0\b", re.I)
 
 SECRET_BASENAME_RE = re.compile(
     r"^(?:\.env(?:\..+)?|id_rsa(?:\.pub)?|id_ed25519(?:\.pub)?|id_ecdsa(?:\.pub)?|.*\.pem|.*\.key|.*\.p12|.*\.pfx)$",
@@ -130,7 +137,6 @@ LIVING_SPEC_PATH_RE = re.compile(r"^(?:openspec/)?specs/(?!changes(?:/|$)).+/spe
 LIVING_SPEC_DIR_RE = re.compile(r"^(?:openspec/)?specs/(?!changes(?:/|$))[^/]+(?:/.*)?$")
 ARCHIVE_ANY_PATH_RE = re.compile(r"(?:^|/)(?:openspec/|specs/)?changes/archive(?:/|$)")
 CHANGE_PROPOSAL_RE = re.compile(r"(?:^|/)(?:openspec/|specs/)?changes/(?!archive(?:/|$))([^/]+)/proposal\.md$")
-CHANGE_DIR_PREFIX_RE = re.compile(r"^((?:openspec/|specs/)?changes/(?!archive(?:/|$))([^/]+))(?:/|$)")
 EMERGENCY_FILE_RE = re.compile(r"(?:^|/)\.harness/emergency(?:/[^/]+|[^/]*)\.md$", re.I)
 
 _FP_PATH_CHARS = r"\w./@()+\[\]*$-"
@@ -354,7 +360,7 @@ def is_doc_or_non_code_path(rel: str) -> bool:
     low = r.lower()
     base = posixpath.basename(low)
     parts = low.split("/")
-    if any(p in EPHEMERAL_CLEANUP_DIRS for p in parts):
+    if any(p in (EPHEMERAL_CLEANUP_DIRS | {"dist", "build"}) for p in parts):
         return True
     if low.startswith(("docs/", "specs/", "openspec/", "changes/", ".harness/")):
         return True
@@ -896,6 +902,7 @@ def iter_turn_events(entries: list[dict]) -> Iterator[tuple[str, object, object,
     - `("text", assistant_text, None, None)`
     """
     pending_agy: list[str] = []
+    bg_tool_ids: set[str] = set()
     for row_idx, e in enumerate(entries):
         t = e.get("type")
         if t == "assistant":
@@ -906,7 +913,11 @@ def iter_turn_events(entries: list[dict]) -> Iterator[tuple[str, object, object,
                         continue
                     bt = b.get("type")
                     if bt == "tool_use":
-                        yield ("tool", str(b.get("name") or ""), b.get("input"), str(b.get("id") or "") or None)
+                        tid = str(b.get("id") or "") or None
+                        tinp = b.get("input")
+                        if tid and isinstance(tinp, dict) and is_truthy(tinp.get("run_in_background")):
+                            bg_tool_ids.add(tid)
+                        yield ("tool", str(b.get("name") or ""), tinp, tid)
                     elif bt == "text" and isinstance(b.get("text"), str):
                         yield ("text", b["text"], None, None)
         elif t == "user":
@@ -915,8 +926,10 @@ def iter_turn_events(entries: list[dict]) -> Iterator[tuple[str, object, object,
                 for b in content:
                     if isinstance(b, dict) and b.get("type") == "tool_result":
                         txt = result_text(b)
-                        failed = bool(b.get("is_error") or FAILED_OUTPUT_RE.search(txt))
-                        yield ("result", txt, failed, str(b.get("tool_use_id") or "") or None)
+                        tid = str(b.get("tool_use_id") or "") or None
+                        is_bg = bool((tid and tid in bg_tool_ids) or (_BG_OUTPUT_RE.search(txt) and not _BG_EXIT0_RE.search(txt)))
+                        failed = bool(b.get("is_error") or is_bg or FAILED_OUTPUT_RE.search(txt))
+                        yield ("result", txt, failed, tid)
         elif t == "PLANNER_RESPONSE":
             if isinstance(e.get("content"), str) and e["content"]:
                 yield ("text", e["content"], None, None)
@@ -958,7 +971,8 @@ def iter_turn_events(entries: list[dict]) -> Iterator[tuple[str, object, object,
                 yield ("tool", str(p.get("name") or ""), parse_args(raw_args), str(p.get("call_id") or "") or None)
             elif pt in ("function_call_output", "custom_tool_call_output"):
                 txt = result_text(p)
-                failed = bool(FAILED_OUTPUT_RE.search(txt))
+                is_bg = bool(_BG_OUTPUT_RE.search(txt) and not _BG_EXIT0_RE.search(txt))
+                failed = bool(is_bg or FAILED_OUTPUT_RE.search(txt))
                 yield ("result", txt, failed, str(p.get("call_id") or "") or None)
             elif pt == "message" and p.get("role") == "assistant":
                 parts = p.get("content") or []

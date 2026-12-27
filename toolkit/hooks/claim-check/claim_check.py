@@ -32,6 +32,7 @@ for _cand in (_THIS_DIR, _THIS_DIR.parent):
         break
 
 from _harness_common import (  # noqa: E402
+    DENIED_OUTPUT_RE,
     EDIT_TOOLS,
     EXEC_TOOLS,
     LIVING_SPEC_PATH_RE,
@@ -78,8 +79,10 @@ from _harness_git import (  # noqa: E402
     emergency_active,
     git_code_state,
     git_dirty_paths,
+    git_file_exists_in_head,
     git_head_diff_code_paths,
     proposal_approved_by_prior_git_commit,
+    read_git_head_fast,
     resolve_git_dir,
 )
 from _harness_shell import (  # noqa: E402
@@ -108,8 +111,21 @@ _UNVERIFIED_DISCLAIMER_RE = re.compile(
     re.I,
 )
 _ADVISORY_OR_COND_RE = re.compile(
-    r"^\s*(?:if|when|once|unless|assuming|should|please|you\s+(?:can|should|may|might)|"
-    r"next\s*,|to\s+verify|run\s+|try\s+|let\s+me\s+know|would\s+you|如果|假如|一旦|请|你可以|接下来)",
+    r"^\s*(?:if|when|whenever|once|unless|until|assuming|provided|should|please|"
+    r"you\s+(?:can|should|may|might)|next\s*,|to\s+verify|run\s+|try\s+|let\s+me\s+know|would\s+you|"
+    r"make\s+sure|ensure\s+that|verify\s+that|check\s+that|"
+    r"如果|假如|一旦|请|你可以|接下来|确保)",
+    re.I,
+)
+_SUBORDINATE_COND_RE = re.compile(
+    r"\b(?:only\s+(?:if|when|once|after)|once|when|whenever|unless|until|if|after|before|"
+    r"make\s+sure(?:\s+that)?|ensure(?:\s+that)?|assuming(?:\s+that)?|provided(?:\s+that)?|"
+    r"verify\s+that|check\s+that|wait\s+(?:until|for)|whether|requires?\s+that|expects?\s+that)\b",
+    re.I,
+)
+_BENIGN_FAIL_PHRASE_RE = re.compile(
+    r"\b(?:0|zero|no)\s+(?:failed|failures?|errors?|issues?|warnings?|regressions?)\b|"
+    r"\b(?:the|this|that|a|an)\s+(?:failing|broken|flaky)\s+(?:tests?|specs?|checks?|builds?|suites?)\b",
     re.I,
 )
 _NEGATED_CLAIM_RE = re.compile(
@@ -124,9 +140,9 @@ _CONTRAST_FAIL_RE = re.compile(
     re.I,
 )
 _TEST_RUN_CLAIM_RE = re.compile(
-    r"\b(?:(?:all\s+)?(?:unit\s+|integration\s+|e2e\s+)?tests?\s+(?:are\s+)?(?:pass(?:ed|ing)?|green|clean)|"
-    r"test\s+suite\s+(?:pass(?:ed|es|ing)?|is\s+green)|"
-    r"(?:build|lint|typecheck|mypy|ruff|tsc|ci|checks?)\s+(?:pass(?:ed|es|ing)?|succeed(?:ed|s)?|is\s+clean|are\s+green)|"
+    r"\b(?:(?:all\s+)?(?:unit\s+|integration\s+|e2e\s+)?tests?\s+(?:are\s+|have\s+|all\s+|now\s+){0,2}(?:pass(?:ed|es|ing)?|green|clean)|"
+    r"test\s+suite\s+(?:is\s+|has\s+|now\s+){0,2}(?:pass(?:ed|es|ing)?|green)|"
+    r"(?:build|lint|typecheck|mypy|ruff|tsc|ci|checks?)\s+(?:is\s+|are\s+|has\s+|have\s+|all\s+|now\s+){0,2}(?:pass(?:ed|es|ing)?|succeed(?:ed|s)?|clean|green)|"
     r"verified\s+(?:that|locally|passing|clean|end[- ]to[- ]end))\b|"
     r"(?:测试|单测|校验|构建|检查)(?:已|全部|均)?(?:通过|绿灯|成功)|已验证通过",
     re.I,
@@ -147,6 +163,11 @@ _GENERAL_CLAIM_RE = re.compile(
 )
 _REVIEW_REPORT_RE = re.compile(r"(?:^|\n)\s*(?:#{1,4}\s*)?(?:code\s+review|review\s+findings|audit\s+findings|findings)\b", re.I)
 _SEVERE_FINDING_RE = re.compile(r"\b(?:P0|P1|critical|blocker)\b", re.I)
+_NEGATED_SEVERITY_RE = re.compile(
+    r"\b(?:no|zero|0|without|none\s+of)\s+(?:[a-z0-9/_-]+\s+){0,3}(?:P0|P1|critical|blocker)\b|"
+    r"\b(?:P0|P1|critical|blocker)\s*[:=]\s*(?:0|none)\b",
+    re.I,
+)
 
 
 def _strip_non_prose(text: str) -> str:
@@ -169,13 +190,21 @@ def _has_claim(text: str, pattern: re.Pattern[str]) -> bool:
         if _ADVISORY_OR_COND_RE.match(s):
             continue
         clauses = [c.strip() for c in _CLAUSE_SPLIT_RE.split(s) if c.strip()]
+        # Precompute last contrast-fail clause index in O(N) (guarantees linear time on 1,000-comma input!)
+        norm_clauses = [_BENIGN_FAIL_PHRASE_RE.sub(" ", cl) for cl in clauses]
+        last_fail_idx = max((i for i, ncl in enumerate(norm_clauses) if _CONTRAST_FAIL_RE.search(ncl)), default=-1)
         for idx, cl in enumerate(clauses):
-            if not pattern.search(cl):
+            ncl = norm_clauses[idx]
+            m = pattern.search(ncl)
+            if not m:
                 continue
-            if _ADVISORY_OR_COND_RE.match(cl) or _NEGATED_CLAIM_RE.search(cl):
+            prefix = ncl[: m.start()]
+            if _ADVISORY_OR_COND_RE.match(cl) or _SUBORDINATE_COND_RE.search(prefix):
+                continue
+            if _NEGATED_CLAIM_RE.search(ncl):
                 continue
             # If a later clause in the same sentence reports a failure ("tests pass, except lint failed"), don't count as success!
-            if any(_CONTRAST_FAIL_RE.search(later) for later in clauses[idx + 1 :]):
+            if last_fail_idx > idx:
                 continue
             return True
     return False
@@ -196,6 +225,16 @@ def claims_success(text: str) -> bool:
     return claims_verification(text) or _has_claim(text, _GENERAL_CLAIM_RE)
 
 
+def _has_positive_severe_finding(text: str) -> bool:
+    for ln in text.splitlines():
+        if not _SEVERE_FINDING_RE.search(ln):
+            continue
+        stripped = _NEGATED_SEVERITY_RE.sub(" ", ln)
+        if _SEVERE_FINDING_RE.search(stripped):
+            return True
+    return False
+
+
 def review_needs_refutation(entries: list[dict], final_text: str | None = None) -> bool:
     """True when the assistant reports P0/P1 code-review findings without subagent or explicit self-check refutation."""
     start = max((i for i, e in enumerate(entries) if is_user_prompt(e)), default=-1)
@@ -213,7 +252,7 @@ def review_needs_refutation(entries: list[dict], final_text: str | None = None) 
         has_asst
         and not dispatched
         and bool(_REVIEW_REPORT_RE.search(txt))
-        and bool(_SEVERE_FINDING_RE.search(txt))
+        and _has_positive_severe_finding(txt)
         and "self-checked" not in txt.lower()
     )
 
@@ -221,22 +260,23 @@ def review_needs_refutation(entries: list[dict], final_text: str | None = None) 
 # ---- Positive-evidence verifier classifier -------------------------------------------------
 
 _DIRECT_VERIFIERS = frozenset({
-    "pytest", "py.test", "unittest", "jest", "vitest", "mocha", "ava", "tap", "playwright",
+    "pytest", "py.test", "unittest", "jest", "vitest", "mocha", "ava", "tap",
     "cypress", "maestro", "rspec", "phpunit", "mypy", "pyright", "basedpyright", "tsc",
-    "eslint", "biome", "oxlint", "ruff", "flake8", "pylint", "bandit", "shellcheck",
+    "eslint", "biome", "oxlint", "flake8", "pylint", "bandit", "shellcheck",
     "hadolint", "tflint", "golangci-lint", "staticcheck", "gotestsum", "nextest",
-    "ctest", "xcodebuild", "swift", "dotnet", "mix", "elixir", "zig", "cabal", "stack",
-    "tox", "nox",
+    "ctest", "xcodebuild", "tox", "nox",
 })
 _PKG_VERIFY_SUBCMDS = frozenset({
     "test", "tests", "lint", "typecheck", "types", "check", "build", "compile",
-    "e2e", "verify", "ci", "vet", "clippy", "analyze", "audit",
+    "e2e", "verify", "vet", "clippy", "analyze", "audit",
 })
+_MAKE_EXTRA_VERIFY = frozenset({"ci"})
+_JVM_EXTRA_VERIFY = frozenset({"install", "package"})
 _PKG_NON_VERIFY_LEADS = frozenset({
-    "install", "i", "add", "remove", "rm", "uninstall", "init", "create", "publish",
+    "install", "i", "ci", "add", "remove", "rm", "uninstall", "init", "create", "publish",
     "pack", "login", "logout", "whoami", "config", "info", "view", "show", "ls", "list",
     "outdated", "update", "upgrade", "why", "explain", "search", "cache", "store", "link",
-    "unlink", "version", "help",
+    "unlink", "version", "help", "dlx",
 })
 _PKG_VALUE_FLAGS = frozenset({
     "--filter", "-F", "--prefix", "-C", "--dir", "--directory", "-f", "--file",
@@ -291,6 +331,11 @@ def _is_spec_check_verify_cmd(cmd: str) -> bool:
     return False
 
 
+def _token_matches_verify_word(arg: str, allowed: frozenset[str]) -> bool:
+    parts = [p for seg in arg.lower().split(":") for p in seg.split("-") if p]
+    return any(p in allowed for p in parts)
+
+
 def _is_verification_segment(seg: str) -> bool:
     toks = unwrap_command_tokens(shlex_tokens(seg))
     if not toks:
@@ -304,28 +349,73 @@ def _is_verification_segment(seg: str) -> bool:
         return False
     if "-V" in rest and not any(not a.startswith("-") for a in rest):
         return False
-    if prog == "ruff" and rest and rest[0] == "format" and "--check" not in rest and "--diff" not in rest:
-        return False
     if prog in _DIRECT_VERIFIERS:
         return True
-    if prog in ("go", "cargo", "flutter", "dart"):
+    if prog == "ruff":
         pos = _extract_pos_skip_flags(rest, _PKG_VALUE_FLAGS)
-        if pos and pos[0] in ("test", "vet", "build", "check", "clippy", "analyze", "nextest"):
+        if not pos:
+            return False
+        if pos[0] == "check":
             return True
-        if prog == "cargo" and pos and pos[0] == "fmt" and "--check" in rest:
+        return pos[0] == "format" and ("--check" in rest or "--diff" in rest)
+    if prog == "playwright":
+        pos = _extract_pos_skip_flags(rest, _PKG_VALUE_FLAGS)
+        return bool(pos) and pos[0] == "test"
+    if prog in ("dotnet", "swift", "zig", "cabal", "stack"):
+        pos = _extract_pos_skip_flags(rest, _PKG_VALUE_FLAGS)
+        if not pos:
+            return False
+        if pos[0] in ("test", "build", "check"):
+            return True
+        return prog == "dotnet" and pos[0] == "format" and "--verify-no-changes" in rest
+    if prog == "mix":
+        pos = _extract_pos_skip_flags(rest, _PKG_VALUE_FLAGS)
+        if not pos:
+            return False
+        if pos[0] in ("test", "compile", "credo", "dialyzer"):
+            return True
+        return pos[0] == "format" and "--check-formatted" in rest
+    if prog in ("terraform", "tofu"):
+        pos = _extract_pos_skip_flags(rest, _PKG_VALUE_FLAGS)
+        if not pos:
+            return False
+        if pos[0] in ("validate", "test", "plan"):
+            return True
+        return pos[0] == "fmt" and ("-check" in rest or "--check" in rest)
+    if prog == "turbo":
+        pos = _extract_pos_skip_flags(rest, _PKG_VALUE_FLAGS)
+        if pos and pos[0] == "run":
+            pos = pos[1:]
+        return any(_token_matches_verify_word(a, _PKG_VERIFY_SUBCMDS) for a in pos)
+    if prog in ("go", "cargo", "flutter", "dart", "deno"):
+        pos = _extract_pos_skip_flags(rest, _PKG_VALUE_FLAGS)
+        if not pos:
+            return False
+        if pos[0] in ("test", "vet", "build", "check", "clippy", "analyze", "nextest", "lint"):
+            return True
+        if prog in ("cargo", "deno") and pos[0] == "fmt" and "--check" in rest:
             return True
         return False
     if prog in ("npm", "pnpm", "yarn", "bun", "make", "just", "task", "mvn", "gradle", "gradlew"):
-        pos = [a.lower() for a in _extract_pos_skip_flags(rest, _PKG_VALUE_FLAGS)]
-        if pos and pos[0] == "run" and len(pos) >= 2:
-            pos = pos[1:]
-        if not pos or pos[0] in _PKG_NON_VERIFY_LEADS:
+        pos = _extract_pos_skip_flags(rest, _PKG_VALUE_FLAGS)
+        if not pos:
             return False
-        for arg in pos:
-            parts = arg.split(":")
-            if any(k in part for part in parts for k in _PKG_VERIFY_SUBCMDS):
-                return True
-        return False
+        low_pos = [a.lower() for a in pos]
+        if low_pos[0] == "run" and len(pos) >= 2:
+            pos = pos[1:]
+            low_pos = low_pos[1:]
+        # Delegate `pnpm tsc --noEmit`, `yarn jest`, `pnpm turbo run test`, `pnpm playwright test`
+        if prog in ("pnpm", "yarn", "bun") and (
+            low_pos[0] in _DIRECT_VERIFIERS or low_pos[0] in ("playwright", "turbo", "ruff", "deno")
+        ):
+            idx_t = rest.index(pos[0]) if pos[0] in rest else 0
+            return _is_verification_segment(" ".join(shlex.quote(a) for a in rest[idx_t:]))
+        is_jvm = prog in ("mvn", "gradle", "gradlew")
+        is_make = prog in ("make", "just", "task")
+        if not is_jvm and not is_make and low_pos[0] in _PKG_NON_VERIFY_LEADS:
+            return False
+        allowed = _PKG_VERIFY_SUBCMDS | (_JVM_EXTRA_VERIFY if is_jvm else frozenset()) | (_MAKE_EXTRA_VERIFY if is_make else frozenset())
+        return any(_token_matches_verify_word(arg, allowed) for arg in low_pos)
     if prog == "coverage":
         pos = _extract_pos_skip_flags(rest, _PKG_VALUE_FLAGS)
         if pos and pos[0] == "run" and "run" in rest:
@@ -382,6 +472,11 @@ def _is_verification_segment(seg: str) -> bool:
     return False
 
 
+def _is_nonzero_fail_exit(seg: str) -> bool:
+    toks = unwrap_command_tokens(shlex_tokens(seg))
+    return len(toks) >= 2 and toks[0] in ("exit", "return") and toks[1].isdigit() and int(toks[1]) != 0
+
+
 def _analyze_verification_cmd(cmd: str, cwd: Path | None = None, repo_root: Path | None = None) -> tuple[bool, bool]:
     """Return `(is_valid_verifier, had_pre_mutator)` with per-pipeline masking and segment-order checks."""
     if not cmd or not cmd.strip():
@@ -397,7 +492,7 @@ def _analyze_verification_cmd(cmd: str, cwd: Path | None = None, repo_root: Path
         or re.search(r"^\s*set\s+.*\bpipefail\b", s)
         for s, _ in segs
     )
-    if len(segs) >= 2 and last_toks and last_toks[0] in ("true", "exit") and not has_set_e:
+    if len(segs) >= 2 and last_toks and (last_toks[0] == "true" or (last_toks[0] == "exit" and (len(last_toks) < 2 or last_toks[1] == "0"))) and not has_set_e:
         return False, False
 
     last_valid_idx = -1
@@ -420,8 +515,8 @@ def _analyze_verification_cmd(cmd: str, cwd: Path | None = None, repo_root: Path
         # Reject background execution (`pytest &`)
         if sep == "&":
             continue
-        # Reject `||` immediately after a verifier (`pytest || true`)
-        if sep == "||":
+        # Reject `||` immediately after a verifier UNLESS it explicitly propagates failure (`|| exit 1`)
+        if sep == "||" and not (idx_s + 1 < len(segs) and _is_nonzero_fail_exit(segs[idx_s + 1][0])):
             continue
         # Reject `;` or `\n` immediately after a verifier unless `set -e` is active or it is the last segment
         if idx_s < len(segs) - 1 and sep in (";", "\n") and not has_set_e:
@@ -430,8 +525,11 @@ def _analyze_verification_cmd(cmd: str, cwd: Path | None = None, repo_root: Path
         masked_down = False
         if sep in ("&&", "|"):
             for j in range(idx_s + 1, len(segs)):
-                s_j, sep_j = segs[j]
-                if sep_j == "||" or (j < len(segs) - 1 and sep_j in (";", "\n") and not has_set_e):
+                _s_j, sep_j = segs[j]
+                if sep_j == "||" and not (j + 1 < len(segs) and _is_nonzero_fail_exit(segs[j + 1][0])):
+                    masked_down = True
+                    break
+                if j < len(segs) - 1 and sep_j in (";", "\n") and not has_set_e:
                     masked_down = True
                     break
                 if sep_j not in ("&&", "|"):
@@ -439,8 +537,10 @@ def _analyze_verification_cmd(cmd: str, cwd: Path | None = None, repo_root: Path
         if masked_down:
             continue
 
+        seg_toks = shlex_tokens(seg)
+        self_autofix = any(t in ("--fix", "--fix-unsafe", "--write") for t in seg_toks)
         last_valid_idx = idx_s
-        last_valid_pre_mut = sub_pre
+        last_valid_pre_mut = sub_pre or self_autofix
 
     if last_valid_idx < 0:
         return False, False
@@ -529,14 +629,19 @@ def _scan_turn(entries: list[dict], cwd: Path, repo_root: Path) -> dict[str, obj
     turn_events = list(iter_turn_events(entries[start + 1 :]))
 
     failed_ids: set[str] = set()
-    for kind, _txt, is_fail, cid in turn_events:
+    denied_ids: set[str] = set()
+    for kind, txt, is_fail, cid in turn_events:
         if kind == "result" and cid and is_fail:
             failed_ids.add(cid)
+            if DENIED_OUTPUT_RE.search(str(txt or "")):
+                denied_ids.add(cid)
 
+    had_tool_calls = False
     edited_code: set[str] = set()
     edited_non_code = False
     last_code_edit_idx = -1
     last_passing_verif_idx = -1
+    last_failing_verif_idx = -1
     last_passing_verif_cid = ""
     last_passing_verif_cmd_hash = ""
     last_verif_had_pre_mutator = False
@@ -557,23 +662,26 @@ def _scan_turn(entries: list[dict], cwd: Path, repo_root: Path) -> dict[str, obj
             continue
         if kind != "tool":
             continue
+        had_tool_calls = True
         tname = str(a)
         targs = b
         failed = bool(cid and cid in failed_ids)
-        if failed:
+        denied = bool(cid and cid in denied_ids)
+        # Skip denied tool calls and failed structured edit tools (they never mutated disk!)
+        if denied or (failed and (tname in EDIT_TOOLS or is_mcp_apply_edits(tname))):
             continue
 
         parsed = parse_args(targs)
         eff = tool_cwd(parsed, cwd)
         touched_paths.add(eff)
 
-        # 1. Track verifiable code edits vs non-code edits (docs/specs/markdown never demand code tests!)
+        # 1. Track verifiable code edits (EVEN on failed shell commands like `sed -i ... a.py && <failing test>`!)
         raw_ps, _ = _extract_tool_paths(tname, targs, cwd)
         for rp in raw_ps:
             p_abs = Path(expand_tilde(rp))
             p_abs = p_abs if p_abs.is_absolute() else (eff / p_abs)
             touched_paths.add(p_abs)
-            if tname in EDIT_TOOLS or is_mcp_apply_edits(tname):
+            if not failed and (tname in EDIT_TOOLS or is_mcp_apply_edits(tname)):
                 edited_living_abs.add(p_abs)
 
         code_hits, non_code_hit = _extract_tool_code_edits(tname, targs, cwd, repo_root)
@@ -582,6 +690,16 @@ def _scan_turn(entries: list[dict], cwd: Path, repo_root: Path) -> dict[str, obj
         if code_hits:
             edited_code.update(code_hits)
             last_code_edit_idx = idx
+
+        # Failed verifier invalidates earlier passing verifiers (e.g. unit passed, integration failed!)
+        if failed:
+            if tname in EXEC_TOOLS:
+                f_cmd = command_of(parsed) or ""
+                if _is_verification_cmd(f_cmd):
+                    last_failing_verif_idx = idx
+            elif is_mcp_run_checks(tname):
+                last_failing_verif_idx = idx
+            continue
 
         # 2. Track passing verification commands, post-verify tools & spec CLI calls
         passed_verif_here = False
@@ -648,10 +766,12 @@ def _scan_turn(entries: list[dict], cwd: Path, repo_root: Path) -> dict[str, obj
                 post_verif_tools.append((cid or "", ch, raw_cmd))
 
     return {
+        "had_tool_calls": had_tool_calls,
         "edited_code": edited_code,
         "edited_non_code": edited_non_code,
         "last_code_edit_idx": last_code_edit_idx,
         "last_passing_verif_idx": last_passing_verif_idx,
+        "last_failing_verif_idx": last_failing_verif_idx,
         "last_passing_verif_cid": last_passing_verif_cid,
         "last_passing_verif_cmd_hash": last_passing_verif_cmd_hash,
         "last_verif_had_pre_mutator": last_verif_had_pre_mutator,
@@ -681,6 +801,9 @@ def should_block(entries: list[dict], final_text: str | None = None, cwd: str | 
     edited_code: set[str] = st["edited_code"]  # type: ignore[assignment]
     last_edit = int(st["last_code_edit_idx"])
     last_verif = int(st["last_passing_verif_idx"])
+    last_fail_v = int(st["last_failing_verif_idx"])
+    if last_fail_v > last_verif:
+        return True
     if not edited_code:
         # Pure Q&A or doc-only turn: only block if explicitly claiming tests/checks ran when none ran
         return _claims_test_run(txt) and last_verif < 0 and not bool(st["ran_spec_check"])
@@ -793,16 +916,20 @@ def _spec_completion_block_reason(
     if emergency_active(managed_root, agent_ems):
         return None
 
-    # 1. Turn-Start `[DEC-NN]` anti-self-sign-off invariant (only when snapshot belongs to THIS turn!)
+    # 1. Turn-Start `[DEC-NN]` anti-self-sign-off invariant (only when tools ran in THIS turn and snapshot matches!)
     snap_turn_fp = str(srec.get("turn_fp") or "")
     turn_dec_snap = srec.get("turn_dec_snap")
-    if isinstance(turn_dec_snap, dict) and (not cur_turn_fp or not snap_turn_fp or snap_turn_fp == cur_turn_fp):
-        turn_ran_commit = bool(srec.get("turn_ran_commit"))
+    if (
+        bool(st.get("had_tool_calls"))
+        and isinstance(turn_dec_snap, dict)
+        and (not cur_turn_fp or not snap_turn_fp or snap_turn_fp == cur_turn_fp)
+    ):
+        committed_props = set(srec.get("turn_committed_proposals") or ())
         dec_err = check_turn_dec_invariant(
             managed_root,
             turn_dec_snap,
             approved_from_git=lambda rel_p, decs: proposal_approved_by_prior_git_commit(
-                managed_root, rel_p, decs, turn_ran_commit=turn_ran_commit
+                managed_root, rel_p, decs, turn_committed_proposals=committed_props
             ),
         )
         if dec_err:
@@ -834,9 +961,19 @@ def _spec_completion_block_reason(
     # 2. Unretired deletion check (evict re-added specs from session retired list so `retire -> re-add -> rm` blocks!)
     wt_root = find_git_worktree_root(managed_root)
     gdir = resolve_git_dir(wt_root) if wt_root is not None else None
+    cur_head_mr = read_git_head_fast(managed_root)
     revert_in_progress = bool(ran_git_revert or (gdir is not None and safe_is_file(gdir / "REVERT_HEAD")))
     orig_retired = set(srec.get("retired_living_specs") or ())
-    sess_retired = {r for r in orig_retired if not safe_is_file(managed_root / r)}
+    ret_heads = srec.get("retired_living_heads") if isinstance(srec.get("retired_living_heads"), dict) else {}
+    sess_retired: set[str] = set()
+    for r in orig_retired:
+        if safe_is_file(managed_root / r):
+            continue
+        # If a newer commit after `--retire` restored `r` into HEAD (manual re-add), evict it!
+        prev_h = str(ret_heads.get(r) or "")
+        if prev_h and cur_head_mr and cur_head_mr != prev_h and git_file_exists_in_head(managed_root, r):
+            continue
+        sess_retired.add(r)
     if ran_merge_write and not ran_merge_retire:
         sess_retired -= touched_living
     if sess_retired != orig_retired:
@@ -863,6 +1000,7 @@ def _spec_completion_block_reason(
             )
     if newly_retired:
         srec["_newly_retired"] = sorted(newly_retired)
+        srec["_newly_retired_head"] = cur_head_mr
 
     # 3. In-process `audit_living` & `check_indexes` (runs on merge turns or completion claims touching living specs)
     if touched_living and (claiming or ran_merge_write):
@@ -992,18 +1130,20 @@ def main() -> int:
         edited_non_code = bool(st["edited_non_code"])
         last_edit = int(st["last_code_edit_idx"])
         last_verif = int(st["last_passing_verif_idx"])
+        last_fail_verif = int(st["last_failing_verif_idx"])
         ran_spec_check = bool(st["ran_spec_check"])
 
         skey = session_state_key(verif_root, sid) if sid else ""
         srec = read_state(skey) if skey else {}
         post_verif_changed = _post_verify_changed_code(verif_root, srec, st) if last_verif >= 0 else set()
-        ran_passing_verif = last_verif >= 0 and not post_verif_changed and last_edit <= last_verif
+        later_verif_failed = last_fail_verif > last_verif
+        ran_passing_verif = last_verif >= 0 and not later_verif_failed and not post_verif_changed and last_edit <= last_verif
         turn_unverified = bool(edited_code) and not ran_passing_verif
 
         # Check whether a prior turn's passing verification STILL covers current disk code (recap turns!)
         prev_verified_still_valid = False
         prev_verif_snap = srec.get("last_verified_state")
-        if not ran_passing_verif and not edited_code and isinstance(prev_verif_snap, dict):
+        if not ran_passing_verif and not later_verif_failed and not edited_code and isinstance(prev_verif_snap, dict):
             if find_git_worktree_root(verif_root) is not None:
                 prev_verified_still_valid = not _state_diff_since_snapshot(verif_root, prev_verif_snap)
             else:
@@ -1047,7 +1187,12 @@ def main() -> int:
         # 1. Verification gate
         verif_reason: str | None = None
         if claiming:
-            if post_verif_changed:
+            if later_verif_failed:
+                verif_reason = (
+                    "A verification command failed later in this turn, so claiming all tests/checks pass is inaccurate. "
+                    "Fix the failure and re-run verification, or report the failure explicitly."
+                )
+            elif post_verif_changed:
                 sample = ", ".join(sorted(post_verif_changed)[:5])
                 verif_reason = (
                     f"Code changed after verification ({sample}), so your completion claim is stale. "
@@ -1093,8 +1238,18 @@ def main() -> int:
             mr_reason = _spec_completion_block_reason(mr, st, msrec, claiming=claiming, cur_turn_fp=cur_turn_fp)
             if mskey and ("_pruned_retired" in msrec or "_newly_retired" in msrec):
                 base_ret = set(msrec.get("_pruned_retired") if "_pruned_retired" in msrec else (msrec.get("retired_living_specs") or ()))
-                final_ret = sorted(base_ret | set(msrec.get("_newly_retired") or ()))
-                update_state(mskey, lambda d, fr=final_ret: (d.update({"retired_living_specs": fr}) or True))
+                new_ret = set(msrec.get("_newly_retired") or ())
+                final_ret = sorted(base_ret | new_ret)
+                n_head = str(msrec.get("_newly_retired_head") or "")
+                def _upd_ret(d: dict, fr: list[str] = final_ret, nr: set[str] = new_ret, nh: str = n_head) -> bool:
+                    d["retired_living_specs"] = fr
+                    rheads = dict(d.get("retired_living_heads") or {})
+                    rheads = {k: v for k, v in rheads.items() if k in fr}
+                    for r in nr:
+                        rheads[r] = nh
+                    d["retired_living_heads"] = rheads
+                    return True
+                update_state(mskey, _upd_ret)
             if mr_reason:
                 if guard_mode == "warn":
                     log_guard_warning("claim-check", mr_reason, mode="warn", hard=False)

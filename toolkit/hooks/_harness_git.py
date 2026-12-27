@@ -4,10 +4,10 @@
 Imports ONLY stdlib + `_harness_common` (Python 3.9+).
 Zero whole-session Git archaeology: provides only fast O(1) current-turn primitives:
   - `read_git_head_fast` & `compute_core_digest` (shared with `install.sh`)
-  - `git_toplevel_prefix` (monorepo sub-package path normalization)
+  - `git_top_and_prefix` (monorepo sub-package path normalization)
   - `git_dirty_paths` & `git_code_state` (turn-scoped post-verify dirty-code detection)
   - `git_head_diff_code_paths` (turn-scoped post-verify commit detection)
-  - `git_file_exists_in_head` & `emergency_active` (committed `.harness/emergency*.md`)
+  - `git_file_exists_in_head` & `emergency_active` (committed `.harness/emergency/*.md`)
 """
 from __future__ import annotations
 
@@ -295,7 +295,7 @@ def proposal_approved_by_prior_git_commit(
     rel: str,
     added_decs: set[str],
     *,
-    turn_ran_commit: bool,
+    turn_committed_proposals: set[str] | None = None,
 ) -> bool:
     """True when `added_decs` in `rel` came from an existing branch/merge commit rather than a same-turn edit/commit."""
     if not added_decs or find_git_worktree_root(repo_root) is None:
@@ -303,8 +303,9 @@ def proposal_approved_by_prior_git_commit(
     disk_txt = safe_read_text(repo_root / rel)
     if not disk_txt:
         return False
-    # 1. `git switch` / `git merge --ff-only`: file matches HEAD and no commit was created this turn
-    if not turn_ran_commit:
+    blocked_props = turn_committed_proposals or set()
+    # 1. `git switch` / `git merge --ff-only`: file matches HEAD and this proposal was not committed in this turn
+    if "*" not in blocked_props and norm_rel(rel) not in blocked_props:
         head_txt = git_show_text(repo_root, "HEAD", rel)
         if head_txt is not None and head_txt == disk_txt and added_decs.issubset(_checked_decs_in_text(head_txt)):
             return True
@@ -314,6 +315,23 @@ def proposal_approved_by_prior_git_commit(
         if m_txt is not None and added_decs.issubset(_checked_decs_in_text(m_txt)):
             return True
     return False
+
+
+def _ledger_is_active(txt: str, now_ts: float) -> bool:
+    if not txt or not re.search(r"^\s*status\s*:\s*['\"]?active['\"]?\s*$", txt, re.I | re.M):
+        return False
+    m_exp = re.search(r"^\s*expires_at\s*:\s*(.+?)\s*$", txt, re.I | re.M)
+    if not m_exp:
+        return False
+    raw_ts = m_exp.group(1).strip().strip("\"'")
+    try:
+        dt = datetime.fromisoformat(raw_ts.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        exp = dt.timestamp()
+        return now_ts < exp <= now_ts + EMERGENCY_MAX_TTL_SECONDS
+    except ValueError:
+        return False
 
 
 def emergency_active(repo_root: Path | None, agent_emergencies: set[str] | None = None) -> bool:
@@ -332,22 +350,12 @@ def emergency_active(repo_root: Path | None, agent_emergencies: set[str] | None 
         rel = norm_rel(f".harness/emergency/{f.name}")
         if rel in blocked:
             continue
-        if has_git and not git_file_exists_in_head(repo_root, rel):
+        disk_txt = safe_read_text(f)
+        if not _ledger_is_active(disk_txt, now_ts):
             continue
-        txt = safe_read_text(f)
-        if not re.search(r"^\s*status\s*:\s*['\"]?active['\"]?\s*$", txt, re.I | re.M):
-            continue
-        m_exp = re.search(r"^\s*expires_at\s*:\s*(.+?)\s*$", txt, re.I | re.M)
-        if not m_exp:
-            continue
-        raw_ts = m_exp.group(1).strip().strip("\"'")
-        try:
-            dt = datetime.fromisoformat(raw_ts.replace("Z", "+00:00"))
-            if dt.tzinfo is None:
-                dt = dt.replace(tzinfo=timezone.utc)
-            exp = dt.timestamp()
-            if now_ts < exp <= now_ts + EMERGENCY_MAX_TTL_SECONDS:
-                return True
-        except ValueError:
-            pass
+        if has_git:
+            head_txt = git_show_text(repo_root, "HEAD", rel)
+            if head_txt is None or not _ledger_is_active(head_txt, now_ts):
+                continue
+        return True
     return False

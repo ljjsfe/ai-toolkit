@@ -36,7 +36,6 @@ _WRAPPER_PROGS = frozenset({"sudo", "env", "command", "nohup", "time", "nice", "
 _PROTECTED_BRANCHES = frozenset({"main", "master"})
 _SQL_CLI_PROGS = frozenset({"psql", "mysql", "mariadb", "sqlite3", "duckdb", "clickhouse-client", "mongosh"})
 _DELETE_FROM_RE = re.compile(r"\bdelete\s+from\s+([^\s;]+)(.*)", re.I | re.S)
-_HEREDOC_RE = re.compile(r"(?<!<)<<-?\s*['\"]?([A-Za-z_][A-Za-z0-9_-]*)['\"]?")
 _READONLY_PROGS = frozenset({
     "ls", "ll", "cat", "head", "tail", "wc", "pwd", "echo", "printf", "true", "false",
     "rg", "grep", "egrep", "fgrep", "ag", "fd", "which", "whereis", "type", "file", "stat",
@@ -52,44 +51,119 @@ _SAFE_POST_VERIFY_GIT_SUBS = _READONLY_GIT_SUBS | frozenset({"add", "stage", "co
 
 # ---- Linear shell segment splitter, heredoc capture & quote-aware redirects ----------------
 
+def _find_unquoted_heredocs(line: str) -> list[str]:
+    """Extract unquoted heredoc delimiters (`<<EOF`, `<<-'SQL'`) from `line`, ignoring quotes, `<<<`, and `#` comments."""
+    delims: list[str] = []
+    in_sq = False
+    in_dq = False
+    esc = False
+    i = 0
+    n = len(line)
+    while i < n:
+        ch = line[i]
+        if esc:
+            esc = False
+            i += 1
+            continue
+        if ch == "\\" and not in_sq:
+            esc = True
+            i += 1
+            continue
+        if ch == "'" and not in_dq:
+            in_sq = not in_sq
+            i += 1
+            continue
+        if ch == '"' and not in_sq:
+            in_dq = not in_dq
+            i += 1
+            continue
+        if not in_sq and not in_dq:
+            if ch == "#" and (i == 0 or line[i - 1] in " \t;"):
+                break
+            if ch == "<" and i + 1 < n and line[i + 1] == "<":
+                if i + 2 < n and line[i + 2] == "<":
+                    i += 3
+                    continue
+                j = i + 2
+                if j < n and line[j] == "-":
+                    j += 1
+                while j < n and line[j] in (" ", "\t"):
+                    j += 1
+                q = ""
+                if j < n and line[j] in ("'", '"'):
+                    q = line[j]
+                    j += 1
+                start_d = j
+                while j < n and (line[j].isalnum() or line[j] in ("_", "-")):
+                    j += 1
+                delim = line[start_d:j]
+                if q and j < n and line[j] == q:
+                    j += 1
+                if delim:
+                    delims.append(delim)
+                    i = j
+                    continue
+        i += 1
+    return delims
+
+
+def _line_ends_with_unquoted_continuation(line: str) -> bool:
+    in_sq = False
+    in_dq = False
+    esc = False
+    for ch in line:
+        if esc:
+            esc = False
+            continue
+        if ch == "\\" and not in_sq:
+            esc = True
+            continue
+        if ch == "'" and not in_dq:
+            in_sq = not in_sq
+        elif ch == '"' and not in_sq:
+            in_dq = not in_dq
+    return esc and not in_sq
+
+
 def _split_with_heredocs(cmd: str) -> list[tuple[str, str, str]]:
-    """Split shell command into `(segment, sep_after, heredoc_body)` preserving quotes, parens, `&`, and heredocs."""
+    """Split shell command into `(segment, sep_after, heredoc_body)` handling quotes, continuations, `&`, and heredocs."""
     if not cmd or not cmd.strip():
         return []
-    lines = cmd.splitlines()
-    cleaned_lines: list[str] = []
-    line_heredocs: list[str] = []
-    heredoc_end: str | None = None
+    raw_lines = cmd.splitlines()
+    # First join unquoted `\` line continuations on command lines while collecting heredoc bodies in FIFO order
+    cmd_lines: list[str] = []
+    hd_bodies: list[str] = []
+    pending_delims: list[str] = []
     cur_body: list[str] = []
-    cur_header_idx: int | None = None
-    for ln in lines:
-        if heredoc_end is not None:
-            if ln.strip() == heredoc_end:
-                if cur_header_idx is not None:
-                    line_heredocs[cur_header_idx] = "\n".join(cur_body)
-                heredoc_end = None
+    continuing = False
+    for ln in raw_lines:
+        if pending_delims:
+            if ln.strip() == pending_delims[0]:
+                hd_bodies.append("\n".join(cur_body))
                 cur_body = []
-                cur_header_idx = None
+                pending_delims.pop(0)
             else:
                 cur_body.append(ln)
             continue
-        cleaned_lines.append(ln)
-        line_heredocs.append("")
-        m_hd = _HEREDOC_RE.search(ln)
-        if m_hd and "<<<" not in ln:
-            heredoc_end = m_hd.group(1)
-            cur_header_idx = len(cleaned_lines) - 1
+        if continuing and cmd_lines:
+            cmd_lines[-1] = cmd_lines[-1][:-1] + ln
+        else:
+            cmd_lines.append(ln)
+        if _line_ends_with_unquoted_continuation(cmd_lines[-1]):
+            continuing = True
+            continue
+        continuing = False
+        found = _find_unquoted_heredocs(cmd_lines[-1])
+        if found:
+            pending_delims.extend(found)
             cur_body = []
-    if heredoc_end is not None and cur_header_idx is not None and cur_body:
-        line_heredocs[cur_header_idx] = "\n".join(cur_body)
+    if pending_delims:
+        hd_bodies.append("\n".join(cur_body))
 
-    src = "\n".join(cleaned_lines)
+    src = "\n".join(cmd_lines)
     out: list[tuple[str, str, str]] = []
     buf: list[str] = []
-    seg_bodies: list[str] = []
-    line_idx = 0
-    if line_heredocs and line_heredocs[0]:
-        seg_bodies.append(line_heredocs[0])
+    hd_cursor = 0
     in_sq = False
     in_dq = False
     esc = False
@@ -98,13 +172,17 @@ def _split_with_heredocs(cmd: str) -> list[tuple[str, str, str]]:
     n = len(src)
 
     def _flush(sep: str) -> None:
-        nonlocal buf, seg_bodies
+        nonlocal buf, hd_cursor
         seg = "".join(buf).strip()
         if seg:
-            body = "\n".join(b for b in seg_bodies if b)
-            out.append((seg, sep, body))
+            n_hd = len(_find_unquoted_heredocs(seg))
+            parts: list[str] = []
+            for _ in range(n_hd):
+                if hd_cursor < len(hd_bodies):
+                    parts.append(hd_bodies[hd_cursor])
+                    hd_cursor += 1
+            out.append((seg, sep, "\n".join(p for p in parts if p)))
         buf = []
-        seg_bodies = []
 
     while i < n:
         ch = src[i]
@@ -157,14 +235,7 @@ def _split_with_heredocs(cmd: str) -> list[tuple[str, str, str]]:
                     _flush("|")
                     i += 2
                     continue
-                if ch == "\n":
-                    _flush("\n")
-                    line_idx += 1
-                    if line_idx < len(line_heredocs) and line_heredocs[line_idx]:
-                        seg_bodies.append(line_heredocs[line_idx])
-                    i += 1
-                    continue
-                if ch in (";", "|"):
+                if ch in (";", "|", "\n"):
                     _flush(ch)
                     i += 1
                     continue
@@ -175,14 +246,76 @@ def _split_with_heredocs(cmd: str) -> list[tuple[str, str, str]]:
                     _flush("&")
                     i += 1
                     continue
-        if ch == "\n":
-            line_idx += 1
-            if line_idx < len(line_heredocs) and line_heredocs[line_idx]:
-                seg_bodies.append(line_heredocs[line_idx])
         buf.append(ch)
         i += 1
     _flush("")
     return out
+
+
+def _extract_cmd_substs(seg: str) -> list[str]:
+    """Extract inner commands from unquoted `$(...)` command substitutions inside `seg`."""
+    out: list[str] = []
+    in_sq = False
+    esc = False
+    i = 0
+    n = len(seg)
+    while i < n:
+        ch = seg[i]
+        if esc:
+            esc = False
+            i += 1
+            continue
+        if ch == "\\" and not in_sq:
+            esc = True
+            i += 1
+            continue
+        if ch == "'":
+            in_sq = not in_sq
+            i += 1
+            continue
+        if not in_sq and ch == "$" and i + 1 < n and seg[i + 1] == "(":
+            if i + 2 < n and seg[i + 2] == "(":
+                i += 3
+                continue
+            depth = 1
+            j = i + 2
+            s_sq = False
+            s_dq = False
+            s_esc = False
+            while j < n and depth > 0:
+                c = seg[j]
+                if s_esc:
+                    s_esc = False
+                elif c == "\\" and not s_sq:
+                    s_esc = True
+                elif c == "'" and not s_dq:
+                    s_sq = not s_sq
+                elif c == '"' and not s_sq:
+                    s_dq = not s_dq
+                elif not s_sq and not s_dq:
+                    if c == "(":
+                        depth += 1
+                    elif c == ")":
+                        depth -= 1
+                j += 1
+            if depth == 0:
+                inner = seg[i + 2 : j - 1].strip()
+                if inner:
+                    out.append(inner)
+                i = j
+                continue
+        i += 1
+    return out
+
+
+def _strip_leading_shell_keyword(seg: str) -> str:
+    """Strip leading control-flow prefixes (`do`, `then`, `else`, `!`) before subshell unwrapping."""
+    s = seg.strip()
+    while True:
+        m = re.match(r"^(?:do|then|else|elif|!)\s+(.*)$", s, re.S)
+        if not m:
+            return s
+        s = m.group(1).strip()
 
 
 def split_shell_segments(cmd: str) -> list[tuple[str, str]]:
@@ -334,7 +467,11 @@ def _strip_leading_assignments_and_wrappers(tokens: list[str]) -> list[str]:
         if prog in _WRAPPER_PROGS:
             i += 1
             while i < n and tokens[i].startswith("-"):
-                if prog in ("env", "sudo") and tokens[i] in ("-u", "-C", "-g"):
+                if (
+                    (prog in ("env", "sudo") and tokens[i] in ("-u", "-C", "-g"))
+                    or (prog == "nice" and tokens[i] in ("-n", "--adjustment"))
+                    or (prog == "stdbuf" and tokens[i] in ("-i", "-o", "-e"))
+                ) and i + 1 < n:
                     i += 2
                 else:
                     i += 1
@@ -371,7 +508,7 @@ def unwrap_command_tokens(tokens: list[str]) -> list[str]:
         if prog in ("uv", "poetry", "pdm", "pipenv", "hatch", "pixi", "conda") and len(cur) >= 3 and cur[1] == "run":
             j = 2
             while j < len(cur) and cur[j].startswith("-"):
-                j += 2 if cur[j] in ("--with", "-p", "--python", "-n", "--name", "-e", "--env") else 1
+                j += 2 if cur[j] in ("--with", "-p", "--python", "-n", "--name", "-e", "--env", "--extra", "--group", "--directory", "--project") else 1
             cur = _strip_leading_assignments_and_wrappers(cur[j:])
             continue
         if prog in ("bundle", "pnpm", "yarn", "npm") and len(cur) >= 3 and cur[1] == "exec":
@@ -380,7 +517,7 @@ def unwrap_command_tokens(tokens: list[str]) -> list[str]:
                 j += 1
             cur = _strip_leading_assignments_and_wrappers(cur[j:])
             continue
-        if prog in ("npx", "uvx", "pipx", "cross-env", "dotenv") and len(cur) >= 2:
+        if prog in ("npx", "bunx", "uvx", "pipx", "cross-env", "dotenv") and len(cur) >= 2:
             j = 1
             while j < len(cur) and (cur[j].startswith("-") or "=" in cur[j]):
                 j += 1
@@ -510,9 +647,84 @@ def _parse_git_invocation(tokens: list[str], cwd: Path) -> tuple[Path, str, list
     return eff, "", []
 
 
+def _sql_args_destructive(args: list[str], hd_body: str, pipe_in: str) -> bool:
+    """Scan each SQL CLI argument separately (so `--long-flag` is never parsed as SQL `--` comment!) + heredoc/pipe."""
+    if any(a == ":memory:" or ":memory:" in a for a in args):
+        return False
+    for a in args:
+        if not a:
+            continue
+        if a.startswith("--"):
+            continue
+        if a.startswith("-"):
+            # Handle attached inline SQL flags like `-c"DROP TABLE x"` or `-e"DROP TABLE x"`
+            if len(a) > 2 and a[1] in ("c", "e", "q") and _has_destructive_sql(a[2:]):
+                return True
+            continue
+        if _has_destructive_sql(a):
+            return True
+    if hd_body and _has_destructive_sql(hd_body):
+        return True
+    if pipe_in and _has_destructive_sql(pipe_in):
+        return True
+    return False
+
+
+def _extract_sed_perl_targets(prog: str, rest: list[str]) -> list[str]:
+    """Extract target file paths for in-place `sed -i` (GNU & macOS `-i ''` / `-e`) and `perl -pi -e`."""
+    if prog == "sed":
+        if not any(a == "-i" or a.startswith("-i") or a == "--in-place" or a.startswith("--in-place=") for a in rest):
+            return []
+    else:
+        if not any(_short_flag_has(a, "i", value_flags="eE") or a == "-i" or a.startswith("-i") for a in rest):
+            return []
+    has_expr = False
+    pos: list[str] = []
+    i = 0
+    n = len(rest)
+    while i < n:
+        a = rest[i]
+        if a == "--":
+            pos.extend(rest[i + 1 :])
+            break
+        if prog == "sed" and a == "-i":
+            if i + 1 < n and (
+                rest[i + 1] == ""
+                or (rest[i + 1].startswith(".") and (n - (i + 2)) >= (1 if has_expr else 2))
+            ):
+                i += 2
+                continue
+            i += 1
+            continue
+        if prog == "sed" and a in ("-e", "-f", "--expression", "--file") and i + 1 < n:
+            has_expr = True
+            i += 2
+            continue
+        if prog == "sed" and a.startswith(("-e", "-f", "--expression=", "--file=")):
+            has_expr = True
+            i += 1
+            continue
+        if prog == "perl" and (a in ("-e", "-E") or (_short_flag_has(a, "eE") and a[-1] in ("e", "E"))) and i + 1 < n:
+            has_expr = True
+            i += 2
+            continue
+        if prog == "perl" and _short_flag_has(a, "eE"):
+            has_expr = True
+            i += 1
+            continue
+        if a.startswith("-"):
+            i += 1
+            continue
+        pos.append(a)
+        i += 1
+    if not has_expr and pos:
+        pos = pos[1:]
+    return pos
+
+
 # ---- Rule 1 Global Safety Check ------------------------------------------------------------
 
-def check_rule1_shell(cmd: str, cwd: Path | None = None) -> str | None:
+def check_rule1_shell(cmd: str, cwd: Path | None = None, *, _inherited_hd: str = "") -> str | None:
     """Return a hard-deny reason if `cmd` violates Rule 1 global safety guardrails, else None."""
     cur_cwd = cwd or Path.cwd()
     prev_pipe_sql = ""
@@ -521,14 +733,23 @@ def check_rule1_shell(cmd: str, cwd: Path | None = None) -> str | None:
     for seg, sep, hd_body in _split_with_heredocs(cmd):
         pipe_in = prev_pipe_sql
         prev_pipe_sql = ""
+        if not hd_body and _inherited_hd and _find_unquoted_heredocs(seg):
+            hd_body = _inherited_hd
 
-        # Recurse into subshell `(...)` / `{ ...; }` (and inspect any trailing redirects after `)`!)
-        sub_inner, sub_tail = unwrap_subshell(seg)
+        # Recurse into unquoted `$(...)` command substitutions
+        for subst in _extract_cmd_substs(seg):
+            sub_err = check_rule1_shell(subst, cur_cwd)
+            if sub_err:
+                return sub_err
+
+        # Strip leading `do`/`then`/`else`/`!` before unwrapping subshells (`for ...; do (...); done`)
+        seg_unwrapped = _strip_leading_shell_keyword(seg)
+        sub_inner, sub_tail = unwrap_subshell(seg_unwrapped)
         if sub_inner is not None:
             for tgt in extract_unquoted_redirects(sub_tail):
                 if is_secret_path(tgt):
                     return f"Blocked: direct shell redirect to secret/credential file `{tgt}`."
-            inner_err = check_rule1_shell(sub_inner, cur_cwd)
+            inner_err = check_rule1_shell(sub_inner, cur_cwd, _inherited_hd=hd_body)
             if inner_err:
                 return inner_err
             continue
@@ -550,11 +771,16 @@ def check_rule1_shell(cmd: str, cwd: Path | None = None) -> str | None:
             elif p_name == "cat" and hd_body:
                 prev_pipe_sql = hd_body
 
-        # Expand `bash -c "..."` / `sh -c "..."` recursively
-        if Path(raw_toks[0]).name in ("bash", "sh", "zsh") and len(raw_toks) >= 3:
+        # Expand `bash -c "..."` / `bash <<EOF` recursively
+        if Path(raw_toks[0]).name in ("bash", "sh", "zsh"):
             c_idx = next((idx for idx in range(1, min(len(raw_toks) - 1, 5)) if raw_toks[idx] == "-c" or _short_flag_has(raw_toks[idx], "c")), None)
             if c_idx is not None and c_idx + 1 < len(raw_toks):
                 inner_err = check_rule1_shell(raw_toks[c_idx + 1], cur_cwd)
+                if inner_err:
+                    return inner_err
+                continue
+            if hd_body:
+                inner_err = check_rule1_shell(hd_body, cur_cwd)
                 if inner_err:
                     return inner_err
                 continue
@@ -570,6 +796,13 @@ def check_rule1_shell(cmd: str, cwd: Path | None = None) -> str | None:
             cur_cwd = d if d.is_absolute() else (cur_cwd / d)
             continue
 
+        # 0. Heredoc `apply_patch <<'EOF'` targeting secret/credential files
+        if prog == "apply_patch" and hd_body:
+            for _op, _mv, raw_p in PATCH_FILE_RE.findall(hd_body):
+                if is_secret_path(raw_p.strip()):
+                    return f"Blocked: `apply_patch` targeting secret/credential file `{raw_p.strip()}`."
+            continue
+
         # 1. Git Rule 1 guardrails
         if prog == "git":
             gcwd, sub, grest = _parse_git_invocation(toks, cur_cwd)
@@ -583,8 +816,22 @@ def check_rule1_shell(cmd: str, cwd: Path | None = None) -> str | None:
                 if any(f in ("-f", "--force") for f in flags) and any(is_secret_path(p) for p in pos):
                     return "Blocked: `git add -f` on secret/credential file is forbidden."
             elif sub == "commit":
-                if any(a in ("-a", "--all") or _short_flag_has(a, "a", value_flags="mFCcutS") for a in grest):
-                    return "Blocked: `git commit -a` / `--all` is forbidden; explicitly `git add <files>` for this task only."
+                _cm_val_flags = frozenset({
+                    "-m", "--message", "-F", "--file", "-C", "--reuse-message", "-c", "--reedit-message",
+                    "-t", "--template", "-u", "--untracked-files", "--author", "--date", "-S", "--gpg-sign",
+                    "--fixup", "--squash", "--cleanup", "--trailer",
+                })
+                ci = 0
+                while ci < len(grest):
+                    a = grest[ci]
+                    if a == "--":
+                        break
+                    if a in _cm_val_flags and ci + 1 < len(grest):
+                        ci += 2
+                        continue
+                    if a in ("-a", "--all") or _short_flag_has(a, "a", value_flags="mFCcutS"):
+                        return "Blocked: `git commit -a` / `--all` is forbidden; explicitly `git add <files>` for this task only."
+                    ci += 1
             elif sub == "push":
                 is_mirror = any(a == "--mirror" for a in grest)
                 is_force = is_mirror or any(
@@ -625,7 +872,7 @@ def check_rule1_shell(cmd: str, cwd: Path | None = None) -> str | None:
             elif sub == "checkout":
                 if any(a in ("-f", "--force") or _short_flag_has(a, "f", value_flags="bB") for a in grest):
                     return "Blocked: `git checkout -f` discards uncommitted work; ask the user first."
-                if any(a in (".", "./") for a in grest if not a.startswith("-")):
+                if any(a in (".", "./", ":/", "*") for a in grest if not a.startswith("-")):
                     return "Blocked: `git checkout -- .` discards the whole working tree; ask the user or target specific files."
             elif sub == "switch":
                 if any(a in ("-f", "--force", "--discard-changes") or _short_flag_has(a, "f", value_flags="cC") for a in grest):
@@ -633,7 +880,7 @@ def check_rule1_shell(cmd: str, cwd: Path | None = None) -> str | None:
             elif sub == "restore":
                 has_staged = any(a in ("-S", "--staged") or _short_flag_has(a, "S", value_flags="s") for a in grest)
                 has_wt = any(a in ("-W", "--worktree") or _short_flag_has(a, "W", value_flags="s") for a in grest)
-                if (not has_staged or has_wt) and any(a in (".", "./") for a in grest if not a.startswith("-")):
+                if (not has_staged or has_wt) and any(a in (".", "./", ":/", "*") for a in grest if not a.startswith("-")):
                     return "Blocked: `git restore .` discards the whole working tree; target specific files or ask the user."
             elif sub == "clean":
                 is_dry = any(a in ("-n", "--dry-run") or _short_flag_has(a, "n", value_flags="e") for a in grest)
@@ -641,7 +888,20 @@ def check_rule1_shell(cmd: str, cwd: Path | None = None) -> str | None:
                 if is_force_c and not is_dry:
                     return "Blocked: `git clean -f` permanently deletes untracked files; ask the user first."
             elif sub == "stash":
-                stash_sub = next((a for a in grest if not a.startswith("-")), "")
+                stash_sub = ""
+                si = 0
+                while si < len(grest):
+                    ga = grest[si]
+                    if ga == "--":
+                        break
+                    if ga in ("-m", "--message", "--pathspec-from-file") and si + 1 < len(grest):
+                        si += 2
+                        continue
+                    if ga.startswith("-"):
+                        si += 1
+                        continue
+                    stash_sub = ga
+                    break
                 if stash_sub in ("drop", "clear"):
                     return "Blocked: `git stash drop/clear` permanently destroys stashed work; ask the user first."
             continue
@@ -670,31 +930,32 @@ def check_rule1_shell(cmd: str, cwd: Path | None = None) -> str | None:
                 return "Blocked: `docker compose down -v` destroys persistent database volumes; ask the user first."
             if "exec" in low_args or "run" in low_args:
                 idx_e = low_args.index("exec") if "exec" in low_args else low_args.index("run")
-                inner_args = " ".join(rest[idx_e + 1 :])
-                if any(cli in inner_args for cli in _SQL_CLI_PROGS):
-                    sql_payload = "\n".join(x for x in (inner_args, hd_body, pipe_in) if x)
-                    if ":memory:" not in inner_args and _has_destructive_sql(sql_payload):
-                        return "Blocked: destructive SQL (`DROP`/`TRUNCATE`/unfiltered `DELETE`) via `docker exec`; ask the user first."
+                inner_list = rest[idx_e + 1 :]
+                cli_idx = next((k for k, tok in enumerate(inner_list) if Path(tok).name in _SQL_CLI_PROGS), -1)
+                if cli_idx >= 0 and _sql_args_destructive(inner_list[cli_idx + 1 :], hd_body, pipe_in):
+                    return "Blocked: destructive SQL (`DROP`/`TRUNCATE`/unfiltered `DELETE`) via `docker exec`; ask the user first."
             continue
 
-        # 4. Destructive SQL CLIs (inline args, heredoc body, or piped stdin; skip `:memory:`)
+        # 4. Destructive SQL CLIs (scan args separately so `--long-flag` isn't a SQL `--` comment; plus heredoc & pipe)
         if prog in _SQL_CLI_PROGS:
-            joined = " ".join(rest)
-            sql_payload = "\n".join(x for x in (joined, hd_body, pipe_in) if x)
-            if ":memory:" not in joined and _has_destructive_sql(sql_payload):
+            if _sql_args_destructive(rest, hd_body, pipe_in):
                 return f"Blocked: destructive SQL (`DROP`/`TRUNCATE`/unfiltered `DELETE`) in `{prog}`; ask the user first."
             continue
 
-        # 5. Direct shell writes to `.env*` / private keys (`cp`, `mv`, `tee`, `sed -i`, `touch`)
-        if prog in ("tee", "touch", "sed"):
-            if prog == "sed" and not any(a == "-i" or a.startswith("-i") for a in rest):
-                continue
-            targets_s = [a for a in rest if not a.startswith("-") and not a.startswith((">(", "<("))]
-            if prog == "sed" and targets_s:
-                targets_s = targets_s[1:]
-            for t in targets_s:
+        # 5. Direct shell writes to `.env*` / private keys (`cp`, `mv`, `tee`, `sed -i`, `perl -pi`, `touch`, `curl/wget -o`)
+        if prog in ("tee", "touch"):
+            for t in (a for a in rest if not a.startswith("-") and not a.startswith((">(", "<("))):
                 if is_secret_path(t):
                     return f"Blocked: direct modification of secret/credential file `{t}`."
+        elif prog in ("sed", "perl"):
+            for t in _extract_sed_perl_targets(prog, rest):
+                if is_secret_path(t):
+                    return f"Blocked: direct modification of secret/credential file `{t}`."
+        elif prog in ("curl", "wget"):
+            for idx_a, a in enumerate(rest):
+                if a in ("-o", "-O", "--output", "--output-document") and idx_a + 1 < len(rest):
+                    if is_secret_path(rest[idx_a + 1]):
+                        return f"Blocked: `{prog}` writing to secret/credential file `{rest[idx_a + 1]}`."
         elif prog in ("cp", "mv"):
             pos = [a for a in rest if not a.startswith("-")]
             if len(pos) >= 2:
@@ -716,7 +977,7 @@ def _resolve_joined_posix(raw_p: str, base_cwd: Path) -> str:
     return posixpath.normpath(p.as_posix())
 
 
-def extract_shell_write_targets(cmd: str, cwd: Path | None = None) -> list[tuple[str, str]]:
+def extract_shell_write_targets(cmd: str, cwd: Path | None = None, *, _inherited_hd: str = "") -> list[tuple[str, str]]:
     """Extract `(mode, path)` targets (`write` | `delete` | `archive`) from standard shell commands."""
     cur_cwd = cwd or Path.cwd()
     out: list[tuple[str, str]] = []
@@ -724,6 +985,9 @@ def extract_shell_write_targets(cmd: str, cwd: Path | None = None) -> list[tuple
     def _emit(mode: str, raw_p: str, base_cwd: Path) -> None:
         s = raw_p.strip("'\"")
         if not s or s.startswith(("-", ">(", "<(", "/dev/")):
+            return
+        # Skip unexpanded shell variables (`> "$OUT"`), except explicit `$HOME`/`${HOME}`
+        if s.startswith("$") and not s.startswith(("$HOME", "${HOME}")):
             return
         # Skip explicit scratch-temp paths (`/tmp/...`, `$TMPDIR/...`), NOT relative paths when cwd itself is in `/tmp`!
         if (s.startswith("/") or s.startswith(("$TMPDIR", "${TMPDIR}"))) and is_scratch_temp_path(s, None) and mode != "delete":
@@ -734,9 +998,12 @@ def extract_shell_write_targets(cmd: str, cwd: Path | None = None) -> list[tuple
         out.append((mode, str(p)))
 
     for seg, _sep, hd_body in _split_with_heredocs(cmd):
-        sub_inner, sub_tail = unwrap_subshell(seg)
+        if not hd_body and _inherited_hd and _find_unquoted_heredocs(seg):
+            hd_body = _inherited_hd
+        seg_unwrapped = _strip_leading_shell_keyword(seg)
+        sub_inner, sub_tail = unwrap_subshell(seg_unwrapped)
         if sub_inner is not None:
-            out.extend(extract_shell_write_targets(sub_inner, cur_cwd))
+            out.extend(extract_shell_write_targets(sub_inner, cur_cwd, _inherited_hd=hd_body))
             for tgt in extract_unquoted_redirects(sub_tail):
                 _emit("write", tgt, cur_cwd)
             continue
@@ -748,10 +1015,13 @@ def extract_shell_write_targets(cmd: str, cwd: Path | None = None) -> list[tuple
         raw_toks = _strip_leading_assignments_and_wrappers(shlex_tokens(seg))
         if not raw_toks:
             continue
-        if Path(raw_toks[0]).name in ("bash", "sh", "zsh") and len(raw_toks) >= 3:
+        if Path(raw_toks[0]).name in ("bash", "sh", "zsh"):
             c_idx = next((idx for idx in range(1, min(len(raw_toks) - 1, 5)) if raw_toks[idx] == "-c" or _short_flag_has(raw_toks[idx], "c")), None)
             if c_idx is not None and c_idx + 1 < len(raw_toks):
                 out.extend(extract_shell_write_targets(raw_toks[c_idx + 1], cur_cwd))
+                continue
+            if hd_body:
+                out.extend(extract_shell_write_targets(hd_body, cur_cwd))
                 continue
 
         toks = unwrap_command_tokens(raw_toks)
@@ -787,10 +1057,8 @@ def extract_shell_write_targets(cmd: str, cwd: Path | None = None) -> list[tuple
                 if not a.startswith("-"):
                     _emit("write", a, cur_cwd)
         elif prog in ("sed", "perl"):
-            if any(a == "-i" or a.startswith("-i") for a in rest):
-                pos = [a for a in rest if not a.startswith("-")]
-                for a in pos[1:]:
-                    _emit("write", a, cur_cwd)
+            for a in _extract_sed_perl_targets(prog, rest):
+                _emit("write", a, cur_cwd)
         elif prog in ("rm", "rmdir", "unlink", "shred"):
             for a in rest:
                 if a.startswith("-"):
