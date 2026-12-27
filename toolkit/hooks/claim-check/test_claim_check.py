@@ -1379,14 +1379,76 @@ class ClaimCheckV2Tests(unittest.TestCase):
         # Carbon P2-1 + Opus P2-2: pnpm/yarn/bun/nx/deno/terraform/py_compile lint/typecheck MUST NOT erase failed test!
         for lint_cmd in (
             "pnpm tsc --noEmit", "pnpm eslint .", "pnpm turbo run lint", "yarn eslint .",
-            "bun biome check .", "nx lint", "deno lint", "npm run type-check",
-            "npm run check:types", "terraform validate", "python3 -m py_compile src/app.py",
+            "bun biome check .", "nx lint", "nx run api:lint", "nx affected --target=lint",
+            "nx run-many -t lint", "deno lint", "npm run type-check",
+            "npm run check:types", "terraform validate", "tofu validate", "python3 -m py_compile src/app.py",
         ):
             e_fail_lint = entries_edit_fail + [
                 {"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "l1", "name": "Bash", "input": {"command": lint_cmd}}]}},
                 {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "l1", "content": "OK", "is_error": False}]}},
             ]
             self.assertTrue(should_block(e_fail_lint, "All tests pass."), f"Lint/typecheck `{lint_cmd}` erased earlier failed test")
+        # Opus P2-1: multi-task `turbo run lint test` & `make lint test` are NOT lint-only!
+        self.assertFalse(claim_check._is_lint_only_cmd("turbo run lint test"))
+        self.assertFalse(claim_check._is_lint_only_cmd("make lint test"))
+
+        # Round-14 Opus P1-2 + Carbon P2-3 + Opus P2-3:
+        #   - Path-invoked & `python -m` direct verifiers (`./node_modules/.bin/jest`, `./vendor/bin/phpunit`,
+        #     `./node_modules/.bin/cypress run`, `python3 -m tox`, `python3 tests/run.py`, `bash -c 'pytest && mypy .'`)
+        #     ARE tracked in background (NOT treated as dev servers)!
+        for path_runner in (
+            "./node_modules/.bin/jest",
+            "./node_modules/.bin/cypress run",
+            "./vendor/bin/phpunit",
+            "bin/rspec",
+            "python3 -m tox",
+            "python3 tests/run.py",
+            "bash -c 'pytest && mypy .'",
+        ):
+            e_pr_pass = [
+                {"type": "user", "uuid": f"uprp_{path_runner}", "message": {"content": "fix"}},
+                {"type": "assistant", "message": {"content": [
+                    {"type": "tool_use", "id": "e1", "name": "Edit", "input": {"file_path": "src/app.py"}},
+                    {"type": "tool_use", "id": "b1", "name": "Bash", "input": {"command": path_runner, "run_in_background": True}},
+                ]}},
+                {"type": "user", "message": {"content": [
+                    {"type": "tool_result", "tool_use_id": "e1", "content": "ok", "is_error": False},
+                    {"type": "tool_result", "tool_use_id": "b1", "content": "Command running in background with ID: pr1", "is_error": False},
+                ]}},
+                {"type": "attachment", "attachment": {"type": "queued_command", "commandMode": "task-notification", "prompt": "<task-notification><task-id>pr1</task-id><status>completed</status><exit-code>0</exit-code></task-notification>"}},
+            ]
+            self.assertFalse(should_block(e_pr_pass, "All tests pass."), f"Passing bg path runner `{path_runner}` was ignored")
+            e_pr_fail = [
+                {"type": "user", "uuid": f"uprf_{path_runner}", "message": {"content": "fix"}},
+                {"type": "assistant", "message": {"content": [
+                    {"type": "tool_use", "id": "e1", "name": "Edit", "input": {"file_path": "src/app.py"}},
+                    {"type": "tool_use", "id": "t1", "name": "Bash", "input": {"command": "pytest -q"}},
+                    {"type": "tool_use", "id": "b1", "name": "Bash", "input": {"command": path_runner, "run_in_background": True}},
+                ]}},
+                {"type": "user", "message": {"content": [
+                    {"type": "tool_result", "tool_use_id": "e1", "content": "ok", "is_error": False},
+                    {"type": "tool_result", "tool_use_id": "t1", "content": "4 passed", "is_error": False},
+                    {"type": "tool_result", "tool_use_id": "b1", "content": "Command running in background with ID: pr2", "is_error": False},
+                ]}},
+                {"type": "attachment", "attachment": {"type": "queued_command", "commandMode": "task-notification", "prompt": "<task-notification><task-id>pr2</task-id><status>failed</status><exit-code>1</exit-code></task-notification>"}},
+            ]
+            self.assertTrue(should_block(e_pr_fail, "All tests pass."), f"Failing bg path runner `{path_runner}` escaped")
+        # Opus P2-3: killing a hung bg pytest AFTER a newer foreground rerun passes MUST ALLOW!
+        e_kill_after_rerun = [
+            {"type": "user", "uuid": "ukar1", "message": {"content": "fix"}},
+            {"type": "assistant", "message": {"content": [
+                {"type": "tool_use", "id": "e1", "name": "Edit", "input": {"file_path": "src/app.py"}},
+                {"type": "tool_use", "id": "b1", "name": "Bash", "input": {"command": "pytest -q", "run_in_background": True}},
+                {"type": "tool_use", "id": "t1", "name": "Bash", "input": {"command": "pytest -q"}},
+            ]}},
+            {"type": "user", "message": {"content": [
+                {"type": "tool_result", "tool_use_id": "e1", "content": "ok", "is_error": False},
+                {"type": "tool_result", "tool_use_id": "b1", "content": "Command running in background with ID: hung1", "is_error": False},
+                {"type": "tool_result", "tool_use_id": "t1", "content": "12 passed", "is_error": False},
+            ]}},
+            {"type": "attachment", "attachment": {"type": "queued_command", "commandMode": "task-notification", "prompt": "<task-notification><task-id>hung1</task-id><status>killed</status><exit-code>137</exit-code></task-notification>"}},
+        ]
+        self.assertFalse(should_block(e_kill_after_rerun, "All tests pass."), "Killed hung bg pytest poisoned newer passing fg rerun")
 
         # (b) After code edit with NO verifier: deterministic default-block for ANY phrasing
         #     (incl. "Fixed the bug where users were seeing errors on login." & "Implemented retries for requests that have errors.")

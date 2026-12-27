@@ -367,9 +367,13 @@ def _check_spec_managed(
                 ),
             )
     if dec_err:
-        only_props = bool(targets) and all(
-            (r := resolve_rel(rt, cwd, repo_root)) and CHANGE_PROPOSAL_RE.search(r)
-            for _, rt in targets
+        only_props = (
+            bool(targets)
+            and not any(cmd_runs_git_commit(c) for c, _ in cmds)
+            and all(
+                (r := resolve_rel(rt, cwd, repo_root)) and CHANGE_PROPOSAL_RE.search(r)
+                for _, rt in targets
+            )
         )
         if not only_props:
             return _deny(is_agy, dec_err)

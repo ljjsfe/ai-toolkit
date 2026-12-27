@@ -750,6 +750,13 @@ class GuardCheckV2Tests(unittest.TestCase):
             r_mw_e = _run_hook({"hook_event_name": "PreToolUse", "cwd": str(mono_top), "session_id": "smono_warn13", "turn_id": "t1", "tool_name": "Edit", "tool_input": {"file_path": "packages/api/src/app.py"}}, mono_top, warn_env)
             self.assertIn("DEC-01", str(r_mw_e), f"Warn-mode commit laundered [DEC-01] instead of recording turn_committed_proposals: {r_mw_e}")
 
+            # Round-14 Opus P1-1 / Carbon P2-1: enforce mode MUST deny compound `proposal.md` write + `git commit`!
+            r_enf_init = _run_hook({"hook_event_name": "PreToolUse", "cwd": str(mono_top), "session_id": "smono_enf14", "turn_id": "t1", "tool_name": "Write", "tool_input": {"file_path": "packages/api/specs/changes/c3/proposal.md", "content": "# C3\n\n## Decisions needing sign-off\n- [x] [DEC-01] ok\n"}}, mono_top, env)
+            self.assertFalse(_is_denied(r_enf_init), r_enf_init)
+            _write_change(pkg_api, "c3", checked=True)
+            r_enf_compound = _run_hook({"hook_event_name": "PreToolUse", "cwd": str(mono_top), "session_id": "smono_enf14", "turn_id": "t1", "tool_name": "Bash", "tool_input": {"command": "echo note >> packages/api/specs/changes/c3/proposal.md && git add packages/api/specs/changes/c3 && git commit -qm approve"}}, mono_top, env)
+            self.assertTrue(_is_denied(r_enf_compound), f"Compound proposal-write + git commit bypassed enforce [DEC-NN] gate: {r_enf_compound}")
+
 
 if __name__ == "__main__":
     unittest.main()

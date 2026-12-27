@@ -665,18 +665,29 @@ def _is_lint_only_segment(seg: str) -> bool:
             return True
     if prog in (
         "npm", "npx", "pnpm", "yarn", "bun", "cargo", "go", "uv", "poetry",
-        "pdm", "pipenv", "turbo", "nx", "lerna", "deno", "terraform", "make", "just",
+        "pdm", "pipenv", "turbo", "nx", "lerna", "deno", "terraform", "tofu", "make", "just",
     ):
         pos = _extract_pos_skip_flags(rest, _PKG_VALUE_FLAGS)
+        if prog in ("nx", "turbo", "lerna"):
+            for i_f, tok_f in enumerate(rest):
+                if tok_f.startswith(("--target=", "-t=")):
+                    if tok_f.split("=", 1)[1].lower() in _LINT_ONLY_SUBCMDS:
+                        return True
+                elif tok_f in ("--target", "-t") and i_f + 1 < len(rest):
+                    if rest[i_f + 1].lower() in _LINT_ONLY_SUBCMDS:
+                        return True
         while len(pos) >= 2 and pos[0] in ("run", "exec", "dlx", "turbo", "nx", "lerna"):
             pos = pos[1:]
         if pos:
+            if any(p.lower() in ("test", "tests", "e2e", "spec", "unit", "integration") for p in pos[1:]):
+                return False
             lead = pos[0].lower()
             if lead in _LINT_ONLY_PROGS:
                 return True
             parts = [p for s in lead.split(":") for p in s.split("-") if p]
-            if parts and (parts[0] in _LINT_ONLY_SUBCMDS or ("check" in parts and ("type" in parts or "types" in parts))):
-                return True
+            if parts and not any(p in ("test", "tests", "e2e", "spec") for p in parts):
+                if parts[0] in _LINT_ONLY_SUBCMDS or parts[-1] in _LINT_ONLY_SUBCMDS or ("check" in parts and ("type" in parts or "types" in parts)):
+                    return True
     return False
 
 
@@ -695,9 +706,20 @@ def _is_generic_script_cmd(cmd: str) -> bool:
         toks = unwrap_command_tokens(shlex_tokens(seg))
         if not toks:
             return False
-        generic = Path(toks[0]).name.startswith(_GENERIC_RUNNERS) or "/" in toks[0]
-        if not generic or any(_TESTISH_RE.search(Path(t).name) for t in toks):
+        head = Path(toks[0]).name
+        if head in ("bash", "sh", "zsh") and "-c" in toks[1:]:
+            ci = toks.index("-c", 1)
+            if ci + 1 < len(toks) and not _is_generic_script_cmd(toks[ci + 1]):
+                return False
+        generic = head.startswith(_GENERIC_RUNNERS) or "/" in toks[0]
+        if not generic:
             return False
+        for t in toks:
+            tname = Path(t).name.lower()
+            if tname in _DIRECT_VERIFIERS or tname.split(".")[0] in _DIRECT_VERIFIERS:
+                return False
+            if _TESTISH_RE.search(Path(t).name if Path(t).is_absolute() else t):
+                return False
     return saw
 
 
@@ -930,7 +952,9 @@ def _scan_turn(entries: list[dict], cwd: Path, repo_root: Path) -> dict[str, obj
                 l_idx, l_pre, l_hash, l_cid, l_lint = launch
                 bg_resolved_keys.add(cid or "")
                 if bool(b):
-                    fail_idx = idx if l_idx >= last_code_edit_idx else l_idx
+                    is_killed = bool(re.search(r"<status>\s*(?:killed|stopped|cancelled|canceled|aborted)\s*</status>", str(a or ""), re.I))
+                    superseded = (last_passing_test_idx > l_idx) and (is_killed or bool(l_hash and l_hash == last_passing_verif_cmd_hash))
+                    fail_idx = idx if (l_idx >= last_code_edit_idx and not superseded) else l_idx
                     last_failing_verif_idx = max(last_failing_verif_idx, fail_idx)
                     if not l_lint:
                         last_failing_test_idx = max(last_failing_test_idx, fail_idx)
@@ -976,7 +1000,8 @@ def _scan_turn(entries: list[dict], cwd: Path, repo_root: Path) -> dict[str, obj
                 if m_act == "kill":
                     if launch is not None:
                         bg_resolved_keys.add(poll_id)
-                        fail_idx = idx if launch[0] >= last_code_edit_idx else launch[0]
+                        superseded = last_passing_test_idx > launch[0]
+                        fail_idx = idx if (launch[0] >= last_code_edit_idx and not superseded) else launch[0]
                         last_failing_verif_idx = max(last_failing_verif_idx, fail_idx)
                         if not launch[4]:
                             last_failing_test_idx = max(last_failing_test_idx, fail_idx)
@@ -990,7 +1015,9 @@ def _scan_turn(entries: list[dict], cwd: Path, repo_root: Path) -> dict[str, obj
                 if poll_failed:
                     if not (cid and cid in bg_ids):
                         bg_resolved_keys.add(poll_id)
-                        fail_idx = idx if l_idx >= last_code_edit_idx else l_idx
+                        is_killed = bool(re.search(r"(?:<status>|Status\s*:)\s*(?:killed|stopped|cancelled|canceled|aborted)\b", poll_env, re.I))
+                        superseded = (last_passing_test_idx > l_idx) and (is_killed or bool(l_hash and l_hash == last_passing_verif_cmd_hash))
+                        fail_idx = idx if (l_idx >= last_code_edit_idx and not superseded) else l_idx
                         last_failing_verif_idx = max(last_failing_verif_idx, fail_idx)
                         if not l_lint:
                             last_failing_test_idx = max(last_failing_test_idx, fail_idx)
