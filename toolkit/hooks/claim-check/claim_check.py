@@ -136,7 +136,9 @@ _BENIGN_ADJ_NOUN_RE = re.compile(
     re.I,
 )
 _ZERO_FAIL_RE = re.compile(
-    r"\b(?:0|zero|no)\s+(?:[a-z0-9_-]+\s+){0,2}(?:failed|failures?|errors?|issues?|warnings?|regressions?|bugs?|problems?)\b",
+    r"\b(?:0|zero|no)\s+(?:[a-z0-9_-]+\s+){0,2}(?:failed|failures?|errors?|issues?|warnings?|regressions?|bugs?|problems?)\b|"
+    r"\b(?:the\s+)?(?:[a-z0-9_-]+\s+)?(?:error|errors|failure|failures|issue|timeout)\s+(?:was|were)\s+"
+    r"(?:just\s+)?(?:a\s+)?(?:flake|flaky|transient|cached|fixed|resolved|unrelated)\b",
     re.I,
 )
 _NEGATED_CLAIM_RE = re.compile(
@@ -159,7 +161,8 @@ _ANY_FAILURE_SIGNAL_RE = re.compile(
     re.I,
 )
 _SCOPED_PASS_PREFIX_RE = re.compile(
-    r"^\s*(?:[-*•]\s*)?(?:unit|integration|e2e|smoke|lint(?:er|ing)?|typecheck|mypy|ruff|tsc|build|compile)\b",
+    r"^\s*(?:[-*•✅✓✔]\s*)*(?:(?:all|the|\d+)\s+){0,2}"
+    r"(?:backend|frontend|unit|integration|e2e|smoke|lint(?:er|ing)?|typecheck|mypy|ruff|tsc|build|compile)\b",
     re.I,
 )
 _BLANKET_PASS_CLAIM_RE = re.compile(
@@ -789,6 +792,14 @@ def _extract_tool_code_edits(name: str, args: object, cwd: Path, repo_root: Path
 
 # ---- Turn scan (verification + spec events) ------------------------------------------------
 
+_STILL_RUNNING_POLL_RE = re.compile(
+    r"(?:(?:^|\n)\s*Status\s*:\s*running\b|"
+    r"<status>\s*(?:running|pending|in_progress)\s*</status>|"
+    r"<retrieval_status>\s*(?:not_ready|timeout)\s*</retrieval_status>)",
+    re.I,
+)
+
+
 def _scan_turn(entries: list[dict], cwd: Path, repo_root: Path) -> dict[str, object]:
     start = max((i for i, e in enumerate(entries) if is_user_prompt(e)), default=-1)
     turn_events = list(iter_turn_events(entries[start + 1 :]))
@@ -806,9 +817,11 @@ def _scan_turn(entries: list[dict], cwd: Path, repo_root: Path) -> dict[str, obj
                     denied_ids.add(cid)
                 m_bg = BG_OUTPUT_RE.search(res_s)
                 if m_bg:
-                    bg_tok = m_bg.group("codex_id") or m_bg.group("claude_id") or m_bg.group("agy_id") or "__last__"
+                    bg_tok = m_bg.group("codex_id") or m_bg.group("claude_id") or m_bg.group("agy_id") or ""
                     bg_ids[cid] = bg_tok.rstrip(".,;:)")
-            elif re.search(r"(?:^|\n)\s*Status\s*:\s*running\b", res_s, re.I) and not re.search(r"exited\s+with\s+code\s+0\b", res_s, re.I):
+            elif _STILL_RUNNING_POLL_RE.search(res_s) and not re.search(
+                r"(?:exited\s+with\s+code\s+0\b|<status>\s*completed\s*</status>)", res_s, re.I
+            ):
                 still_running_poll_ids.add(cid)
 
     had_tool_calls = False
@@ -822,7 +835,7 @@ def _scan_turn(entries: list[dict], cwd: Path, repo_root: Path) -> dict[str, obj
     last_verif_had_pre_mutator = False
     last_verif_was_shell = False
     post_verif_tools: list[tuple[str, str, str]] = []  # (cid, cmd_hash, raw_cmd)
-    bg_verif_launches: dict[str, tuple[int, bool, str, str]] = {}  # bg_id -> (launch_idx, pre_mut, cmd_hash, launch_cid)
+    bg_verif_launches: dict[str, tuple[int, bool, str, str]] = {}  # exact bg_id -> (launch_idx, pre_mut, cmd_hash, launch_cid)
     ran_spec_check = False
     ran_merge_write = False
     ran_merge_retire = False
@@ -839,7 +852,8 @@ def _scan_turn(entries: list[dict], cwd: Path, repo_root: Path) -> dict[str, obj
             last_text = str(a)
             continue
         if kind == "bg_done":
-            launch = bg_verif_launches.get(cid or "") or bg_verif_launches.get("__last__")
+            # Strictly match by exact task ID — NEVER fall back to `__last__` (avoids unrelated sleep/server/subagent tasks!)
+            launch = bg_verif_launches.get(cid or "") if cid else None
             if launch is not None:
                 l_idx, l_pre, l_hash, l_cid = launch
                 if bool(b):
@@ -867,7 +881,7 @@ def _scan_turn(entries: list[dict], cwd: Path, repo_root: Path) -> dict[str, obj
         eff = tool_cwd(parsed, cwd)
         touched_paths.add(eff)
 
-        # Link background poll completions (`write_stdin`, `TaskOutput`, `BashOutput`, `command_status`, `manage_task`) back to launch_idx!
+        # Link background poll completions (`write_stdin`, `TaskOutput`, `BashOutput`, `command_status`, `manage_task`) by exact ID only!
         if tname in _BG_POLL_TOOLS and isinstance(parsed, dict) and not (cid and (cid in bg_ids or cid in still_running_poll_ids)):
             poll_id = str(
                 parsed.get("session_id")
@@ -878,7 +892,7 @@ def _scan_turn(entries: list[dict], cwd: Path, repo_root: Path) -> dict[str, obj
                 or parsed.get("id")
                 or ""
             ).strip()
-            launch = bg_verif_launches.get(poll_id) or (bg_verif_launches.get("__last__") if not poll_id else None)
+            launch = bg_verif_launches.get(poll_id) if poll_id else None
             if launch is not None:
                 l_idx, l_pre, l_hash, l_cid = launch
                 if failed:
@@ -908,7 +922,7 @@ def _scan_turn(entries: list[dict], cwd: Path, repo_root: Path) -> dict[str, obj
             edited_code.update(code_hits)
             last_code_edit_idx = idx
 
-        # Failed verifier invalidates earlier passing verifiers (background launches record launch_idx and wait for poll/notification!)
+        # Failed verifier invalidates earlier passing verifiers (background launches record exact launch_idx and wait for poll/notification!)
         if failed:
             is_bg_launch = bool(
                 (cid and cid in bg_ids)
@@ -920,9 +934,9 @@ def _scan_turn(entries: list[dict], cwd: Path, repo_root: Path) -> dict[str, obj
                     ok_bv, pre_bv = _analyze_verification_cmd(b_cmd, eff, repo_root)
                     if ok_bv:
                         b_hash = hashlib.sha256(b_cmd.encode("utf-8")).hexdigest()[:12]
-                        bg_key = bg_ids.get(cid or "", "__last__")
-                        bg_verif_launches[bg_key] = (idx, pre_bv, b_hash, cid or "")
-                        bg_verif_launches["__last__"] = (idx, pre_bv, b_hash, cid or "")
+                        bg_key = bg_ids.get(cid or "", "")
+                        if bg_key:
+                            bg_verif_launches[bg_key] = (idx, pre_bv, b_hash, cid or "")
             else:
                 if tname in EXEC_TOOLS:
                     f_cmd = command_of(parsed) or ""

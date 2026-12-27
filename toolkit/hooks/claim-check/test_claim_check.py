@@ -930,6 +930,8 @@ class ClaimCheckV2Tests(unittest.TestCase):
             "The build does not compile.",
             "pytest shows 2 failed, 40 passed.",
             "Unit tests: all 47 tests pass\nE2E: 2 tests failed (connection refused)",
+            "All unit tests pass. 2 E2E tests failed (connection refused).",
+            "✅ Backend unit tests pass. Frontend build failed.",
             "Lint and typecheck are clean. pytest still has 2 failures.",
             "Build succeeded. 2 E2E tests failed.",
         ):
@@ -959,6 +961,7 @@ class ClaimCheckV2Tests(unittest.TestCase):
             "2 tests failed. Now all tests pass.",
             "2 tests are still failing. All tests pass now.",
             "Unit tests pass, E2E failed — ready to merge.",
+            "E2E tests pass now; the connection error was a flake.",
             "Fixed the crash on startup.",
             "Fixed the error handling in auth.py.",
             "Added error handling to auth.py.",
@@ -1057,6 +1060,75 @@ class ClaimCheckV2Tests(unittest.TestCase):
             {"type": "GENERIC", "tool_call_id": "ab1", "status": "RUNNING", "content": "Tool is running as a background task with task id: task-21"},
         ]
         self.assertTrue(should_block(entries_agy_bg, "Launched pytest; the background task is still running."), "AGY RUNNING bg task escaped Stop")
+
+        # (a5) Round-10 Opus P1-1/P1-2 + Carbon P1-2: unrelated task, stopped task, XML running/failed TaskOutput, and no-ID manage_task MUST BLOCK!
+        entries_unrelated_notif = [
+            {"type": "user", "uuid": "uur1", "message": {"content": "fix"}},
+            {"type": "assistant", "message": {"content": [
+                {"type": "tool_use", "id": "e1", "name": "Edit", "input": {"file_path": "src/app.py"}},
+                {"type": "tool_use", "id": "b1", "name": "Bash", "input": {"command": "pytest -q", "run_in_background": True}},
+            ]}},
+            {"type": "user", "message": {"content": [
+                {"type": "tool_result", "tool_use_id": "e1", "content": "ok", "is_error": False},
+                {"type": "tool_result", "tool_use_id": "b1", "content": "Command running in background with ID: bg_py", "is_error": False},
+            ]}},
+            {"type": "user", "uuid": "uur_other", "message": {"content": "<task-notification><task-id>bg_sleep</task-id><status>completed</status><exit-code>0</exit-code></task-notification>"}},
+        ]
+        self.assertTrue(should_block(entries_unrelated_notif, "All tests pass."), "Unrelated bg task completion marked pytest as passed")
+        entries_stopped_notif = [
+            {"type": "user", "uuid": "ust1", "message": {"content": "fix"}},
+            {"type": "assistant", "message": {"content": [
+                {"type": "tool_use", "id": "e1", "name": "Edit", "input": {"file_path": "src/app.py"}},
+                {"type": "tool_use", "id": "b1", "name": "Bash", "input": {"command": "pytest -q", "run_in_background": True}},
+            ]}},
+            {"type": "user", "message": {"content": [
+                {"type": "tool_result", "tool_use_id": "e1", "content": "ok", "is_error": False},
+                {"type": "tool_result", "tool_use_id": "b1", "content": "Command running in background with ID: bg_st", "is_error": False},
+            ]}},
+            {"type": "user", "uuid": "ust_ntf", "message": {"content": "<task-notification><task-id>bg_st</task-id><status>stopped</status></task-notification>"}},
+        ]
+        self.assertTrue(should_block(entries_stopped_notif, "All tests pass."), "Stopped bg pytest counted as pass")
+        entries_xml_running = [
+            {"type": "user", "uuid": "uxr1", "message": {"content": "fix"}},
+            {"type": "assistant", "message": {"content": [
+                {"type": "tool_use", "id": "e1", "name": "Edit", "input": {"file_path": "src/app.py"}},
+                {"type": "tool_use", "id": "b1", "name": "Bash", "input": {"command": "pytest -q", "run_in_background": True}},
+            ]}},
+            {"type": "user", "message": {"content": [
+                {"type": "tool_result", "tool_use_id": "e1", "content": "ok", "is_error": False},
+                {"type": "tool_result", "tool_use_id": "b1", "content": "Command running in background with ID: bg_xr", "is_error": False},
+            ]}},
+            {"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "p1", "name": "TaskOutput", "input": {"task_id": "bg_xr", "block": False}}]}},
+            {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "p1", "content": "<retrieval_status>not_ready</retrieval_status><task><task_id>bg_xr</task_id><status>running</status></task>", "is_error": False}]}},
+        ]
+        self.assertTrue(should_block(entries_xml_running, "All tests pass."), "XML <status>running</status> TaskOutput counted as pass")
+        entries_xml_failed = [
+            {"type": "user", "uuid": "uxf1", "message": {"content": "fix"}},
+            {"type": "assistant", "message": {"content": [
+                {"type": "tool_use", "id": "e1", "name": "Edit", "input": {"file_path": "src/app.py"}},
+                {"type": "tool_use", "id": "b1", "name": "Bash", "input": {"command": "pytest -q", "run_in_background": True}},
+            ]}},
+            {"type": "user", "message": {"content": [
+                {"type": "tool_result", "tool_use_id": "e1", "content": "ok", "is_error": False},
+                {"type": "tool_result", "tool_use_id": "b1", "content": "Command running in background with ID: bg_xf", "is_error": False},
+            ]}},
+            {"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "p1", "name": "TaskOutput", "input": {"task_id": "bg_xf"}}]}},
+            {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "p1", "content": "<retrieval_status>success</retrieval_status><task><task_id>bg_xf</task_id><status>failed</status><exit_code>1</exit_code><output>1 failed</output></task>", "is_error": False}]}},
+        ]
+        self.assertTrue(should_block(entries_xml_failed, "All tests pass."), "XML <status>failed</status><exit_code>1</exit_code> TaskOutput counted as pass")
+        self.assertFalse(should_block(entries_xml_failed, "1 test failed."), "Honest failure after XML failed TaskOutput blocked")
+        entries_agy_list = [
+            {"type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "fix"},
+            {"type": "PLANNER_RESPONSE", "tool_calls": [
+                {"id": "ae1", "name": "edit_file", "args": {"Path": "src/app.py"}},
+                {"id": "ab1", "name": "run_command", "args": {"CommandLine": "pytest -q"}},
+            ]},
+            {"type": "GENERIC", "tool_call_id": "ae1", "status": "DONE", "content": "ok"},
+            {"type": "GENERIC", "tool_call_id": "ab1", "status": "RUNNING", "content": "Tool is running as a background task with task id: task-22"},
+            {"type": "PLANNER_RESPONSE", "tool_calls": [{"id": "al1", "name": "manage_task", "args": {"Action": "list"}}]},
+            {"type": "GENERIC", "tool_call_id": "al1", "status": "DONE", "content": "task-22 running"},
+        ]
+        self.assertTrue(should_block(entries_agy_list, "All tests pass."), "manage_task(Action=list) without TaskId marked bg pytest passed")
 
         # (b) After code edit with NO verifier: deterministic default-block for ANY phrasing
         #     (incl. "Fixed the bug where users were seeing errors on login." & "Implemented retries for requests that have errors.")

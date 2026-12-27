@@ -656,6 +656,7 @@ class GuardCheckV2Tests(unittest.TestCase):
                 "tests/fixtures/seed.sql",
                 "tests/schema.py",
                 "fixtures/seed.sql",
+                "packages/api/fixtures/seed.sql",
                 "src/schema.test.ts",
                 "src/schema.spec.tsx",
                 "src/test_schema.py",
@@ -668,6 +669,8 @@ class GuardCheckV2Tests(unittest.TestCase):
             for bad_struct in (
                 "migrations/001_init.sql",
                 "migrations/002_add_load_test.sql",
+                "services/coverage/migrations/001_init.sql",
+                "packages/api/src/fixtures/seed.sql",
                 "prisma/schema.prisma",
                 ".github/workflows/e2e_test.yml",
                 "build/package/Dockerfile",

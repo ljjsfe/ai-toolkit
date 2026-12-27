@@ -525,13 +525,13 @@ def is_structural_boundary(rel_path: str) -> bool:
     low = norm_p.lower()
     base = posixpath.basename(low)
     parts = [p for p in low.split("/")[:-1] if p]
-    if low.startswith(("docs/", "specs/", "openspec/", "changes/", ".harness/")) or any(
-        p in ("dist", "out", "target", "coverage", "playwright-report", "test-results") for p in parts
-    ):
+    if low.startswith(("docs/", "specs/", "openspec/", "changes/", ".harness/")):
+        return False
+    if parts and parts[0] in ("dist", "playwright-report", "test-results"):
         return False
     if low.endswith(DOC_SUFFIXES) or low.endswith(_UNTRACKED_MEDIA_TEST_SUFFIXES):
         return False
-    if low.endswith(".txt") and base not in ("requirements.txt", "cmakelists.txt", "robots.txt", "humans.txt") and not base.startswith("requirements"):
+    if low.endswith(".txt") and base not in ("requirements.txt", "cmakelists.txt", "robots.txt", "humans.txt", "security.txt", "llms.txt") and not base.startswith("requirements"):
         return False
     if _is_test_dir_path(low) or re.search(r"(?:^|/)(?:schema\.(?:test|spec)\.[^/]+|test_schema\.[^/]+|schema_test\.[^/]+)$", low):
         return False
@@ -662,18 +662,25 @@ def is_production_source(rel_path: str, allow_companion_configs: bool = True, re
     if norm_p.startswith(("/tmp/", "/private/tmp/")):
         return False
     low = norm_p.lower()
+    parts0 = low.split("/", 1)[0]
+    if parts0 in ("dist", "playwright-report", "test-results"):
+        return False
     if low.startswith(NON_PROD_PREFIXES) or f"{low}/".startswith(NON_PROD_PREFIXES):
-        parts0 = low.split("/", 1)[0]
         if parts0 not in ROOT_BUILD_ARTIFACT_DIRS or not _is_git_tracked_rel(repo_root, norm_p):
             return False
     if is_ephemeral_artifact(norm_p, repo_root=repo_root):
         return False
     if _is_test_dir_path(low) or _is_test_dir_path(f"{low}/") or low.endswith(SNAPSHOT_SUFFIXES):
         return False
-    if low.endswith(DOC_SUFFIXES) or low.endswith(BACKUP_SUFFIXES):
+    if low.endswith(DOC_SUFFIXES) or low.endswith(BACKUP_SUFFIXES) or low.endswith(_UNTRACKED_MEDIA_TEST_SUFFIXES):
         return False
     base = posixpath.basename(norm_p)
-    if CAPTURE_TXT_BASENAME_RE.match(base):
+    base_low = base.lower()
+    if CAPTURE_TXT_BASENAME_RE.match(base) or (
+        low.endswith(".txt")
+        and base_low not in ("requirements.txt", "cmakelists.txt", "robots.txt", "humans.txt", "security.txt", "llms.txt")
+        and not base_low.startswith("requirements")
+    ):
         return False
     if allow_companion_configs and (low.endswith(".lock") or base.lower() in COMPANION_CONFIG_BASENAMES):
         return False

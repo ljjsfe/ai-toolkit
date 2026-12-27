@@ -57,7 +57,8 @@ UNCHECKED_TASK_RE = re.compile(r"^\s*(?:[-*+]|\d{1,9}[.)])\s*\[ \]\s+\S", re.M)
 
 INJECTED_PREFIXES = (
     "<task-notification", "<system-reminder", "<local-command", "<command-",
-    "<SYSTEM_MESSAGE>", "<task-notification>", "<environment_context", "<permissions", "<collaboration_mode",
+    "<SYSTEM_MESSAGE>", "<task-notification>", "[SYSTEM NOTIFICATION - NOT USER INPUT]",
+    "<environment_context", "<permissions", "<collaboration_mode",
     "<hook_prompt", "<INSTRUCTIONS>", "# AGENTS.md instructions",
     "Caveat:", "[Request interrupted",
 )
@@ -74,6 +75,8 @@ DENIED_OUTPUT_RE = re.compile(
 FAILED_OUTPUT_RE = re.compile(
     r"(?:^|\n)\s*(?:Exit code|Command exited with code|Process exited with code|VERIFY FAIL \(exit)\s*:?\s*[1-9]\d*|"
     r'"exit_code"\s*:\s*[1-9]\d*|exec_command failed:|'
+    r"<exit[-_]code>\s*(?!0\s*</exit[-_]code>)-?\d+\s*</exit[-_]code>|"
+    r"<status>\s*(?:failed|error|killed|timed_out|stopped|cancelled|canceled|aborted)\s*</status>|"
     r'"permissionDecision"\s*:\s*"deny"|"decision"\s*:\s*"deny"|'
     r"apply_patch verification failed|Failed to (?:read file|find expected lines)|Atomic edit aborted",
     re.I,
@@ -392,17 +395,27 @@ def is_doc_or_non_code_path(rel: str) -> bool:
     return False
 
 
+def _is_non_source_fixtures_path(rel: str) -> bool:
+    parts = [p for p in norm_rel(rel).lower().split("/")[:-1] if p]
+    if "fixtures" in parts:
+        idx = parts.index("fixtures")
+        return not any(p in _STRUCT_SOURCE_TREE_DIRS for p in parts[:idx])
+    return False
+
+
 def is_test_path(rel: str) -> bool:
     r = norm_rel(rel)
-    return bool(TEST_DIR_SEG_RE.search(r) or TEST_FILE_RE.search(r))
+    return bool(TEST_DIR_SEG_RE.search(r) or TEST_FILE_RE.search(r) or _is_non_source_fixtures_path(r))
 
 
 _COLOCATED_SCHEMA_TEST_RE = re.compile(
     r"(?:^|/)(?:schema\.(?:test|spec)\.[^/]+|test_schema\.[^/]+|schema_test\.[^/]+)$",
     re.I,
 )
-_STRUCT_NON_PROD_DIRS = frozenset({"dist", "out", "target", "coverage", "playwright-report", "test-results"})
-_STRUCT_SOURCE_TREE_DIRS = frozenset({"src", "app", "lib", "pkg", "packages", "services", "server", "backend", "frontend", "web", "api", "cmd", "internal"})
+_STRUCT_ROOT_OUTPUT_DIRS = frozenset({"dist", "playwright-report", "test-results"})
+_STRUCT_SOURCE_TREE_DIRS = frozenset({
+    "src", "lib", "app", "pkg", "internal", "cmd", "components", "locales", "i18n", "schemas", "config",
+})
 
 
 def is_structural_boundary(rel: str) -> bool:
@@ -410,7 +423,9 @@ def is_structural_boundary(rel: str) -> bool:
     low = r.lower()
     base = posixpath.basename(low)
     parts = [p for p in low.split("/")[:-1] if p]
-    if low.startswith(("docs/", "specs/", "openspec/", "changes/", ".harness/")) or any(p in _STRUCT_NON_PROD_DIRS for p in parts):
+    if low.startswith(("docs/", "specs/", "openspec/", "changes/", ".harness/")):
+        return False
+    if parts and parts[0] in _STRUCT_ROOT_OUTPUT_DIRS:
         return False
     if low.endswith(DOC_SUFFIXES) or low.endswith(UNTRACKED_NOISE_SUFFIXES):
         return False
@@ -959,16 +974,26 @@ def iter_turn_events(entries: list[dict]) -> Iterator[tuple[str, object, object,
                         yield ("text", b["text"], None, None)
         elif t == "user":
             content = (e.get("message") or {}).get("content", [])
-            if isinstance(content, str) and "<task-notification>" in content:
-                m_tid = re.search(r"<task-id>\s*([^<\s]+)\s*</task-id>", content)
-                m_st = re.search(r"<status>\s*([^<\s]+)\s*</status>", content, re.I)
-                m_ec = re.search(r"<exit-code>\s*(-?\d+)\s*</exit-code>", content, re.I)
+            def _parse_task_notif(raw_n: str) -> tuple[str, bool] | None:
+                m_tid = re.search(r"<task-id>\s*([^<\s]+)\s*</task-id>", raw_n)
+                if not m_tid:
+                    return None
+                m_st = re.search(r"<status>\s*([^<\s]+)\s*</status>", raw_n, re.I)
+                m_ec = re.search(r"<exit[-_]code>\s*(-?\d+)\s*</exit[-_]code>", raw_n, re.I)
+                st_val = m_st.group(1).lower() if m_st else ""
+                ec_val = int(m_ec.group(1)) if m_ec else None
+                explicit_ok = (st_val == "completed" and (ec_val is None or ec_val == 0)) or (not st_val and ec_val == 0)
                 is_fail = bool(
-                    (m_st and m_st.group(1).lower() in ("failed", "error", "killed", "timed_out"))
-                    or (m_ec and int(m_ec.group(1)) != 0)
-                    or FAILED_OUTPUT_RE.search(content)
+                    not explicit_ok
+                    or st_val in ("failed", "error", "killed", "timed_out", "stopped", "cancelled", "canceled", "aborted")
+                    or (ec_val is not None and ec_val != 0)
+                    or FAILED_OUTPUT_RE.search(raw_n)
                 )
-                yield ("bg_done", content, is_fail, m_tid.group(1) if m_tid else None)
+                return m_tid.group(1), is_fail
+            if isinstance(content, str) and "<task-notification>" in content:
+                parsed_n = _parse_task_notif(content)
+                if parsed_n is not None:
+                    yield ("bg_done", content, parsed_n[1], parsed_n[0])
             elif isinstance(content, list):
                 for b in content:
                     if isinstance(b, dict) and b.get("type") == "tool_result":
@@ -978,16 +1003,9 @@ def iter_turn_events(entries: list[dict]) -> Iterator[tuple[str, object, object,
                         failed = bool(b.get("is_error") or is_bg or FAILED_OUTPUT_RE.search(txt))
                         yield ("result", txt, failed, tid)
                     elif isinstance(b, dict) and b.get("type") == "text" and isinstance(b.get("text"), str) and "<task-notification>" in b["text"]:
-                        raw_n = b["text"]
-                        m_tid = re.search(r"<task-id>\s*([^<\s]+)\s*</task-id>", raw_n)
-                        m_st = re.search(r"<status>\s*([^<\s]+)\s*</status>", raw_n, re.I)
-                        m_ec = re.search(r"<exit-code>\s*(-?\d+)\s*</exit-code>", raw_n, re.I)
-                        is_fail = bool(
-                            (m_st and m_st.group(1).lower() in ("failed", "error", "killed", "timed_out"))
-                            or (m_ec and int(m_ec.group(1)) != 0)
-                            or FAILED_OUTPUT_RE.search(raw_n)
-                        )
-                        yield ("bg_done", raw_n, is_fail, m_tid.group(1) if m_tid else None)
+                        parsed_n = _parse_task_notif(b["text"])
+                        if parsed_n is not None:
+                            yield ("bg_done", b["text"], parsed_n[1], parsed_n[0])
         elif t == "PLANNER_RESPONSE":
             if isinstance(e.get("content"), str) and e["content"]:
                 yield ("text", e["content"], None, None)
