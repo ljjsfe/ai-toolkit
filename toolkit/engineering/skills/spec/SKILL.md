@@ -36,7 +36,7 @@ Inspect the repository before creating directories:
 - If `openspec/` exists, follow `openspec/specs/<capability-path>/spec.md` and
   `openspec/changes/<change-slug>/`.
 - If `specs/` exists, follow `specs/<capability-path>/spec.md` and `specs/changes/<change-slug>/`
-  (root-level `changes/<change-slug>/` is also recognized by the hooks when a repository keeps
+  (root-level `changes/<change-slug>/` is also recognized when a repository keeps
   changes at root alongside `specs/`).
 - If neither exists, ask the user before initializing a repo-wide `specs/` tree, then run
   `python3 ~/.agents/skills/spec/scripts/spec_check.py init [--dir specs|openspec]` (or
@@ -69,7 +69,9 @@ production outage bypasses (`AP-0010`), read `references/emergency-mode.md`.
    `proposal.md` under `## Decisions needing sign-off` with options, recommendation and blast
    radius. Stop after writing or updating the change artifacts whenever any sign-off item or scope
    ambiguity is open; write product code only after approval (or on explicitly requested
-   assumptions).
+   assumptions). Before the first product-code edit, run
+   `spec_check.py validate changes/<slug> --require-signoff --repo-root .`; if it fails, do not edit.
+   No hook stops you.
 4. **`MODIFIED` copies the entire requirement block.** Paste the existing `### Requirement:`
    header, updated `SHALL` statement, and *every* surviving `#### Scenario:` block before editing.
    A partial snippet silently drops omitted scenarios when merged into the living spec. To drop a
@@ -98,10 +100,10 @@ Draft artifacts in dependency order (`proposal` → delta `specs` + `design` →
 | `tasks.md` (or `ai-hero/tickets/*.md`) | always | Vertical-slice checkboxes ordered by real blocking edges (`tdd`): `- [ ] 1.1 <behaviour delivered> [REQ-AUTH-001] — verify: <seam test or command>`. Every delta `[REQ-ID]` must be claimed by at least one slice, and every cited `[REQ-ID]`/`[DEC-NN]` must exist. For UI or public API/CLI slices, include a `product-qa` (`qa_audit.py`) verification step. When skipping `design.md`, include a compact `## File Plan` block (`- [Modify] \`src/path/file.py\`` / `- [Create] \`src/path/new.py\``) in `tasks.md` so the human approves explicit file boundaries up front. Each slice lands its own code, seam tests and doc updates; never push all tests or docs to a final phase |
 | `.openspec.yaml` | optional | Per-change metadata (`schema: spec-driven`, `phase: planning|approved|implementing|verified`, `skip_specs: true` for pure refactors with no observable delta, `created: YYYY-MM-DD`) |
 
-- **Controlled File Plan granularity**: declare exact paths or narrow globs with depth ≥ 2 (`src/orders/*.py`, `pkg/sub/**`). Broad wildcards (`*`, `**`, `src/**`, `app/**`) and wildcards on structural boundaries (`migrations/`, `*.sql`, `schema.*`, `*.tf`, `*.tf.json`, `Dockerfile*`, `.github/workflows/*`) are rejected. Omitting `## File Plan` on an active change emits an explicit `[NO-FILE-PLAN]` warning and causes `guard-check` (in `enforce` mode) to block production code edits until `## File Plan` is declared; once declared, any unlisted production edit is blocked until the change is archived.
+- **Controlled File Plan granularity**: declare exact paths or narrow globs with depth ≥ 2 (`src/orders/*.py`, `pkg/sub/**`). Broad wildcards (`*`, `**`, `src/**`, `app/**`) and wildcards on structural boundaries (`migrations/`, `*.sql`, `schema.*`, `*.tf`, `*.tf.json`, `Dockerfile*`, `.github/workflows/*`) are rejected. Omitting `## File Plan` on an active change emits a `[NO-FILE-PLAN]` warning; declare it before editing production code. Once declared, `drift` reports any unlisted production edit as `UNASKED`: add the file to the plan with the user's agreement, or revert it.
 - **Per-change scope & age limits**: soft warnings above 10 requirement deltas, 3 capabilities, or 7 days open; hard limits at 24 deltas (human-overridable via `max_deltas:` in `.openspec.yaml`) and 4 capabilities. Changes open >14 days, pre-existing over-limit changes already committed in git `HEAD`, or human-marked `legacy_unscoped: true` packages automatically enter `[DRAIN-ONLY]` mode — existing fixes, code completion, and `merge --write` stay unblocked while new capabilities, new `### Requirement:` additions, and 1-for-1 `[REQ-ID]` swaps are blocked. Agents must never write `legacy_unscoped` or `max_deltas`.
 - **Lightweight bugfix / hardening track (`skip_specs: true`)**: for a concrete batch of bug fixes or hardening work that does not alter externally observable contracts, set `skip_specs: true` in `.openspec.yaml` and skip `design.md` and delta `specs/` — keep only a concise `proposal.md` (`No spec delta: observable behaviour unchanged`) and `tasks.md` with an explicit `## File Plan` and verification commands.
-- **Autonomous multi-slice batch sign-off & session cadence**: when the user wants autonomous end-to-end implementation from an already-settled design, present the batch's `proposal.md` (with `## Decisions needing sign-off` settled or `None`) and complete `## File Plan` for a **single Turn-1 sign-off** so Turn 2+ executes across slices without tripping the same-turn lock; on long multi-slice builds, start a fresh session or run `/compact` every 2–3 slices (after committing archived changes) to keep context sharp and session diffs small.
+- **Autonomous multi-slice batch sign-off & session cadence**: when the user wants autonomous end-to-end implementation from an already-settled design, present the batch's `proposal.md` (with `## Decisions needing sign-off` settled or `None`) and complete `## File Plan` for a **single Turn-1 sign-off** so Turn 2+ executes across slices without stopping for approval; on long multi-slice builds, start a fresh session or run `/compact` every 2–3 slices (after committing archived changes) to keep context sharp and session diffs small.
 
 Before requesting sign-off on a non-trivial or multi-capability change, run a **cold-read goldfish check**
 (`../design-discussion/references/builder-check.md`) so a zero-context subagent restates the proposal
@@ -136,8 +138,7 @@ or a cleaner mechanism, **pause before letting code drift from the artifacts**:
   `index.md` exists).
 - For long-running or multi-session changes (including solo sessions), write a short
   `changes/<slug>/handoff.md` (current slice, open blockers, next command) before pausing; both
-  `SessionStart` and `spec_check.py status` surface it automatically, and editing it never re-locks
-  an approved change.
+  `SessionStart` and `spec_check.py status` surface it automatically.
 - When editing multiple production files (including across consecutive commits/turns) or touching
   rules/config/contracts/golden cases/registers under an active spec-bearing change, update the
   delta spec, run `spec_check.py drift`, or state `no spec delta` / `未改对外行为` when observable
@@ -167,7 +168,8 @@ or a cleaner mechanism, **pause before letting code drift from the artifacts**:
   residual `ESCALATE` markers, and undeclared `UNASKED` paths. Auto-detects git base when omitted
   and folds unrelated backlog items on large changes unless `--full` is passed.
 - `spec_check.py merge changes/<slug> --specs <specs-root> [--strict-drift]` — runs inline drift
-  checks (blocking `ESCALATE`, warning on `UNASKED` or blocking under `--strict-drift`) and plans
+  checks (blocking `ESCALATE`, warning on `UNASKED`, unfinished tasks and uncovered `[REQ-ID]`s, or blocking on them under
+  `--strict-drift`) and plans
   the archive dry run (below).
 - `spec_check.py audit <specs-root>` — the living-spec audit (below).
 - `check_indexes.py [--root <repo-root>] [--sync]` — verifies all 9 harness collection indexes plus
@@ -183,9 +185,10 @@ Run only after `verification` confirms every requirement ID and scenario is **co
 `Drift Report` (`spec_check.py drift`) is clean, and any descoped item has been removed from the
 delta or split into a follow-up change. Before syncing or writing any living spec, check that
 `changes/archive/YYYY-MM-DD-<slug>` does not already exist (and recheck before `mv`; never
-double-prefix `YYYY-MM-DD-`). Run `spec_check.py merge changes/<slug> --specs <specs-root>` first:
+double-prefix `YYYY-MM-DD-`). Run `spec_check.py merge changes/<slug> --specs <specs-root> --strict-drift` first:
 it plans every capability in memory, prints what it would create, update or retire, and stops on the
-first precondition that fails; nothing is written. Fix the delta, rerun, then add `--write`. A
+first precondition that fails; nothing is written. Fix the delta, rerun, then add `--write`. Drop `--strict-drift` only
+for findings the user has accepted (such as an unrelated hotfix). A
 capability the deltas would empty is retired only with `--retire <capability>` after the user
 confirms.
 

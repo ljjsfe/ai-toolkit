@@ -1,15 +1,8 @@
 #!/usr/bin/env python3
-"""Layer 1 minimal Shell & SQL safety/write analyzer for ai-toolkit hooks.
+"""Shell and SQL analysis for the ai-toolkit hooks (stdlib only, Python 3.9+).
 
-Imports ONLY stdlib + `_harness_common` (Python 3.9+).
-Designed for clarity, linearity, and everyday developer/LLM commands — NOT an adversarial shell VM.
-Provides:
-  - `split_shell_segments`: linear quote/paren/heredoc-aware splitter (`;`, `&&`, `||`, `|`, `\\n`)
-  - `shlex_tokens` & `unwrap_command_tokens`: clean wrapper unwrapping (`env`, `sudo`, `bash -c`, `uv run`, etc.)
-  - `strip_sql_literals_and_comments`: prevents false SQL hits inside strings/comments
-  - `check_rule1_shell`: Rule 1 hard blocks (bulk git add/commit-a, force-push main, reset --hard, rm -rf, .env, SQL, docker -v)
-  - `extract_shell_write_targets`: clean write/delete/archive target extraction (tracking `cd` & `git -C`)
-  - `is_pure_git_restore` & `is_readonly_shell_cmd`
+`check_rule1_shell` holds the safety rules; `walk_commands` yields the simple commands of a script.
+Covers everyday developer and agent commands. It is not an adversarial shell VM.
 """
 from __future__ import annotations
 
@@ -18,16 +11,14 @@ import re
 import shlex
 import subprocess
 from pathlib import Path
+from typing import Iterator, NamedTuple
 
 from _harness_common import (
-    BUILD_ARTIFACT_DIRS,
-    EPHEMERAL_CLEANUP_DIRS,
     PATCH_FILE_RE,
     SAFE_ENV_BASENAME_RE,
     SECRET_BASENAME_RE,
     expand_tilde,
     find_git_worktree_root,
-    is_scratch_temp_path,
     safe_is_dir,
     safe_is_file,
     safe_read_text,
@@ -37,18 +28,6 @@ _WRAPPER_PROGS = frozenset({"sudo", "env", "command", "nohup", "time", "nice", "
 _PROTECTED_BRANCHES = frozenset({"main", "master"})
 _SQL_CLI_PROGS = frozenset({"psql", "mysql", "mariadb", "sqlite3", "duckdb", "clickhouse-client", "mongosh"})
 _DELETE_FROM_RE = re.compile(r"\bdelete\s+from\s+([^\s;]+)(.*)", re.I | re.S)
-_READONLY_PROGS = frozenset({
-    "ls", "ll", "cat", "head", "tail", "wc", "pwd", "echo", "printf", "true", "false",
-    "test", "[", "[[",
-    "rg", "grep", "egrep", "fgrep", "ag", "fd", "which", "whereis", "type", "file", "stat",
-    "du", "df", "ps", "uname", "id", "whoami", "date", "env", "printenv", "tree", "diff",
-})
-_READONLY_GIT_SUBS = frozenset({
-    "status", "diff", "log", "show", "branch", "tag", "rev-parse", "rev-list", "ls-files",
-    "ls-tree", "cat-file", "describe", "shortlog", "blame", "grep", "config", "remote",
-    "merge-base", "for-each-ref", "show-ref", "reflog", "check-ignore",
-})
-_SAFE_POST_VERIFY_GIT_SUBS = _READONLY_GIT_SUBS | frozenset({"add", "stage", "commit", "push", "fetch", "switch"})
 
 
 # ---- Linear shell segment splitter, heredoc capture & quote-aware redirects ----------------
@@ -944,7 +923,7 @@ def _extract_output_flag_targets(prog: str, rest: list[str]) -> list[str]:
     return out
 
 
-def _extract_sed_perl_targets(prog: str, rest: list[str]) -> list[str]:
+def extract_sed_perl_targets(prog: str, rest: list[str]) -> list[str]:
     """Extract target file paths for in-place `sed -i` / `-Ei` (GNU & macOS `-i ''` / `-e`) and `perl -pi -e`."""
     if prog == "sed":
         if not any(_short_flag_has(a, "i", value_flags="ef") or a == "--in-place" or a.startswith("--in-place=") for a in rest):
@@ -1099,7 +1078,8 @@ def check_rule1_shell(cmd: str, cwd: Path | None = None, *, _inherited_hd: str =
             if sub in ("add", "stage"):
                 flags = [a for a in grest if a.startswith("-")]
                 pos = [a for a in grest if not a.startswith("-")]
-                is_dry_add = any(f in ("-n", "--dry-run") or _short_flag_has(f, "n") for f in flags)
+                # `-N` only records intent to add; it stages no content.
+                is_dry_add = any(f in ("-n", "--dry-run", "-N", "--intent-to-add") or _short_flag_has(f, "nN") for f in flags)
                 if not is_dry_add:
                     if any(f in ("-A", "--all", "-u", "--update") or _short_flag_has(f, "Au") for f in flags):
                         return "Blocked: bulk `git add`/`stage` (`-A`, `--all`, `-u`, `--update`) is forbidden; stage explicit files for this task only."
@@ -1271,7 +1251,7 @@ def check_rule1_shell(cmd: str, cwd: Path | None = None, *, _inherited_hd: str =
                 if is_secret_path(t):
                     return f"Blocked: direct modification of secret/credential file `{t}`."
         elif prog in ("sed", "perl"):
-            for t in _extract_sed_perl_targets(prog, rest):
+            for t in extract_sed_perl_targets(prog, rest):
                 if is_secret_path(t):
                     return f"Blocked: direct modification of secret/credential file `{t}`."
         elif prog in ("curl", "wget"):
@@ -1290,254 +1270,34 @@ def check_rule1_shell(cmd: str, cwd: Path | None = None, *, _inherited_hd: str =
     return None
 
 
-# ---- Shell write-target extraction ---------------------------------------------------------
+# ---- Walking a script ----------------------------------------------------------------------
 
-def _resolve_joined_posix(raw_p: str, base_cwd: Path) -> str:
-    p = Path(expand_tilde(raw_p))
-    if not p.is_absolute():
-        p = base_cwd / p
-    return posixpath.normpath(p.as_posix())
+class SimpleCommand(NamedTuple):
+    prog: str
+    args: list[str]
+    redirects: list[str]
+    heredoc: str
+    cwd: Path
 
 
-def extract_shell_write_targets(cmd: str, cwd: Path | None = None, *, _inherited_hd: str = "") -> list[tuple[str, str]]:
-    """Extract `(mode, path)` targets (`write` | `delete` | `archive`) from standard shell commands."""
-    cur_cwd = cwd or Path.cwd()
-    out: list[tuple[str, str]] = []
-
-    def _emit(mode: str, raw_p: str, base_cwd: Path) -> None:
-        s = raw_p.strip("'\"")
-        if not s or s.startswith(("-", ">(", "<(", "/dev/")):
-            return
-        # Skip unexpanded shell variables (`> "$OUT"`), except explicit `$HOME`/`${HOME}`
-        if s.startswith("$") and not s.startswith(("$HOME", "${HOME}")):
-            return
-        # Skip explicit scratch-temp paths (`/tmp/...`, `$TMPDIR/...`), NOT relative paths when cwd itself is in `/tmp`!
-        if (s.startswith("/") or s.startswith(("$TMPDIR", "${TMPDIR}"))) and is_scratch_temp_path(s, None) and mode != "delete":
-            return
-        p = Path(expand_tilde(s))
-        if not p.is_absolute():
-            p = base_cwd / p
-        out.append((mode, str(p)))
-
-    for seg, _sep, hd_body in _split_with_heredocs(cmd):
-        if not hd_body and _inherited_hd and _find_unquoted_heredocs(seg):
-            hd_body = _inherited_hd
-        seg_unwrapped = _strip_leading_shell_keyword(seg)
-        sub_inner, sub_tail = unwrap_subshell(seg_unwrapped)
-        if sub_inner is not None:
-            out.extend(extract_shell_write_targets(sub_inner, cur_cwd, _inherited_hd=hd_body))
-            for tgt in extract_unquoted_redirects(sub_tail):
-                _emit("write", tgt, cur_cwd)
+def walk_commands(cmd: str, cwd: Path) -> Iterator[SimpleCommand]:
+    """Yield each simple command in order, entering subshells and `bash -c`, unwrapping `env`/`uv run`, tracking `cd`."""
+    for seg, _sep, heredoc in _split_with_heredocs(cmd):
+        body = _strip_leading_shell_keyword(seg)
+        inner, _tail = unwrap_subshell(body)
+        if inner is not None:
+            yield from walk_commands(inner, cwd)
             continue
-
-        # Quote-aware output redirections
-        for tgt in extract_unquoted_redirects(seg):
-            _emit("write", tgt, cur_cwd)
-
-        raw_toks = _strip_leading_assignments_and_wrappers(shlex_tokens(seg_unwrapped))
-        if not raw_toks:
-            continue
-        if Path(raw_toks[0]).name in ("bash", "sh", "zsh"):
-            c_idx = next((idx for idx in range(1, min(len(raw_toks) - 1, 5)) if raw_toks[idx] == "-c" or _short_flag_has(raw_toks[idx], "c")), None)
-            if c_idx is not None and c_idx + 1 < len(raw_toks):
-                out.extend(extract_shell_write_targets(raw_toks[c_idx + 1], cur_cwd))
+        raw = _strip_leading_assignments_and_wrappers(shlex_tokens(body))
+        if raw and Path(raw[0]).name in ("bash", "sh", "zsh"):
+            flag = next((i for i, a in enumerate(raw[1:4], 1) if _short_flag_has(a, "c")), None)
+            script = raw[flag + 1] if flag and flag + 1 < len(raw) else (heredoc if len(raw) == 1 or "-s" in raw else "")
+            if script:
+                yield from walk_commands(script, cwd)
                 continue
-            if hd_body:
-                out.extend(extract_shell_write_targets(hd_body, cur_cwd))
-                continue
-
-        toks = unwrap_command_tokens(raw_toks)
+        toks = unwrap_command_tokens(raw)
         if not toks:
             continue
-        prog = Path(toks[0]).name
-        rest = toks[1:]
-
-        if prog == "cd" and rest and not rest[0].startswith("-"):
-            d = Path(expand_tilde(rest[0]))
-            cur_cwd = d if d.is_absolute() else (cur_cwd / d)
-            continue
-
-        # Codex shell-heredoc `apply_patch <<'EOF'`
-        if prog == "apply_patch" and hd_body:
-            for op, mv, raw_p in PATCH_FILE_RE.findall(hd_body):
-                if mv == "Move" and out:
-                    prev_m, prev_p = out[-1]
-                    if prev_m == "write":
-                        out[-1] = ("delete", prev_p)
-                    _emit("write", raw_p.strip(), cur_cwd)
-                else:
-                    _emit("delete" if op == "Delete" else "write", raw_p.strip(), cur_cwd)
-            continue
-
-        if prog == "tee":
-            for a in rest:
-                if a.startswith(("-", ">(", "<(")):
-                    continue
-                _emit("write", a, cur_cwd)
-        elif prog in ("touch",):
-            for a in rest:
-                if not a.startswith("-"):
-                    _emit("write", a, cur_cwd)
-        elif prog in ("sed", "perl"):
-            for a in _extract_sed_perl_targets(prog, rest):
-                _emit("write", a, cur_cwd)
-        elif prog in ("rm", "rmdir", "unlink", "shred"):
-            for a in rest:
-                if a.startswith("-"):
-                    continue
-                if posixpath.basename(a.rstrip("/")) in (EPHEMERAL_CLEANUP_DIRS | BUILD_ARTIFACT_DIRS):
-                    continue
-                _emit("delete", a, cur_cwd)
-        elif prog in ("cp", "mv"):
-            pos = [a for a in rest if not a.startswith("-")]
-            if len(pos) >= 2:
-                dst = pos[-1]
-                src_full = _resolve_joined_posix(pos[0], cur_cwd)
-                dst_full = _resolve_joined_posix(dst, cur_cwd)
-                if prog == "mv" and len(pos) == 2 and "changes/archive" in dst_full and "changes/" in src_full:
-                    _emit("archive", pos[0], cur_cwd)
-                    _emit("archive_dest", dst, cur_cwd)
-                else:
-                    if prog == "mv":
-                        for s_arg in pos[:-1]:
-                            _emit("delete", s_arg, cur_cwd)
-                    _emit("write", dst, cur_cwd)
-        elif prog == "git":
-            gcwd, sub, grest = _parse_git_invocation(toks, cur_cwd)
-            pos = [a for a in grest if not a.startswith("-")]
-            if sub == "mv" and len(pos) >= 2:
-                dst = pos[-1]
-                src_full = _resolve_joined_posix(pos[0], gcwd)
-                dst_full = _resolve_joined_posix(dst, gcwd)
-                if len(pos) == 2 and "changes/archive" in dst_full and "changes/" in src_full:
-                    _emit("archive", pos[0], gcwd)
-                    _emit("archive_dest", dst, gcwd)
-                else:
-                    _emit("delete", pos[0], gcwd)
-                    _emit("write", dst, gcwd)
-            elif sub == "rm":
-                for a in pos:
-                    _emit("delete", a, gcwd)
-        elif prog in ("curl", "wget"):
-            for out_t in _extract_output_flag_targets(prog, rest):
-                _emit("write", out_t, cur_cwd)
-    return out
-
-
-def is_pure_git_restore(cmd: str, cwd: Path | None = None) -> tuple[bool, set[str]]:
-    """True if `cmd` ONLY restores tracked paths from `HEAD` (`git checkout -- <p>` / `git restore <p>`)."""
-    segs = split_shell_segments(cmd)
-    if not segs:
-        return False, set()
-    cur_cwd = cwd or Path.cwd()
-    paths: set[str] = set()
-    for seg, _ in segs:
-        toks = unwrap_command_tokens(shlex_tokens(seg))
-        if not toks or Path(toks[0]).name != "git":
-            return False, set()
-        gcwd, sub, grest = _parse_git_invocation(toks, cur_cwd)
-        if sub == "checkout" and "--" in grest:
-            idx = grest.index("--")
-            args = grest[idx + 1 :]
-        elif sub == "restore":
-            args = [a for a in grest if not a.startswith("-")]
-        else:
-            return False, set()
-        if not args or any(a in (".", "./", "./*") for a in args):
-            return False, set()
-        for a in args:
-            p = Path(expand_tilde(a))
-            paths.add(str(p if p.is_absolute() else (gcwd / p)))
-    return bool(paths), paths
-
-
-def is_readonly_shell_cmd(cmd: str) -> bool:
-    """Fast heuristic: True when every segment in `cmd` is purely read-only (no unquoted redirects or mutations)."""
-    if not cmd:
-        return True
-    segs = split_shell_segments(cmd)
-    if not segs:
-        return True
-    for seg, _ in segs:
-        sub_inner, sub_tail = unwrap_subshell(seg)
-        if sub_inner is not None:
-            if extract_unquoted_redirects(sub_tail) or not is_readonly_shell_cmd(sub_inner):
-                return False
-            continue
-        if extract_unquoted_redirects(seg):
-            return False
-        s_strip = seg.strip()
-        if s_strip.startswith("((") and s_strip.endswith("))"):
-            continue
-        toks = unwrap_command_tokens(shlex_tokens(seg))
-        if not toks:
-            continue
-        prog = Path(toks[0]).name
-        rest = toks[1:]
-        if prog in _READONLY_PROGS:
-            continue
-        if prog == "find" and not any(a in ("-delete", "-exec", "-execdir", "-ok") for a in rest):
-            continue
-        if prog == "git":
-            _, sub, _ = _parse_git_invocation(toks, Path.cwd())
-            if sub in _READONLY_GIT_SUBS:
-                continue
-        if prog == "cd":
-            continue
-        return False
-    return True
-
-
-def is_pure_git_commit_or_switch_cmd(cmd: str) -> tuple[bool, bool]:
-    """Return `(all_safe_post_verify, contains_branch_switch)` for post-verify commit/switch detection."""
-    segs = split_shell_segments(cmd)
-    if not segs:
-        return True, False
-    has_switch = False
-    for seg, _ in segs:
-        sub_inner, sub_tail = unwrap_subshell(seg)
-        if sub_inner is not None:
-            if extract_unquoted_redirects(sub_tail):
-                return False, False
-            ok_sub, sw_sub = is_pure_git_commit_or_switch_cmd(sub_inner)
-            if not ok_sub:
-                return False, False
-            has_switch = has_switch or sw_sub
-            continue
-        if extract_unquoted_redirects(seg):
-            return False, False
-        if is_readonly_shell_cmd(seg):
-            continue
-        toks = unwrap_command_tokens(shlex_tokens(seg))
-        if not toks or Path(toks[0]).name != "git":
-            return False, False
-        _, sub, grest = _parse_git_invocation(toks, Path.cwd())
-        if sub == "switch":
-            has_switch = True
-            continue
-        if sub == "checkout":
-            if "--" in grest or any(a in ("-f", "--force", ".", "./", "./*") for a in grest):
-                return False, False
-            has_switch = True
-            continue
-        if sub in _SAFE_POST_VERIFY_GIT_SUBS:
-            continue
-        return False, False
-    return True, has_switch
-
-
-def cmd_runs_git_commit(cmd: str) -> bool:
-    """True when any segment runs `git commit` (used to distinguish branch switch from same-turn self-signed commits)."""
-    for seg, _ in split_shell_segments(cmd):
-        seg_unwrapped = _strip_leading_shell_keyword(seg)
-        sub_inner, _ = unwrap_subshell(seg_unwrapped)
-        if sub_inner is not None:
-            if cmd_runs_git_commit(sub_inner):
-                return True
-            continue
-        toks = unwrap_command_tokens(shlex_tokens(seg_unwrapped))
-        if toks and Path(toks[0]).name == "git":
-            _, sub, _ = _parse_git_invocation(toks, Path.cwd())
-            if sub == "commit":
-                return True
-    return False
+        if toks[0] == "cd" and len(toks) > 1 and not toks[1].startswith("-"):
+            cwd = cwd / expand_tilde(toks[1])
+        yield SimpleCommand(Path(toks[0]).name, toks[1:], extract_unquoted_redirects(seg), heredoc, cwd)

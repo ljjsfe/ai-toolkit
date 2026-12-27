@@ -1,19 +1,36 @@
 # hooks
 
-Minimal, turn-scoped cross-harness hooks shipped directly by `ai-toolkit` (Python 3.9+ stdlib
-only, zero external dependencies). Optional Claude Code guards live in `../external.yaml` under
-`claude-code-hooks`; cross-harness prompt-injection and tool-authority rules live in `agent-security`.
+Two hooks for Claude Code, Codex and Antigravity (Python 3.9+, stdlib only). `install.sh` copies them with
+their shared `_harness_*.py` modules. Optional Claude Code guards live in `../external.yaml` under
+`claude-code-hooks`; prompt-injection and tool-authority rules live in `agent-security`.
 
-| module | layer / event | what it does | hosts |
-|---|---|---|---|
-| `_harness_common.py`, `_harness_git.py`, `_harness_shell.py` | Shared core (strictly acyclic 3-layer DAG) | Deployed alongside both hooks by `install.sh`: Layer 0 `_harness_common.py` (guard mode, `HOME`-isolated turn state in `~/.cache/ai-toolkit/guard-state`, JSONL `guard-warn.log`, ELOOP-safe paths, code-vs-docs classifiers, File Plan & `[DEC-NN]` parsers, 3-host transcript iterator); Layer 1 `_harness_git.py` (0-subprocess `read_git_head_fast`, `compute_core_digest`, current-turn `git status` code-state hashes, `AP-0010` `.harness/emergency/*.md` check); Layer 1 `_harness_shell.py` (linear quote/subshell/heredoc splitter, quote-aware redirect extraction, wrapper unwrapping, SQL comment/literal sanitizer, Rule 1 safety & standard shell write-target extraction). | Shared by `guard-check` & `claim-check` |
-| `guard-check/` | `PreToolUse` (3 hosts), `SessionStart` (Claude Code & Antigravity) | Fast turn-scoped guard (~50–200 ms depending on Python version), offline `version.json` core-digest lag check, and 1-line active-change/`handoff.md` HUD. Always hard-enforces Rule 1 global safety; in spec-managed repos (`specs/`, `openspec/`, `changes/`, monorepo sub-packages), enforces Turn-Start `[DEC-NN]` anti-self-sign-off (same-turn creation + check-off blocked), Tier 0 (1 non-structural prod file) vs Tier 1 (approved change + `spec_check.validate_change` + File Plan; `legacy_unscoped` drain-only changes remain guarded on structural boundaries), H1 living-spec protection (no direct edits with active changes; no direct deletes without `--retire`), and archive immutability (`--guard-mode warn` downgrades Rules 2 & 3 only). Pure docs, tests, and manifests/lockfiles are never blocked. Fails open. | Claude Code (`~/.claude/settings.json`), Antigravity (`~/.gemini/config/hooks.json`), Codex (`~/.codex/hooks.json`: PreToolUse only) |
-| `claim-check/` | `Stop` | Deterministic turn-state verification & in-process spec-completion gate: when **code** (never pure docs/markdown!) was edited in the current turn with no verifier after the last edit (or code mutated after verification), blocks by default unless the reply explicitly discloses `unverified` or ends with a `?` question; when a verifier ran and **failed**, allows honest failure reports by default and blocks only direct test-pass/readiness contradictions or bare unacknowledged completion claims; blocks unrefuted P0/P1 code-review reports; verifies living specs (`spec_check.audit_living`), spec indexes (`check_indexes.index_problems`), unretired deletions (legacy pre-`head_sha` receipts stay valid for backward compatibility), and pre-archive completeness **directly in-process (~5ms)** with zero `.git/` audit/index/archive receipt files and zero whole-session Git archaeology. Blocks at most once per stop; fails open. | Claude Code (`~/.claude/settings.json`), Antigravity (`~/.gemini/config/hooks.json`), Codex (`~/.codex/hooks.json`) |
+| hook | event | what it does |
+|---|---|---|
+| `guard-check/` | `PreToolUse` | Denies bulk `git add` / `commit -a`, force-pushing or deleting `main`/`master`, discarding the working tree (`reset --hard`, `checkout -- .`, `clean -f`, `stash drop`), `rm` on `/`, `~` or `.git`, `docker compose down -v`, `DROP`/`TRUNCATE`/unfiltered `DELETE`, and writes to `.env*` or private keys. |
+| | `SessionStart` (not Codex) | Names the active spec changes and any handoff file; says when the installed hooks lag their source repo. |
+| `claim-check/` | `Stop` | Blocks once when the turn contradicts the reply: repository code was edited and nothing ran after the last edit, yet the reply says it is done without saying `unverified`; the last test/build/lint command failed, yet the reply says the work is done or checks pass; or a `[DEC-NN]` decision was written and ticked in the same turn. |
 
-### Design Principles & Explicit Boundaries
-- **Turn-scoped, never whole-session Git archaeology**: hooks inspect ONLY the current user turn and current working-tree state — never replaying multi-hour session Git graphs, remote branch fetches, `git switch`, `git revert`, `git stash`, or worktree merge histories. That keeps latency flat (`<0.4s` on Python 3.15 even on 50-slice or 200-branch stress repos) and eliminates false deadlocks on everyday Git workflows.
-- **In-process disk verification over `.git/` audit/index receipts**: Stop invokes `spec_check.audit_living()` and `check_indexes.index_problems()` directly in-process (~5ms), while `spec_check.py` keeps only merge receipts with automatic `HOME` cache fallback (`~/.cache/ai-toolkit/spec-merge-receipts`, or `/tmp/toolkit-spec-merge-<uid>` if `HOME` is also read-only) when `.git` is read-only (Codex sandbox) or absent (non-Git repos).
-- **Code vs docs separation & deterministic verification**: editing Markdown, READMEs, specs, skills, or rules never triggers "must run tests" demands; on edited code, `claim-check` relies on deterministic turn tool state (no verifier run -> default block unless `unverified` or `?`; failed verifier -> allow failure reports, block direct `tests pass`/`ready to merge` contradictions or bare unacknowledged `Done.`) rather than open-ended English prose parsing.
-- **Honest scope (engineering discipline, NOT an OS sandbox)**: hooks guard everyday developer/LLM mistakes across structured tools (`Edit`, `Write`, `apply_patch`, MCP `apply_edits`/`run_checks`) and standard shell commands (`>`, `tee`, `sed -i`, `rm`, `mv`, `cp`, `git`, SQL CLIs, `docker compose down -v`). Adversarial obfuscation or deliberate bypasses (e.g., `python3 -c` covertly writing files outside tests, hex/eval shell encoding, obscure archive/copy tools targeting gitignored secrets) are intentionally NOT emulated in Python hooks — pair with **OS sandboxes, filesystem permissions, and Git branch protection** for adversarial isolation.
+## Limits
 
-Tests (zero external dependencies): `python3 toolkit/hooks/guard-check/test_guard_check.py && python3 toolkit/hooks/claim-check/test_claim_check.py` (also compatible with `pytest -q`).
+- Tripwires for everyday mistakes, not a sandbox. Encoded or deliberately hidden commands are out of
+  scope: use OS sandboxes, file permissions and branch protection.
+- `claim-check` asks whether anything ran, not whether it was the right check, and reads one
+  turn at a time: a false claim made in a later turn, a failure hidden without an `N failed` line, or a
+  passing lint run after a failing test gets through. The `verification` skill covers that.
+- Both fail open: if a hook breaks, work continues.
+- The spec workflow is not gated here. `spec_check.py` checks it only when run: sign-off
+  (`validate --require-signoff`), files outside the File Plan (`drift`), and unfinished tasks
+  (`merge --strict-drift`). Nothing checks a well-formed hand edit of a living spec, an edit inside
+  `changes/archive/`, a plain `mv` of an unfinished change into it, or code written with no change
+  package; look for those in review.
+
+## Adding a rule
+
+Replay it on real transcripts first and read what it blocks. In December 2026 the earlier, much larger
+version of these hooks was replayed on 2,382 real stops: it would have blocked 275, and none of the 60
+read by hand was a real unverified claim (deleted files, scratch scripts, tests piped to `tail`, plans
+such as "once tests pass"). The File Plan and living-spec gates had fired about 25 times with
+no clear benefit. The safety rules held up and were kept. A
+rule that cannot show a real catch does not belong here.
+
+Tests: `python3 toolkit/hooks/guard-check/test_guard_check.py && python3 toolkit/hooks/claim-check/test_claim_check.py`

@@ -15,7 +15,7 @@ mkdir -p "$OUT/telemetry" "$OUT/screenshots"
 
 Always pass `--output "$OUT/test-results"` to Playwright **and** ensure these entries exist in
 `.gitignore` or `.git/info/exclude` before running (otherwise Playwright's default
-`test-results/.last-run.json` can dirty `git status` and trigger Tier 0 / `spec_check.py drift`):
+`test-results/.last-run.json` can dirty `git status` and show up in `spec_check.py drift`):
 
 ```gitignore
 /qa-artifacts/

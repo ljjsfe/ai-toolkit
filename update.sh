@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Pull the latest toolkit and reinstall everything, including external components.
-#   ./update.sh [claude|codex|agy|both|all] [--replace-legacy] [--no-external] [--guard-mode warn|enforce] [--yes]   (default: all)
+#   ./update.sh [claude|codex|agy|both|all] [--replace-legacy] [--no-external] [--yes]   (default: all)
 # Externals install their latest release. Before installing, this lists what each one changed
 # since the last update (needs an authenticated `gh`) and asks to continue; --yes skips the
 # question. Read release notes that change behaviour: a release can contradict a toolkit rule,
