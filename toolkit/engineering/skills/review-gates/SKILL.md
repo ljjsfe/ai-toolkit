@@ -5,7 +5,7 @@ description: >-
   weakened gates and history regressions, with P0/P1s independently refuted and rounds capped. In
   Claude Code, pair it with the built-in /code-review. Security audits: app-security; design/plan
   reviews: system-design.
-version: 2.0.0
+version: 2.1.0
 sources:
   - upstream/compound-engineering-plugin/skills/ce-code-review/references/{action-class-rubric.md,subagent-template.md} (MIT) — P0–P3; check callers, guards and framework defaults [port "data loss, security hole" "framework defaults"]
   - upstream/compound-engineering-plugin/skills/ce-code-review/references/personas/* (MIT) — per-lens checklists (correctness sentinel and lifecycle-writer checks, reliability timeouts, retries and error-path leaks), anchored 25/50/75/100 confidence, per-persona do-not-flag lists [port "Sentinel meaning changes" "Every writer of a lifecycle state" "Deleted-but-referenced files" "Swallowed errors" "Leaks on error paths" "Retry storms" "Anchored confidence" "Do-not-flag list"]
@@ -20,6 +20,7 @@ sources:
   - upstream/google-elephant-goldfish-model (Apache-2.0, https://github.com/google/elephant-goldfish-model) — verifying declared file-plan paths against the diff and four-state finding resolution with ESCALATE for unwritten conventions [port "file-plan paths" "contest | propose fix | decline | escalate"]
   - authored for this toolkit (toolkit policy) — Pass 3 history lens (blame, earlier pull requests, invariant comments); the upstream command dropped its history agents in its 2026-10-26 rewrite [port "earlier pull requests touching these files"]
   - '"How the Claude Code team does code review", https://claude.dev/blog/solving-code-review-at-anthropic/ (read 2026-12-27) — three-round cap, diff-only re-review, no repeated findings, REVIEW.md as owner-written review rules [port "stop after the third round" "read only what changed since" "never repost a finding" "`REVIEW.md`, rules directories"]'
+  - authored for this toolkit (post-mortem hardening) — cross-slice recurrence breaker, open-domain LLM P1 calibration, dead-path retirement and capability-grouped tests [port "cross-slice recurrence breaker" "open-domain llm / nl calibration" "dead-path retirement"]
 ---
 
 # Review Gates
@@ -101,6 +102,13 @@ file's `file:line` — the spec or doc should change in the same PR. P2 at most,
 spec or doc is a public API contract. If no such doc exists, there is no finding.
 Report as `MISSING: <what> — <why it matters>`, citing the requirement or rule it comes from.
 
+Structural-debt checks in Pass 2:
+- **Dead-path retirement:** when a new architecture or pipeline supersedes an old one, deleting
+  the superseded code is mandatory in the same slice or the immediately following contract
+  slice; flag orphaned legacy pipelines as `MISSING:` debt.
+- **Capability-grouped tests:** reject stacking test files by slice or audit round
+  (`test_s9..test_s29`); merge regressions into the owning capability suite.
+
 Scope creep is the other half of the spec axis: when the change package declares `[Create|Modify|Delete]`
 file-plan paths, verify every diff path against that list first (catching undeclared `UNASKED` edits
 and avoiding false positives on planned deletions/creations). Report each hunk no requirement serves,
@@ -131,6 +139,11 @@ An agent fixes every finding it is handed, so each extra round costs a commit an
   otherwise it goes in the appendix.
 - Stop after the third round. List what is still open and ask the author to reconsider the
   approach (`design-discussion`): repeated findings in one area point at the design.
+- **Cross-slice recurrence breaker:** check `git log` across recent slices/PRs — a new slice or
+  session does not reset the counter. When three consecutive slices/PRs patch the same defect
+  class in one core module (or keep stacking patches onto an already-bloated file), forbid
+  opening a fourth patch slice and halt to revisit the architecture or run a subtractive
+  refactor.
 
 ## Severity and confidence
 
@@ -140,6 +153,12 @@ An agent fixes every finding it is handed, so each extra round costs a commit an
 | P1 | wrong behaviour users will hit |
 | P2 | maintainability or edge case with a real but unlikely failure |
 | P3 | nit — omit unless asked |
+
+**Open-domain LLM / NL calibration:** for probabilistic natural-language agents, P0/P1 is
+strictly limited to safety/security breaches, factual/hallucinated data errors, core happy-path
+failures, or explicit contract/schema violations. Once the frozen blind eval set meets its
+pre-registered threshold, newly invented long-tail paraphrases are P2 / eval backlog and must
+not indefinitely block real-environment verification.
 
 P0/P1 must include the snippet, the failure walked end to end, and why existing guards (types,
 validation, framework defaults) do not prevent it. Cannot produce all three → demote or drop.

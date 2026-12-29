@@ -4,7 +4,7 @@ description: >-
   Build test-first in thin vertical slices: agree public seams first, go red-before-green one
   slice at a time, mock only system boundaries, and slice plans or specs into tickets with real
   blocking edges. Un-reproduced bugs: debugging; behavioral contracts: spec; diff review: review-gates.
-version: 1.2.2
+version: 1.3.0
 sources:
   - upstream/mattpocock-skills/skills/engineering/tdd (MIT, commit 5beb35b) — tests at agreed seams, implementation-coupled and tautological tests, horizontal slicing as an anti-pattern, mock only at system boundaries, no refactoring mid-cycle [port "agree the seams first" "implementation-coupled" "mock only at system boundaries" "no refactoring mid-cycle"]
   - upstream/mattpocock-skills/skills/engineering/to-tickets (MIT, commit 5beb35b) — tracer-bullet vertical slices, blocking edges and the frontier, expand–contract sequencing for wide refactors, no file paths in tickets [port "form the frontier" "expand, migrate, contract" "describe behaviour, not file paths"]
@@ -13,6 +13,7 @@ sources:
   - upstream/trailofbits-skills/plugins/property-based-testing (CC BY-SA 4.0 — ideas only, no wording) — property catalogue ordered by strength; vacuous properties through over-filtering; generator design [port "Catalogue, weakest to strongest" "Vacuous through over-filtering" "Build valid inputs directly" "Generator design"]
   - upstream/mattpocock-skills/skills/engineering/diagnosing-bugs (MIT, commit f3fc563) — prove a forced mutation landed by diffing against a pristine copy [port "diff it against an untouched copy"]
   - authored for this toolkit from a stated need (green suites that test nothing) — a test never seen red is not evidence [port "never seen red"]
+  - authored for this toolkit (post-mortem hardening) — early real-boundary tracer bullet on AI/cloud projects and capability-grouped test layout [port "real-boundary tracer bullet" "slice-numbered sprawl"]
 ---
 
 # Test-Driven Development
@@ -74,6 +75,11 @@ Scale it to the change: a small change is one slice, and its seams are stated, n
   still runs fast and deterministically, and prefer existing seams to new ones.
 - Mock only at system boundaries: external APIs, time and randomness; a database or file system
   only when a real test instance is impractical. Never mock your own modules.
+- **Real-boundary tracer bullet (AI, cloud and wire protocols):** never run an entire
+  multi-slice build on fakes/mocks and defer real integration to the end. As soon as the first
+  thin vertical path runs (Slice 1–2), run one live probe against the real model, real key
+  protocol (auth/signature/CLI) and minimal real target environment to pin real contracts and
+  latency while keeping unit/CI suites mocked for speed.
 - Make boundaries easy to fake: pass the dependency in rather than constructing it inside, and
   give each external operation its own function rather than one generic fetcher.
 - For a bug, turn the reproduction from `debugging` into the first red test at an agreed seam.
@@ -98,6 +104,7 @@ Scale it to the change: a small change is one slice, and its seams are stated, n
 | mock drift | a boundary mock returns, raises, or writes behaviour the real dependency never would | derive mock behaviour from an independent source of truth (recorded response, official schema/types, or a contract test) |
 | vacuous property | a generated-input test whose filters discard most or all inputs, or that restates the implementation | generate valid inputs directly; read `references/properties.md` and assert one of its rules |
 | bloated / redundant | duplicates existing coverage with heavy fixtures or slow repeated setup that stalls parallel worktree suites | prune overlapping cases; keep fast, high-signal seam tests covering distinct behaviours |
+| slice-numbered sprawl | stacks `test_s9..test_s29` files by slice or audit round instead of capability | organise tests by capability/module and merge new regressions into the owning suite |
 
 ## Output
 

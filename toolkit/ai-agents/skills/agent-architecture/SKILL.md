@@ -5,7 +5,7 @@ description: >-
   topology, append-only state, tool surface, context/cache pipeline, stop conditions, and human
   gates. Not for dispatching subagents in this session (use agent-orchestration); pair with
   agent-security once tools or credentials are involved.
-version: 1.2.0
+version: 1.3.0
 sources:
   - upstream/humanlayer-12-factor-agents/content/factor-{05-unify-execution-state,07-contact-humans-with-tools,09-compact-errors}.md (prose CC BY-SA 4.0 — ideas only, no wording) — unified event-log state, human contact as a tool call, compact errors with a ceiling [port "one append-only event log is the state" "human gate that is a tool call" "consecutive-error ceiling"]
   - upstream/muratcankoylan-agent-skills-for-context-engineering/skills/{multi-agent-patterns,tool-design,context-optimization,context-compression,self-managed-context,filesystem-context,long-horizon-prompting,harness-engineering} (MIT) — fan-out caps, verbatim pass-through, few general tools, cache-aware ordering, staged reduction, files for large outputs, persistence paired with verification, harness surfaces [port "cap fan-out at about 3–5 workers" "do not let the supervisor paraphrase" "a few general primitives" "order the prompt from stable to volatile" "an edit is priced by its tail" "reduce in stages" "large outputs go to files" "pair persistence with verification" "harness surfaces"]
@@ -13,6 +13,7 @@ sources:
   - upstream/everything-claude-code/skills/agent-architecture-audit (MIT) — the full 12-layer stack (incl. distillation, active recall, hidden repair loops, stale persistence), ready rg anti-pattern queries, per-finding symptom / mechanism / evidence / confidence, code-first fix order, severity model and report schema [port "falsify each wrapper layer before blaming the model" "hidden repair loops" "stale persistence" "Ready anti-pattern queries" "symptom, mechanism, source layer, root cause, evidence" "Fix in code before touching prompt wording" "Fix order — code first, prompt last" "primary_failure_mode" "Severity model"]
   - upstream/oh-my-claudecode/skills/autopilot/SKILL.md (MIT) — AFK assumption protocol for unattended runs (assumptions with basis and reversibility, hard-to-reverse guesses parked, report led by veto-ranked assumptions) [port "when no human can be reached" "statement, basis, reversibility" "build only its reversible direction" "ranked by how likely the returning"]
   - authored for this toolkit — agent system architecture [idea]
+  - authored for this toolkit (post-mortem hardening) — code vs. LLM semantic boundary, strict typed tool schemas without untyped dicts, and early real-boundary tracer bullet [port "never build Python regex wordlists" "never untyped" "real-boundary tracer bullet"]
 ---
 
 # Agent Architecture
@@ -50,6 +51,12 @@ is not a reason: a planner persona and a coder persona can share one context.
 For large volumes of templated text, parse with code first, score each parse's confidence,
 and send only the low-confidence items to the cheapest model that handles them.
 
+**Code vs. LLM boundary:** code owns hard invariants, permissions, state transactions,
+structured filtering, numeric comparisons and deterministic rendering. Open-ended
+natural-language intent, paraphrase/synonym resolution and entity/metric classification belong
+to the model's typed tool schema or closed enum — never build Python regex wordlists or
+denylists to parse free-form user prose.
+
 ## Step 2 — Topology and handoffs
 
 - **Subagents isolate context; they do not reproduce an org chart.**
@@ -66,6 +73,9 @@ and send only the low-confidence items to the cheapest model that handles them.
 
 - With a strong model, a few general primitives (shell, SQL, HTTP) often beat many narrow
   tools. Use narrow tools where you need a safety boundary, not for convenience.
+- **Keep tool schemas strictly typed:** define explicit fields and closed enums — never untyped
+  `dict[str, Any]` or open `object` blobs, which defeat constrained decoding and trigger schema
+  compilation or decode-time timeouts.
 - Repeated identical tool errors count toward the error ceiling.
 - **Mark every destructive tool** and design it to `agent-security`'s rules (exact
   identifiers, dry run, human gate). When packaging tools as an MCP server, see optional
@@ -126,7 +136,9 @@ Produce a design note before code, with one line or a short table for each:
 goal and success check · one agent or several, and why · topology and fan-out · handoff schemas ·
 tool list with destructive tools marked · state/event log shape · context budget and reduction
 stages · model per role and the expected cost per task · stop conditions · human gates ·
-harness surfaces · how it will be evaluated (see `agent-evals`).
+harness surfaces · early real-boundary tracer bullet (live model, real auth/protocol and p95
+latency probe at Slice 1–2 before scaling offline eval loops) · how it will be evaluated (see
+`agent-evals`).
 
 ## Review mode — an existing agent misbehaves
 
@@ -150,8 +162,9 @@ blaming the model:
 
 Each finding states symptom, mechanism, source layer, root cause, evidence (`file:line` or
 trace row) and confidence 0.0–1.0, with a severity of critical / high / medium / low. Fix in
-code before touching prompt wording. Fix the first layer that fails, then re-check from that
-layer down.
+code before touching prompt wording (for wrapper, plumbing and contract bugs — never by bolting
+regex patches onto open-ended natural language). Fix the first layer that fails, then re-check
+from that layer down.
 
 Read `references/review-audit.md` when running a full audit: ready `rg` anti-pattern queries,
 the severity model, the code-first fix order and the JSON report schema.

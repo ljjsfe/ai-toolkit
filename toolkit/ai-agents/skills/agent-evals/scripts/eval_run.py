@@ -333,15 +333,20 @@ def apply_checks(checks: list[dict], ws: Path, arm_stdout: str, env: dict, timeo
 
 
 def score_judge(judge: dict, raw_stdout: str) -> dict:
-    """Parse the judge's JSON and compute the weighted score. Rejects scores with no justification."""
+    """Parse the judge's JSON and compute the weighted score. Rejects skipped stubs and missing justifications."""
     lo, hi = judge.get("scale", [1, 5])
     try:
         data = json.loads(raw_stdout)
-        crits = data["criteria"]
-        if not isinstance(crits, dict):
+        if not isinstance(data, dict):
             raise TypeError
-    except (json.JSONDecodeError, KeyError, TypeError):
-        return {"ok": False, "error": "judge output is not {\"criteria\": {...}} JSON"}
+    except (json.JSONDecodeError, TypeError):
+        return {"ok": False, "passed": False, "error": "judge output is not {\"criteria\": {...}} JSON"}
+    status = str(data.get("status") or "").strip().lower()
+    if data.get("skipped") is True or status in ("skipped", "offline", "unavailable"):
+        return {"ok": False, "skipped": True, "passed": False, "error": f"judge reported {status or 'skipped'}"}
+    crits = data.get("criteria")
+    if not isinstance(crits, dict):
+        return {"ok": False, "passed": False, "error": "judge output is not {\"criteria\": {...}} JSON"}
     total = weight_sum = 0.0
     per = {}
     for crit in judge["rubric"]:

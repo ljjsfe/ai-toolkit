@@ -5,7 +5,7 @@ description: >-
   deterministic checks, artifact-based live grading, and piloted spend caps. Use for LLM/agent
   benchmarks and regression suites; not for product A/B experiments (use experiment-readout) or
   one-change completion checks (use verification).
-version: 1.5.0
+version: 1.6.0
 sources:
   - upstream/everything-claude-code/skills/{eval-harness,agent-eval,gan-style-harness} (MIT) — pass@k and pass^k, worktree per run, cost per run [port "pass^k — all k tries succeed" "a git worktree per run" "record tokens and cost per run"]
   - upstream/everything-claude-code/{skills/agent-eval,skills/gan-style-harness,scripts/eval-harness.js} (MIT) — YAML task and judge schema, a runner, a results layout, weighted rubric with an iterate-to-threshold loop [port "Use the runner instead of ad-hoc scripts" "Results layout" "Judge contract" "Iterate to a threshold, not forever" "Iterate-to-threshold loop" "Σ(weight × score) / Σ(weight)" "pass_hat_k (chance all k pass)"]
@@ -19,6 +19,7 @@ sources:
   - upstream/compound-engineering-plugin/docs (MIT) — blinded arms, small-n paired evals [port "blind the grader" "small n is directional"]
   - upstream/compound-engineering-plugin/docs/solutions/skill-design/callee-skill-evals-need-caller-shaped-tasks.md (MIT) — caller-shaped tasks, overreach grading, pre-existing items in touched files [port "tested the way it is called" "grade overreach" "put pre-existing items inside the files"]
   - upstream/google-research-harness2 (Apache-2.0, https://github.com/google-research/harness2) — Propose-Probe-Compose behavioral trajectory probes and contrastive paired arm comparison [port "behavioral trajectory probes" "eval_run.py compare"]
+  - authored for this toolkit (post-mortem hardening) — fail-closed offline judge stubs, automated prompt/holdout zero-overlap check, and production composition-root eval execution [port "never a fake-green pass" "automated zero-overlap check" "production entrypoint"]
 ---
 
 # Agent Evals
@@ -36,12 +37,16 @@ run anything.
    a run whose grader files changed but cannot stop reads or tampering inside the workspace;
    real isolation needs a sandbox or a separate OS user.
 3. **Every eval has at least one deterministic check** — tests pass, exact match, schema
-   validates, file exists, command exits 0. LLM judges add to it; they never replace it.
+   validates, file exists, command exits 0. LLM judges add to it; they never replace it. An
+   offline, unavailable or skipped judge/stub must emit `passed: false` / `status: skipped` —
+   never a fake-green pass.
 4. **Generator and evaluator are separate contexts.** The evaluator critiques; it never
    proposes a fix and then grades it.
 5. **Live behaviour is graded from artifacts, not narration.** If the behaviour is dispatching
    subagents, calling tools or mutating state, run it for real and grade the logs, diffs and
-   files, not what the model says it *would* do.
+   files, not what the model says it *would* do. Run evals through the production entrypoint
+   (composition root with real prompt, tools and middleware), never by bypassing the agent to
+   call an internal class directly.
 
 ## Step 1 — Pick the metric to fit the decision
 
@@ -60,7 +65,8 @@ that step.
 - **Add hard negatives** — inputs that look like they should trigger the behaviour but should not.
 - **Hold some cases out.** Anything used to tune the change is not evidence that it worked.
   Draw the split at random (stratified by category), never by baseline score: cases picked
-  for failing improve on re-run by chance.
+  for failing improve on re-run by chance. Run an automated zero-overlap check confirming no
+  held-out case or paraphrase appears in system prompts, few-shot examples or tool descriptions.
 - **Reference answers never come from a model under comparison**; gold taken from one arm's
   outputs rewards imitating that arm.
 - Read `references/case-design.md` when testing a tool server's question answering (questions

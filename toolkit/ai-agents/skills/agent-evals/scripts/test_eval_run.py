@@ -114,6 +114,15 @@ class MetricTests(unittest.TestCase):
             "a": {"justification": "x", "score": 80}, "b": {"justification": "y", "score": 4}}}))
         self.assertFalse(off["ok"])
         self.assertFalse(eval_run.score_judge(judge, "not json")["ok"])
+        for stub_payload in (
+            {"status": "skipped"},
+            {"status": "offline", "criteria": {"a": {"justification": "stub", "score": 10}, "b": {"justification": "stub", "score": 10}}},
+            {"skipped": True, "passed": True, "criteria": {"a": {"justification": "stub", "score": 10}, "b": {"justification": "stub", "score": 10}}},
+        ):
+            sk = eval_run.score_judge(judge, json.dumps(stub_payload))
+            self.assertFalse(sk["ok"], stub_payload)
+            self.assertFalse(sk["passed"], stub_payload)
+            self.assertTrue(sk.get("skipped"), stub_payload)
 
 
 class RunTests(Base):
