@@ -5,7 +5,7 @@ description: >-
   rules) across Claude Code, Codex, and Antigravity, or harvest post-delivery lessons through a
   user gate. Keep only non-inferable verified rules; for security vetting of cloned repo configs
   use agent-security.
-version: 1.7.0
+version: 1.8.0
 sources:
   - upstream/villetakanen-asdlc-io/src/content/practices/agents-md-spec.md, src/content/recipes/write-agents-md.md (MIT) — enforcement ladder, corrective lines as friction, init output as candidates [port "walk down this ladder" "treat corrections as friction" "treat every line as a candidate"]
   - upstream/claude-plugins-official/plugins/claude-md-management (Apache-2.0) — command and path currency check; generic and one-off cut tests [port "every command in it runs" "advice any competent engineer"]
@@ -18,6 +18,7 @@ sources:
   - authored for this toolkit from a stated need (an internal spec-driven workflow reviewed 2026-10-30) — harvest after delivery, a human gate before any writeback, route each lesson to the place that owns it [port "harvest after delivery" "write nothing before that"]
   - 'Gloaguen et al., "Evaluating AGENTS.md: Are Repository-Level Context Files Helpful for Coding Agents?" (2026), https://arxiv.org/abs/2602.11988 — context files cost over 20% more without general gains; overviews unhelpful [port "gloaguen et al. 2026"]'
   - 'authored for this toolkit (anti-poisoning lesson lifecycle) — optional code-anchored origin tag and retirement of stale or redesigned text lessons [port "origin: <path>::<stage>" "retire stale text lessons"]'
+  - authored for this toolkit (inspired by Lauren Tan / @poteto's three elemental skills) — conflict-resolving project principles and measurable project-goals scoreboard in repo instructions [port "when <A> conflicts with <B>, choose <A>" "project-goals scoreboard"]
 ---
 
 # Agent Instructions
@@ -69,6 +70,13 @@ list skills itself, which skill to use when.
   agent can see ("before commit or handoff", never "after each edit" or "at session end"); if
   some change kinds never yield anything for it, list them as exclusions, taken from that skill's
   scope (a docs reviewer must not skip docs). Cheap or always-relevant skills need neither.
+- **Conflict-resolving principles:** never write generic platitudes ("prioritise quality"). State
+  project-wide trade-offs as `When <A> conflicts with <B>, choose <A> because <reason>` so
+  autonomous agents settle routine dilemmas without interrupting the user.
+- **Project-goals scoreboard:** for long-running or multi-slice repos, keep a compact table
+  (inline or via a one-line pointer to `docs/project-goals.md`) listing each key metric, its
+  current measured baseline, target threshold, non-regression guardrail, and stop-and-ship gate
+  (once the target holds, stop offline polishing and advance to the next stage).
 
 ## 4. Treat corrections as friction
 

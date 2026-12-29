@@ -5,7 +5,7 @@ description: >-
   cost, failure domains), or review an existing technical design/plan without inventing findings.
   Not for unsettled framing (design-discussion), behavioral specs (spec), agent loops
   (agent-architecture), or diffs (review-gates).
-version: 1.4.0
+version: 1.5.0
 sources:
   - upstream/jeffallan-claude-skills/plugin/skills/architecture-designer/references/nfr-checklist.md (MIT) — numeric non-functional requirements before design; RPO and RTO as separate targets [port "numbers before boxes" "resilience as three numbers"]
   - upstream/everything-claude-code/skills/redis-patterns (MIT) — cache stampede named with a concrete fix [port "cache stampede when a hot key expires"]
@@ -17,6 +17,7 @@ sources:
   - upstream/optimnow-cloud-finops-skills (CC BY-SA 4.0 — ideas only, no wording) — find waste from billing data per resource type [port "start from the billing export"]
   - upstream/google-elephant-goldfish-model (Apache-2.0, https://github.com/google/elephant-goldfish-model) — anti-false-compromise architectural inversion check with secondary operational cost [port "no false compromise detected"]
   - authored for this toolkit from a stated need (capacity, unit-cost estimation, and optional backend architecture principles) — estimation worksheet, hot-spot checklist, and on-demand backend AP reference pack [port "daily requests ÷ 86,400" "failure domains" "backend-architecture-principles.md"]
+  - authored for this toolkit (inspired by Lauren Tan / @poteto's empirical-research skill) — empirical micro-probe for load-bearing latency, quota or model-capability assumptions before sizing [port "empirical micro-probe"]
 ---
 
 # System Design
@@ -37,7 +38,9 @@ section at the end.
 3. **Cost is a design output.** Produce cost per request (or per user, per tenant) and per
    month at today's load and at the growth target, before recommending the design.
 4. **Unknown numbers are assumptions, written as such,** with the value used and what would
-   change if it is off by 10×.
+   change if it is off by 10×. Where a 10× miss would flip the architecture (cold-start or tail
+   latency, LLM token/tool behaviour, provider quota), run a cheap **empirical micro-probe** to
+   measure the real number before locking the boxes.
 
 ## Step 1 — Estimate (show the arithmetic)
 

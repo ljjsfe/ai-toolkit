@@ -4,7 +4,7 @@ description: >-
   Hold an open-ended design conversation before planning: one question + guess per turn, frame goal
   and constraints before proposing, 2–3 distinct mechanisms, and a live decision log. Trigger on
   "discuss the design", 讨论方案/聊设计; once settled use system-design, spec, or agent-architecture.
-version: 1.4.0
+version: 1.5.0
 sources:
   - upstream/superpowers/skills/brainstorming (MIT) — think wide privately, nothing built before approval [port "generate several privately" "nothing gets built during the discussion"]
   - upstream/superpowers/skills/brainstorming/{SKILL.md,builder-check-prompt.md} (MIT) — design played back in short chunks each ending with a what-is-missing question; builder check as a required subagent pass with a prompt and three-pile triage; sizing and splitting the work [port "end the chunk by asking what is wrong or missing" "dispatch a fresh subagent" "minor, my call" "say how big the work is" "several independent designs"]
@@ -19,6 +19,7 @@ sources:
   - upstream/gstack/office-hours (MIT) — landscape search before proposing; premises the user must explicitly agree to [port "search generic category terms" "where the conventional approach is wrong" "agree or disagree with each"]
   - upstream/janestreet-agent-skills/socratic-tutor/SKILL.md (MIT, https://github.com/janestreet/agent_skills) — ambiguous-intent confirmation guard before starting a multi-turn loop; never project unstated constraints onto the user's answer [port "ask in one sentence before starting the loop" "never attribute to the user a constraint"]
   - upstream/google-elephant-goldfish-model (Apache-2.0, https://github.com/google/elephant-goldfish-model) — width-limited 3-level BFS codebase probe, dual-heading amnesiac goldfish cold-read restatement, and anti-false-compromise architectural inversion check [port "3-level width-limited bfs" "what this proposes" "how the existing system works, per this document" "no false compromise detected"]
+  - authored for this toolkit (inspired by Lauren Tan / @poteto's empirical-research skill) — pre-design empirical probe before settling load-bearing technical assumptions [port "pre-design empirical probe"]
 ---
 
 # Design Discussion
@@ -94,7 +95,11 @@ without reference to this system. For each give: the mechanism in two sentences,
 best at, what it costs, and the bet it makes. Before settling, run an **anti-false-compromise
 check**: if two binding constraints appear mutually exclusive, test whether an architectural
 inversion satisfies both and state its secondary operational cost; if no tension hides a false
-compromise, state `No false compromise detected`. Then recommend one, tied to the stated test for
+compromise, state `No false compromise detected`. When an approach rests on an unverified load-bearing
+assumption about model capability, tail latency, quota limits or unfamiliar framework behaviour,
+run a small **pre-design empirical probe** (a short benchmark, live API call or minimal
+prototype) to falsify it before committing the design rather than debating on paper. Then
+recommend one, tied to the stated test for
 "good", with anything larger than the goal needs offered as an option rather than the default.
 
 ## Step 4 — Play back, run the log and converge
