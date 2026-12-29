@@ -104,7 +104,7 @@ Scale it to the change: a small change is one slice, and its seams are stated, n
 | mock drift | a boundary mock returns, raises, or writes behaviour the real dependency never would | derive mock behaviour from an independent source of truth (recorded response, official schema/types, or a contract test) |
 | vacuous property | a generated-input test whose filters discard most or all inputs, or that restates the implementation | generate valid inputs directly; read `references/properties.md` and assert one of its rules |
 | bloated / redundant | duplicates existing coverage with heavy fixtures or slow repeated setup that stalls parallel worktree suites | prune overlapping cases; keep fast, high-signal seam tests covering distinct behaviours |
-| slice-numbered sprawl | stacks `test_s9..test_s29` files by slice or audit round instead of capability | organise tests by capability/module and merge new regressions into the owning suite |
+| slice-numbered sprawl | stacks test files by slice or audit round instead of capability | organise tests by capability/module and merge new regressions into the owning suite |
 
 ## Output
 

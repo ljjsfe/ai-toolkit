@@ -106,8 +106,8 @@ Structural-debt checks in Pass 2:
 - **Dead-path retirement:** when a new architecture or pipeline supersedes an old one, deleting
   the superseded code is mandatory in the same slice or the immediately following contract
   slice; flag orphaned legacy pipelines as `MISSING:` debt.
-- **Capability-grouped tests:** reject stacking test files by slice or audit round
-  (`test_s9..test_s29`); merge regressions into the owning capability suite.
+- **Capability-grouped tests:** reject stacking test files by slice or audit round;
+  merge regressions into the owning capability suite.
 
 Scope creep is the other half of the spec axis: when the change package declares `[Create|Modify|Delete]`
 file-plan paths, verify every diff path against that list first (catching undeclared `UNASKED` edits
