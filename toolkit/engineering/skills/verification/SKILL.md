@@ -18,7 +18,7 @@ sources:
   - authored for this toolkit (anti-patch-loop triage) — group recurring or batch findings by earliest failure origin before fixing [port "group them by earliest failure"]
   - authored for this toolkit (bulk-data and rule-engine verification) — full real-dataset old-vs-new diff checked by an implementation-independent oracle [port "full real-dataset old-vs-new output diff" "independent of the implementation under test"]
   - authored for this toolkit (cross-layer runtime wiring) — trace real composition-root entrypoints, IaC/cloud APIs, and realistic-scale cold start beyond mocked unit tests [port "composition-root wiring check" "real runtime entrypoint"]
-  - authored for this toolkit (post-mortem hardening) — cross-slice git-log recurrence breaker so new slices or sessions cannot reset the three-strike limit [port "new slice or fresh session does not reset"]
+  - authored for this toolkit (post-mortem hardening) — cross-slice git-log recurrence reference to review-gates [port "cross-slice recurrence breaker"]
 ---
 
 # Verification
@@ -76,10 +76,8 @@ requirement is met:
 3. Fix and recheck at most three times. When a pass surfaces multiple findings, group them by
    earliest failure (`origin: <path>::<stage>`) per `debugging` rather than stacking symptom
    patches; on the third recurrence of the same origin or if items remain open after the third
-   pass, stop and report or escalate to `design-discussion`. Check `git log` across recent
-   slices/PRs too — a new slice or fresh session does not reset the counter: three consecutive
-   slices patching the same defect class in one core module blocks a fourth patch slice until
-   the architecture or a subtractive refactor is settled.
+   pass, stop and report or escalate to `design-discussion`. Cross-slice recurrence across
+   `git log` follows `review-gates`' cross-slice recurrence breaker.
 
 Say "ready" only when every item is covered or not applicable and no finding is open; otherwise
 name each open item. When verifying a `spec` change package (or auditing a living spec against

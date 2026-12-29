@@ -140,10 +140,11 @@ An agent fixes every finding it is handed, so each extra round costs a commit an
 - Stop after the third round. List what is still open and ask the author to reconsider the
   approach (`design-discussion`): repeated findings in one area point at the design.
 - **Cross-slice recurrence breaker:** check `git log` across recent slices/PRs — a new slice or
-  session does not reset the counter. When three consecutive slices/PRs patch the same defect
-  class in one core module (or keep stacking patches onto an already-bloated file), forbid
-  opening a fourth patch slice and halt to revisit the architecture or run a subtractive
-  refactor.
+  session does not reset the counter. When three consecutive slices/PRs patch the same root
+  cause in one module, pause and escalate to the user instead of silently opening a fourth
+  patch slice. Regressions, security/data-loss fixes, and live-incident mitigations are exempt,
+  scoped strictly to restoring prior behaviour or containing the incident without stacking new
+  special cases. Resume once the user settles the direction or explicitly approves continuing.
 
 ## Severity and confidence
 
