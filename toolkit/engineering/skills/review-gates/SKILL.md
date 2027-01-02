@@ -1,11 +1,10 @@
 ---
 name: review-gates
 description: >-
-  Review a diff, PR, or branch for what a bug hunt misses: missing requirements, unasked changes,
-  weakened gates and history regressions, with P0/P1s independently refuted and rounds capped. In
-  Claude Code, pair it with the built-in /code-review. Security audits: app-security; design/plan
-  reviews: system-design.
-version: 2.1.0
+  Review diffs/PRs/branches for missing requirements, unasked changes, weakened gates, history
+  regressions, and tech-debt sweeps, with P0/P1 refutation and capped rounds. Pair with
+  /code-review in Claude Code. Security: app-security; designs: system-design.
+version: 2.2.0
 sources:
   - upstream/compound-engineering-plugin/skills/ce-code-review/references/{action-class-rubric.md,subagent-template.md} (MIT) — P0–P3; check callers, guards and framework defaults [port "data loss, security hole" "framework defaults"]
   - upstream/compound-engineering-plugin/skills/ce-code-review/references/personas/* (MIT) — per-lens checklists (correctness sentinel and lifecycle-writer checks, reliability timeouts, retries and error-path leaks), anchored 25/50/75/100 confidence, per-persona do-not-flag lists [port "Sentinel meaning changes" "Every writer of a lifecycle state" "Deleted-but-referenced files" "Swallowed errors" "Leaks on error paths" "Retry storms" "Anchored confidence" "Do-not-flag list"]
@@ -21,6 +20,7 @@ sources:
   - authored for this toolkit (toolkit policy) — Pass 3 history lens (blame, earlier pull requests, invariant comments); the upstream command dropped its history agents in its 2026-10-26 rewrite [port "earlier pull requests touching these files"]
   - '"How the Claude Code team does code review", https://claude.dev/blog/solving-code-review-at-anthropic/ (read 2026-12-27) — three-round cap, diff-only re-review, no repeated findings, REVIEW.md as owner-written review rules [port "stop after the third round" "read only what changed since" "never repost a finding" "`REVIEW.md`, rules directories"]'
   - authored for this toolkit (post-mortem hardening) — cross-slice recurrence breaker, open-domain LLM P1 calibration, dead-path retirement and capability-grouped tests [port "cross-slice recurrence breaker" "open-domain llm / nl calibration" "dead-path retirement"]
+  - authored for this toolkit (async delivery verdict, tech-debt anti-churn & optional HTML reports) — machine-checkable PR Verdict footer, Sweeper tech-debt audit with "Looks suspicious, actually fine" anti-churn section, and optional standalone HTML review reports for >100-line visual comparisons [port "reviewed with cross-review" "looks suspicious, actually fine" "optional standalone html"]
 ---
 
 # Review Gates
@@ -173,6 +173,13 @@ The repo's own conventions override any generic style rule; a design smell is a 
 never a hard violation. Where the repo is silent, read the smell vocabulary and fixes at the end
 of `references/lenses.md` and use them, labelled "possible <smell>".
 
+## Periodic tech-debt sweeps (Sweeper)
+
+When running a scheduled or explicit tech-debt sweep outside a single PR:
+- Cite exact `file:line` and concrete maintenance or failure cost for every proposed cleanup.
+- Always include a **"Looks suspicious, actually fine"** section listing tricky-looking code
+  you inspected and intentionally left untouched (with why), preventing checklist-driven churn.
+
 ## Output
 
 ```
@@ -184,3 +191,11 @@ Unasked:               UNASKED: changes no requirement or description covers
 Gate changes:          each test / CI / config change and whether it is justified
 Appendix:              low-confidence observations, clearly labelled
 ```
+
+For async `full-stop` PRs (`agent-orchestration`), append a structured verdict summary line:
+`Reviewed with cross-review (<model-A> -> <model-B>, rounds: N/3) · verdict: <approved|blocked>`
+(or `fresh-context (<model>, rounds: N/3)` when only one model family is available).
+
+For >100-line reviews or audits involving wide tables, multi-file comparisons, or visual diffs,
+you may emit an **optional standalone HTML** report alongside the summary for faster human
+scanning (never mandatory for concise terminal summaries).

@@ -1,10 +1,9 @@
 ---
 name: web-platform
 description: >-
-  Web-platform work checked against Baseline: support and fallbacks, native
-  dialog/popover/invokers/anchor/select over JS libraries, INP/LCP/CLS and long tasks, forms and
-  autofill, passkeys, CSP/Trusted Types, Temporal dates, legacy modernising. Not for visual design
-  (impeccable), mobile feel (mobile-native), React/Next (typescript-web rule), webapp-testing.
+  Web-platform work against Baseline: fallbacks, native dialog/popover/invokers/anchor/select over
+  JS libs, INP/LCP/CLS, forms/autofill, passkeys, CSP/Trusted Types, Temporal, legacy modernising.
+  Not for UI design (impeccable), mobile feel (mobile-native), React/Next, webapp-testing.
 version: 1.0.2
 sources:
   - upstream/googlechrome-modern-web-guidance/skills/modern-web-guidance/SKILL.md (CC-BY-4.0, adapted) — Baseline policy (Widely available needs no fallback, otherwise follow the fallback unless the project states a policy; Baseline-year targets), conditional polyfills, verify legacy-scan findings before modernising [port "a Baseline YYYY target" "keep the library as the fallback" "drop false positives"]

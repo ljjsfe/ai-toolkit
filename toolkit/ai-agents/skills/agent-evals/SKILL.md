@@ -1,10 +1,9 @@
 ---
 name: agent-evals
 description: >-
-  Evaluate an agent, prompt, skill, or model change with frozen rubrics, hidden graders,
-  deterministic checks, artifact-based live grading, and piloted spend caps. Use for LLM/agent
-  benchmarks and regression suites; not for product A/B experiments (use experiment-readout) or
-  one-change completion checks (use verification).
+  Evaluate agent, prompt, skill, or model changes with frozen rubrics, hidden graders,
+  deterministic checks, live artifact grading, and spend caps. Use for LLM/agent
+  benchmarks/regressions; product A/B: experiment-readout; one-change checks: verification.
 version: 1.6.0
 sources:
   - upstream/everything-claude-code/skills/{eval-harness,agent-eval,gan-style-harness} (MIT) — pass@k and pass^k, worktree per run, cost per run [port "pass^k — all k tries succeed" "a git worktree per run" "record tokens and cost per run"]

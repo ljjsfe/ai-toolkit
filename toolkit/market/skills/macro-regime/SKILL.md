@@ -1,6 +1,9 @@
 ---
 name: macro-regime
-description: Read the macroeconomic regime from the latest dated official data — a fixed ten-row dashboard fetched by script (recession signals included), no classification when inputs are missing, and transmission to a specific business through named channels. Use for rates, inflation, recession risk or how macro conditions affect a business or plan.
+description: >-
+  Read the macro regime from dated official data: script-fetched ten-row dashboard (with recession
+  signals), no classification on missing inputs, and business transmission channels. Use for rates,
+  inflation, recession risk, or macro impact on a business/plan.
 version: 1.1.0
 sources:
   - upstream/yennanliu-investskill/plugins/us-stock-analysis/skills/economics-analysis (MIT) — never use remembered readings; provenance header; memory means low confidence; conflicting sources shown, never averaged [port "remembered values are" "marked low confidence" "conflicting sources are shown, not averaged"]

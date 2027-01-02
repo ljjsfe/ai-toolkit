@@ -218,7 +218,7 @@ blind whack-a-mole patching:
    input turned wrong — never downstream symptoms — and label it with an objective code-anchored
    origin: `origin: <path>::<stage>` (e.g., `origin: _harness_shell.py::lexer_dquote`).
 3. **Scan before tagging to prevent tag drift.** Before recording a new entry in the active
-   change's `changes/<slug>/learnings.md` (or `docs/learnings.md` in repos without `changes/`),
+   change's `changes/<slug>/learnings.md` (or `.agents/napkin.md` in repos without `changes/`),
    check existing `origin:` tags (including recent `changes/archive/*/learnings.md`) and reuse any
    matching tag. Reusing the exact tag surfaces prior occurrences immediately: on the third
    recurrence at the same `origin:`, stop patching and switch to `design-discussion` to compare

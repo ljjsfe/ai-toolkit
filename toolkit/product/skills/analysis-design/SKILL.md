@@ -1,10 +1,9 @@
 ---
 name: analysis-design
 description: >-
-  Design a data analysis before querying: decision-first questions, a written metric spec, data
-  coverage and quality checks, a plan stress-test (survivorship, baselines, Simpson's), tracking
-  gaps. Trigger on 数据分析, 指标口径, "why did X drop?" (no launch behind it), "is this data
-  clean?". A/B tests or post-launch shifts: experiment-readout.
+  Design data analyses before querying: decision-first questions, metric spec, coverage/quality
+  checks, bias stress-test (survivorship, baselines, Simpson's), tracking gaps. Trigger on 数据分析,
+  指标口径, "why did X drop?", "is this data clean?". A/B tests/launches: experiment-readout.
 version: 1.1.0
 sources:
   - upstream/ai-analyst-lab-ai-analyst/.claude/skills/question-framing (MIT) — goal, decision, metric, hypothesis ladder; the "what would you do differently" test; reporting vs analysis; justified dimensions; falsifiable success criteria; impact and feasibility ordering [port "what will you do differently" "that is reporting, not analysis" "each dimension needs a reason" "success criteria must be falsifiable" "informs a decision due soon"]

@@ -1,10 +1,9 @@
 ---
 name: agent-architecture
 description: >-
-  Design or review a production or unattended LLM agent system: whether an agent is needed,
-  topology, append-only state, tool surface, context/cache pipeline, stop conditions, and human
-  gates. Not for dispatching subagents in this session (use agent-orchestration); pair with
-  agent-security once tools or credentials are involved.
+  Design or review production/unattended LLM agents: whether an agent fits, topology, append-only
+  state, tool surface, context/cache pipeline, stop conditions, human gates. Session subagents:
+  agent-orchestration; tools/credentials: pair with agent-security.
 version: 1.3.0
 sources:
   - upstream/humanlayer-12-factor-agents/content/factor-{05-unify-execution-state,07-contact-humans-with-tools,09-compact-errors}.md (prose CC BY-SA 4.0 — ideas only, no wording) — unified event-log state, human contact as a tool call, compact errors with a ceiling [port "one append-only event log is the state" "human gate that is a tool call" "consecutive-error ceiling"]

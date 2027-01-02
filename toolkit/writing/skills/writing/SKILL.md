@@ -1,10 +1,10 @@
 ---
 name: writing
 description: >-
-  Write posts, articles, and social content (X, LinkedIn, 公众号, tech blogs) in the writer's voice
-  with zero invented facts ([NEED: ...] placeholders, competing openings, platform rules, de-AI
-  editing pass, fresh-reader check). Trigger on 写文章, 发帖, 公众号, 推文, 写稿. Not for resumes
-  (career-navigator) or AGENTS.md/CLAUDE.md (agent-instructions).
+  Write posts, articles, social copy (X, LinkedIn, 公众号, tech blogs) in the writer's voice with
+  zero invented facts ([NEED: ...], competing openings, platform rules, de-AI pass, fresh-reader
+  check). Trigger on 写文章, 发帖, 公众号, 推文, 写稿. Resumes: career-navigator; AGENTS.md:
+  agent-instructions.
 version: 1.5.1
 sources:
   - upstream/khazix-skills/khazix-writer (MIT) — first-hand observation is what a model cannot supply; ask the writer for it [port "first-hand detail comes from the writer"]

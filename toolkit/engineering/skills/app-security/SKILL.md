@@ -1,10 +1,9 @@
 ---
 name: app-security
 description: >-
-  Security-review a web, mobile, or backend application: map trust and tenant boundaries first,
-  test authorisation with a second identity/tenant, and report only findings with a concrete
-  attack path. Use before shipping auth, tenancy, payments, or webhooks (diff review: review-gates;
-  LLM/tool agents: agent-security).
+  Security-review web/mobile/backend apps: map trust/tenant boundaries, test authz with a second
+  identity/tenant, report only concrete attack paths. Use before shipping auth, tenancy, payments,
+  webhooks (diffs: review-gates; LLM agents: agent-security).
 version: 1.3.2
 sources:
   - upstream/gstack/cso (MIT; retired upstream in 2026-11) — boundary and invariant census first, sibling propagation, exploitability gating, three separate judgements, independent re-derivation, webhook review order, two-user and two-tenant negative controls [port "map before you hunt" "tested with a second identity" "look for its siblings" "are separate judgements" "re-derive the result" "trace the whole middleware and handler chain"]

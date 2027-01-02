@@ -4,7 +4,7 @@ description: >-
   Back completion claims ("done", "fixed", "passing", "deployed") with fresh session evidence:
   exact command and environment, re-runs after edits, item-by-item spec/requirement coverage before
   archiving, and artifact-only challenge passes. Not for LLM/agent benchmarks (use agent-evals).
-version: 1.7.0
+version: 1.8.0
 sources:
   - upstream/superpowers/skills/verification-before-completion (MIT) — fresh evidence before claims, partial evidence, what each claim needs [port "no success claim without fresh evidence" "partial evidence proves only its part" "what each claim needs"]
   - authored for this toolkit from a stated need (results challenged as unverified) — state how and where; answer challenges with evidence [port "say how and where" "when challenged by the user"]
@@ -19,6 +19,7 @@ sources:
   - authored for this toolkit (bulk-data and rule-engine verification) — full real-dataset old-vs-new diff checked by an implementation-independent oracle [port "full real-dataset old-vs-new output diff" "independent of the implementation under test"]
   - authored for this toolkit (cross-layer runtime wiring) — trace real composition-root entrypoints, IaC/cloud APIs, and realistic-scale cold start beyond mocked unit tests [port "composition-root wiring check" "real runtime entrypoint"]
   - authored for this toolkit (post-mortem hardening) — cross-slice git-log recurrence reference to review-gates [port "cross-slice recurrence breaker"]
+  - authored for this toolkit (external holdout integrity) — verify independent external holdout suites were neither modified nor bypassed by the change [port "external holdout"]
 ---
 
 # Verification
@@ -94,7 +95,9 @@ deployable system is ready, also run a **composition-root wiring check**: trace 
 entrypoint (`main()`, `app.py`, `Dockerfile`, IaC/Terraform, env vars) to confirm newly built
 implementations are wired into production startup (not left behind mocks/stubs), required cloud
 APIs and IAM bindings are enabled, and realistic-scale cold start/memory fits runtime limits —
-100% green unit tests, specs, and drift do not catch cross-layer wiring gaps.
+100% green unit tests, specs, and drift do not catch cross-layer wiring gaps. When an **external
+holdout** suite or hidden eval set exists for the change, verify that the diff did not modify,
+skip, or weaken holdout definitions or graders (and run them from the unmodified holdout path).
 
 ```
 | [REQ-ID] requirement / scenario | covered · not covered · not verified · not applicable | evidence or reason |

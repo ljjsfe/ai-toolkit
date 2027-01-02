@@ -1,10 +1,9 @@
 ---
 name: spec
 description: >-
-  Author and maintain behavioral specs without a CLI: proposal, capability delta specs (SHALL +
-  WHEN/THEN scenarios with stable IDs), conditional design, and vertical tasks; surface human-gated
-  decisions; merge deltas into timeless living specs after verification. Not for open framing
-  (design-discussion) or sizing (system-design).
+  Author and maintain behavioral specs without a CLI: proposal, delta specs (SHALL + WHEN/THEN with
+  stable IDs), conditional design, vertical tasks; surface human gates; merge deltas into living
+  specs after verification. Framing: design-discussion; sizing: system-design.
 version: 1.4.0
 sources:
   - 'upstream/fission-ai-openspec v2.0.0 schemas/spec-driven/{schema.yaml,templates/*} (MIT, https://github.com/Fission-AI/OpenSpec) — proposal/specs/design/tasks artifact DAG, capability-named layout, normative SHALL/MUST requirements with WHEN/THEN scenarios, conditional design, zero-delta escape hatch [port "draft artifacts in dependency order" "names a cohesive capability" "at least one when/then scenario per requirement" "write only when cross-cutting" "no spec delta: observable behaviour unchanged"]'

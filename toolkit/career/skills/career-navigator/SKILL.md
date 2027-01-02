@@ -1,10 +1,10 @@
 ---
 name: career-navigator
 description: >-
-  Workplace and career tactics for engineers, TLs, and managers: 1:1s, perf/promotion, sponsorship,
-  cross-team influence, office politics, pushback, PIP/layoffs, interviews, and resumes — one
-  concrete move or script per reply. Trigger on 职场, 升职, 汇报, 述职, 绩效, 办公室政治, 重组,
-  裁员, PIP, 面试, 演练. Offer/deal negotiation: negotiation; big life bets: liu-ayi.
+  Workplace tactics for engineers, TLs, managers: 1:1s, perf/promotion, sponsorship, influence,
+  office politics, pushback, PIP/layoffs, interviews, resumes — one concrete move/script per reply.
+  Trigger on 职场, 升职, 汇报, 述职, 绩效, 办公室政治, 重组, 裁员, PIP, 面试, 演练. Deals: negotiation;
+  life bets: liu-ayi.
 version: 2.1.0
 sources:
   - user-authored — the career playbook and dossier workflow [port "if ~/.career/dossier.md exists"]

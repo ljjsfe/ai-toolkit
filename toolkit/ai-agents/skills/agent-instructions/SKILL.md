@@ -5,7 +5,7 @@ description: >-
   rules) across Claude Code, Codex, and Antigravity, or harvest post-delivery lessons through a
   user gate. Keep only non-inferable verified rules; for security vetting of cloned repo configs
   use agent-security.
-version: 1.8.0
+version: 1.9.0
 sources:
   - upstream/villetakanen-asdlc-io/src/content/practices/agents-md-spec.md, src/content/recipes/write-agents-md.md (MIT) — enforcement ladder, corrective lines as friction, init output as candidates [port "walk down this ladder" "treat corrections as friction" "treat every line as a candidate"]
   - upstream/claude-plugins-official/plugins/claude-md-management (Apache-2.0) — command and path currency check; generic and one-off cut tests [port "every command in it runs" "advice any competent engineer"]
@@ -19,6 +19,7 @@ sources:
   - 'Gloaguen et al., "Evaluating AGENTS.md: Are Repository-Level Context Files Helpful for Coding Agents?" (2026), https://arxiv.org/abs/2602.11988 — context files cost over 20% more without general gains; overviews unhelpful [port "gloaguen et al. 2026"]'
   - 'authored for this toolkit (anti-poisoning lesson lifecycle) — optional code-anchored origin tag and retirement of stale or redesigned text lessons [port "origin: <path>::<stage>" "retire stale text lessons"]'
   - authored for this toolkit (inspired by Lauren Tan / @poteto's three elemental skills) — conflict-resolving project principles and measurable project-goals scoreboard in repo instructions [port "when <A> conflicts with <B>, choose <A>" "project-goals scoreboard"]
+  - authored for this toolkit (organic custom lint, anti-poisoning napkin & two-tier cross-project RSI) — organic custom lint on second recurrence, repo-local .agents/napkin.md scratchpad with strict admission/cap, two-tier anti-overfitting firewall (repo-local vs >=2 unrelated projects), and three-track offline meta-review via Draft PR [port "organic custom lint" ".agents/napkin.md" "two-tier anti-overfitting firewall" "three-track offline meta-review"]
 ---
 
 # Agent Instructions
@@ -85,6 +86,9 @@ list skills itself, which skill to use when.
 - A rule the agent keeps breaking despite being loaded will not be fixed by bolder wording. Move
   it to a hook or CI check. If you can, count violations over a few sessions first, so the move
   is based on evidence rather than one memorable miss.
+- **Organic custom lint:** start repos with minimal baseline safety/boundary rules; add one
+  targeted custom lint rule or contract test on the **second occurrence** of a recurring
+  architectural or domain bug rather than front-loading speculative rules on Day 1.
 
 ## 5. Harvest after delivery
 
@@ -111,6 +115,35 @@ Not after every task.
 4. A candidate headed for an instruction file passes section 2 like any other line. Before saving
    root `AGENTS.md`, verify it stays under 24 KB and, if `CLAUDE.md` exists, verify its first line
    is `@AGENTS.md`.
+
+### Repo-local scratchpad (`.agents/napkin.md`)
+
+For quick fixes, ops repos, or non-spec repos (where `changes/<slug>/learnings.md` does not
+exist), `.agents/napkin.md` is the single repo-local learning store (replacing `docs/learnings.md`
+in `debugging` too), guarded against context poisoning:
+- **Wired reader:** when creating `.agents/napkin.md`, add a one-line pointer to root `AGENTS.md`
+  (`Read .agents/napkin.md before debugging or modifying unfamiliar modules`) so future sessions
+  load it; `debugging` also scans it for recurring `origin:` tags.
+- **Evidence-only admission & approval:** admit ONLY entries backed by a user correction or a real
+  command/test failure (`cue + lesson + evidence`, never speculative self-reflections). In
+  interactive sessions, follow §5 step 3 (ask before writing); in async `full-stop` PRs (explicit
+  exception to step 3), stage proposed `.agents/napkin.md` entries in the PR diff so the human
+  approves or strikes lines before merge (never write directly to `main`).
+- **Hard size cap (~20–30 entries / ~80 lines):** when full, prune obsolete entries or promote
+  recurring (`>=2`) entries into a custom lint/test and delete the prose note before adding.
+
+### Two-tier anti-overfitting firewall & three-track offline meta-review
+
+- **Two-tier anti-overfitting firewall:** keep ~90% of lessons **Tier 1 (repo-local)** inside
+  that project's custom lint, tests, and `.agents/napkin.md`. Promote a lesson to **Tier 2
+  (shared global toolkit/skills)** ONLY when the same methodology defect recurs across **`>=2`
+  unrelated projects**, stripped of all project-specific names/details, checked against
+  regression evals (`agent-evals`), and approved via human-reviewed **Draft PR** (never push or
+  auto-mutate global rules unattended).
+- **Three-track offline meta-review:** when periodically auditing accumulated notes/traces
+  offline, run subtraction-first across failures (`>=2` → deterministic gate), winning playbooks
+  (`cue + playbook + evidence`), and consolidation/decay (dedupe, resolve conflicts, delete stale
+  prose), surfacing Draft PRs for human sign-off.
 
 ## Layout across tools
 

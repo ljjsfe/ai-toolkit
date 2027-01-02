@@ -1,14 +1,14 @@
 ---
 name: gtm-launch
 description: >-
-  Plan and ship product launches: positioning context (.agents/product-marketing.md), technical
-  SEO, programmatic comparisons, 2026 GEO/AEO crawler rules, ASO, release cadence, referral math,
-  and OPC Go/No-Go preflight (codesign/notarization, PrivacyInfo.xcprivacy, RFC 8058). Trigger on
-  发布, 上架, SEO, GEO, 推荐裂变, launch.
-version: 1.0.0
+  Plan and ship launches: positioning (.agents/product-marketing.md), SEO/GEO/AEO (2026 crawler &
+  live-URL audit), comparisons, ASO, cadence, referral math, OPC preflight (codesign, PrivacyInfo,
+  RFC 8058). Trigger on 发布, 上架, SEO, GEO, 推荐裂变, launch.
+version: 1.1.0
 sources:
   - upstream/marketingskills/skills/{product-marketing,launch,referrals}/SKILL.md (MIT) — positioning context doc, staged launch cadence, referral economics and review campaigns [port ".agents/product-marketing.md" "staged launch cadence" "referral economics"]
   - authored for this toolkit — 2026 GEO/AEO crawler split (OAI-SearchBot/Claude-SearchBot/PerplexityBot vs training crawlers), OPC Go/No-Go release preflight (macOS notarization, iOS PrivacyInfo.xcprivacy & 5.1.1(v), RFC 8058), and launch_audit.py static checker [port "oai-searchbot" "privacyinfo.xcprivacy" "rfc 8058 one-click" "scripts/launch_audit.py"]
+  - authored for this toolkit (live URL GEO/SEO audit, visual proof & HTML report) — launch_audit.py --url live-site mode (robots/sitemap/canonical/meta/OG/SSR/JSON-LD/FAQPage) with --report-html output, plus Visual Proof & Blind Critic checklist [port "launch_audit.py --url" "--report-html" "visual proof & blind critic"]
 ---
 
 # GTM Launch
@@ -66,15 +66,21 @@ Read `references/seo-geo-and-release.md` before building launch pages or store l
   billing cycle). Prefer two-sided product credits (extra usage/months) over cash until fraud
   controls exist; gate payout on the referred user's first paid invoice or verified activation.
 
-## Step 4 — OPC Go/No-Go release preflight
+## Step 4 — OPC Go/No-Go release preflight & Visual Proof
 
-Run the deterministic static audit against built web, Apple, and email assets:
+Run the deterministic preflight against built assets (`--dir`) or a live staging/production site (`--url`), optionally emitting a standalone visual HTML report (`--report-html`):
 
 ```bash
 python3 <skill-dir>/scripts/launch_audit.py --dir <build-or-public-dir> [--privacy path/to/PrivacyInfo.xcprivacy] [--email path/to/campaign.eml]
+python3 <skill-dir>/scripts/launch_audit.py --url https://example.com [--report-html launch-audit.html] [--json]
 ```
 
-For interactive web or app launches, pair this static preflight with runtime L3 E2E sign-off
+**Visual Proof & Blind Critic** (pair machine crawlability with human visual trust via existing browser tooling):
+- Capture **desktop + mobile above-the-fold screenshots** and confirm clear headline hierarchy, primary CTA visibility, and zero horizontal overflow.
+- Verify **OG social card** metadata (`og:title`, `og:description`, `og:image`) renders cleanly for link previews.
+- Run a brief **blind visual critique** against a Golden Master or reference landing page (`impeccable`) to catch generic AI template clutter or broken contrast before launch.
+
+For interactive web or app launches, pair this preflight with runtime L3 E2E sign-off
 (`product-qa`, `qa_audit.py --tier l3`) before customer delivery or public launch (static marketing
 or content-only launches need only an L2a display check). Confirm platform distribution gates from
 `references/seo-geo-and-release.md`:

@@ -1,9 +1,8 @@
 ---
 name: activation-and-retention
 description: >-
-  Improve conversion, first-session activation, and subscription retention: landing CRO, signup
-  friction removal, shortest Aha path, offers/paywalls, B2B outreach deliverability, ROSCA &
-  California ARL compliant cancel flows, dunning recovery, and solo-founder 4-way support triage.
+  Improve conversion, activation, and retention: landing CRO, signup friction, shortest Aha path,
+  paywalls, B2B deliverability, ROSCA/CA ARL cancel flows, dunning, solo-founder support triage.
   Trigger on 转化, 注册, 留存, 流失, 挽留, 退订, activation, churn.
 version: 1.0.0
 sources:

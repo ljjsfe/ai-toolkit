@@ -1,10 +1,9 @@
 ---
 name: socratic-tutor
 description: >-
-  Socratic tutor for durable mastery of a codebase, paper, protocol, or technical domain:
-  diagnostic first, one question per turn, spaced callbacks, and resumable 0–5 skill maps. Trigger
-  on "teach/tutor/quiz/drill me", "help me master", 苏格拉底教学, 带我学透/考考我. Not for one-off
-  "explain X" or design interviews (design-discussion).
+  Socratic tutor to master a codebase, paper, protocol, or domain: diagnostic first, one
+  question/turn, spaced callbacks, resumable 0–5 skill maps. Trigger on "teach/tutor/quiz/drill me",
+  "help me master", 苏格拉底教学, 带我学透/考考我. Not for quick "explain X" or design-discussion.
 version: 1.1.0
 sources:
   - upstream/janestreet-agent-skills/socratic-tutor/SKILL.md (MIT, https://github.com/janestreet/agent_skills) — intent guard, 3–5 question diagnostic, 0–5 sub-skill map, single-question turn rule, contradiction narrowing with 3-miss escape hatch, unprompted-recall gate, spaced-review regression, anti-flattery and anti-projection rules, save/resume state block [port "answer directly and stop" "3–5 short calibration questions" "4–8 concrete sub-skills" "one question per message, then stop" "3-miss escape hatch" "unprompted recall" "if a callback fails" "never flatter; never project" "emit a self-contained state block"]
